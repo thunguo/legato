@@ -1,6 +1,21 @@
-# Legato Runtime 0.5.0
+# Legato Runtime 0.6.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 自动化
+
+在 runtime 目录运行。以下示例创建一条未启用的只读规则，随后查看规则列表。`save` 会返回 `id` 和 `rev`，请用返回值替换示例中的编号。仅保存草稿不会调用模型。
+
+```sh
+./legato-runtime auto '{"action":"save","enabled":false,"spec":{"name":"每日审查","harness":"codex","trigger":"daily","time":"09:00","access":"read","cwd":"/absolute/path/to/project","prompt":"核对改动并跟进遗留问题","memory":"检查旧版兼容性","carry":true}}'
+./legato-runtime auto '{"action":"list"}'
+./legato-runtime auto '{"action":"history","id":1}'
+```
+
+- `auto -` 从标准输入读取 JSON。`run` 显式派发一次，`resume` 启用，`pause` 暂停，`revoke` 取消预授权，`undoMemory` 撤销最近一次规则记忆修改。传入用户核对过的 `id` 与当前 `rev`。`detail` 按 `session` 查看执行快照。`pauseAll`、`resumeAll` 对所有规则生效。执行依赖正在运行的 `serve`。拟定、运行和可选记忆提取均可能消耗模型额度。
+- `trigger` 支持 `manual`、`daily`、`weekly`、`interval`、`git`、`files`。星期从周日 0 算起，时间采用本机 24 小时制。间隔按分钟计。`policy` 可填 `merge`、`each`、`skip`。指定相对监听目录可用 `watch`。Git 默认附哈希和变更统计，设置 `includePatch: true` 可以额外附上该次提交的有限补丁，可能包含已删除的源码。
+- `access` 可填 `read`、`ask`、`scope`。预授权的 `dirs` 为已存在的项目相对目录，`commands` 必须为受控命令的精确文本。自动检查限制联网和项目写入，仍有本机读取能力。请仅对可信目录和脚本授权。`syncMemory` 允许执行者另发一次请求提取项目记忆。详见 [0.6 使用与边界](../docs/product/v0.6.md)。
+- 本机离线集成验收可运行 `python3 tests/local_cli.py ./legato-runtime --automation` 和 `python3 tests/local_cli.py ./legato-runtime --desktop --auto-ui`。使用隔离临时目录、真实 CLI 和本地模拟响应，后者需要 macOS 图形会话、Native Shell 和完整源码依赖。`python3 tests/macos_startup.py /path/to/Legato.app` 在临时 HOME 下核对登录配置、文件触发、重启和恢复人工节点，无需调用模型。
 
 ## 记忆与输入核对
 
@@ -37,7 +52,7 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 - `flow -` 从标准输入读取 JSON。`validate` 校验结构和执行入口，`save` 与 `plan` 使用 `base` 指定已有版本数，`template` 使用 `version`。草稿的基线过旧会拒绝写入。图定义和校验见 [graph.rs](src/workflow/graph.rs)。
 - `pause`、`resume`、`stop`、`retry`、`restart`、`preview`、`apply`、`consult`、`reply` 带上 `session`、`flow`、`run` 和最新 `rev`。步骤操作还需 `node`。`apply` 逐项比对上次 `preview` 返回的完整预览对象。若状态有变，重新预览。人工决定用 `pass` 布尔值和可选 `text`。追问用 `harness` 与 `text`。
 - `inbox` 和 `answer` 处理工具提问与审批，`decisions` 和 `decide` 处理候选，`flows` 返回人工节点。`flow_log` 记录事件，`flow_jobs` 将执行任务映射回图和节点。见 [调度器](src/workflow/schedule.rs) 和 [本机写入队列](src/workflow/writes.rs)。
-- 升级前停止旧服务。首次迁移会生成 `before-v05-*.sqlite3`，升级至 SQLite 用户版本 5。备份包含原始明文数据。
+- 升级前停止旧服务。首次迁移会生成 `before-v06-*.sqlite3`，升级至 SQLite 用户版本 6。备份包含原始明文数据。
 
 ## 在这台 Mac 上试用
 

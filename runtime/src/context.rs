@@ -115,7 +115,7 @@ pub(crate) fn publish(db: &Connection, f: &Value) -> Result<()> {
 }
 
 pub(crate) fn public(db: &Connection, sid: i64) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs))",[sid],|r|r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts))",[sid],|r|r.get(0))?)
 }
 
 pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Value>> {
@@ -127,6 +127,7 @@ pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Val
         "SELECT json_object('key','m:'||id,'rev',rev,'seq',0,'role',scope,'harness','Legato','body',body,'id',id,'title',CASE scope WHEN 'user' THEN '个人偏好' WHEN 'project' THEN '项目记忆' WHEN 'instruction' THEN '项目指令' ELSE '会话记忆' END) FROM memories WHERE state='active' AND (scope='user' OR (scope IN ('project','instruction') AND root=? AND root<>'') OR (scope='session' AND owner=? AND owner>0)) ORDER BY CASE scope WHEN 'instruction' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,id",
         params![root, sid],
     )?;
+    items.extend(rows(db,"SELECT json_object('key','a:'||session,'seq',0,'rev',rev,'role','automation','title','自动化 · 规则记忆与上次结果','harness','Legato','body',context) FROM auto_runs WHERE session=? AND context<>''",[sid])?);
     items.extend(rows(db,"SELECT json_object('key','w:'||id,'rev',version,'seq',0,'role','workflow','harness',origin,'body',body,'title',title,'flow',flow,'run',run,'node',node,'after',after_seq) FROM flow_context WHERE owner=? ORDER BY id",[sid])?);
     Ok(items)
 }

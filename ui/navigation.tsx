@@ -31,7 +31,7 @@ export function navigation(c:Client) {
       {label:"编辑",submenu:[{role:"undo"},{role:"redo"},sep,{role:"cut"},{role:"copy"},{role:"paste"},{role:"selectAll"},sep,
         {label:"搜索会话",shortcut:"mod+k",onSelect:search}]},
       {label:"会话",submenu:[{label:"收件箱",shortcut:"mod+i",onSelect:()=>c.go("inbox")},
-        {label:"运行中",onSelect:()=>c.go("running")},sep,
+        {label:"运行中",onSelect:()=>c.go("running")},{label:"自动化",shortcut:"mod+shift+a",onSelect:()=>c.go("automation")},{label:"通知",onSelect:()=>c.go("notifications")},sep,
         {label:"本轮上下文",shortcut:"mod+shift+i",onSelect:c.inspector},
         {label:"工作流画布",shortcut:"mod+shift+w",onSelect:c.toggleFlow},
         {label:"新建工作流",onSelect:()=>c.planWith(0)},
@@ -103,6 +103,8 @@ export function Sidebar(p:Props) {
       <NavItem label="新会话" icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint="⌘ N" action={()=>nav.newChat()}/>
       <NavItem label="收件箱" icon="inbox" active={c.page()==="inbox"} count={c.badge()} action={()=>c.go("inbox")}/>
       <NavItem label="运行中" icon="activity" active={c.page()==="running"} count={c.runningCount()} action={()=>c.go("running")}/>
+      <NavItem label="自动化" icon="timer" active={c.page()==="automation"} action={()=>c.go("automation")}/>
+      <NavItem label="通知" icon="bell" active={c.page()==="notifications"} count={c.data().automation.notes.filter(n=>!n.seen).length} action={()=>c.go("notifications")}/>
     </View>
     <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
       <View style={group}><Text style={muted(12,550)}>项目</Text>
@@ -161,6 +163,7 @@ export function Header(p:Props) {
         {label:"重命名…",onSelect:()=>{title.set(c.selected()?.title??"");naming.set(true);}},
         {label:c.selected()?.archived?"取消归档":"归档会话",disabled:c.busy(),onSelect:()=>void c.act("archive",{session:c.sid(),archive:!c.selected()?.archived})},
       ]:[]),
+      {label:"根据当前输入创建自动化…",onSelect:()=>c.createRule()},
       {label:"跟随系统外观",onSelect:()=>setColorScheme("system")},
       {label:"刷新本机工具",onSelect:()=>void c.refresh(true)},
       ...(c.sid() && c.selected()?.cwd?[{label:"在同一项目中新建会话",onSelect:()=>nav.newChat(c.selected()?.cwd)}]:[]),
@@ -176,7 +179,7 @@ export function Header(p:Props) {
     <If when={!c.visibleSide()}><IconButton icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" label="返回会话" action={()=>c.go("chat")}/>
-      <Text style={text(15,600)}>{c.page()==="personal"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
+      <Text style={text(15,600)}>{c.page()==="automation"?"自动化":c.page()==="notifications"?"通知":c.page()==="personal"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
     </If>
     <If when={c.page()==="chat" && !c.sid()}>
       <View role="button" onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}

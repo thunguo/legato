@@ -16,7 +16,7 @@ pub struct Client {
     previous: Option<(i64, i64, bool, bool)>,
 }
 
-fn binary() -> Result<PathBuf> {
+pub(crate) fn binary() -> Result<PathBuf> {
     if let Some(p) = env::var_os("LEGATO_RUNTIME") {
         let p = PathBuf::from(p);
         ensure!(
@@ -159,7 +159,8 @@ impl Client {
             status["worker"] == true,
             status["draining"] == true,
         );
-        if !force && self.previous == Some(stamp) {
+        let opened = crate::automation::desktop::opened(&db.home);
+        if !force && opened.is_none() && self.previous == Some(stamp) {
             return Ok(Value::Null);
         }
         let mut sessions = db.list()?;
@@ -186,7 +187,25 @@ impl Client {
                 }
             }
         }
-        let data = json!({"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        if sid > 0
+            && !sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["session"] == sid)
+            && db.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM auto_runs WHERE session=?)",
+                [sid],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            let mut v = json!({"session":sid,"title":view["title"],"cwd":view["cwd"],"hidden":true,"access":"read"});
+            if Path::new(v["cwd"].as_str().unwrap_or_default()).starts_with(&scratch) {
+                v["cwd"] = Value::Null;
+            }
+            sessions.as_array_mut().unwrap().push(v);
+        }
+        let data = json!({"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":tools()});
         self.previous = Some(stamp);
         Ok(data)
@@ -197,11 +216,28 @@ impl Client {
             return self.snapshot(number(v, "session")?, v["force"] == true);
         }
         // SQLite data_version only changes for commits from other connections.
-        if !(op == "receipt" || (op == "memory" && v["action"] == "list")) {
+        if !(op == "receipt"
+            || (op == "auto"
+                && matches!(
+                    v["action"].as_str(),
+                    Some("history" | "detail" | "proposal" | "list")
+                ))
+            || (op == "memory" && v["action"] == "list"))
+        {
             self.previous = None;
         }
         let db = &mut self.store;
         match op {
+            "auto" => {
+                if matches!(
+                    v["action"].as_str(),
+                    Some("run" | "resume" | "resumeAll" | "plan")
+                ) || (v["action"] == "save" && v["enabled"] == true)
+                {
+                    start(db)?;
+                }
+                db.automation(v)
+            }
             "memory" => {
                 if v["action"] == "extract" {
                     start(db)?;

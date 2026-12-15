@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 5, "此数据目录需要更高版本的 Runtime");
-        if version < 5 {
+        ensure!(version <= 6, "此数据目录需要更高版本的 Runtime");
+        if version < 6 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,7 +94,7 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v05-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v06-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
@@ -113,10 +113,13 @@ impl Store {
             if version < 4 {
                 db.execute_batch(include_str!("v4.sql"))?;
             }
-            db.execute_batch(include_str!("v5.sql"))?;
-            for doc in rows(&db, "SELECT doc FROM workflows ORDER BY id", [])? {
-                crate::context::publish(&db, &doc)?;
+            if version < 5 {
+                db.execute_batch(include_str!("v5.sql"))?;
+                for doc in rows(&db, "SELECT doc FROM workflows ORDER BY id", [])? {
+                    crate::context::publish(&db, &doc)?;
+                }
             }
+            db.execute_batch(include_str!("v6.sql"))?;
             db.execute_batch("COMMIT;")?;
         }
         Ok(Self { db, home })
@@ -221,7 +224,7 @@ impl Store {
         }
         let cwd: String = tx
             .query_row(
-                "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs)",
+                "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts)",
                 [sid],
                 |r| r.get(0),
             )
@@ -238,6 +241,7 @@ impl Store {
             )?,
             "候选请从所属会话继续"
         );
+        tx.execute("UPDATE auto_runs SET visible=1 WHERE session=?", [sid])?;
         tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
         let busy=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=? AND state IN ('running','waiting','queued','blocked'))",[sid],|r|r.get::<_,bool>(0))?;
         ensure!(
@@ -397,7 +401,7 @@ impl Store {
     }
     pub fn list(&self) -> Result<Value> {
         Ok(Value::Array(rows(&self.db,"SELECT json_object('session',s.id,'title',s.title,'cwd',s.cwd,
-        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) ORDER BY s.id DESC",[])?))
+        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
     }
     pub fn show(&self, sid: i64) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;

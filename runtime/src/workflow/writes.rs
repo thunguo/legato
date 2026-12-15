@@ -84,19 +84,27 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
     ensure!(graph::valid_command(&line), "检查命令不在允许列表内");
     let field = json!({"kind":"command","id":"decision","question":format!("是否运行 {line}？"),"cwd":ctx.job.cwd,"patch":if candidate.is_some(){"在候选副本检查，可能执行项目脚本。"}else{"在当前目录执行可信项目脚本，可能修改文件或使用网络。"},"options":[{"label":"批准"},{"label":"拒绝"}],"free":false,"multi":false});
     let t = ctx.job.id;
-    let q = ctx.db.ask(t, &format!("flow-check-{t}"), &[field])?;
-    let approved = loop {
-        ctx.check()?;
-        if let Some(a) = ctx.db.submission(q)? {
-            ctx.db.forwarded(t, q)?;
-            break a["decision"][0] == "批准";
+    let pre = crate::automation::grants::granted(&ctx.db.db, t, "command", &line)?;
+    let approved = if pre {
+        true
+    } else {
+        let q = ctx.db.ask(t, &format!("flow-check-{t}"), &[field])?;
+        loop {
+            ctx.check()?;
+            if let Some(a) = ctx.db.submission(q)? {
+                ctx.db.forwarded(t, q)?;
+                break a["decision"][0] == "批准";
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(100));
     };
     let (ok, output) = if approved {
         let run = exclusive(ctx, "*", |ctx| {
             let root = Path::new(&ctx.job.cwd);
             let program = workspace::program(&line)?;
+            if pre {
+                return crate::automation::grants::command(ctx, &line, program);
+            }
             let cmd = if candidate.is_some() {
                 workspace::candidate_command(root, program)?
             } else {

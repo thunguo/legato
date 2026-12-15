@@ -38,6 +38,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
         tool=self.server.tool
         reply=None
+        if getattr(self.server,'auto',False):
+            raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
+            if 'LEGATO_AUTOMATION_V1' in raw:
+                reply=encode(dict(name='每日兼容性审查',prompt='审查上一次检查以来的提交，优先跟进未解决的兼容性问题。',trigger='daily',time='09:00',harness='codex'))
+            else:
+                reply='已核对接口变更，旧版客户端的返回字段均保留。建议补充一条空数组回归测试。'
         if getattr(self.server,'memory',False):
             raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
             if 'LEGATO_MEMORY_V1' in raw:

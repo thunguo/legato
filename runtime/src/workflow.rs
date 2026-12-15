@@ -1,6 +1,6 @@
 //! Session-owned, versioned workflows. The scheduler and all user actions use
 //! the same SQLite writer transaction. No network operation runs in it.
-mod graph;
+pub(crate) mod graph;
 mod schedule;
 mod writes;
 use crate::{
@@ -38,7 +38,7 @@ fn valid_project(db: &Connection, home: &Path, owner: i64) -> Result<bool> {
     Ok(!Path::new(&cwd(db, owner)?).starts_with(home.join("scratch")))
 }
 fn cwd(db: &Connection, owner: i64) -> Result<String> {
-    db.query_row("SELECT cwd FROM sessions WHERE id=? AND id NOT IN(SELECT session FROM flow_jobs UNION SELECT session FROM members UNION SELECT session FROM memory_jobs)",[owner],|r|r.get(0)).context("请选择主会话")
+    db.query_row("SELECT cwd FROM sessions WHERE id=? AND id NOT IN(SELECT session FROM flow_jobs UNION SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts)",[owner],|r|r.get(0)).context("请选择主会话")
 }
 pub(crate) fn owner(db: &Connection, session: i64) -> Result<Option<(i64, i64)>> {
     Ok(db.query_row("SELECT w.owner,w.id FROM flow_jobs j JOIN workflows w ON w.id=j.flow WHERE j.session=?",[session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
@@ -128,6 +128,14 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
     Ok(())
 }
 
+pub(crate) fn automatic(db: &Connection, sid: i64, g: &Value, goal: &str) -> Result<i64> {
+    db.execute("INSERT INTO workflows(owner,doc) VALUES(?,'{}')", [sid])?;
+    let fid = db.last_insert_rowid();
+    let mut f = json!({"id":fid,"session":sid,"after":0,"title":g["title"],"versions":[g],"runs":[],"requests":[{"text":goal}],"rev":0});
+    start_run(db, &mut f, None)?;
+    save(db, &mut f)?;
+    Ok(fid)
+}
 fn plan(db: &Connection, f: &mut Value, v: &Value, project: bool) -> Result<()> {
     ensure!(f["planning"].is_null(), "正在拟图");
     let task = s(&v["text"]).trim();
@@ -384,6 +392,9 @@ impl Store {
                 )?;
                 f["runs"][i] = r;
             }
+        }
+        if op == "plan" {
+            db.execute("UPDATE auto_runs SET visible=1 WHERE session=?", [sid])?;
         }
         save(&db, &mut f)?;
         db.execute("DELETE FROM archived WHERE session=?", [sid])?;

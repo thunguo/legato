@@ -5,6 +5,7 @@ import { Sidebar, Header, navigation } from "./ui/navigation";
 import { FlowPanel } from "./ui/workflow";
 import { Panel } from "./ui/panel";
 import { Chat } from "./ui/chat";
+import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage, Inspector } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
 import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
@@ -32,6 +33,8 @@ function App(){
       <If when={c.page()==="chat"}><Chat c={c}/></If>
       <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
       <If when={c.page()==="inbox"}><Inbox c={c}/></If>
+      <If when={c.page()==="automation"}><Automation c={c}/></If>
+      <If when={c.page()==="notifications"}><Notifications c={c}/></If>
       <If when={c.page()==="running"}><Running c={c}/></If>
     </View>
     <If when={c.inspectVisible()}><Inspector c={c}/></If>

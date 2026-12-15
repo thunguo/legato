@@ -202,6 +202,13 @@ impl Adapter for Claude {
                 Some("delta") => ctx.event("delta", &msg["text"])?,
                 Some("accepted") => ctx.event("native", &json!(id))?,
                 Some("done") => {
+                    let usage = &msg["usage"];
+                    if let (Some(i), Some(o)) = (
+                        usage["input_tokens"].as_i64(),
+                        usage["output_tokens"].as_i64(),
+                    ) {
+                        ctx.event("usage",&json!({"total":i+o+usage["cache_creation_input_tokens"].as_i64().unwrap_or_default()+usage["cache_read_input_tokens"].as_i64().unwrap_or_default()}))?;
+                    }
                     return Ok(Reply {
                         native: id,
                         text: msg["text"].as_str().context("Claude 回复为空")?.into(),

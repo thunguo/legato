@@ -52,12 +52,13 @@ For a coding task, you can describe the whole workflow in one message.
   <a href="docs/macos/GRAPH.png">Follow a workflow</a> &nbsp;·&nbsp;
   <a href="docs/macos/GROUPED.png">Approve edits</a> &nbsp;·&nbsp;
   <a href="docs/macos/TIME.png">Revisit a run</a> &nbsp;·&nbsp;
-  <a href="docs/macos/INSPECTOR.png">Inspect context</a>
+  <a href="docs/macos/INSPECTOR.png">Inspect context</a> &nbsp;·&nbsp;
+  <a href="docs/macos/AUTOHISTORY.png">Review a scheduled run</a>
 </p>
 
 ## Get started
 
-**Legato 0.5.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.6.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
@@ -71,7 +72,7 @@ One agent is enough to start. You can even run two instances of the same agent s
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.5 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.6 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
 git clone https://github.com/thunguo/legato.git
@@ -103,6 +104,15 @@ Click a project name to manage its instructions and memories. Use <kbd>⌘ ,</kb
 </details>
 
 <details>
+<summary><strong>Can I run a review in the background?</strong></summary>
+
+Open **自动化** in the sidebar or type `/auto` followed by your request. Review the trigger, agent or workflow, and permissions. Save a draft and run it once before enabling it. Each run can cost credits. A rule can run on a schedule, on local commits, or when watched files change. Each run has its own conversation. Reports appear in **通知** and decisions in **收件箱**.
+
+The local service keeps working after you close the window. Your Mac needs to be awake for live execution. You can opt in to login startup and system notifications. Rules start with read-only access. You can require approval for each action or preapprove specific directories and checks in a trusted project. Preapproved checks can read local files and are restricted from writing to the project or accessing the network.
+
+</details>
+
+<details>
 <summary><strong>Where does my data go?</strong></summary>
 
 Legato stores conversations, tool output, and patches in plain text on your Mac under `~/Library/Application Support/com.legato.app`. You do not need a Legato account. The agent you choose can send prompts, context, and project content to its provider using your existing configuration.
@@ -128,6 +138,7 @@ Before merging a candidate, Legato checks the affected files against the version
 <p align="center">
   <a href="docs/macos.md">Mac guide</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.4.md">Workflow guide</a> &nbsp;·&nbsp;
+  <a href="docs/product/v0.6.md">Local automation</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.5.md">Memory and context</a> &nbsp;·&nbsp;
   <a href="runtime/README.md">CLI guide</a>
   <br>

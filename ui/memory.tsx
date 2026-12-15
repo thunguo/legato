@@ -40,7 +40,7 @@ function Origin(p:Props&{m:MemoryEntry}){
    <If when={p.m.source.quote}><CopyText small body={"原文 · "+p.m.source.quote}/></If>
    <View style={{...row,flexWrap:"wrap",gap:5}}>
      <Text style={muted(11)}>{p.m.source.manual?"手动记录":p.m.source.extractor?nameOf(p.m.source.extractor)+" 提取":"自动提取"}{p.m.source.edited?" · 已编辑":""} · V{p.m.rev}</Text>
-     <If when={p.m.source.session}><Link label={"来源会话 #"+p.m.source.session+" · 第 "+p.m.source.turn+" 轮"} action={()=>c.switchTo(p.m.source.session!)}/></If>
+     <If when={p.m.source.session}><Link label={p.m.source.automation?"自动化 #"+p.m.source.automation+" · 来源会话 #"+p.m.source.session:"来源会话 #"+p.m.source.session+" · 第 "+p.m.source.turn+" 轮"} action={()=>c.switchTo(p.m.source.session!)}/></If>
    </View>
  </View>;
 }
@@ -217,6 +217,7 @@ function Inputs(p:Props){
  const ask=signal(false),full=signal(false);
  const rounds=computed(()=>c.stream().filter(t=>t.state==="done"&&(!t.round||t.round.state==="done")).slice().reverse());
  const detail=(m:InputItem)=>{
+   if(m.role==="automation")return "自动化规则 · V"+m.rev+" · 启动时快照";
    if(m.flow)return "工作流 #"+m.flow+" · 节点 "+m.node+" · V"+m.rev;
    const source=c.library().entries.find(e=>e.id===m.id)?.source;
    return "V"+m.rev+" · "+(source?.extractor?nameOf(source.extractor)+" 提取 · 来源会话 #"+source.session:"手动维护");

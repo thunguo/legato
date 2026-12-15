@@ -333,7 +333,13 @@ fn approve(
         !ctx.job.plan_mode && matches!(perm, "ask" | "auto" | "full"),
         "只读权限，无法执行，请由用户调整权限后重试"
     );
-    if perm == "full" || (perm == "auto" && kind == "write") {
+    if (perm == "full" || (perm == "auto" && kind == "write"))
+        && !ctx.db.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auto_turns WHERE turn=?)",
+            [ctx.job.id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
         return Ok(());
     }
     let field = json!({"kind":kind,"id":"decision","question":question,"cwd":ctx.job.cwd,"patch":preview,
@@ -552,16 +558,23 @@ pub fn execute(
                     "仅支持 192 KiB 以内的普通文本"
                 );
                 let patch = patch(path, before.as_deref(), &after)?;
-                approve(
-                    ctx,
-                    p,
-                    key,
-                    "write",
-                    &format!("允许修改 {path} 吗？"),
-                    &patch,
-                )?;
+                let pre =
+                    crate::automation::grants::granted(&ctx.db.db, ctx.job.id, "write", path)?;
+                if !pre {
+                    approve(
+                        ctx,
+                        p,
+                        key,
+                        "write",
+                        &format!("允许修改 {path} 吗？"),
+                        &patch,
+                    )?;
+                }
                 ctx.check()?;
                 if crate::copies::is_member(ctx.db, ctx.job.sid)? {
+                    if pre {
+                        crate::automation::grants::validate(ctx, "write", path)?;
+                    }
                     crate::copies::save(
                         ctx.db,
                         ctx.job.sid,
@@ -571,8 +584,12 @@ pub fn execute(
                         &after,
                     )?;
                 } else {
-                    crate::workflow::exclusive(ctx, path, |_| {
-                        files::save(&root, path, before.as_deref(), &after)
+                    crate::workflow::exclusive(ctx, path, |ctx| {
+                        if pre {
+                            crate::automation::grants::validate(ctx, "write", path)?;
+                        }
+                        files::save(&root, path, before.as_deref(), &after)?;
+                        crate::automation::grants::record(ctx, path)
                     })?;
                 }
                 Ok((true, patch))
@@ -580,6 +597,14 @@ pub fn execute(
             "legato_run" => {
                 let line = field("command")?;
                 let cmd = program(line)?;
+                if ctx.job.options["access"] != "read"
+                    && !ctx.job.plan_mode
+                    && crate::automation::grants::granted(&ctx.db.db, ctx.job.id, "command", line)?
+                {
+                    return crate::workflow::exclusive(ctx, "*", |ctx| {
+                        crate::automation::grants::command(ctx, line, cmd)
+                    });
+                }
                 let candidate = crate::copies::is_member(ctx.db, ctx.job.sid)?;
                 let cmd = if candidate {
                     candidate_command(&root, cmd)?

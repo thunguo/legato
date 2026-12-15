@@ -1,4 +1,5 @@
 pub mod adapter;
+mod automation;
 pub mod catalog;
 pub mod client;
 mod codex;

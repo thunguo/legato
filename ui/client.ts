@@ -1,5 +1,6 @@
 import { windowSize, batch, cleanup, computed, signal, untracked } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
+import type { AutomationData } from "./automation";
 import { Runtime } from "legato-native";
 
 export type Harness = "codex" | "claude";
@@ -8,15 +9,15 @@ export type Model={id:string;title:string;levels:string[]};
 export type Tab="diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
-type Page = "chat" | "inbox" | "running" | "personal" | "project";
+type Page = "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
 export type Scope="user"|"project"|"session"|"instruction";
-export type MemoryEntry={id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
+export type MemoryEntry={id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{automation?:number;manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
 export type InputItem={key:string;rev:number;seq:number;role:string;harness:string;body:string;title?:string;flow?:number;run?:number;node?:string;id?:number};
 export type MemoryData={root:string;policy?:Harness;bytes:number;compressed:boolean;entries:MemoryEntry[];materials:InputItem[];native:{name:string;body?:string;error?:string}[];jobs:{turn:number;original:number;status:string;harness:Harness;detail?:string;state:string}[];flows:{id:number;session:number;active:number;title:string;runs:number}[]};
 export type Receipt={sent:InputItem[];compressed:boolean;resumed:boolean;turn:number;state:string;prompt:string;target:Harness;excluded:string[]};
 const blank:MemoryData={root:"",entries:[],materials:[],native:[],jobs:[],flows:[],bytes:0,compressed:false};
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
-export type Session = { archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
+export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
 export type Instance={harness:Harness;model:string;effort:string;access:Access};
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
@@ -36,7 +37,7 @@ type Message = { turn: number; seq: number; role: "user" | "assistant" | "questi
 type Detail = Session & { activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
 export type Field = { kind?:"command"|"write";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
-type Snapshot = { pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
+type Snapshot = { opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
@@ -48,7 +49,7 @@ export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
 };
-const initial: Snapshot = { pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
+const initial: Snapshot = { automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
 
 export async function request<T>(op: string, args: object = {}): Promise<T> {
@@ -185,7 +186,7 @@ export function client() {
   }
   const sessions = computed(() => {
     const q = query().trim().toLowerCase();
-    return data().sessions.filter(s => !!s.archived===archives() && (!q || (s.title+" "+(s.cwd||"")).toLowerCase().includes(q)));
+    return data().sessions.filter(s => !s.hidden && !!s.archived===archives() && (!q || (s.title+" "+(s.cwd||"")).toLowerCase().includes(q)));
   });
   const projects = computed(() => [...new Set(sessions().map(s => s.cwd).filter((s):s is string => !!s))]);
   const stream = computed(() => {
@@ -211,6 +212,11 @@ export function client() {
       if (stopped || sid()!==session) return;
       if (snapshot) batch(() => {
         data.set(snapshot);
+        if(snapshot.opened){
+          const [place,num]=snapshot.opened.split(":");
+          if(place==="inbox")go("inbox");
+          else if(place==="run"&&Number(num)>0)switchTo(Number(num));
+        }
         if (!ready() && !snapshot.tools.codex && snapshot.tools.claude && !targets.has(0))
           choice.set({harness:"claude",plan:false});
         if (session && !targets.has(session)) {
@@ -306,7 +312,16 @@ export function client() {
     excluded.update(a=>a.includes(k)?a.filter(x=>x!==k):[...a,k]);
     void readLibrary();
   }
+  const autoSeed=signal<string|null>(null);
+  const autoBypass=signal("");
+  const autoIntent=computed(()=>draft()!==autoBypass()&&(/^\s*(\/auto(?:mation)?\b|创建自动化|新建自动化)/i.test(draft())||(/^\s*(每天|每周|每次提交|每隔)/.test(draft())&&!materials().length)));
+  function createRule(){
+    if(pending())return;
+    autoSeed.set(draft().replace(/^\s*(\/auto(?:mation)?\b|创建自动化|新建自动化)\s*/i,""));
+    go("automation");
+  }
   function go(next:Page) {
+    if(next!=="automation")autoSeed.set(null);
     if(pending()) return;
     inspect.set(false);library.set(blank);floating.set(false);page.set(next); queue.set(false); error.set("");
     void refresh(true);
@@ -359,6 +374,7 @@ export function client() {
   function send(confirmed=false,immediate=false) {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
+    if(autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
     if(planning()){
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
@@ -395,7 +411,7 @@ export function client() {
         overrides.set(next);
         configs.set({...configs(),[[v.session,cwd(),target()].join(":")]:prefs});
       }
-      batch(()=>{sid.set(v.session);draft.set("");if (!session) project.set(null);});
+      batch(()=>{sid.set(v.session);autoBypass.set("");draft.set("");if (!session) project.set(null);});
     });
   }
   function pick() {
@@ -412,7 +428,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+  return {autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};

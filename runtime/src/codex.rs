@@ -298,6 +298,11 @@ fn run_turn(
                     replies.push(s.to_string())
                 }
             }
+            "thread/tokenUsage/updated" if a["threadId"] == native && a["turnId"] == turn => {
+                if let Some(total) = a["tokenUsage"]["last"]["totalTokens"].as_i64() {
+                    ctx.event("usage", &json!({"total":total}))?
+                }
+            }
             "thread/compacted" => ctx.event("native_compaction", &json!(true))?,
             "turn/completed" if a["turn"]["id"] == turn => {
                 if a["turn"]["status"] != "completed" {

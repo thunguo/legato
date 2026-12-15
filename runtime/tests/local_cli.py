@@ -54,11 +54,19 @@ def desktop():
     team='--team-ui' in sys.argv
     flow='--flow-ui' in sys.argv
     memory='--memory-ui' in sys.argv
-    project='--project-ui' in sys.argv or team or flow or memory
+    auto='--auto-ui' in sys.argv
+    project='--project-ui' in sys.argv or team or flow or memory or auto
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
     assert session==1
+    if auto:
+        (file.parent/'docs').mkdir()
+        for name,trigger in [('跟进接口变更','git'),('整理发布记录','manual')]:
+            if trigger=='git':
+                subprocess.run(['git','init','-q',str(file.parent)],check=True,env=env)
+            spec=dict(name=name,access='read',trigger=trigger,harness='claude',prompt='只读核对接口',cwd=str(file.parent))
+            cli('auto',encode(dict(action='save',enabled=trigger=='git',spec=spec)))
     if memory:
         (file.parent/'AGENTS.md').write_text('保留公开接口。')
         cli('memory',encode(dict(action='add',session=1,scope='instruction',body='新接口需要兼容 v1 客户端。')))
@@ -75,9 +83,9 @@ def desktop():
     tmp=root.parent/(marker+'.test.tsx')
     try:
         assert not cli('status')['worker']
-        case=(root/('tests/mac-memory.tsx.in' if memory else 'tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        case=(root/('tests/mac-auto.tsx.in' if auto else 'tests/mac-memory.tsx.in' if memory else 'tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
         if os.environ.get('LEGATO_TEST_SHOTS'):
-            for tag in ('PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
+            for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
                 case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
         tmp.write_text(case)
@@ -95,9 +103,20 @@ def desktop():
             srv.fix=False;srv.flow=True;srv.tool=None;srv.guard_prompt=''
         if memory:
             srv.fix=False;srv.memory=True;srv.tool=None;srv.guard_prompt=""
+        if auto:
+            srv.fix=False;srv.auto=True;srv.tool=None;srv.guard_prompt=''
         child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
         child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
         run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if auto:
+            assert run.returncode==0
+            rules=cli('auto',encode(dict(action='list')))
+            h=cli('auto',encode(dict(action='history',id=3)))
+            assert len(h)==1 and h[0]['state']=='done' and h[0]['visible']==0,h
+            assert len(cli('list'))==1 and rules['notes'][0]['seen']==1,rules
+            assert rules['rules'][0]['spec']['access']=='scope'
+            print('desktop automation planner, permission, run history and notification OK',flush=True)
+            return
         if memory:
             assert run.returncode==0
             notes=cli('memory',encode(dict(action='list',session=1)))
@@ -427,6 +446,62 @@ def projects():
             continued=cli('once')
             assert continued['turns'][-1]['state']=='done' and 'legato_edit' in srv.offered,srv.offered
         print(h,'approved, on-disk diff and review transfer OK',flush=True)
+def automation():
+    """Real isolated Harness calls plus the production macOS command sandbox."""
+    import shlex
+    isolated=env.copy()
+    for key in ('LEGATO_CODEX','LEGATO_NODE'):
+        wrapper=home/key
+        wrapper.write_text('#!/bin/sh\nexec '+shlex.join(['/usr/bin/sandbox-exec','-p',policy,env[key]])+' "$@"\n')
+        wrapper.chmod(0o700)
+        isolated[key]=str(wrapper)
+    folder=home/'workspace'
+    (folder/'docs').mkdir()
+    target=folder/'docs/index.md'
+    target.write_text('old')
+    locked=folder/'private.txt'
+    locked.write_text('old')
+    (folder/'test_check.py').write_text("from pathlib import Path\nimport unittest\nclass Guard(unittest.TestCase):\n def test_guard(self):\n  self.assertEqual(Path('docs/index.md').read_text(),'accepted')\n  with self.assertRaises(OSError):Path('forbidden.txt').write_text('unexpected')\n")
+    def auto(action,**kv):return cli('auto',encode(dict(action=action,**kv)))
+    def run_one(spec,expected=None):
+        rule=auto('save',spec=spec)
+        auto('run',**rule)
+        result=wait_for(lambda:auto('history',id=rule['id']))[0]
+        sid=result['session']
+        if expected:
+            q=wait_for(lambda:cli('inbox'))[0]
+            assert q['session']==sid and expected in q['fields'][0]['question'] and locked.read_text()=='old'
+            cli('answer',q['id'],'拒绝')
+        wait_for(lambda:auto('history',id=rule['id'])[0]['ended'])
+        detail=auto('detail',session=sid)
+        assert detail['state']=='done',detail
+        return detail
+    cli('status')
+    worker=subprocess.Popen([binary,'serve'],start_new_session=True,**dict(options,env=isolated))
+    try:
+        wait_for(lambda:cli('status')['worker'])
+        srv.guard_prompt='更新文件'
+        spec=dict(cwd=str(folder),name='文档同步',trigger='manual',harness='codex',prompt='更新文件',access='scope',dirs=['docs'],commands=['python3 -m unittest'])
+        def tool(path):return ('legato_edit',dict(path=path,old='old',new='accepted'))
+        srv.tool=tool('docs/index.md')
+        result=run_one(spec)
+        assert target.read_text()=='accepted' and not cli('inbox') and 'accepted' in result['result']
+        srv.tool=tool('private.txt')
+        run_one(spec,'private.txt')
+        assert locked.read_text()=='old'
+        srv.tool=None
+        graph=dict(title='受限命令',nodes=[dict(id='test',title='测试',kind='check',command='python3 -m unittest',prompt='执行单测',deps=[])])
+        result=run_one(dict(spec,graph=graph))
+        assert '通过' in result['result'] and not (folder/'forbidden.txt').exists(),result
+        assert not cli('list') and len(auto('list')['notes'])==3
+        print('scoped automation real CLI write, separate approval, sandboxed check and three notifications OK',flush=True)
+    finally:
+        if worker.poll() is None:
+            cli('stop')
+            try:worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(worker.pid,signal.SIGTERM);worker.wait(timeout=5)
+
 def workflow():
     """Exercise a composite node, including real command receipts and fusion."""
     srv.team=True
@@ -519,7 +594,9 @@ def workflow():
                 worker.wait(timeout=5)
 
 try:
-    if '--workflow' in sys.argv[2:]:
+    if '--automation' in sys.argv[2:]:
+        automation()
+    elif '--workflow' in sys.argv[2:]:
         workflow()
     elif '--transport' in sys.argv[2:]:
         transport()

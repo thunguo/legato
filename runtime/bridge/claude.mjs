@@ -111,7 +111,7 @@ try {
     }
     if (msg.type !== 'result') continue
     if (msg.session_id !== id || msg.is_error || msg.subtype !== 'success') throw Error('no result')
-    emit('done', {text:msg.result})
+    emit('done', {text:msg.result,usage:msg.usage})
     break
   }
   }

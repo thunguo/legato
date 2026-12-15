@@ -142,6 +142,12 @@ function Composer(p:Props) {
         <Text style={{...muted(),flex:1}}>{c.willCompact()?"长记录可能压缩":"原文转交"} · 将向 {c.multi()?"各实例":nameOf(c.target())} 补入 {c.transfer()} 条记录{c.target()==="claude"?"，按来源标注为文本":""}</Text>
       </View>
     </If>
+    <If when={c.autoIntent()&&!c.wf.open()&&!c.materials().length}>
+      <View style={{...row,gap:8,paddingHorizontal:9}}>
+       <Icon name="timer" color={t().blue}/><Text style={{...muted(12),flex:1}}>发送后核对自动化草稿，确认启用才会定期执行</Text>
+       <Button label="普通对话" action={()=>c.autoBypass.set(c.draft())}/>
+      </View>
+    </If>
     <If when={c.missing()}>
       <View style={{...row,gap:6,paddingHorizontal:8}}>
         <Icon name="circle_alert" color={t().orange}/><Text style={{...muted(),flex:1}}>{nameOf(c.target())} · {c.missing()}</Text>

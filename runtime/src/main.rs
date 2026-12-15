@@ -18,6 +18,7 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
   send <会话ID> codex|claude <消息|-> [--key 标识] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  auto <JSON|->                          自动化、规则历史与通知
   memory <JSON|-> | receipt <轮次ID>      记忆、上下文与实际交付记录
   flows <会话ID> | flow <JSON|->          查询或控制工作流和模板
   round <会话ID> <JSON|->                并行比较或协作讨论
@@ -76,6 +77,7 @@ fn run() -> Result<Option<Value>> {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
         }
+        ["auto", raw] => store.automation(&serde_json::from_str(&payload(raw)?)?)?,
         ["memory", raw] => store.memory(&serde_json::from_str(&payload(raw)?)?)?,
         ["receipt", id] => store.receipt(id.parse()?)?,
         ["flows", sid] => store.flows(sid.parse()?)?,

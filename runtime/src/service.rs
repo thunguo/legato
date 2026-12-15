@@ -57,10 +57,12 @@ pub fn once(store: &mut Store) -> Result<Value> {
     let lease = lock(&store.home)?;
     lease.try_lock().context("已有 Runtime 在运行")?;
     store.recover()?;
+    store.tick_now()?;
     store.advance()?;
     if let Some(job) = store.claim()? {
         worker(store, &job, &Sessions::default())?;
         store.advance()?;
+        store.tick_now()?;
         return store.show(job.sid);
     }
     Ok(json!({"idle":true}))
@@ -74,8 +76,19 @@ pub fn serve(store: &mut Store) -> Result<()> {
     println!("{}", json!({"state":"ready","home":store.home}));
     let sessions = Arc::new(Sessions::default());
     let mut pool: Vec<(i64, thread::JoinHandle<Result<()>>)> = Vec::new();
+    let mut next_scan = std::time::Instant::now();
     loop {
         sessions.expire();
+        if std::time::Instant::now() >= next_scan
+            && !store
+                .db
+                .query_row("SELECT stopping FROM service", [], |r| r.get::<_, bool>(0))?
+        {
+            if let Err(e) = store.tick_now() {
+                eprintln!("自动化更新失败 · {e}");
+            }
+            next_scan = std::time::Instant::now() + Duration::from_secs(2);
+        }
         store.advance()?;
         let mut i = 0;
         while i < pool.len() {

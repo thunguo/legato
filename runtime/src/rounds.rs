@@ -333,7 +333,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let root: String = tx.query_row(
-            "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM flow_jobs)",
+            "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM flow_jobs UNION SELECT session FROM auto_drafts)",
             [sid],
             |r| r.get(0),
         )?;
@@ -360,6 +360,7 @@ impl Store {
             "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
             params![anchor, sid, mode, Uuid::new_v4().to_string(), meta],
         )?;
+        tx.execute("UPDATE auto_runs SET visible=1 WHERE session=?", [sid])?;
         tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
         if immediately {
             let g = header(&tx, anchor)?;
@@ -620,6 +621,14 @@ impl Store {
                         }
                         mark.commit()?;
                         return Err(e);
+                    }
+                    for patch in files {
+                        crate::automation::grants::record_path(
+                            &tx,
+                            anchor,
+                            text(&g["cwd"]),
+                            text(&patch["path"]),
+                        )?;
                     }
                     result["selected"] = m["prefs"].clone();
                 }
