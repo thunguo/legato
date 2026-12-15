@@ -13,7 +13,9 @@ use std::{
 const LIMIT: usize = 192 * 1024;
 
 pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
-    if Path::new(&ctx.job.cwd).starts_with(ctx.db.home.join("scratch")) {
+    if ctx.job.options["extract"] == true
+        || Path::new(&ctx.job.cwd).starts_with(ctx.db.home.join("scratch"))
+    {
         return (vec![], String::new());
     }
     let add = |name: &str, desc: &str, keys: &[&str]| {

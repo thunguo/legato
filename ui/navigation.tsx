@@ -25,13 +25,14 @@ export function navigation(c:Client) {
   if(platform.os==="macos") {
     const sep={type:"separator"} as const;
     const menus:MenuItem[]=[
-      {label:"Legato",submenu:[{role:"about"},sep,{role:"hide"},{role:"hideOthers"},{role:"showAll"},sep,{role:"quit"}]},
+      {label:"Legato",submenu:[{role:"about"},sep,{label:"设置…",shortcut:"mod+,",onSelect:()=>c.go("personal")},sep,{role:"hide"},{role:"hideOthers"},{role:"showAll"},sep,{role:"quit"}]},
       {label:"文件",submenu:[{label:"新会话",shortcut:"mod+n",onSelect:()=>newChat()},
         {label:"选择项目…",shortcut:"mod+o",onSelect:project},sep,{role:"close"}]},
       {label:"编辑",submenu:[{role:"undo"},{role:"redo"},sep,{role:"cut"},{role:"copy"},{role:"paste"},{role:"selectAll"},sep,
         {label:"搜索会话",shortcut:"mod+k",onSelect:search}]},
       {label:"会话",submenu:[{label:"收件箱",shortcut:"mod+i",onSelect:()=>c.go("inbox")},
         {label:"运行中",onSelect:()=>c.go("running")},sep,
+        {label:"本轮上下文",shortcut:"mod+shift+i",onSelect:c.inspector},
         {label:"工作流画布",shortcut:"mod+shift+w",onSelect:c.toggleFlow},
         {label:"新建工作流",onSelect:()=>c.planWith(0)},
         {label:"切换到 Codex",shortcut:"mod+1",onSelect:()=>c.select("codex")},
@@ -109,12 +110,12 @@ export function Sidebar(p:Props) {
       </View>
       <Each of={c.projects()}>{folder=>
         <View>
-          <View style={{...row,height:34,paddingLeft:12,paddingRight:7,gap:10,borderRadius:9}} role="button" tooltip={folder()}
-            hoverStyle={{backgroundColor:t().hover}}
-            onPress={()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()])}>
-            <Icon name={closed().includes(folder())?"folder":"folder_open"}/>
-            <Text style={{...text(13,550),numberOfLines:1,flex:1}}>{folderName(folder())}</Text>
-            <Icon name={closed().includes(folder())?"chevron_right":"chevron_down"} size={13}/>
+          <View style={{...row,height:34,paddingLeft:12,paddingRight:4,gap:4,borderRadius:9,backgroundColor:c.page()==="project"&&c.projectRoot()===folder()?t().selected:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+            <View role="button" testID={"home-"+folderName(folder())} tooltip={folder()} style={{...row,gap:10,flex:1,height:34}} onPress={()=>c.openProject(folder())}>
+              <Icon name={closed().includes(folder())?"folder":"folder_open"}/>
+              <Text style={{...text(13,550),numberOfLines:1,flex:1}}>{folderName(folder())}</Text>
+            </View>
+            <IconButton icon={closed().includes(folder())?"chevron_right":"chevron_down"} size={13} label="展开或折叠项目" action={()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()])}/>
           </View>
           <If when={!closed().includes(folder())||c.query()}>
             <History items={c.sessions().filter(s=>s.cwd===folder())} inset/>
@@ -140,7 +141,7 @@ export function Sidebar(p:Props) {
           backgroundColor:c.data().worker?t().green:t().muted,borderColor:t().paper,borderWidth:1}}/></View>
         <Text style={text(13,500)}>本机</Text><Text style={muted(12)}>{status()}</Text><Icon name="chevron_down" size={12}/>
       </View>
-      <IconButton icon="settings_2" action={nav.device} label="本机工具与服务"/>
+      <IconButton id="settings" icon="settings_2" action={()=>c.go("personal")} label="设置与个人记忆  ⌘,"/>
     </View>
   </View>;
 }
@@ -175,7 +176,7 @@ export function Header(p:Props) {
     <If when={!c.visibleSide()}><IconButton icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" label="返回会话" action={()=>c.go("chat")}/>
-      <Text style={text(15,600)}>{c.page()==="inbox"?"收件箱":"运行中"}</Text>
+      <Text style={text(15,600)}>{c.page()==="personal"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
     </If>
     <If when={c.page()==="chat" && !c.sid()}>
       <View role="button" onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}
@@ -186,7 +187,7 @@ export function Header(p:Props) {
     </If>
     <If when={c.page()==="chat"&&c.sid()}>
       <View style={{...row,gap:9,flexShrink:1}}>
-        <If when={c.selected()?.cwd}>{cwd=><View style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
+        <If when={c.selected()?.cwd}>{cwd=><View role="button" onPress={()=>c.openProject(cwd())} style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
           <Icon name="chevron_right" size={12}/></View>}</If>
         <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
           <Input autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>

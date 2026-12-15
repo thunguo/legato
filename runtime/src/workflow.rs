@@ -38,12 +38,13 @@ fn valid_project(db: &Connection, home: &Path, owner: i64) -> Result<bool> {
     Ok(!Path::new(&cwd(db, owner)?).starts_with(home.join("scratch")))
 }
 fn cwd(db: &Connection, owner: i64) -> Result<String> {
-    db.query_row("SELECT cwd FROM sessions WHERE id=? AND id NOT IN(SELECT session FROM flow_jobs UNION SELECT session FROM members)",[owner],|r|r.get(0)).context("请选择主会话")
+    db.query_row("SELECT cwd FROM sessions WHERE id=? AND id NOT IN(SELECT session FROM flow_jobs UNION SELECT session FROM members UNION SELECT session FROM memory_jobs)",[owner],|r|r.get(0)).context("请选择主会话")
 }
 pub(crate) fn owner(db: &Connection, session: i64) -> Result<Option<(i64, i64)>> {
     Ok(db.query_row("SELECT w.owner,w.id FROM flow_jobs j JOIN workflows w ON w.id=j.flow WHERE j.session=?",[session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
 }
 fn save(db: &Connection, f: &mut Value) -> Result<()> {
+    crate::context::publish(db, f)?;
     let active = !f["planning"].is_null()
         || arr(&f["runs"])
             .iter()
@@ -106,7 +107,7 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
     } else {
         (
             arr(&f["versions"]).len() as i64,
-            rounds::context(db, id(&f["session"]), false)?,
+            rounds::context(db, id(&f["session"]), false, &f["initialExclude"])?,
             json!({}),
         )
     };
@@ -122,6 +123,7 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
         "",
         &json!({"state":"running","from":r["from"]}),
     )?;
+    f["initialExclude"] = Value::Null;
     push(&mut f["runs"], r);
     Ok(())
 }
@@ -136,7 +138,10 @@ fn plan(db: &Connection, f: &mut Value, v: &Value, project: bool) -> Result<()> 
     let base = arr(&f["versions"]).len();
     ensure!(id(&v["base"]) == base as i64, "图已更新，请重新打开最新版");
     let sid = child(db, f, &Value::Null, "", "拟图")?;
-    let context = rounds::context(db, id(&f["session"]), false)?;
+    let context = rounds::context(db, id(&f["session"]), false, &v["exclude"])?;
+    if base == 0 {
+        f["initialExclude"] = v["exclude"].clone();
+    }
     let prior = if f["proposal"].is_object() {
         &f["proposal"]
     } else {

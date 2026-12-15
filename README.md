@@ -38,6 +38,8 @@ For a coding task, you can describe the whole workflow in one message.
 
 **Make the call.** Open the inbox with <kbd>⌘ I</kbd> to approve individual edits, ask a follow-up, or choose a patch. You confirm the merge separately. The reviewer sees the merged diff.
 
+**Continue from the review.** Return to the conversation and ask Claude Code to “fix only the second issue.” Legato carries over the chosen result, applied diff, check results, decisions, and original review. Other candidates stay in the run history. Press <kbd>⌘ ⇧ I</kbd> to inspect what the next message can use or exclude an item for one turn.
+
 ## Inside Legato
 
 <p align="center">
@@ -49,12 +51,13 @@ For a coding task, you can describe the whole workflow in one message.
   <a href="docs/macos/DIFF.png">Compare patches</a> &nbsp;·&nbsp;
   <a href="docs/macos/GRAPH.png">Follow a workflow</a> &nbsp;·&nbsp;
   <a href="docs/macos/GROUPED.png">Approve edits</a> &nbsp;·&nbsp;
-  <a href="docs/macos/TIME.png">Revisit a run</a>
+  <a href="docs/macos/TIME.png">Revisit a run</a> &nbsp;·&nbsp;
+  <a href="docs/macos/INSPECTOR.png">Inspect context</a>
 </p>
 
 ## Get started
 
-**Legato 0.4.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.5.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
@@ -68,7 +71,7 @@ One agent is enough to start. You can even run two instances of the same agent s
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.4 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.5 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
 git clone https://github.com/thunguo/legato.git
@@ -89,6 +92,13 @@ open .nsh/out/Legato.app
 <summary><strong>What carries over when I switch agents?</strong></summary>
 
 Legato passes along completed messages and relevant tool results from conversations you start here. Claude Code receives history as text with the source marked. Private agent state stays with the original agent. If older history needs to be shortened, Legato labels it and keeps the original record on your Mac.
+
+</details>
+
+<details>
+<summary><strong>What can Legato remember across conversations?</strong></summary>
+
+Click a project name to manage its instructions and memories. Use <kbd>⌘ ,</kbd> for personal preferences. Automatic extraction is off by default. If you enable it for a project, the agent you choose makes an extra request after each eligible conversation turn. Project notes can be saved automatically with a source you can check. Inferred personal preferences wait for your confirmation before use.
 
 </details>
 
@@ -118,6 +128,7 @@ Before merging a candidate, Legato checks the affected files against the version
 <p align="center">
   <a href="docs/macos.md">Mac guide</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.4.md">Workflow guide</a> &nbsp;·&nbsp;
+  <a href="docs/product/v0.5.md">Memory and context</a> &nbsp;·&nbsp;
   <a href="runtime/README.md">CLI guide</a>
   <br>
   <sub>Guides in Simplified Chinese &nbsp; · &nbsp; Icons by <a href="ui/icons/LICENSE.lucide">Lucide</a> and <a href="ui/icons/LICENSE.lobehub">LobeHub</a></sub>

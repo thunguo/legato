@@ -150,12 +150,8 @@ pub(crate) fn view(db: &Connection, anchor: i64) -> Result<Option<Value>> {
     Ok(Some(g))
 }
 
-pub(crate) fn context(db: &Connection, sid: i64, partial: bool) -> Result<Value> {
-    let mut seed = rows(
-        db,
-        "SELECT json_object('seq',m.seq,'role',m.role,'body',m.body,'harness',t.harness) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND (t.state='done' OR m.role='tool') ORDER BY m.seq",
-        [sid],
-    )?;
+pub(crate) fn context(db: &Connection, sid: i64, partial: bool, exclude: &Value) -> Result<Value> {
+    let mut seed = crate::context::seed(db, sid, exclude)?;
     if partial {
         let activity = rows(
             db,
@@ -192,7 +188,12 @@ pub(crate) fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
     let root = Path::new(text(&g["cwd"]));
     let base = copies::folder(home, root, text(&g["token"])).join("base");
     copies::snapshot(root, &base, home)?;
-    let seed = context(db, sid, g["meta"]["immediate"] == true)?;
+    let seed = context(
+        db,
+        sid,
+        g["meta"]["immediate"] == true,
+        &g["meta"]["exclude"],
+    )?;
     db.execute(
         "UPDATE rounds SET seed=? WHERE anchor=?",
         params![seed, anchor],
@@ -332,7 +333,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let root: String = tx.query_row(
-            "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members)",
+            "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM flow_jobs)",
             [sid],
             |r| r.get(0),
         )?;
@@ -354,7 +355,7 @@ impl Store {
             params![sid, Uuid::new_v4().to_string(), h, ask],
         )?;
         let anchor = tx.last_insert_rowid();
-        let meta = json!({"team":team,"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
+        let meta = json!({"team":team,"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
         tx.execute(
             "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
             params![anchor, sid, mode, Uuid::new_v4().to_string(), meta],
@@ -375,6 +376,7 @@ impl Store {
     // dispatch if an inbox decision races with an automatic transition.
     pub fn advance(&mut self) -> Result<()> {
         self.advance_workflows()?;
+        self.advance_memory()?;
         // Cleanup is deferred until all worker processes have acknowledged
         // cancellation. Never retry a model request on a cleanup failure.
         for row in rows(&self.db,"SELECT json_object('id',g.anchor,'token',g.token,'cwd',s.cwd)
@@ -597,10 +599,26 @@ impl Store {
                     )?;
                     if let Err(e) = copies::merge(&tx, selected, Path::new(text(&g["cwd"]))) {
                         tx.rollback()?;
-                        self.db.execute(
+                        let mark = self
+                            .db
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        if mark.execute(
                             "UPDATE rounds SET problem=? WHERE anchor=? AND state='choice'",
                             params![e.to_string(), anchor],
-                        )?;
+                        )? == 1
+                        {
+                            // Preserve the failure separately from the rejected candidate.
+                            // Do not include any candidate output or uncommitted patch.
+                            mark.execute(
+                                "INSERT OR IGNORE INTO flow_context(owner,flow,run,node,attempt,version,title,body,origin,after_seq)
+                                 SELECT w.owner,j.flow,j.run,j.node,'merge-'||g.anchor,j.version,
+                                        '合入未完成 · 运行 '||j.run||' · '||j.node,
+                                        '[工作流 #'||w.id||' · 运行 '||j.run||' · V'||j.version||' · 节点 '||j.node||'] 合入未完成。'||g.problem,
+                                        'Legato', coalesce((SELECT max(seq) FROM messages),0)
+                                 FROM rounds g JOIN flow_jobs j ON j.session=g.parent JOIN workflows w ON w.id=j.flow WHERE g.anchor=?",
+                                [anchor])?;
+                        }
+                        mark.commit()?;
                         return Err(e);
                     }
                     result["selected"] = m["prefs"].clone();

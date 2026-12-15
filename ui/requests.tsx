@@ -1,5 +1,6 @@
 import { View, Text, Scroll, signal } from "nsh";
 import { Input, DiffView } from "nsh/base";
+import { PendingMemory } from "./memory";
 import { Human } from "./workflow";
 import { RoundView } from './team';
 import { type Client, type Field, type Question, nameOf, states, letter } from "./client";
@@ -98,6 +99,7 @@ export function Inbox(p:Props){
             <Each of={c.data().inbox.filter(q=>(q.flow?"workflow-"+q.flow+"-"+q.run:String(q.anchor??-q.id))===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
           </View>
         }</Each>
+        <Each of={c.data().pendingMemory} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
         <Each of={c.data().work.inbox} key={q=>[q.flow,q.run,q.node].join("-")}>{q=><Human c={c} q={q()}/>}</Each>
         <Each of={c.data().decisions} key={g=>g.anchor}>{g=>
           <View style={card()}><RoundView c={c} g={g()} inbox/></View>
@@ -122,7 +124,7 @@ export function Running(p:Props){
             <Icon name={j().harness} size={23}/>
             <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
-              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
+              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
             </View>
             <If when={j().state==="waiting"} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
               <Button label="去回答" primary action={()=>c.go("inbox")}/>

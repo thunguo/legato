@@ -1,6 +1,23 @@
-# Legato Runtime 0.4.0
+# Legato Runtime 0.5.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 记忆与输入核对
+
+下例使用主会话 1。请用实际的会话、记忆和轮次编号替换示例。调用 `memory`、`receipt` 查看数据不会触发推理。
+
+```sh
+./legato-runtime memory '{"action":"add","session":1,"scope":"project","body":"保留旧客户端兼容性"}'
+./legato-runtime memory '{"action":"list","session":1}'
+./legato-runtime memory '{"action":"edit","session":1,"id":1,"rev":1,"body":"保留 v1 客户端兼容性"}'
+./legato-runtime memory '{"action":"undo","session":1,"id":1,"rev":2}'
+./legato-runtime receipt 1
+```
+
+- `scope` 支持 `user`、`project`、`instruction` 和 `session`。也可传项目绝对路径 `cwd` 管理项目。`approve`、`edit`、`remove`、`undo` 都要传当前 `rev`。`undo` 回退上一次变更，移除后可恢复。推断的个人偏好在确认前不注入任何会话。
+- `memory '{"action":"extract","session":1,"turn":1,"harness":"codex"}'` 排队提取该轮用户文字。`policy` 带 `session` 和 `harness` 控制项目自动提取，空字符串关闭。提取需要运行服务且可能消耗所选执行者的额度。结果在 `list` 的 `jobs`、`entries` 中。
+- `send` 支持 `--exclude m:1,t:2,w:3`，分别指记忆、对话轮次和工作流回传记录。`receipt` 中的 `sent` 为追加内容，`prompt` 为当前请求，`resumed` 表示是否计划延续旧线程。查看 `state` 确认执行状态。
+- `cargo test --locked` 运行本地测试。`python3 tests/local_cli.py ./legato-runtime --desktop --memory-ui` 使用真实 macOS 测试窗口和隔离模拟服务。`--workflow` 核对竞争、融合、合入和后续主会话输入。
 
 ## 工作流命令
 
@@ -20,7 +37,7 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 - `flow -` 从标准输入读取 JSON。`validate` 校验结构和执行入口，`save` 与 `plan` 使用 `base` 指定已有版本数，`template` 使用 `version`。草稿的基线过旧会拒绝写入。图定义和校验见 [graph.rs](src/workflow/graph.rs)。
 - `pause`、`resume`、`stop`、`retry`、`restart`、`preview`、`apply`、`consult`、`reply` 带上 `session`、`flow`、`run` 和最新 `rev`。步骤操作还需 `node`。`apply` 逐项比对上次 `preview` 返回的完整预览对象。若状态有变，重新预览。人工决定用 `pass` 布尔值和可选 `text`。追问用 `harness` 与 `text`。
 - `inbox` 和 `answer` 处理工具提问与审批，`decisions` 和 `decide` 处理候选，`flows` 返回人工节点。`flow_log` 记录事件，`flow_jobs` 将执行任务映射回图和节点。见 [调度器](src/workflow/schedule.rs) 和 [本机写入队列](src/workflow/writes.rs)。
-- 升级前停止旧服务。首次迁移会生成 `before-v04-*.sqlite3`，升级至 SQLite 用户版本 4。备份包含原始明文数据。
+- 升级前停止旧服务。首次迁移会生成 `before-v05-*.sqlite3`，升级至 SQLite 用户版本 5。备份包含原始明文数据。
 
 ## 在这台 Mac 上试用
 

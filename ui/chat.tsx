@@ -115,6 +115,9 @@ function Composer(p:Props) {
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
     <Shortcuts c={c}/>
+    <If when={c.excluded().length}><View role="button" onPress={c.inspector} style={{...row,paddingHorizontal:9,gap:5}}>
+      <Icon name="layers" size={13} color={t().blue}/><Text style={text(12,500,t().blue)}>本轮已排除 {c.excluded().length} 项</Text>
+    </View></If>
     <If when={c.planning()}>
       <View style={{...row,gap:7,paddingHorizontal:8}}>
         <Icon name="git_branch" color={t().blue}/>
@@ -167,6 +170,7 @@ function Composer(p:Props) {
           <If when={c.cwd()}><IconButton icon="paperclip" label="引用项目文件" action={()=>c.show("files")}/></If>
           <If when={!c.sid()&&!c.cwd()}><IconButton icon="plus" size={20} label="选择项目目录" action={c.pick} color={t().copy}/></If>
           <Target c={c} focus={focus}/><Models c={c}/>
+          <IconButton id="context" icon="layers" label="本轮上下文  ⌘⇧I" size={16} color={c.inspectVisible()||c.excluded().length?t().blue:t().muted} action={c.inspector}/>
           <View style={{flex:1}}/>
           <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <View testID={stopping()?"stop":"send"} role="button" accessibilityLabel={stopping()?"停止任务":"发送"}
@@ -284,7 +288,7 @@ function Conversation(p:Props) {
             <View style={{gap:10}}>
               <View style={{...row,gap:8}}>
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
-                <If when={turn().handoff?.mode==="verbatim"}><Text style={muted(11)}>原文转交 · {turn().handoff?.transferred.length} 条</Text></If>
+                <If when={turn().handoff?.mode==="verbatim"}><Text style={muted(11)}>原文转交 · {turn().handoff?.items??turn().handoff?.transferred.length} 条</Text></If>
                 <If when={turn().handoff?.mode==="compressed"}><Text style={muted(11)}>早期已压缩 · 原文已保留</Text></If>
                 <If when={turn().options.model}><Text style={{...muted(11),numberOfLines:1,flexShrink:1}}>{turn().options.model}</Text></If>
                 <If when={turn().state==="done"?turn().codex:undefined}>{info=><CodexTime info={info()}/>}</If>
@@ -302,6 +306,7 @@ function Conversation(p:Props) {
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool")} key={m=>m.seq}>{m=>
                 <If when={m().role==="assistant"} else={<Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text>}>
                   <Body value={m().body}/><View style={row}><Copy value={m().body}/>
+                    <If when={turn().handoff?.items!==undefined}><IconButton id={"receipt-"+turn().turn} icon="layers" size={14} label="核对此轮输入" action={()=>void c.inspectTurn(turn().turn)}/></If>
                     <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
                     <IconButton label="编辑后重发" icon="square_pen" size={14} action={()=>c.compose(turn().prompt,turn().harness)}/>
                     <IconButton label="重新生成草稿" icon="rotate_ccw" size={14} action={()=>c.compose("请结合目前的上下文，重新回答这条消息。\n"+turn().prompt,turn().harness)}/>

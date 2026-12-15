@@ -165,8 +165,8 @@ impl Client {
         let mut sessions = db.list()?;
         let scratch = db.home.join("scratch");
         let mut active = Vec::new();
-        let mut stmt=db.db.prepare("SELECT t.id,coalesce(w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
-        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?})))?{
+        let mut stmt=db.db.prepare("SELECT t.id,coalesce(z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"extract":r.get::<_,Option<i64>>(8)?.is_some()})))?{
             active.push(row?);
         }
         for session in sessions.as_array_mut().unwrap() {
@@ -186,7 +186,7 @@ impl Client {
                 }
             }
         }
-        let data = json!({"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":tools()});
         self.previous = Some(stamp);
         Ok(data)
@@ -197,9 +197,18 @@ impl Client {
             return self.snapshot(number(v, "session")?, v["force"] == true);
         }
         // SQLite data_version only changes for commits from other connections.
-        self.previous = None;
+        if !(op == "receipt" || (op == "memory" && v["action"] == "list")) {
+            self.previous = None;
+        }
         let db = &mut self.store;
         match op {
+            "memory" => {
+                if v["action"] == "extract" {
+                    start(db)?;
+                }
+                db.memory(v)
+            }
+            "receipt" => db.receipt(number(v, "turn")?),
             "flow" => {
                 if matches!(
                     v["action"].as_str(),
@@ -351,7 +360,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 let sent = db.dispatch(
                     sid,
                     h,

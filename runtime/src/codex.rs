@@ -154,7 +154,11 @@ fn run_turn(
         timing.phase(ctx, "handoff")?;
         let items:Vec<_>=plan.history.iter().map(|m|{
                 let assistant=m["role"]=="assistant";
-                let text=format!("[Legato 历史引用 · {} · {}]\n{}",m["harness"].as_str().unwrap(),m["role"].as_str().unwrap(),m["body"].as_str().unwrap());
+                let text=if crate::context::standing(m){
+                    format!("[Legato · {}]\n{}",crate::context::label(m),m["body"].as_str().unwrap())
+                } else {
+                    format!("[Legato 历史引用 · {} · {}]\n{}",m["harness"].as_str().unwrap(),m["role"].as_str().unwrap(),m["body"].as_str().unwrap())
+                };
                 json!({"type":"message","role":if assistant{"assistant"}else{"user"},"content":[{"type":if assistant{"output_text"}else{"input_text"},"text":text}]})
             }).collect();
         ctx.check()?;

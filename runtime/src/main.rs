@@ -17,7 +17,8 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
-  send <会话ID> codex|claude <消息|-> [--key 标识] [--queue] [--plan] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  send <会话ID> codex|claude <消息|-> [--key 标识] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  memory <JSON|-> | receipt <轮次ID>      记忆、上下文与实际交付记录
   flows <会话ID> | flow <JSON|->          查询或控制工作流和模板
   round <会话ID> <JSON|->                并行比较或协作讨论
   decisions | decide <轮次ID> <JSON|->    查看和处理候选或暂停的讨论
@@ -75,6 +76,8 @@ fn run() -> Result<Option<Value>> {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
         }
+        ["memory", raw] => store.memory(&serde_json::from_str(&payload(raw)?)?)?,
+        ["receipt", id] => store.receipt(id.parse()?)?,
         ["flows", sid] => store.flows(sid.parse()?)?,
         ["flow", raw] => store.flow(&serde_json::from_str(&payload(raw)?)?)?,
         ["list"] => store.list()?,
@@ -97,6 +100,14 @@ fn run() -> Result<Option<Value>> {
                 match *flag {
                     "--key" => key = it.next().context("需要请求标识")?.to_string(),
                     "--queue" => queue = true,
+                    "--exclude" => {
+                        options["exclude"] = json!(
+                            it.next()
+                                .context("需要排除项")?
+                                .split(',')
+                                .collect::<Vec<_>>()
+                        )
+                    }
                     "--access" | "--model" | "--effort" => {
                         options[&flag[2..]] = json!(it.next().context("需要选项值")?)
                     }

@@ -148,7 +148,7 @@ fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> 
             prompt.push_str(&format!(
                 "[{} · {}]\n{}\n",
                 s(&m["harness"]),
-                s(&m["role"]),
+                crate::context::label(&m),
                 s(&m["body"])
             ));
         }

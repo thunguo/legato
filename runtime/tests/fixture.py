@@ -38,6 +38,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
         tool=self.server.tool
         reply=None
+        if getattr(self.server,'memory',False):
+            raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
+            if 'LEGATO_MEMORY_V1' in raw:
+                reply=encode(dict(items=[dict(scope='user',body='审查时用中文回复。',quote='审查意见用中文',conflict=False),dict(scope='project',body='项目长期支持旧版客户端。',quote='保留旧客户端',conflict=False)]))
+            else:
+                reply='收到。后续审查会关注接口兼容性。'
         if getattr(self.server,'flow',False):
             raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
             if 'LEGATO_GRAPH_V1' in raw:

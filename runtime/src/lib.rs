@@ -2,9 +2,11 @@ pub mod adapter;
 pub mod catalog;
 pub mod client;
 mod codex;
+mod context;
 mod copies;
 pub mod db;
 mod inbox;
+mod memory;
 mod rounds;
 pub mod service;
 mod transport;
@@ -35,3 +37,6 @@ mod tests;
 
 #[cfg(test)]
 mod round_tests;
+
+#[cfg(test)]
+mod memory_tests;

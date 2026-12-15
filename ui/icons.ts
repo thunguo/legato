@@ -1,3 +1,4 @@
+import layers from "./icons/layers.svg";
 import square_pen from "./icons/square-pen.svg";
 import search from "./icons/search.svg";
 import panel_left from "./icons/panel-left.svg";
@@ -37,6 +38,6 @@ import paperclip from "./icons/paperclip.svg";
 import rotate_ccw from "./icons/rotate-ccw.svg";
 export const icons = {
   panel_right,file_diff,archive,terminal,external_link,git_branch,shield_check,paperclip,rotate_ccw,
-  square_pen, search, panel_left, inbox, activity, folder, folder_open, plus, laptop, settings_2, sun, moon, ellipsis, check, chevron_down, chevron_right, chevron_left, x, arrow_up, arrow_down, copy, circle_alert, arrow_right, corner_down_right, circle_help, codex, claude
+  layers, square_pen, search, panel_left, inbox, activity, folder, folder_open, plus, laptop, settings_2, sun, moon, ellipsis, check, chevron_down, chevron_right, chevron_left, x, arrow_up, arrow_down, copy, circle_alert, arrow_right, corner_down_right, circle_help, codex, claude
 };
 export type IconName = keyof typeof icons;

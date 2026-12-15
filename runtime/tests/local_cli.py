@@ -53,11 +53,15 @@ def desktop():
     marker="Fixture-"+uuid4().hex[:10]
     team='--team-ui' in sys.argv
     flow='--flow-ui' in sys.argv
-    project='--project-ui' in sys.argv or team or flow
+    memory='--memory-ui' in sys.argv
+    project='--project-ui' in sys.argv or team or flow or memory
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
     assert session==1
+    if memory:
+        (file.parent/'AGENTS.md').write_text('保留公开接口。')
+        cli('memory',encode(dict(action='add',session=1,scope='instruction',body='新接口需要兼容 v1 客户端。')))
     assert shutil.which('nsh'),"nsh is required"
     # Let the UI start the worker on first send. The executable it sees can
     # only start the isolated worker using the synthetic credentials above.
@@ -71,9 +75,9 @@ def desktop():
     tmp=root.parent/(marker+'.test.tsx')
     try:
         assert not cli('status')['worker']
-        case=(root/('tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        case=(root/('tests/mac-memory.tsx.in' if memory else 'tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
         if os.environ.get('LEGATO_TEST_SHOTS'):
-            for tag in ('GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
+            for tag in ('PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
                 case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
         tmp.write_text(case)
@@ -89,9 +93,25 @@ def desktop():
             srv.fix=False;srv.team=True;srv.tool=None;srv.guard_prompt=''
         if flow:
             srv.fix=False;srv.flow=True;srv.tool=None;srv.guard_prompt=''
+        if memory:
+            srv.fix=False;srv.memory=True;srv.tool=None;srv.guard_prompt=""
         child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
         child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
         run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if memory:
+            assert run.returncode==0
+            notes=cli('memory',encode(dict(action='list',session=1)))
+            receipt=cli('receipt',3)
+            assert len(cli('list'))==1 and len(notes['entries'])==4
+            by_id={n['id']:n for n in notes['entries']}
+            assert by_id[3]['body']=='项目长期支持旧版客户端。' and by_id[3]['rev']==3
+            assert by_id[4]['scope']=='session' and '只核对接口' in by_id[4]['body']
+            assert notes['native'][0]['body']=='保留公开接口。'
+            assert receipt['excluded']==['m:3'] and not receipt['resumed']
+            for actual in [encode(receipt['sent']),encode(srv.requests[-1])]:
+                assert '新接口需要兼容 v1 客户端' in actual and '审查时用中文回复' in actual and '项目长期支持旧版' not in actual,actual
+            print('desktop memory extraction, confirmation, exclusion and receipt OK',flush=True)
+            return
         if flow:
             work=cli('flows',1)
             print('workflow states',[(f['title'],f.get('error'),[(r['version'],r['state'],[(k,st.get('phase'),st.get('state')) for k,st in r['steps'].items()]) for r in f['runs']]) for f in work['items']],flush=True)
@@ -483,6 +503,12 @@ def workflow():
         assert 'items.at(0)' not in prompt and 'if (!items.length)' not in prompt
         assert 'items.length > 0' in file.read_text() and not cli('decisions')
         assert len(cli('list'))==1 and '合入 compat.ts' in encode(srv.requests[-1])
+        t=cli('send',sid,'claude','只修第二个问题')['turn']
+        wait_for(lambda:cli('show',sid)['turns'][-1]['state']=='done')
+        for text in [encode(srv.requests[-1]),encode(cli('receipt',t)['sent'])]:
+            assert '合入 compat.ts' in text and 'items.length > 0' in text and '运行 python3' in text
+            assert 'items.at(0)' not in text and 'if (!items.length)' not in text
+        print('workflow to main session, full adopted evidence only OK',flush=True)
         print('workflow competing implementations, failed checks, fusion, explicit merge and review OK',flush=True)
     finally:
         if worker.poll() is None:

@@ -158,7 +158,7 @@ fn v1_migration_requires_idle_runtime_and_keeps_original() {
     let backup = std::fs::read_dir(tmp.path())
         .unwrap()
         .flatten()
-        .find(|p| p.file_name().to_string_lossy().starts_with("before-v04"))
+        .find(|p| p.file_name().to_string_lossy().starts_with("before-v05"))
         .unwrap();
     let old = rusqlite::Connection::open(backup.path()).unwrap();
     assert_eq!(
