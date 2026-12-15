@@ -1,68 +1,124 @@
-# Legato
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/Legato-Dark.svg">
+    <img src="docs/readme/Legato-Light.svg" alt="Legato" width="204">
+  </picture>
+</p>
 
-Legato 是一个以对话为中心的 AI 工作台，目标是在同一会话中切换多个 Harness、编排工作流并跨设备处理决策。
+<h3 align="center">One conversation. Multiple&nbsp;AI&nbsp;agents.</h3>
 
-**[产品需求文档 V1.0](docs/PRD.md)** · [文档导航](docs/README.md) · [需求与验收](docs/product/requirements.md) · [产品决策与验证](docs/product/decisions.md) · [架构总览](docs/architecture/overview.md)
+<p align="center">
+  Switch agents without starting over. Compare answers and build workflows on a visual canvas.
+</p>
 
-**[0.4 工作流与验收](docs/product/v0.4.md)** · **[macOS 客户端使用说明](docs/macos.md)** · [Runtime 终端](runtime/README.md) · [界面设计](docs/BRIEF.md)
+<p align="center">
+  <a href="#get-started">Get started</a> &nbsp;·&nbsp;
+  <a href="#inside-legato">Screenshots</a> &nbsp;·&nbsp;
+  <a href="#faq">FAQ</a>
+</p>
 
-**macOS 0.4.0** 支持从对话生成工作流、在画布上改图、并行运行多张图、比较与融合候选、在收件箱逐项决定。按 `⌘⇧W` 打开画布，或在输入框的执行者菜单里选择「编排工作流」。主会话和后台图可以同时工作。当前接入本机 Codex 和 Claude Code。
+## How it works
 
-**从旧版升级前**，先在「本机」菜单停止旧服务并退出旧版。新版会在原数据目录备份旧库，再升级到 v4。启动应用不会发起推理。[升级与使用说明](docs/macos.md) · [真实窗口截图](docs/macos/GRAPH.png)
+Ask one agent to draft a launch plan and another to spot the risks. Switch back to the first and say **“Revise the timeline to address those risks.”** Legato carries the feedback across the conversation.
 
-## 代码入口
+For a coding task, you can describe the whole workflow in one message.
 
-- [画布](ui/graphCanvas.tsx)、[节点与版本界面](ui/workflow.tsx)、[工作流状态](ui/flow.ts) 连接 [Rust 工作流服务](runtime/src/workflow.rs)。[图校验](runtime/src/workflow/graph.rs)、[调度与证据](runtime/src/workflow/schedule.rs)、[写入队列与检查](runtime/src/workflow/writes.rs) 负责执行边界。
-- [实例与候选界面](ui/team.tsx) 支持短答并排、长答标签、同组追问和收件箱决策。[轮次调度](runtime/src/rounds.rs) 与 [候选工作区](runtime/src/copies.rs) 管理发言顺序、独立执行、结果采纳和冲突检查。
-- [App.tsx](App.tsx) 挂载 Native Shell 窗口。[会话与输入框](ui/chat.tsx)、[导航与系统菜单](ui/navigation.tsx)、[收件箱与运行中](ui/requests.tsx) 读取[界面状态](ui/client.ts)。[选项](ui/options.tsx) 管理本轮权限和模型配置，[工作面板](ui/panel.tsx) 查看实际输出或编辑文本。[项目工具](runtime/src/workspace.rs) 统一处理两种 CLI 的项目操作。
-- [legato-native](ext/legato-native/src/lib.rs) 通过异步请求将本机操作投递到独立线程。[Rust 客户端](runtime/src/client.rs) 与终端共用一套 SQLite 存储和接口，执行只发生在持有服务锁的 Runtime 中。详见 [ADR 001](docs/architecture/sdk-bridge.md)。
-- [nsh.json](nsh.json) 定义五端共用的 Native Shell 0.9.0 mixed 入口与应用 ID `com.legato.app`。本轮只交付 macOS 客户端，其他目标保留配置，尚未验收。iOS 与 Android 尚未接入远程服务。
-- [窗口测试](App.test.tsx) 覆盖输入和导航。[集成测试](runtime/tests/local_cli.py) 用隔离的本地服务验证真实工具的调度。线形图标使用 [Lucide](ui/icons/LICENSE.lucide)，工具图标来自 [LobeHub](ui/icons/LICENSE.lobehub)。
+> Ask #Codex to find out why the importer crashes on empty CSV files. Have #Claude Code and #Codex each write a fix and run the tests. Let me choose which patch to merge, then ask #Codex to review the final diff.
 
-## 应用图标
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px)" srcset="docs/readme/workflow-mobile.svg">
+    <img src="docs/readme/workflow.svg" width="100%" alt="Codex finds the cause. Claude Code and Codex test separate fixes. You pick a patch and Codex reviews the diff.">
+  </picture>
+</p>
 
-[nsh.json](nsh.json) 的 `icon` 为五个平台分别指定本地图标。macOS 和 iOS 使用从 [Legato.icns](assets/Legato.icns) 提取的 [1024 × 1024 PNG](assets/Legato-1024.png)，Windows、Linux 和 Android 使用[原始 PNG](assets/Legato.png)。修改原始 ICNS 后，可用 macOS 的 `iconutil` 解包并更新对应 PNG。
+**Edit the plan.** Your chosen agent drafts the workflow. Legato checks it and starts read-only steps as soon as they’re ready. Press <kbd>⌘ ⇧ W</kbd> to reassign a step, add a check, or save a template.
 
-## 本地运行
+**Compare the fixes.** Each agent works in a separate copy of the project. Inspect the patches and test results together. You can ask for a third version that combines ideas from both.
 
-按[官方安装说明](https://nsh.dev/zh-CN/docs/installation/)安装 NSH 0.9.0 和 [Rust 稳定版](https://rustup.rs/)，并准备下表中对应的系统工具。升级 CLI 时同步更新 Rust 模块中的 `nsh-core` 和 `nsh-base`。构建五端窗口无需 npm。独立的 Claude 适配器另需 Node.js 和 SDK。
+**Make the call.** Open the inbox with <kbd>⌘ I</kbd> to approve individual edits, ask a follow-up, or choose a patch. You confirm the merge separately. The reviewer sees the merged diff.
 
-在项目根目录运行以下命令。首次构建会下载并编译 Rust 依赖。开发期间修改 TSX 会热更新，修改 Rust 需重新构建相应程序。
+## Inside Legato
+
+<p align="center">
+  <a href="docs/macos/DIFF.png"><img src="docs/macos/DIFF.png" width="49%" alt="Two candidate fixes in the conversation with a line-by-line diff on the right"></a>
+  <a href="docs/macos/GRAPH.png"><img src="docs/macos/GRAPH.png" width="49%" alt="A conversation alongside a live workflow with an investigation, a fix, and a review"></a>
+</p>
+
+<p align="center">
+  <a href="docs/macos/DIFF.png">Compare patches</a> &nbsp;·&nbsp;
+  <a href="docs/macos/GRAPH.png">Follow a workflow</a> &nbsp;·&nbsp;
+  <a href="docs/macos/GROUPED.png">Approve edits</a> &nbsp;·&nbsp;
+  <a href="docs/macos/TIME.png">Revisit a run</a>
+</p>
+
+## Get started
+
+**Legato 0.4.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+
+Install and sign in to at least one supported agent on your Mac.
+
+- **[Codex CLI](https://developers.openai.com/codex/cli/)** as a standalone tool or bundled with a supported version of ChatGPT for Mac.
+- **[Claude Code CLI](https://code.claude.com/docs/en/quickstart)** with Node.js.
+
+One agent is enough to start. You can even run two instances of the same agent side by side. Each request uses your existing account and may incur charges.
+
+### Build the Mac app
+
+Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
+
+> [!NOTE]
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.4 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
-cargo build --release --locked --manifest-path runtime/Cargo.toml
-npm ci --prefix runtime/bridge --omit=optional --ignore-scripts --no-audit --no-fund
-nsh check
-nsh run
+git clone https://github.com/thunguo/legato.git
+cd legato
+./scripts/package-macos.sh
+open .nsh/out/Legato.app
 ```
 
-`nsh run` 默认启动当前系统的桌面窗口。指定平台时使用以下命令。
+### Try a read-only task
 
-| 平台 | 启动命令 | 开发环境 |
-| --- | --- | --- |
-| macOS | `nsh run --target macos` | macOS 14+，Xcode 命令行工具 |
-| Linux | `nsh run --target linux` | Linux，GTK 4.14+ 开发包、Clang、pkg-config，使用网页视图时还需 WebKitGTK 6.0 开发包 |
-| Windows | `nsh run --target windows` | Windows 10 1809+ 或 11，Visual Studio C++ 桌面开发工具、Windows SDK、LLVM |
-| iOS | `nsh run --target ios` | macOS，完整 Xcode，iOS 模拟器及对应 Rust 目标 |
-| Android | `nsh run --target android` | JDK、Android SDK 35、Build Tools、Platform Tools、NDK、对应 Rust 目标和设备或模拟器 |
+1. Open a project you trust with <kbd>⌘ O</kbd>. Choose an agent below the message box.
+2. Ask *“Where does this app start? Walk me through the first three calls.”*
+3. If you have both agents, switch with <kbd>⌘ 1</kbd> for Codex or <kbd>⌘ 2</kbd> for Claude Code. Ask *“Which of those calls would you test first?”*
 
-移动端按需添加 Rust 编译目标。以下 iOS 模拟器命令适用于 Apple 芯片的 Mac。
+## FAQ
 
-```sh
-# iOS 模拟器和真机
-rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+<details>
+<summary><strong>What carries over when I switch agents?</strong></summary>
 
-# Android
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-```
+Legato passes along completed messages and relevant tool results from conversations you start here. Claude Code receives history as text with the source marked. Private agent state stays with the original agent. If older history needs to be shortened, Legato labels it and keeps the original record on your Mac.
 
-## 检查和构建
+</details>
 
-```sh
-nsh check                 # 检查 Rust 和 TypeScript，生成类型声明
-nsh test                  # 无界面运行测试
-nsh test --target macos   # 在 macOS 原生窗口中测试
-nsh build --release       # 构建发布版共享模块
-```
+<details>
+<summary><strong>Where does my data go?</strong></summary>
 
-Rust 导出的接口会生成到 `.nsh/types/legato-native.d.ts`。将 `nsh.lock` 和 Rust 模块的 `Cargo.lock` 随源码提交，忽略 `.nsh/` 和 `target/`。打包当前 Mac 本机开发版请用 `./scripts/package-macos.sh`，会将 Runtime 与 JS 桥一并放进 `.nsh/out/Legato.app`。详见 [macOS 构建与验证](docs/macos.md)。
+Legato stores conversations, tool output, and patches in plain text on your Mac under `~/Library/Application Support/com.legato.app`. You do not need a Legato account. The agent you choose can send prompts, context, and project content to its provider using your existing configuration.
+
+</details>
+
+<details>
+<summary><strong>Can I close the window during a run?</strong></summary>
+
+Yes. The local service starts on your first message and can keep working while the window is closed. Reopen Legato to check progress or answer a request. To stop the service after current tasks finish, use the menu in the bottom-left corner.
+
+</details>
+
+<details>
+<summary><strong>What happens if my files change while agents are working?</strong></summary>
+
+Before merging a candidate, Legato checks the affected files against the versions the agents started from. If a file changed, the merge stops and your local edit stays in place. Ordinary tasks with write access can edit the project directly.
+
+</details>
+
+---
+
+<p align="center">
+  <a href="docs/macos.md">Mac guide</a> &nbsp;·&nbsp;
+  <a href="docs/product/v0.4.md">Workflow guide</a> &nbsp;·&nbsp;
+  <a href="runtime/README.md">CLI guide</a>
+  <br>
+  <sub>Guides in Simplified Chinese &nbsp; · &nbsp; Icons by <a href="ui/icons/LICENSE.lucide">Lucide</a> and <a href="ui/icons/LICENSE.lobehub">LobeHub</a></sub>
+</p>
