@@ -1,0 +1,384 @@
+//! Checkpoints are immutable manifests of deduplicated, managed text. Unknown
+//! disk edits are conflicts. A preview never authorizes a different live file.
+use crate::{
+    db::{Store, private_dir, rows},
+    hub::{list, s},
+    spaces::{roots, valid},
+    workspace::{self, files},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+use uuid::Uuid;
+
+fn seq(db: &Connection, sid: i64) -> Result<i64> {
+    Ok(db.query_row("SELECT coalesce(max(m.seq),0) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND t.state='done'",[sid],|r|r.get(0))?)
+}
+fn version(db: &Connection, body: &str) -> Result<i64> {
+    db.execute("INSERT OR IGNORE INTO versions(body) VALUES(?)", [body])?;
+    Ok(db.query_row("SELECT id FROM versions WHERE body=?", [body], |r| r.get(0))?)
+}
+pub fn journal(
+    db: &Connection,
+    point: i64,
+    root: &Path,
+    path: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<()> {
+    if point == 0 {
+        return Ok(());
+    }
+    let prior = before.map(|x| version(db, x)).transpose()?;
+    let next = after.map(|x| version(db, x)).transpose()?;
+    db.execute(
+        "INSERT INTO writes(root,path,prior,after,point) VALUES(?,?,?,?,?)",
+        params![root.to_str(), path, prior, next, point],
+    )?;
+    Ok(())
+}
+pub fn before(db: &Connection, child: i64, turn: Option<i64>) -> Result<i64> {
+    let sid=db.query_row("WITH parent(id) AS (SELECT coalesce((SELECT g.parent FROM members m JOIN rounds g ON m.anchor=g.anchor WHERE m.session=?1),?1)) SELECT coalesce((SELECT w.owner FROM flow_jobs j JOIN workflows w ON w.id=j.flow WHERE j.session=parent.id),parent.id) FROM parent",[child],|r|r.get(0))?;
+    capture(
+        db,
+        sid,
+        "before",
+        if turn.is_some() {
+            "写入前"
+        } else {
+            "合入前"
+        },
+        turn,
+    )
+}
+pub fn capture(
+    db: &Connection,
+    sid: i64,
+    kind: &str,
+    title: &str,
+    turn: Option<i64>,
+) -> Result<i64> {
+    let paths = roots(db, sid)?;
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    db.execute_batch("SAVEPOINT capture")?;
+    let result = (|| -> Result<i64> {
+        db.execute(
+            "INSERT INTO points(session,seq,title,kind,turn,roots,skipped) VALUES(?,?,?,?,?,?,0)",
+            params![sid, seq(db, sid)?, title, kind, turn, json!(paths)],
+        )?;
+        let point = db.last_insert_rowid();
+        let (mut count, mut size, mut skipped) = (0, 0, 0);
+        let data = Path::new(db.path().context("缺少数据库")?)
+            .parent()
+            .unwrap();
+        let mut record = db.prepare("INSERT INTO recorded VALUES(?,?,?,?,?)")?;
+        for path in paths {
+            let root = valid(&path)?;
+            ensure!(
+                !crate::spaces::base(data).0.starts_with(root),
+                "请缩小项目范围，目录包含 Legato 数据库"
+            );
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                ensure!(dir.canonicalize()? == dir, "扫描时目录已改变");
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let p = entry.path();
+                    let Some(rel) = p.strip_prefix(root)?.to_str() else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if p == data
+                        || matches!(
+                            entry.file_name().to_str(),
+                            Some(
+                                "dist"
+                                    | "build"
+                                    | "__pycache__"
+                                    | "Pods"
+                                    | "DerivedData"
+                                    | "legato.sqlite3"
+                                    | "legato.sqlite3-wal"
+                                    | "legato.sqlite3-shm"
+                            )
+                        )
+                        || workspace::validate(root, rel).is_err()
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    count += 1;
+                    ensure!(count <= 16000, "检查点超过 16000 项，请缩小项目范围");
+                    if entry.file_type()?.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let Ok(Some(body)) = files::read(root, rel) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    size += body.len();
+                    ensure!(size <= 256 * 1024 * 1024, "检查点超过 256 MiB");
+                    #[cfg(unix)]
+                    let mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        entry.metadata()?.permissions().mode() & 0o777
+                    };
+                    #[cfg(not(unix))]
+                    let mode = 0;
+                    record.execute(params![point, path, rel, version(db, &body)?, mode])?;
+                }
+            }
+        }
+        db.execute(
+            "UPDATE points SET skipped=? WHERE id=?",
+            params![skipped, point],
+        )?;
+        Ok(point)
+    })();
+    if result.is_err() {
+        db.execute_batch("ROLLBACK TO capture")?;
+    }
+    db.execute_batch("RELEASE capture")?;
+    result
+}
+fn manifest(db: &Connection, sid: i64, point: i64) -> Result<(i64, Vec<String>)> {
+    let (end, raw): (i64, String) = db
+        .query_row(
+            "SELECT seq,roots FROM points WHERE session=? AND id=?",
+            params![sid, point],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .context("找不到对应检查点")?;
+    let paths: Vec<String> = serde_json::from_str(&raw)?;
+    let current = roots(db, sid)?;
+    ensure!(
+        paths.len() == current.len() && current.iter().all(|p| paths.contains(p)),
+        "检查点与当前关联项目不一致。已记录 {}，当前 {}，未混用文件。",
+        paths.join("、"),
+        current.join("、")
+    );
+    Ok((end, paths))
+}
+fn materialize(db: &Connection, point: i64, root: &str, to: &Path) -> Result<()> {
+    private_dir(to)?;
+    let mut stmt=db.prepare("SELECT path,body,mode FROM recorded JOIN versions ON versions.id=version WHERE point=? AND root=?")?;
+    let mut rows = stmt.query(params![point, root])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let p = workspace::validate(to, &path)?;
+        fs::create_dir_all(p.parent().unwrap())?;
+        files::save(to, &path, None, &row.get::<_, String>(1)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(p, fs::Permissions::from_mode(row.get(2)?))?;
+        }
+    }
+    Ok(())
+}
+fn branch(store: &mut Store, v: &Value, sid: i64, point: i64) -> Result<Value> {
+    let db = store.db.transaction()?;
+    let kind = s(&v["kind"]);
+    ensure!(
+        matches!(kind, "dialog" | "work" | "history"),
+        "分支方式无效"
+    );
+    let mut cutoff = v["seq"].as_i64().unwrap_or(seq(&db, sid)?);
+    let paths = if kind == "history" {
+        let (at, paths) = manifest(&db, sid, point)?;
+        ensure!(
+            v["seq"].is_null() || at == cutoff,
+            "请使用分支点对应的检查点"
+        );
+        cutoff = at;
+        paths
+    } else {
+        roots(&db, sid)?
+    };
+    ensure!(kind == "dialog" || !paths.is_empty(), "独立分支需要项目");
+    ensure!(cutoff==0||db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND t.state='done' AND m.seq=?)",params![sid,cutoff],|r|r.get::<_,bool>(0))?,"请选已完成的消息");
+    let base = store.home.join("branches").join(Uuid::new_v4().to_string());
+    let result = (|| -> Result<Value> {
+        let mut dirs = vec![];
+        for (i, path) in paths.iter().enumerate() {
+            let dir = base.join(i.to_string()).join(
+                Path::new(path)
+                    .file_name()
+                    .context("请先选择具体项目目录")?,
+            );
+            match kind {
+                "work" => crate::copies::snapshot(valid(path)?, &dir, &store.home)?,
+                "history" => materialize(&db, point, path, &dir)?,
+                _ => {
+                    dirs.push(path.clone());
+                    continue;
+                }
+            }
+            dirs.push(dir.to_str().context("路径无效")?.to_owned());
+        }
+        if dirs.is_empty() {
+            let p = store.home.join("scratch").join(Uuid::new_v4().to_string());
+            private_dir(&p)?;
+            dirs.push(p.to_str().unwrap().to_owned());
+        }
+        let name = s(&v["name"]).trim();
+        ensure!(name.chars().count() <= 120, "分支名称过长");
+        db.execute("INSERT INTO sessions(title,cwd) SELECT coalesce(nullif(?,''),title||' · 分支'),? FROM sessions WHERE id=?",params![name,dirs[0],sid]).and_then(|n|if n==1{Ok(())}else{Err(rusqlite::Error::QueryReturnedNoRows)})?;
+        let new = db.last_insert_rowid();
+        for path in &dirs[1..] {
+            db.execute("INSERT INTO projects VALUES(?,?)", params![new, path])?;
+        }
+        db.execute(
+            "INSERT INTO branches VALUES(?,?,?,?,?)",
+            params![new, sid, cutoff, kind, (kind == "history").then_some(point)],
+        )?;
+        let messages = rows(
+            &db,
+            "SELECT json_object('role',m.role,'body',m.body,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'seq',m.seq) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND m.seq<=? AND t.state='done' ORDER BY m.seq",
+            params![sid, cutoff],
+        )?;
+        let mut old = 0;
+        let mut turn = 0;
+        for m in messages {
+            if old != m["turn"] {
+                old = m["turn"].as_i64().unwrap();
+                db.execute("INSERT INTO turns(session,client_key,harness,prompt,state,ended) VALUES(?,?,?,?,'done',unixepoch())",params![new,Uuid::new_v4().to_string(),s(&m["harness"]),s(&m["prompt"])])?;
+                turn = db.last_insert_rowid();
+            }
+            db.execute(
+                "INSERT INTO messages(turn,role,body) VALUES(?,?,?)",
+                params![turn, s(&m["role"]), s(&m["body"])],
+            )?;
+        }
+        db.execute("INSERT INTO memories(scope,root,owner,body,state,source) SELECT 'session','',?,body,'active',json_object('session',?,'manual',1) FROM memories WHERE scope='session' AND owner=? AND state='active' AND id IN (SELECT memory FROM memory_start WHERE after_seq<=?)",params![new,sid,sid,cutoff])?;
+        db.execute("INSERT INTO memories(scope,root,owner,body,state,source) SELECT 'session','',?,body,'active',json_object('session',?,'manual',1) FROM flow_context WHERE owner=? AND after_seq<?",params![new,sid,sid,cutoff])?;
+        if kind != "dialog" {
+            for (path, dir) in paths.iter().zip(&dirs) {
+                db.execute("INSERT INTO memories(scope,root,owner,body,state,source) SELECT scope,?,0,body,'active',json_object('session',?,'manual',1) FROM memories WHERE root=? AND state='active' AND scope IN ('project','instruction')",params![dir,sid,path])?;
+            }
+        }
+        db.commit()?;
+        Ok(json!({"session":new,"seq":cutoff,"projects":dirs}))
+    })();
+    if result.is_err() && base.is_dir() {
+        let _ = fs::remove_dir_all(base);
+    }
+    result
+}
+
+fn changes(db: &Connection, sid: i64, point: i64) -> Result<Vec<Value>> {
+    let (_, paths) = manifest(db, sid, point)?;
+    let mut result = vec![];
+    for root in paths {
+        let p = valid(&root)?;
+        let entries = rows(
+            db,
+            "WITH names(path) AS (SELECT path FROM recorded WHERE root=?1 AND point=?2 UNION SELECT path FROM writes WHERE root=?1 AND point>=?2 AND prior IS NULL) SELECT json_object('path',n.path,'id',version,'body',v.body) FROM names n LEFT JOIN recorded r ON n.path=r.path AND root=?1 AND point=?2 LEFT JOIN versions v ON v.id=r.version ORDER BY n.path",
+            params![root, point],
+        )?;
+        for item in entries {
+            let path = s(&item["path"]);
+            let live = files::read(p, path)?;
+            let target = item["body"].as_str();
+            if live.as_deref() == target {
+                continue;
+            }
+            let chain = rows(
+                db,
+                "SELECT json_object('prior',prior,'after',after,'body',body) FROM writes LEFT JOIN versions v ON v.id=after WHERE root=? AND path=? AND point>=? ORDER BY writes.id",
+                params![root, path, point],
+            )?;
+            let mut expected = &item["id"];
+            let mut conflict = chain.is_empty();
+            for record in &chain {
+                conflict |= expected != &record["prior"];
+                expected = &record["after"];
+            }
+            conflict |= live.as_deref() != chain.last().and_then(|x| x["body"].as_str());
+            let diff = if live.as_deref().unwrap_or_default() == target.unwrap_or_default() {
+                format!("空文件 · {path}")
+            } else {
+                workspace::patch(path, live.as_deref(), target.unwrap_or_default())?
+            };
+            result.push(json!({"root":root,"path":path,"before":live,"after":target,"diff":diff,"conflict":conflict,"kind":if target.is_none(){"删除"}else if live.is_none(){"新增"}else{"修改"}}));
+        }
+    }
+    Ok(result)
+}
+fn apply(change: &Value, reverse: bool) -> Result<()> {
+    let root = valid(s(&change["root"]))?;
+    let path = s(&change["path"]);
+    let (from, to) = if reverse {
+        ("after", "before")
+    } else {
+        ("before", "after")
+    };
+    match change[to].as_str() {
+        Some(text) => files::save(root, path, change[from].as_str(), text),
+        None => files::remove(
+            root,
+            path,
+            change[from].as_str().context("删除前文件已改变")?,
+        ),
+    }
+}
+pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
+    let sid = v["session"].as_i64().context("请选择会话")?;
+    let point = v["point"].as_i64().unwrap_or_default();
+    let db = &store.db;
+    match s(&v["action"]) {
+        "branch" => branch(store, v, sid, point),
+        "checkpoint" => {
+            let title = s(&v["name"]).trim();
+            ensure!(
+                !title.is_empty() && title.chars().count() <= 100,
+                "请命名检查点"
+            );
+            let id = capture(db, sid, "manual", title, None)?;
+            ensure!(id != 0, "请先关联项目");
+            Ok(json!({"point":id}))
+        }
+        "preview" => Ok(json!(changes(db, sid, point)?)),
+        "restore" => {
+            let db = store
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let preview = list(&v["changes"]);
+            ensure!(!preview.is_empty(), "请先预览并选择文件");
+            let live = changes(&db, sid, point)?;
+            for (i, c) in preview.iter().enumerate() {
+                ensure!(
+                    live.contains(c) && !preview[..i].contains(c),
+                    "文件已改变，请重新预览"
+                );
+                ensure!(c["conflict"] == false, "保留人工改动，请在历史分支中对照");
+            }
+            let backup = capture(&db, sid, "restore", "恢复前", None)?;
+            for c in preview {
+                journal(
+                    &db,
+                    backup,
+                    valid(s(&c["root"]))?,
+                    s(&c["path"]),
+                    c["before"].as_str(),
+                    c["after"].as_str(),
+                )?;
+            }
+            for (i, c) in preview.iter().enumerate() {
+                if let Err(e) = apply(c, false) {
+                    for prev in preview[..i].iter().rev() {
+                        apply(prev, true).context("回退时文件再次变化，请核对目录")?;
+                    }
+                    bail!("恢复中断 · {e}")
+                }
+            }
+            db.commit()?;
+            Ok(json!({"restored":preview.len()}))
+        }
+        _ => bail!("未知检查点操作"),
+    }
+}

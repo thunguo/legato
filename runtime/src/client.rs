@@ -144,7 +144,7 @@ fn string<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
 impl Client {
     pub fn open() -> Result<Self> {
         Ok(Self {
-            store: Store::open(&default_home()?)?,
+            store: crate::spaces::selected(&default_home()?)?,
             previous: None,
         })
     }
@@ -205,18 +205,29 @@ impl Client {
             }
             sessions.as_array_mut().unwrap().push(v);
         }
-        let data = json!({"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":crate::hub::tools(&db.db)?,"hub":crate::hub::registry(&db.db)?});
         self.previous = Some(stamp);
         Ok(data)
     }
     fn handle(&mut self, v: &Value) -> Result<Value> {
         let op = string(v, "op")?;
+        if let Some(space) = v["_space"].as_str() {
+            ensure!(
+                space == crate::spaces::current(&self.store),
+                "工作空间已切换，请重新打开操作"
+            );
+        }
         if op == "snapshot" {
             return self.snapshot(number(v, "session")?, v["force"] == true);
         }
         // SQLite data_version only changes for commits from other connections.
         if !(op == "receipt"
+            || (op == "desk"
+                && matches!(
+                    v["action"].as_str(),
+                    Some("saveUI" | "loadUI" | "info" | "preview" | "search")
+                ))
             || (op == "hub"
                 && matches!(
                     v["action"].as_str(),
@@ -233,6 +244,12 @@ impl Client {
         }
         let db = &mut self.store;
         match op {
+            "desk" => {
+                if v["action"] == "consult" {
+                    start(db)?;
+                }
+                db.desk(v)
+            }
             "hub" => {
                 if v["action"] == "classify" {
                     start(db)?;

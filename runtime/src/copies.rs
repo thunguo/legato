@@ -214,6 +214,7 @@ pub(crate) fn merge(db: &Connection, sid: i64, root: &Path) -> Result<()> {
             c.path
         );
     }
+    let point = crate::timeline::before(db, sid, None)?;
     for (i, c) in edits.iter().enumerate() {
         if let Err(e) = files::save(root, &c.path, c.old.as_deref(), &c.new) {
             let mut conflicts = vec![];
@@ -227,6 +228,7 @@ pub(crate) fn merge(db: &Connection, sid: i64, root: &Path) -> Result<()> {
             }
             bail!("合入已中止，{}", e);
         }
+        crate::timeline::journal(db, point, root, &c.path, c.old.as_deref(), Some(&c.new))?;
     }
     Ok(())
 }

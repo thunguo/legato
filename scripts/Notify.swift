@@ -2,7 +2,7 @@ import AppKit
 import UserNotifications
 
 // The Runtime can outlive all windows. Keep notification payloads generic and
-// only allow a local session number to be passed back to the desktop.
+// only allow a local session number and workspace ID to be passed back to the desktop.
 final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let center = UNUserNotificationCenter.current()
@@ -24,7 +24,8 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
     }
     func valid(_ key:String) -> Bool {
         let fields = key.split(separator:":",omittingEmptySubsequences:false)
-        return fields.count == 2 && ["run","inbox"].contains(String(fields[0])) && (Int(fields[1]) ?? 0) > 0
+        guard fields.count == 3, fields[2] == "default" || UUID(uuidString:String(fields[2])) != nil else { return false }
+        return ["run","inbox"].contains(String(fields[0])) && (Int(fields[1]) ?? 0) > 0
     }
     func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler done:@escaping (UNNotificationPresentationOptions)->Void) {
         done([.banner,.list])

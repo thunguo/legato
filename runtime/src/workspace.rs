@@ -53,6 +53,11 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
             &["command"],
         ),
     ];
+    if let Ok(paths) = crate::spaces::references(&ctx.db.db, ctx.job.sid)
+        && !paths.is_empty()
+    {
+        tools.push(add("legato_reference",&format!("Read-only access to linked reference projects {}. Pass exact project directory and relative UTF-8 file or folder path, . for root. Never write here.",json!(paths)),&["project","path"]));
+    }
     if crate::resources::servers(ctx).is_ok_and(|s| !s.is_empty()) {
         tools.push(add("legato_mcp","Use an enabled server. Set tool to empty for tools/list. input is a JSON object encoded as a string.",&["server","tool","input"]));
     }
@@ -215,6 +220,18 @@ pub(crate) mod files {
         let path = validate(root, rel)?;
         Ok(snapshot(&parent(root, rel)?, path.file_name().unwrap())?.map(|p| p.0))
     }
+    pub(crate) fn remove(root: &Path, rel: &str, before: &str) -> Result<()> {
+        let path = validate(root, rel)?;
+        let dir = parent(root, rel)?;
+        dir.lock()?;
+        let name = path.file_name().unwrap();
+        ensure!(
+            snapshot(&dir, name)?.as_ref().map(|t| t.0.as_str()) == Some(before),
+            "文件已改变，取消删除"
+        );
+        unlinkat(&dir, name, AtFlags::empty())?;
+        Ok(())
+    }
     pub(crate) fn save(root: &Path, rel: &str, before: Option<&str>, after: &str) -> Result<()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SERIAL.lock().map_err(|_| anyhow::anyhow!("写入锁不可用"))?;
@@ -263,6 +280,9 @@ pub(crate) mod files {
             "仅支持项目内文本"
         );
         Ok(Some(fs::read_to_string(p)?))
+    }
+    pub(crate) fn remove(_: &Path, _: &str, _: &str) -> Result<()> {
+        bail!("此平台暂不支持恢复删除")
     }
     pub(crate) fn save(_: &Path, _: &str, _: Option<&str>, _: &str) -> Result<()> {
         bail!("当前平台尚不支持本地编辑")
@@ -530,6 +550,7 @@ pub fn execute(
     let path = field("path").unwrap_or("");
     let label = match name {
         "legato_mcp" => format!("MCP · {} / {}", field("server")?, field("tool")?),
+        "legato_reference" => format!("只读参考 {} / {path}", field("project")?),
         "legato_list" => format!("列出 {path}"),
         "legato_read" => format!("读取 {path}"),
         "legato_search" => format!("搜索 {}", field("query")?),
@@ -553,7 +574,26 @@ pub fn execute(
                     &format!("允许调用 {label} 吗？"),
                     field("input")?,
                 )?;
+                if !crate::copies::is_member(ctx.db, ctx.job.sid)? {
+                    crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+                }
                 Ok((true, crate::resources::call(ctx, args)?))
+            }
+            "legato_reference" => {
+                let project = field("project")?;
+                ensure!(
+                    crate::spaces::references(&ctx.db.db, ctx.job.sid)?
+                        .iter()
+                        .any(|p| p == project),
+                    "不在本次参考项目范围"
+                );
+                let dir = crate::spaces::valid(project)?;
+                let body = if path == "." || validate(dir, path)?.is_dir() {
+                    json!(list(dir, path)?).to_string()
+                } else {
+                    read(dir, path)?
+                };
+                Ok((true, body))
             }
             "legato_list" => Ok((true, json!(list(&root, path)?).to_string())),
             "legato_read" => Ok((true, read(&root, path)?)),
@@ -607,7 +647,17 @@ pub fn execute(
                         if pre {
                             crate::automation::grants::validate(ctx, "write", path)?;
                         }
+                        let point =
+                            crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
                         files::save(&root, path, before.as_deref(), &after)?;
+                        crate::timeline::journal(
+                            &ctx.db.db,
+                            point,
+                            &root,
+                            path,
+                            before.as_deref(),
+                            Some(&after),
+                        )?;
                         crate::automation::grants::record(ctx, path)
                     })?;
                 }
@@ -643,7 +693,12 @@ pub fn execute(
                     },
                 )?;
                 ctx.check()?;
-                crate::workflow::exclusive(ctx, "*", |ctx| run(&root, cmd, || ctx.check()))
+                crate::workflow::exclusive(ctx, "*", |ctx| {
+                    if !candidate {
+                        crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+                    }
+                    run(&root, cmd, || ctx.check())
+                })
             }
             _ => unreachable!(),
         }

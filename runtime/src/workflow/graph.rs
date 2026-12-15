@@ -79,6 +79,15 @@ pub(crate) fn validate(g: &Value, project: bool) -> Result<()> {
             n["prompt"].is_string() && !s(&n["prompt"]).trim().is_empty(),
             "{k} 缺少指令"
         );
+        for field in ["references", "outputs"] {
+            ensure!(
+                n[field].is_null()
+                    || (n[field].is_array()
+                        && arr(&n[field]).iter().all(|v| v.is_string()
+                            && (field != "outputs" || arr(&n["deps"]).contains(v)))),
+                "{k} 的 {field} 选择无效"
+            );
+        }
         for field in ["x", "y"] {
             ensure!(
                 n[field].is_null() || n[field].as_f64().is_some_and(|x| x.abs() < 100000.),
@@ -86,6 +95,7 @@ pub(crate) fn validate(g: &Value, project: bool) -> Result<()> {
             );
         }
         for field in [
+            "project",
             "input",
             "command",
             "condition",
@@ -231,7 +241,10 @@ pub(crate) fn impact(old: &Value, new: &Value, forced: &str) -> Vec<String> {
                     s(&m["command"]),
                     m["strict"] == true,
                     team,
-                    s(&m["input"])
+                    s(&m["input"]),
+                    s(&m["project"]),
+                    arr(&m["references"]),
+                    arr(&m["outputs"])
                 ])
             })
         };

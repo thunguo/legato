@@ -1,6 +1,7 @@
 import { mount, View, Text, platform } from "nsh";
 import { Window } from "nsh/desktop";
-import { client } from "./ui/client";
+import { Desk } from './ui/desk';
+import { client,epoch } from "./ui/client";
 import { Sidebar, Header, navigation } from "./ui/navigation";
 import { FlowPanel } from "./ui/workflow";
 import { Panel } from "./ui/panel";
@@ -33,6 +34,7 @@ function App(){
       </If>
       <If when={c.page()==="chat"}><Chat c={c}/></If>
       <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
+      <If when={c.page()==="desk"}><Desk c={c}/></If>
       <If when={c.page()==="hub"}><Hub c={c}/></If>
       <If when={c.page()==="inbox"}><Inbox c={c}/></If>
       <If when={c.page()==="automation"}><Automation c={c}/></If>
@@ -47,6 +49,6 @@ function App(){
 
 mount(()=><Window id="main" title="Legato" titleBar={platform.os==="macos"?{style:"hidden",height:58}:undefined}
   defaultSize={{width:1220,height:790}} minSize={{width:820,height:540}} restoreBounds defaultPosition="center">
-  {App}
+  <Each of={[epoch()]} key={id=>id}>{_id=><App/>}</Each>
 </Window>);
 

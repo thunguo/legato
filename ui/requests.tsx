@@ -8,8 +8,9 @@ import { Button, Empty, Icon, card, column, row, theme as t, muted, text } from 
 
 type Props={c:Client};
 type Answers=Record<string,string[]>;
-function Request(p:Props & {q:Question}) {
+function Request(p:Props & {q:Question;space?:string}) {
   const {c}=p;
+  const consult=signal(""),ask=signal(false);
   const feedback=signal(""),full=signal(false);
   const picked=signal<Answers>({}),typed=signal<Record<string,string>>({});
   const selected=(f:Field,label:string)=>!!picked()[f.id]?.includes(label);
@@ -33,14 +34,15 @@ function Request(p:Props & {q:Question}) {
     if(!complete()||c.pending())return;
     const result=Object.fromEntries(p.q.fields.map(f=>[f.id,f.multi?answers(f):answers(f)[0]]));
     if(p.q.fields[0].kind&&feedback().trim())result.feedback=feedback();
+    if(p.space){c.deskAction("answerSpace",{source:p.space,id:p.q.id,turn:p.q.turn,answer:JSON.stringify(result)});return;}
     void c.act("answer",{id:p.q.id,answer:JSON.stringify(result)});
   }
   return <View style={card()} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
       <Icon name={p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{nameOf(p.q.harness)}</Text>
       <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.flow?"工作流 "+p.q.flow+" · 运行 "+p.q.run+" · "+(p.q.node||"拟图"):p.q.title}</Text>
-      <View role="button" onPress={()=>c.switchTo(p.q.session)} style={{...row,gap:4,padding:4}}>
-        <Text style={text(12,500,t().blue)}>查看会话</Text><Icon name="arrow_right" size={13} color={t().blue}/>
+      <View role="button" onPress={()=>p.space?void c.switchSpace(p.space,"inbox"):c.switchTo(p.q.session)} style={{...row,gap:4,padding:4}}>
+        <Text style={text(12,500,t().blue)}>{p.space?"进入空间":"查看会话"}</Text><Icon name="arrow_right" size={13} color={t().blue}/>
       </View>
     </View>
     <If when={p.q.prompt!==p.q.title}><View selectable style={{paddingVertical:10,paddingHorizontal:12,backgroundColor:t().fill,borderRadius:10}}>
@@ -84,7 +86,14 @@ function Request(p:Props & {q:Question}) {
         </If>
       </View>
     }</Each>
-    <View style={{...row,justifyContent:"flex-end"}}><Button label={p.q.fields[0].kind?"确认决定":"提交回答"} id={"submit-"+p.q.id} primary disabled={!complete()||c.pending()} action={submit}/></View>
+    <Each of={p.space?[]:c.desk().advice.filter(a=>a.question===p.q.id)}>{a=><View style={{gap:6}}>
+      <Text style={muted(12)}>追问 · {a().ask}</Text><Text style={text(13)}>{a().text||states[a().state as keyof typeof states]}</Text>
+    </View>}</Each>
+    <If when={ask()}><View style={{...row,gap:8}}>
+      <Input value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...text(),flex:1,height:34,backgroundColor:t().fill,borderRadius:9,paddingHorizontal:10}}/>
+      <Button label={"询问 "+nameOf(p.q.harness)} disabled={!consult().trim()} action={()=>c.deskAction("consult",{question:p.q.id,text:consult(),harness:p.q.harness},()=>consult.set(""))}/>
+    </View></If>
+    <View style={{...row,justifyContent:"flex-end",gap:8}}><If when={!p.space}><Button label={ask()?"收起":"追问"} action={()=>ask.set(!ask())}/></If><Button label={p.q.fields[0].kind?"确认决定":"提交回答"} id={"submit-"+p.q.id} primary disabled={!complete()||c.pending()} action={submit}/></View>
   </View>;
 }
 
@@ -93,6 +102,12 @@ export function Inbox(p:Props){
   return <If when={c.badge()>0} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
     <Scroll style={{flex:1}} contentStyle={{padding:28}}>
       <View style={{...column,gap:16}}>
+        <Each of={c.elsewhere()} key={p=>p.id}>{p=>
+         <View style={{gap:10}}><View style={{...row,gap:8}}><Icon name="layers"/><Text style={{...text(14,550),flex:1}}>{p().name} · {p().waiting} 项待处理</Text><Button label="进入空间" action={()=>void c.switchSpace(p().id,"inbox")}/></View>
+          <Each of={p().questions||[]} key={q=>q.id}>{q=><Request c={c} q={q()} space={p().id}/>}</Each>
+         </View>
+        }</Each>
+        <If when={c.desk().places.length>1}><Text style={muted(13,550)}>{c.here()}</Text></If>
         <Each of={[...new Set(c.data().inbox.map(q=>q.flow?"workflow-"+q.flow+"-"+q.run:String(q.anchor??-q.id)))]} key={k=>k}>{key=>
           <View style={{gap:9}}>
             <If when={!key().startsWith("-")}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>

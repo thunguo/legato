@@ -197,7 +197,7 @@ pub(crate) fn snapshot(db: &Connection) -> Result<Value> {
     )?;
     settings["rules"] = json!(rules);
     settings["notes"] = json!(notes);
-    settings["login"] = json!(desktop::login_active());
+    settings["login"] = json!(desktop::login_active(&crate::spaces::home(db)?));
     Ok(settings)
 }
 fn history(db: &Connection, id: i64) -> Result<Value> {

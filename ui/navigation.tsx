@@ -53,6 +53,7 @@ type Props={c:Client;nav:ReturnType<typeof navigation>};
 export function Sidebar(p:Props) {
   const {c,nav}=p;
   const closed=signal<string[]>([]);
+  const collapsed=(path:string)=>closed().includes(path)===c.data().sessions.some(s=>s.cwd===path);
   const recent=computed(()=>c.sessions().filter(s=>!s.cwd));
   const status=()=>c.data().draining?"停止中":c.data().worker?"运行中":"待机";
   const group={...row,height:30,marginTop:22,paddingLeft:12,paddingRight:4,justifyContent:"space-between"} as const;
@@ -73,14 +74,20 @@ export function Sidebar(p:Props) {
       </View></If>
     </View>;
   }
-  function History(q:{items:Session[];inset?:boolean}) {
+  function projectLabel(path:string) {
+    const branch=c.desk().branches.find(b=>b.kind!=="dialog"&&(c.data().sessions.some(s=>s.session===b.session&&s.cwd===path)||c.desk().links.some(l=>l.session===b.session&&l.path===path)));
+    if(!branch)return folderName(path);
+    return folderName(path)+(branch.kind==="history"?" · 历史副本":" · 工作副本");
+  }
+  function History(q:{items:Session[];inset?:boolean;link?:string}) {
     return <Each of={q.items} key={s=>s.session}>{s=>{
-      const active=()=>c.sid()===s().session&&c.page()==="chat";
+      const active=()=>c.sid()===s().session&&c.page()==="chat"&&(!q.link||q.link===s().cwd);
       const job=()=>c.data().active.find(a=>a.session===s().session);
-      return <View testID={"session-"+s().session} role="button" onPress={()=>c.switchTo(s().session)} tooltip={s().title}
+      return <View testID={q.link&&q.link!==s().cwd?"linked-"+q.link+"-"+s().session:"session-"+s().session} role="button" onPress={()=>c.switchTo(s().session)} tooltip={s().title}
         accessibilityLabel={s().title} style={{...row,...selected(active()),borderRadius:9,paddingLeft:q.inset?38:11,
           paddingRight:10,height:34,gap:6}} hoverStyle={{backgroundColor:active()?t().selected:t().hover}}>
         <Text style={{...text(13,active()?550:400,t().copy),numberOfLines:1,flex:1}}>{s().title}</Text>
+        <If when={c.desk().branches.some(b=>b.session===s().session)}><Icon name="git_branch" size={13}/></If>
         <If when={job()}>{a=><View tooltip={states[a().state]}><Icon name={a().state==="waiting"?"inbox":"activity"}
           size={14} color={a().state==="waiting"?t().orange:t().blue}/></View>}</If>
       </View>;
@@ -92,6 +99,11 @@ export function Sidebar(p:Props) {
       <IconButton id="search" icon="search" label="搜索会话  ⌘K" action={nav.search}/>
       <IconButton icon="panel_left" label="收起侧栏  ⌘B" action={nav.toggle}/>
     </View>
+    <If when={c.desk().places.length>1}>
+      <View testID="switch-space" role="button" onPress={()=>void Menu.popup([...c.desk().places.map(p=>({label:p.name+(p.waiting?" · "+p.waiting:""),checked:p.id===c.desk().id,onSelect:()=>{if(p.id!==c.desk().id)void c.switchSpace(p.id);}})),{type:"separator"},{label:"管理工作空间…",onSelect:()=>c.manage("空间")}])} style={{...row,height:34,paddingHorizontal:12,borderRadius:9,gap:9}} hoverStyle={{backgroundColor:t().hover}}>
+        <Icon name="layers"/><Text style={{...text(14,580),flex:1,numberOfLines:1}}>{c.here()}</Text><Icon name="chevron_down" size={12}/>
+      </View>
+    </If>
     <If when={c.searching()}>
       <View style={{...row,marginBottom:8,backgroundColor:t().raised,borderRadius:9,paddingLeft:9,borderColor:t().border,borderWidth:1}}>
         <Icon name="search" size={14}/>
@@ -115,13 +127,13 @@ export function Sidebar(p:Props) {
         <View>
           <View style={{...row,height:34,paddingLeft:12,paddingRight:4,gap:4,borderRadius:9,backgroundColor:c.page()==="project"&&c.projectRoot()===folder()?t().selected:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
             <View role="button" testID={"home-"+folderName(folder())} tooltip={folder()} style={{...row,gap:10,flex:1,height:34}} onPress={()=>c.openProject(folder())}>
-              <Icon name={closed().includes(folder())?"folder":"folder_open"}/>
-              <Text style={{...text(13,550),numberOfLines:1,flex:1}}>{folderName(folder())}</Text>
+              <Icon name={collapsed(folder())?"folder":"folder_open"}/>
+              <Text style={{...text(13,550),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
             </View>
-            <IconButton icon={closed().includes(folder())?"chevron_right":"chevron_down"} size={13} label="展开或折叠项目" action={()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()])}/>
+            <IconButton icon={collapsed(folder())?"chevron_right":"chevron_down"} size={13} label="展开或折叠项目" action={()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()])}/>
           </View>
-          <If when={!closed().includes(folder())||c.query()}>
-            <History items={c.sessions().filter(s=>s.cwd===folder())} inset/>
+          <If when={!collapsed(folder())||c.query()}>
+            <History link={folder()} items={c.sessions().filter(s=>s.cwd===folder()||c.desk().links.some(l=>l.session===s.session&&l.path===folder()))} inset/>
           </If>
         </View>
       }</Each>
@@ -164,6 +176,9 @@ export function Header(p:Props) {
         {label:"重命名…",onSelect:()=>{title.set(c.selected()?.title??"");naming.set(true);}},
         {label:c.selected()?.archived?"取消归档":"归档会话",disabled:c.busy(),onSelect:()=>void c.act("archive",{session:c.sid(),archive:!c.selected()?.archived})},
       ]:[]),
+      {label:"关联项目…",onSelect:()=>c.manage()},
+      {label:"分支与检查点…",onSelect:()=>c.manage("检查点")},
+      {label:"搜索消息…",onSelect:()=>c.manage("搜索")},
       {label:"根据当前输入创建自动化…",onSelect:()=>c.createRule()},
       {label:"跟随系统外观",onSelect:()=>setColorScheme("system")},
       {label:"刷新本机工具",onSelect:()=>void c.refresh(true)},
@@ -180,7 +195,7 @@ export function Header(p:Props) {
     <If when={!c.visibleSide()}><IconButton icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" label="返回会话" action={()=>c.go("chat")}/>
-      <Text style={text(15,600)}>{c.page()==="automation"?"自动化":c.page()==="notifications"?"通知":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
+      <Text style={text(15,600)}>{c.page()==="desk"?"工作空间":c.page()==="automation"?"自动化":c.page()==="notifications"?"通知":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
     </If>
     <If when={c.page()==="chat" && !c.sid()}>
       <View role="button" onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}
@@ -193,6 +208,7 @@ export function Header(p:Props) {
       <View style={{...row,gap:9,flexShrink:1}}>
         <If when={c.selected()?.cwd}>{cwd=><View role="button" onPress={()=>c.openProject(cwd())} style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
           <Icon name="chevron_right" size={12}/></View>}</If>
+        <If when={c.desk().projects.length>1}><View role="button" onPress={()=>c.manage()}><Text style={text(12,550,t().blue)}>+{c.desk().projects.length-1}</Text></View></If>
         <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
           <Input autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
           <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
@@ -200,6 +216,7 @@ export function Header(p:Props) {
       </View>
     </If>
     <View style={{flex:1}}/>
+    <If when={c.page()==="chat"&&!!c.sid()}><IconButton id="desk" icon="git_branch" label="关联项目、分支与检查点" action={()=>c.manage()}/></If>
     <If when={!c.visibleSide()}><IconButton icon="square_pen" label="新会话" action={()=>nav.newChat()}/></If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
     <View style={{...row,borderRadius:18,borderColor:t().line,borderWidth:1,backgroundColor:t().raised,padding:1,boxShadow:"0 1px 4px #00000008"}}>

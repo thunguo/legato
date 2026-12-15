@@ -502,6 +502,80 @@ def automation():
             except subprocess.TimeoutExpired:
                 os.killpg(worker.pid,signal.SIGTERM);worker.wait(timeout=5)
 
+def continuity():
+    """Three identically named files, two approvals, a retry and guarded undo."""
+    def desk(action,**kw):return cli("desk",encode(dict(action=action,session=1,**kw)))
+    dirs=[home/k for k in ("backend","frontend","sdk")]
+    files=[p/"src/config.ts" for p in dirs]
+    for i,p in enumerate(dirs):
+        files[i].parent.mkdir(parents=True)
+        files[i].write_text(f"original-{i}\n")
+        (p/"AGENTS.md").write_text(f"scope-{i}")
+        if i==0:cli("new","升级用户接口",p)
+        else:desk("link",path=str(p))
+    subprocess.run(["/usr/bin/git","init","-q",str(dirs[0])],env=env,check=True)
+    assert desk("search",query="升级")[0]["session"]==1
+    cp=desk("checkpoint",name="接口升级前")["point"]
+    nodes=[dict(id=p.name,project=str(p),title=p.name,harness="codex" if i!=1 else "claude",
+          kind="write" if i<2 else "read",prompt="核对接口 "+p.name,
+          deps=["backend"] if i else [],outputs=["backend"] if i else []) for i,p in enumerate(dirs)]
+    saved=cli("flow",encode(dict(action="save",graph=dict(title="接口升级",nodes=nodes),session=1)))
+    def flow():return cli("flows",1)["items"][0]
+    cli("flow",encode(dict(saved,action="run")))
+    def attempt(i,approve):
+        srv.tool=(("mcp__legato__" if i==1 else "")+"legato_edit",dict(path="src/config.ts",old=f"original-{i}",new=f"agent-{i}"))
+        srv.tool_result=None
+        proc=subprocess.Popen(base+["once"],**options)
+        try:
+            req=wait_for(lambda:cli("inbox") or proc.poll()!=None)
+            assert isinstance(req,list), (proc.communicate(),flow()["runs"][0]["steps"])
+            q=req[0]
+            assert q["node"]==dirs[i].name and q["fields"][0]["cwd"]==str(dirs[i]),q
+            assert files[i].read_text()==f"original-{i}\n"
+            cli("answer",q["id"],"批准" if approve else "拒绝")
+            out,err=proc.communicate(timeout=35)
+            assert not proc.returncode,err
+            assert files[i].read_text()==(f"agent-{i}\n" if approve else f"original-{i}\n")
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+            srv.tool=None
+    attempt(0,True)
+    attempt(1,False)
+    cli("once")
+    f=flow()
+    steps=f["runs"][0]["steps"]
+    assert steps["frontend"]["state"]=="failed" and steps["sdk"]["state"]=="done",steps
+    for i,node in enumerate(nodes):
+        body=steps[node["id"]]["input"]
+        assert [j for j in range(3) if f"scope-{j}" in body]==[i],body
+    cli("flow",encode(dict(saved,action="retry",run=1,node="frontend",rev=f["rev"])))
+    attempt(1,True)
+    assert flow()["runs"][0]["state"]=="done"
+    assert files[2].read_text()=="original-2\n"
+    kinds=[p["kind"] for p in desk("info")["points"]]
+    assert kinds.count("node")==2 and kinds.count("before")==2,kinds
+    first=desk("preview",point=cp)
+    assert len(first)==2 and not any(x["conflict"] for x in first)
+    # Roll back the complete multi-root diff, then restore the recovery point.
+    desk("restore",point=cp,changes=first)
+    assert [p.read_text().strip() for p in files]==["original-0","original-1","original-2"]
+    undo=desk("info")["points"][0]
+    assert undo["kind"]=="restore"
+    desk("restore",point=undo["id"],changes=desk("preview",point=undo["id"]))
+    assert [p.read_text().strip() for p in files]==["agent-0","agent-1","original-2"]
+    assert (dirs[0]/".git").is_dir()
+    files[1].write_text("agent-1\nmanual assertion")
+    cli("desk",encode(dict(action="restore",point=cp,session=1,changes=first)),fail=True)
+    changes=desk("preview",point=cp)
+    safe=[x for x in changes if not x["conflict"]]
+    assert len(safe)==1
+    desk("restore",point=cp,changes=safe)
+    assert files[0].read_text()=="original-0\n" and "manual assertion" in files[1].read_text()
+    dirs[1].rename(home/"moved")
+    assert "frontend" in encode(cli("desk",encode(dict(action="checkpoint",session=1,name="目录失效")),fail=True))
+    assert files[0].read_text()=="original-0\n" and files[2].read_text()=="original-2\n"
+    print("Three projects, separate approvals, isolated prompts, retry and protected restore OK")
+
 def workflow():
     """Exercise a composite node, including real command receipts and fusion."""
     srv.team=True
@@ -594,7 +668,9 @@ def workflow():
                 worker.wait(timeout=5)
 
 try:
-    if '--automation' in sys.argv[2:]:
+    if '--continuity' in sys.argv[2:]:
+        continuity()
+    elif '--automation' in sys.argv[2:]:
         automation()
     elif '--workflow' in sys.argv[2:]:
         workflow()

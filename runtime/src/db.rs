@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 7, "此数据目录需要更高版本的 Runtime");
-        if version < 7 {
+        ensure!(version <= 8, "此数据目录需要更高版本的 Runtime");
+        if version < 8 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,7 +94,7 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v07-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v08-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
@@ -122,7 +122,10 @@ impl Store {
             if version < 6 {
                 db.execute_batch(include_str!("v6.sql"))?;
             }
-            db.execute_batch(include_str!("v7.sql"))?;
+            if version < 7 {
+                db.execute_batch(include_str!("v7.sql"))?;
+            }
+            db.execute_batch(include_str!("v8.sql"))?;
             ensure!(
                 !db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
@@ -295,6 +298,7 @@ impl Store {
         Ok(job)
     }
     pub fn plan(&self, j: &Job, source: &str) -> Result<Plan> {
+        crate::spaces::valid(&j.cwd)?;
         let binding = self
             .db
             .query_row(
@@ -413,7 +417,7 @@ impl Store {
     }
     pub fn list(&self) -> Result<Value> {
         Ok(Value::Array(rows(&self.db,"SELECT json_object('session',s.id,'title',s.title,'cwd',s.cwd,
-        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM classifiers WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
+        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM consultations WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM classifiers WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
     }
     pub fn show(&self, sid: i64) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;

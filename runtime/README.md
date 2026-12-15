@@ -1,6 +1,22 @@
-# Legato Runtime 0.7.0
+# Legato Runtime 0.8.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 工作空间与检查点
+
+桌面窗口记住上次选择的空间。CLI 及已启动的后台服务始终绑定自己的 `--home`。原数据目录对应默认空间。其他空间使用原目录内 `spaces/<id>`。切换桌面视图不修改已启动服务的目录。独立测试时用临时的 `LEGATO_HOME`。`desk` 接收 JSON 字符串或通过 `-` 读取标准输入。
+
+```sh
+./legato-runtime desk '{"action":"info","session":1}'
+./legato-runtime desk '{"action":"search","query":"兼容"}'
+./legato-runtime desk '{"action":"checkpoint","session":1,"name":"接口定稿"}'
+./legato-runtime desk '{"action":"preview","session":1,"point":1}'
+```
+
+- `createSpace`、`renameSpace` 传 `name`。`switch` 传空间 `id`。`share` 传已确认的个人记忆 `memory`、`rev` 和目标空间 `spaces`。空列表撤销额外共享。
+- `link`、`primary`、`unlink` 传 `session` 与绝对路径 `path`。多项目节点使用 `project`，可选 `references` 目录列表与 `outputs` 直接前序编号列表。
+- `branch` 传 `session`、消息序号 `seq` 与 `kind`，分别用 `dialog`、`work` 或 `history`。历史分支另传 `point`，省略 `seq` 时以检查点为准。`restore` 必须传原 `session`、`point` 和核对过的完整变更项数组 `changes`。冲突、伪造或过期的项会被拒绝。
+- `python3 tests/desk_cli.py ./legato-runtime` 走查 macOS 窗口。`python3 tests/local_cli.py ./legato-runtime --continuity` 使用隔离目录及回环测试服务演练三项目审批和恢复。见[验收与限制](../docs/product/v0.8.md)。
 
 ## 执行者与扩展
 

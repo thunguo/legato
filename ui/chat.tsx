@@ -4,7 +4,7 @@ import { FlowCards,Source } from "./workflow";
 import { RoundView,TeamBar } from "./team";
 import { Permission, Models } from "./options";
 import { Input, TextView } from "nsh/base";
-import { type Client, type Harness, type Turn, type CodexStatus, nameOf, states } from "./client";
+import { type Client, type Harness, type Turn, type CodexStatus, nameOf, states,folderName } from "./client";
 import { Button, Icon, IconButton, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
 import Dark from "../docs/design/reference/Legato-Dark.svg";
@@ -139,6 +139,10 @@ function Composer(p:Props) {
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
     <Shortcuts c={c}/>
+    <If when={c.desk().projects.length>1}><View role="button" testID="composer-projects" onPress={()=>c.manage()} style={{...row,gap:6,paddingHorizontal:10}}>
+     <Icon name="folder" size={14} color={t().blue}/><Text style={text(12,550,t().blue)}>执行于 {folderName(c.desk().projects[0]||"")}</Text>
+     <Text style={{...muted(),flex:1,numberOfLines:1}}>参考 {c.desk().projects.slice(1).map(folderName).join("、")}</Text><Icon name="chevron_down" size={12}/>
+    </View></If>
     <If when={c.excluded().length}><View role="button" onPress={c.inspector} style={{...row,paddingHorizontal:9,gap:5}}>
       <Icon name="layers" size={13} color={t().blue}/><Text style={text(12,500,t().blue)}>本轮已排除 {c.excluded().length} 项</Text>
     </View></If>
@@ -356,6 +360,7 @@ function Conversation(p:Props) {
                 <If when={m().role==="assistant"} else={<Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text>}>
                   <Body value={m().body}/><View style={row}><Copy value={m().body}/>
                     <If when={turn().handoff?.items!==undefined}><IconButton id={"receipt-"+turn().turn} icon="layers" size={14} label="核对此轮输入" action={()=>void c.inspectTurn(turn().turn)}/></If>
+                    <IconButton id={"branch-"+m().seq} label="从此回答创建分支" icon="git_branch" size={14} action={()=>c.manage("分支",m().seq)}/>
                     <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
                     <IconButton label="编辑后重发" icon="square_pen" size={14} action={()=>c.compose(turn().prompt,turn().harness)}/>
                     <IconButton label="重新生成草稿" icon="rotate_ccw" size={14} action={()=>c.compose("请结合目前的上下文，重新回答这条消息。\n"+turn().prompt,turn().harness)}/>

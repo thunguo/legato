@@ -520,3 +520,294 @@ fn crash_does_not_replay_unknown_write_and_restart_reuses_evidence() {
     assert!(j.prompt.contains("baseline") && j.sid != edit.sid);
     assert!(db.claim().unwrap().is_none());
 }
+
+#[test]
+fn spaces_scoped_preferences_and_revocation() {
+    let (tmp, mut db) = setup();
+    let desk = |db: &mut Store, cmd: Value| db.desk(&cmd).unwrap();
+    assert_eq!(
+        desk(&mut db, json!({"action":"info"}))["places"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let new = desk(&mut db, json!({"action":"createSpace","name":"公司"}))["id"].clone();
+    for (scope, body) in [
+        ("user", "report-cn"),
+        ("user", "private-template"),
+        ("workspace", "private-workspace"),
+        ("session", "decision"),
+        ("project", "project-private"),
+    ] {
+        db.memory(&json!({"action":"add","session":1,"scope":scope,"body":body}))
+            .unwrap();
+    }
+    desk(
+        &mut db,
+        json!({"action":"share","memory":1,"rev":1,"spaces":[new]}),
+    );
+    assert!(
+        db.desk(&json!({"action":"share","memory":2,"rev":0,"spaces":[new]}))
+            .is_err()
+    );
+    desk(
+        &mut db,
+        json!({"action":"saveUI","value":{"draft":"private"}}),
+    );
+    db.enqueue(1, "codex", "original", "private-1", false, false)
+        .unwrap();
+    desk(&mut db, json!({"action":"switch","id":new}));
+    assert!(desk(&mut db, json!({"action":"loadUI"})).is_null());
+    assert_eq!(db.list().unwrap(), json!([]));
+    assert!(db.claim().unwrap().is_none());
+    assert_eq!(
+        crate::spaces::current(&crate::spaces::selected(&tmp.path().join("home")).unwrap()),
+        new.as_str().unwrap()
+    );
+    db.create("blank", None).unwrap();
+    db.create("linked", Some(&tmp.path().join("repo"))).unwrap();
+    for id in [1, 2] {
+        let data = crate::context::seed(&db.db, id, &Value::Null).unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["body"], "report-cn");
+    }
+    db.enqueue(1, "codex", "go", "r1", false, false).unwrap();
+    let j = task(&mut db);
+    assert_eq!(db.plan(&j, "test").unwrap().history[0]["body"], "report-cn");
+    done(&mut db, &j, "ok");
+    desk(&mut db, json!({"action":"switch","id":"default"}));
+    assert_eq!(
+        desk(&mut db, json!({"action":"loadUI"}))["draft"],
+        "private"
+    );
+    let j = task(&mut db);
+    assert_eq!(j.prompt, "original");
+    let plan = db.plan(&j, "test").unwrap();
+    assert!(plan.history.iter().any(|x| x["role"] == "workspace"));
+    let q = db
+        .ask(
+            j.id,
+            "original",
+            &[json!({"id":"a","question":"wait?","free":true})],
+        )
+        .unwrap();
+    desk(
+        &mut db,
+        json!({"action":"share","memory":1,"rev":2,"spaces":[]}),
+    );
+    desk(&mut db, json!({"action":"switch","id":new}));
+    assert_eq!(
+        desk(&mut db, json!({"action":"info"}))["places"][0]["waiting"],
+        1
+    );
+    assert!(db.answer(q, "x").is_err());
+    let remote = desk(&mut db, json!({"action":"info"}))["places"][0]["questions"][0].clone();
+    assert_eq!(remote["id"], q);
+    let mut reply = json!({"action":"answerSpace","source":"default","id":q,"turn":0,"answer":"x"});
+    assert!(db.desk(&reply).is_err());
+    reply["turn"] = remote["turn"].clone();
+    db.desk(&reply).unwrap();
+    assert!(db.desk(&reply).is_err());
+    db.enqueue(1, "codex", "next", "r2", false, false).unwrap();
+    let j = task(&mut db);
+    let plan = db.plan(&j, "test").unwrap();
+    assert!(plan.native.is_none());
+    assert!(!plan.quoted_prompt("next").contains("report-cn"));
+}
+
+#[test]
+fn project_graph_scopes_artifacts_and_directory() {
+    let (tmp, mut db) = setup();
+    let root = tmp.path().canonicalize().unwrap();
+    let dirs = [root.join("repo"), root.join("front"), root.join("sdk")];
+    for (i, p) in dirs.iter().enumerate() {
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        std::fs::write(p.join("AGENTS.md"), format!("private-{i}")).unwrap();
+        std::fs::write(p.join("src/config.ts"), format!("base-{i}")).unwrap();
+        if i > 0 {
+            db.desk(&json!({"action":"link","session":1,"path":p}))
+                .unwrap();
+        }
+    }
+    let seed = json!(crate::context::seed(&db.db, 1, &Value::Null).unwrap()).to_string();
+    for i in 0..3 {
+        assert!(seed.contains(&format!("private-{i}")))
+    }
+    let mut a = step("back", "write", &[]);
+    a["project"] = json!(dirs[0]);
+    let mut b = step("client", "write", &["back"]);
+    b["project"] = json!(dirs[1]);
+    b["outputs"] = json!(["back"]);
+    let mut c = step("sdk", "read", &["back"]);
+    c["project"] = json!(dirs[2]);
+    c["outputs"] = json!(["back"]);
+    let mut d = step("extra", "read", &["back"]);
+    d["project"] = json!(dirs[1]);
+    d["references"] = json!([dirs[2]]);
+    let fid = start(&mut db, graph(vec![a, b, c, d.clone()]));
+    let j = task(&mut db);
+    assert_eq!(Path::new(&j.cwd), dirs[0]);
+    assert!(!j.prompt.contains("private-1"));
+    db.event(
+        j.id,
+        "diff",
+        &json!({"label":"update","body":"debug-private"}),
+    )
+    .unwrap();
+    done(&mut db, &j, "public contract");
+    db.advance().unwrap();
+    assert_eq!(
+        db.desk(&json!({"action":"info","session":1})).unwrap()["points"][0]["kind"],
+        "node"
+    );
+    let front = task(&mut db);
+    let sdk = task(&mut db);
+    let extra = task(&mut db);
+    assert_eq!(Path::new(&front.cwd), dirs[1]);
+    assert_eq!(Path::new(&sdk.cwd), dirs[2]);
+    assert_eq!(
+        crate::spaces::references(&db.db, extra.sid).unwrap(),
+        vec![dirs[2].to_str().unwrap().to_owned()]
+    );
+    assert!(
+        crate::spaces::references(&db.db, sdk.sid)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(front.options["access"], "ask");
+    assert_eq!(sdk.options["access"], "read");
+    for j in [&front, &sdk] {
+        assert!(j.prompt.contains("public contract"), "{}", j.prompt);
+        assert!(!j.prompt.contains("debug-private") && !j.prompt.contains("private-0"));
+    }
+    assert!(front.prompt.contains("private-1") && !front.prompt.contains("private-2"));
+    assert!(sdk.prompt.contains("private-2") && !sdk.prompt.contains("private-1"));
+    assert!(
+        extra.prompt.contains("private-1")
+            && extra.prompt.contains("private-2")
+            && !extra.prompt.contains("public contract")
+    );
+    assert!(
+        db.desk(&json!({"action":"unlink","session":1,"path":dirs[1]}))
+            .is_err()
+    );
+    assert!(
+        current(&db.db, fid).unwrap()["runs"][0]["steps"]["client"]["project"] == json!(dirs[1])
+    );
+    assert!(
+        !graph::template(&graph(vec![step("back", "write", &[]), d]), "t")
+            .to_string()
+            .contains("front")
+    );
+}
+
+#[test]
+fn historical_and_work_branches_do_not_replay_later_messages() {
+    let (tmp, mut db) = setup();
+    let p = tmp.path().canonicalize().unwrap().join("repo");
+    let f = p.join("field.txt");
+    std::fs::write(&f, "name").unwrap();
+    db.memory(&json!({"action":"add","session":1,"scope":"session","body":"before-cut"}))
+        .unwrap();
+    db.enqueue(1, "codex", "constraint", "first", false, false)
+        .unwrap();
+    let j = task(&mut db);
+    done(&mut db, &j, "keep api");
+    let point = db
+        .desk(&json!({"action":"checkpoint","session":1,"name":"接口定稿"}))
+        .unwrap()["point"]
+        .clone();
+    std::fs::write(&f, "displayName manual").unwrap();
+    db.enqueue(1, "codex", "later-only", "second", false, false)
+        .unwrap();
+    let j = task(&mut db);
+    done(&mut db, &j, "later-only");
+    db.memory(&json!({"action":"add","session":1,"scope":"session","body":"after-cut"}))
+        .unwrap();
+    for kind in ["dialog", "work", "history"] {
+        let r = db
+            .desk(&json!({"action":"branch","session":1,"kind":kind,"seq":2,"point":point}))
+            .unwrap();
+        let sid = id(&r["session"]);
+        let view = db.show(sid).unwrap();
+        assert!(!view.to_string().contains("later-only"));
+        assert_eq!(view["turns"][0]["harness"], "codex");
+        let sent = json!(crate::context::seed(&db.db, sid, &Value::Null).unwrap()).to_string();
+        assert!(sent.contains("before-cut") && !sent.contains("after-cut"));
+        assert_eq!(view["messages"][1]["body"], "keep api");
+        assert_eq!(view["messages"][1]["role"], "assistant");
+        assert!(view.to_string().contains("keep api"));
+        assert_eq!(view["bindings"], json!([]));
+        assert_eq!(view["activity"], json!([]));
+        let dir = Path::new(s(&view["cwd"]));
+        assert_eq!(dir == p, kind == "dialog");
+        let file = dir.join("field.txt");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            if kind == "history" {
+                "name"
+            } else {
+                "displayName manual"
+            }
+        );
+        if kind != "dialog" {
+            std::fs::write(file, "fork").unwrap();
+        }
+    }
+    assert!(db.claim().unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "displayName manual");
+    let another = tmp.path().canonicalize().unwrap().join("other");
+    std::fs::create_dir(&another).unwrap();
+    db.desk(&json!({"action":"link","session":1,"path":another}))
+        .unwrap();
+    assert!(
+        db.desk(&json!({"action":"branch","session":1,"kind":"history","seq":2,"point":point}))
+            .is_err()
+    );
+}
+
+#[test]
+fn restore_checks_live_versions_and_unknown_manual_edits() {
+    for git in [true, false] {
+        let (tmp, mut db) = setup();
+        let p = tmp.path().canonicalize().unwrap().join("repo");
+        if git {
+            std::fs::create_dir(p.join(".git")).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(p.join(name)).unwrap();
+        for f in ["test", "field", "fixed"] {
+            std::fs::write(p.join(f), "initial manual").unwrap();
+        }
+        let point = crate::timeline::capture(&db.db, 1, "manual", "init", None).unwrap();
+        assert_eq!(
+            db.db
+                .query_row("SELECT count(*) FROM versions", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        for f in ["test", "field", "new"] {
+            let before = crate::workspace::files::read(&p, f).unwrap();
+            let id = crate::timeline::before(&db.db, 1, None).unwrap();
+            crate::workspace::files::save(&p, f, before.as_deref(), "agent").unwrap();
+            crate::timeline::journal(&db.db, id, &p, f, before.as_deref(), Some("agent")).unwrap();
+        }
+        let preview = json!({"action":"preview","session":1,"point":point});
+        let changes = db.desk(&preview).unwrap();
+        assert_eq!(arr(&changes).len(), 3);
+        let restore = |changes: &Value| json!({"action":"restore","point":point,"changes":changes,"session":1});
+        std::fs::write(p.join("test"), "agent\nmanual assertion").unwrap();
+        assert!(db.desk(&restore(&changes)).is_err());
+        assert_eq!(read("field"), "agent");
+        let changes = db.desk(&preview).unwrap();
+        let one = |path: &str| json!([arr(&changes).iter().find(|x| x["path"] == path).unwrap()]);
+        assert_eq!(one("test")[0]["conflict"], true);
+        assert!(db.desk(&restore(&one("test"))).is_err());
+        db.desk(&restore(&one("field"))).unwrap();
+        assert_eq!(read("field"), "initial manual");
+        assert_eq!(read("test"), "agent\nmanual assertion");
+        db.desk(&restore(&one("new"))).unwrap();
+        assert!(!p.join("new").exists());
+        assert_eq!(read("fixed"), "initial manual");
+    }
+}

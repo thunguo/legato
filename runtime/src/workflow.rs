@@ -115,7 +115,7 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
     for x in steps.as_object_mut().unwrap().values_mut() {
         x["reused"] = json!(true);
     }
-    let r = json!({"id":next,"version":version,"seed":seed,"steps":steps,"state":"running","from":from.map(|(i,_)|i+1)});
+    let r = json!({"id":next,"version":version,"seed":seed,"excluded":f["initialExclude"],"steps":steps,"state":"running","from":from.map(|(i,_)|i+1)});
     log(
         db,
         id(&f["id"]),
@@ -155,8 +155,9 @@ fn plan(db: &Connection, f: &mut Value, v: &Value, project: bool) -> Result<()> 
     } else {
         head(f)
     };
+    let projects = crate::spaces::roots(db, id(&f["session"]))?;
     let prompt = format!(
-        "{}\n工作区已绑定：{project}。可用入口：{}。\n会话材料：{}\n当前图：{}\n已有要求：{}\n本次要求：{}",
+        "{}\n工作区已绑定：{project}。项目路径 {projects:?}。多项目时为每个执行节点设置 project 为目标绝对路径，outputs 仅列出需要接收最终答复的直接前序 ID。依赖不传日志。避免复制私有材料。可用入口：{}。\n会话材料：{}\n当前图：{}\n已有要求：{}\n本次要求：{}",
         graph::SCHEMA,
         crate::hub::planner_targets(db)?,
         context,

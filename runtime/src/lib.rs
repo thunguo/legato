@@ -13,6 +13,9 @@ mod memory;
 mod resources;
 mod rounds;
 pub mod service;
+mod spaces;
+mod timeline;
+
 mod transport;
 mod workflow;
 mod workspace;

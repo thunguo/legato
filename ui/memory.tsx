@@ -3,7 +3,7 @@ import {Input} from "nsh/base";
 import {type Client,type MemoryEntry,type Scope,type InputItem,nameOf,folderName} from "./client";
 import {Icon,IconButton,Button,muted,text,row,card,theme as t} from "./common";
 type Props={c:Client};
-const title:Record<Scope,string>={user:"个人记忆",project:"项目记忆",instruction:"项目指令",session:"会话记忆"};
+const title:Record<Scope,string>={workspace:"工作空间记忆",user:"个人记忆",project:"项目记忆",instruction:"项目指令",session:"会话记忆"};
 const roles:Record<string,string>={user:"用户",assistant:"回复",tool:"工具",answer:"回答",question:"问题",excerpt:"早期摘录",workflow:"工作流",progress:"进度",instruction:"项目指令",project:"项目记忆",session:"会话记忆"};
 const size=(n:number)=>n<1024?n+" B":(n/1024).toFixed(1)+" KiB";
 function Link(p:{id?:string;label:string;action:()=>void;on?:boolean}){
@@ -67,6 +67,16 @@ function Entry(p:Props&{m:MemoryEntry}){
    <If when={edit()} else={<View style={{gap:4}}>
      <If when={p.m.state==="pending"}><Text style={text(12,550,t().orange)}>{p.m.scope==="user"?"待确认 · 尚未跨项目使用":"与已有规则冲突 · 待确认"}</Text></If>
      <CopyText body={p.m.body} lines={more()?undefined:5}/>
+     <If when={p.m.scope==="user"&&p.m.state==="active"&&c.desk().places.length>1}>
+       <View style={{...row,flexWrap:"wrap",gap:4}}>
+        <Text style={muted(12)}>共享到</Text>
+        <Each of={c.desk().places.filter(x=>x.id!==c.desk().id)} key={x=>x.id}>{x=>
+         <Link id={"share-"+p.m.id+"-"+x().id} label={(p.m.shared?.includes(x().id)?"✓ ":"＋ ")+x().name}
+           action={()=>c.deskAction("share",{memory:p.m.id,rev:p.m.rev,spaces:p.m.shared?.includes(x().id)?p.m.shared.filter(i=>i!==x().id):[...(p.m.shared||[]),x().id]},()=>void c.readLibrary())}/>
+        }</Each>
+       </View>
+       <Text style={muted(11)}>更改对后续派发生效，已发出的原文仍在历史中。</Text>
+     </If>
      <If when={more()}><Origin c={c} m={p.m}/></If>
      <View style={{...row,gap:3,flexWrap:"wrap"}}>
        <Link id={"origin-"+p.m.id} label={more()?"收起详情":p.m.state==="deleted"?"已移除":p.m.source.extractor?nameOf(p.m.source.extractor)+" · 来源":"详情 · V"+p.m.rev} action={()=>more.set(!more())}/>
@@ -98,7 +108,7 @@ function List(p:Props&{scope:Scope}){
     </View>
     <If when={adding()}><Editor c={c} scope={p.scope} done={()=>adding.set(false)}/></If>
     <If when={!current().length&&!adding()}>
-      <CopyText small body={p.scope==="user"?"可添加语言或工作习惯。从会话提取的个人偏好，确认后才会用于其他项目。":p.scope==="instruction"?"为本项目的所有 Harness 指定共同规则。原生文件保持原样。":p.scope==="session"?"在这里固定本次任务的约束与决定。":"记录架构、测试路径和长期约束，让新会话也能使用。"}/>
+      <CopyText small body={p.scope==="user"?"可添加语言或工作习惯。从会话提取的个人偏好，确认后才会用于其他项目。":p.scope==="instruction"?"为本项目的所有 Harness 指定共同规则。原生文件保持原样。":p.scope==="workspace"?"例如，团队的报告格式或发布要求。":p.scope==="session"?"在这里固定本次任务的约束与决定。":"记录架构、测试路径和长期约束，让新会话也能使用。"}/>
     </If>
     <Each of={current()} key={m=>m.id}>{m=><Entry c={c} m={m()}/>}</Each>
     <If when={removed().length}>
@@ -186,11 +196,14 @@ export function MemoryPage(p:Props){
      </View>}>
      <View style={{gap:12}}>
        <View style={{...row,gap:8}}><Text style={{...text(24,620),flex:1}}>记忆</Text>
+         <Button id="open-spaces" icon="folder" label="工作空间" action={()=>c.manage("空间")}/>
          <Button id="open-hub" icon="layers" label="执行者与扩展" action={()=>c.go("hub")}/>
        </View>
        <CopyText body="在不同项目间使用已确认的个人偏好。确认时只共享偏好内容，来源对话与文件留在原项目。"/>
      </View>
      <List c={c} scope="user"/>
+     <Text style={muted(13)}>仅在「{c.here()}」内使用，包含无项目会话。</Text>
+     <List c={c} scope="workspace"/>
    </If>
   </View>
  </Scroll>;

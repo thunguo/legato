@@ -24,6 +24,14 @@ with tempfile.TemporaryDirectory(prefix='sim-home-') as tmp:
     args=data['ProgramArguments']
     assert data['RunAtLoad'] and args==[str(runtime),'--home',cli('status')['home'],'serve']
     assert auto('list')['login']
+    space=cli('desk',json.dumps(dict(action='createSpace',name='isolated')))['id']
+    second=Path(cli('status')['home'])/'spaces'/space
+    def other(on):return cli('--home',str(second),'auto',json.dumps(dict(action='login',on=on)))
+    other(True)
+    second_plist=path.parent/f'com.legato.app.runtime.{space}.plist'
+    assert plistlib.loads(second_plist.read_bytes())['ProgramArguments']==[str(runtime),'--home',str(second),'serve']
+    other(False)
+    assert not second_plist.exists() and path.exists()
     def start():
         worker=subprocess.Popen(args,env=env,stdout=subprocess.DEVNULL)
         wait(lambda:cli('status')['worker'])

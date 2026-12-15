@@ -102,6 +102,9 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
         let run = exclusive(ctx, "*", |ctx| {
             let root = Path::new(&ctx.job.cwd);
             let program = workspace::program(&line)?;
+            if candidate.is_none() && !pre {
+                crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(t))?;
+            }
             if pre {
                 return crate::automation::grants::command(ctx, &line, program);
             }

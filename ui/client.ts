@@ -1,4 +1,4 @@
-import { windowSize, batch, cleanup, computed, signal, untracked } from "nsh";
+import { windowSize, effect, batch, cleanup, computed, signal, untracked } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import { Runtime } from "legato-native";
@@ -14,9 +14,9 @@ export type Model={id:string;title:string;levels:string[]};
 export type Tab="diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
-type Page = "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
-export type Scope="user"|"project"|"session"|"instruction";
-export type MemoryEntry={id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{automation?:number;manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
+type Page = "desk" | "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
+export type Scope="workspace"|"user"|"project"|"session"|"instruction";
+export type MemoryEntry={shared?:string[];id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{automation?:number;manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
 export type InputItem={key:string;rev:number;seq:number;role:string;harness:string;body:string;title?:string;flow?:number;run?:number;node?:string;id?:number};
 export type MemoryData={root:string;policy?:Harness;bytes:number;compressed:boolean;entries:MemoryEntry[];materials:InputItem[];native:{name:string;body?:string;error?:string}[];jobs:{turn:number;original:number;status:string;harness:Harness;detail?:string;state:string}[];flows:{id:number;session:number;active:number;title:string;runs:number}[]};
 export type Receipt={sent:InputItem[];compressed:boolean;resumed:boolean;turn:number;state:string;prompt:string;target:Harness;excluded:string[]};
@@ -42,7 +42,9 @@ type Message = { turn: number; seq: number; role: "user" | "assistant" | "questi
 type Detail = Session & { activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
 export type Field = { kind?:"command"|"write";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
-type Snapshot = {hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
+export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
+type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
+type Snapshot = {desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
@@ -54,7 +56,7 @@ export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
 };
-const initial: Snapshot = {hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
+const initial: Snapshot = {desk:{id:"",places:[],projects:[],points:[],links:[],branches:[],advice:[]},hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
 
 export async function request<T>(op: string, args: object = {}): Promise<T> {
@@ -64,9 +66,16 @@ export async function request<T>(op: string, args: object = {}): Promise<T> {
   return answer.data as T;
 }
 
+export const epoch=signal(0);
+let landing:Page="chat";
 export function client() {
   const data = signal(initial), ready = signal(false), error = signal(""), pending = signal(false);
-  const page = signal<Page>("chat"), sid = signal(0), project = signal<string|null>(null);
+  const deskTab=signal("项目"),cut=signal(0),point=signal(0);
+  const desk=computed(()=>data().desk);
+  const here=computed(()=>desk().places.find(p=>p.id===desk().id)?.name||"个人");
+  const elsewhere=computed(()=>desk().places.filter(p=>p.id!==desk().id&&p.waiting>0));
+  function manage(tab="项目",seq=0,id=0){deskTab.set(tab);cut.set(seq);point.set(id);go("desk");}
+  const page = signal<Page>(landing), sid = signal(0), project = signal<string|null>(null);
   const side = signal(true), searching = signal(false), query = signal("");
   const choice = signal<Choice>({harness:"codex", plan:false});
   const teams=signal<Record<number,Instance[]>>({}),mode=signal<"compare"|"talk">("compare"),index=signal(0);
@@ -74,7 +83,7 @@ export function client() {
   const instance=computed(()=>team()[index()]);
   const modes=new Map<number,"compare"|"talk">();
   const wf=flowState(()=>data().work,()=>sid());
-  const badge=computed(()=>data().pendingMemory.length+data().inbox.length+data().decisions.length+data().work.inbox.length);
+  const badge=computed(()=>elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+data().inbox.length+data().decisions.length+data().work.inbox.length);
   const runningCount=computed(()=>data().active.filter(j=>!j.flow).length+data().work.running.length);
   const compareId=signal(0),compareMember=signal(0);
   const draft = signal(""), queue = signal(false);
@@ -197,7 +206,11 @@ export function client() {
     const q = query().trim().toLowerCase();
     return data().sessions.filter(s => !s.hidden && !!s.archived===archives() && (!q || (s.title+" "+(s.cwd||"")).toLowerCase().includes(q)));
   });
-  const projects = computed(() => [...new Set(sessions().map(s => s.cwd).filter((s):s is string => !!s))]);
+  const projects = computed(() => {
+    const shown=sessions();
+    const links=desk().links.filter(l=>shown.some(s=>s.session===l.session));
+    return [...new Set([...shown.map(s=>s.cwd).filter((s):s is string=>!!s),...links.map(l=>l.path)])];
+  });
   const stream = computed(() => {
     const detail=current();
     const byTurn = new Map<number,Message[]>();
@@ -209,7 +222,7 @@ export function client() {
   });
   // Keep at most one read outstanding. A slow snapshot must never replace the
   // newly selected session, even when selection changes during a native call.
-  let stopped=false, reading=false, refreshAgain=false, timer:number|undefined;
+  let cross=0,stopped=false, reading=false, refreshAgain=false, timer:number|undefined;
   async function refresh(force=false) {
     if (stopped) return;
     if (reading) { refreshAgain=true; return; }
@@ -217,14 +230,16 @@ export function client() {
     clearTimeout(timer);
     const session=sid();
     try {
-      const snapshot=await request<Snapshot|null>("snapshot",{session,force});
+      const snapshot=await request<Snapshot|null>("snapshot",{session,force:force||(desk().places.length>1&&Date.now()-cross>3500)});
       if (stopped || sid()!==session) return;
       if (snapshot) batch(() => {
-        for(const a of snapshot.hub)labels[a.id]=a.title;
+        cross=Date.now();for(const a of snapshot.hub)labels[a.id]=a.title;
         data.set(snapshot);
         if(snapshot.opened){
-          const [place,num]=snapshot.opened.split(":");
-          if(place==="inbox")go("inbox");
+          const [place,num,source="default"]=snapshot.opened.split(":");
+          if(source!==snapshot.desk.id){
+            if(snapshot.desk.places.some(p=>p.id===source))setTimeout(()=>void switchSpace(source,place==="inbox"?"inbox":"notifications"),0);
+          }else if(place==="inbox")go("inbox");
           else if(place==="run"&&Number(num)>0)switchTo(Number(num));
         }
         if (!ready() && !snapshot.tools.codex && snapshot.tools.claude && !targets.has(0))
@@ -257,8 +272,49 @@ export function client() {
     }
   }
   // The first read must not subscribe the window factory to the selected ID.
-  untracked(() => void refresh(true));
-  cleanup(()=>{stopped=true;clearTimeout(timer);});
+  let saveTimer:number|undefined;
+  function state(){
+    const texts=Object.fromEntries(drafts);texts[sid()]=draft();
+    return {texts,session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+  }
+  const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
+  async function restore(){
+    try{
+      const saved=await request<ReturnType<typeof state>|null>("desk",{action:"loadUI"});
+      if(saved&&!stopped){
+        for(const k of Object.keys(saved.texts))drafts.set(Number(k),saved.texts[k]);
+        sid.set(saved.session);project.set(saved.project);draft.set(drafts.get(saved.session)||"");editors.set(saved.editors);
+        side.set(saved.side);tab.set(saved.tab);panel.set(saved.panel);wf.fid.set(saved.flow);wf.open.set(saved.open);wf.draft.set(saved.graph);wf.base.set(saved.base);
+      }
+    }catch(e){error.set((e as Error).message)}
+    void refresh(true);
+  }
+  effect(()=>{
+    if(!ready())return;
+    const value=state();
+    clearTimeout(saveTimer);
+    saveTimer=setTimeout(()=>{if(!stopped)void saveUI(value).catch(e=>error.set(e.message));},160);
+  });
+  async function switchSpace(id:string,next:Page="chat"){
+    if(stopped||pending()||!ready())return;
+    pending.set(true);clearTimeout(saveTimer);clearTimeout(timer);
+    try{
+       await saveUI(state());
+       await request("desk",{action:"switch",_space:desk().id,id});
+       stopped=true;landing=next;epoch.update(n=>n+1);
+    }catch(e){error.set((e as Error).message);pending.set(false);void refresh(true);}
+  }
+  untracked(() => void restore());
+  cleanup(()=>{stopped=true;clearTimeout(timer);clearTimeout(saveTimer);});
+  function deskAction(action:string,args:object={},done?:(result:any)=>void){
+    void act("desk",{session:sid(),action,...args},v=>{
+      if(["link","primary","unlink"].includes(action)){
+        teams.set({...teams(),[sid()]:[]});excluded.set([]);materials.set([]);overrides.set({});panel.set(false);
+      }
+      if(done)setTimeout(()=>{if(!stopped)done(v)},0);
+    });
+  }
+
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
@@ -342,7 +398,7 @@ export function client() {
     if (pending()) return;
     pending.set(true);error.set("");
     try {
-      const result=await request<unknown>(op,args);
+      const result=await request<unknown>(op,{_space:desk().id||undefined,...args});
       if (!stopped) done?.(result);
     } catch(e) {
       error.set((e as Error).message);
@@ -483,7 +539,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+  return {desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};

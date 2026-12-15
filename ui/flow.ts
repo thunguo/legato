@@ -1,9 +1,9 @@
 import {signal,computed,windowSize} from "nsh";
 import type {Group,Instance,Harness} from "./client";
 export type StepKind="read"|"write"|"check"|"gate"|"human"|"compare";
-export type Node={id:string;title:string;kind:StepKind;prompt:string;deps:string[];harness:string;profile?:string;model?:string;effort?:string;team?:Instance[];condition?:string;command?:string;strict?:boolean;x?:number;y?:number;input?:string};
+export type Node={project?:string;references?:string[];outputs?:string[];id:string;title:string;kind:StepKind;prompt:string;deps:string[];harness:string;profile?:string;model?:string;effort?:string;team?:Instance[];condition?:string;command?:string;strict?:boolean;x?:number;y?:number;input?:string};
 export type Graph={title:string;nodes:Node[]};
-export type Step={state:string;progress?:{label?:string;text?:string};phase?:string;input?:string;output?:string;question?:string;questions?:{text:string;answer?:string}[];consult?:number;queue?:string;title:string;version:number;turn?:number;pass?:boolean;compact?:boolean;group?:Group;evidence?:{kind:string;body:string;ok:number;label:string}[]};
+export type Step={project?:string;checkpoint?:number;checkpointError?:string;state:string;progress?:{label?:string;text?:string};phase?:string;input?:string;output?:string;question?:string;questions?:{text:string;answer?:string}[];consult?:number;queue?:string;title:string;version:number;turn?:number;pass?:boolean;compact?:boolean;group?:Group;evidence?:{kind:string;body:string;ok:number;label:string}[]};
 export type Run={id:number;version:number;state:string;steps:Record<string,Step>;from?:number};
 export type Flow={session:number;after:number;id:number;rev:number;title:string;planning?:{turn:number;base:number};proposal?:Graph;error?:string;requests:{text:string;reply?:string;turn:number;harness:Harness}[];versions:Graph[];runs:Run[];events:{id:number;run:number;version:number;node:string;at:number;detail:Step&{action?:string;text?:string}}[]};
 export type Preview={affected:{node:string;title:string;removed:boolean;before:string}[];grants:{node:string;kind:StepKind;title:string;command:string}[];writes:{node:string;slot?:number;body:string}[];from:number;to:number};
@@ -19,11 +19,12 @@ export const live=(r?:Run)=>!!r&&["running","paused"].includes(r.state);
 export const plannerText=(s:string)=>/^\s*(\/workflow\b|编排工作流|创建工作流|生成工作流)/i.test(s)||((s.match(/#[\w-]+/g)?.length??0)>=2&&/分工|然后|分别|完成后|再让|之后|并行|审查|并且|再请|then|after|review/i.test(s));
 export const clone=<T,>(o:T):T=>JSON.parse(JSON.stringify(o));
 export const emptyGraph=():Graph=>({title:"新工作流",nodes:[]});
-export const newNode=(k:string,h:string):Node=>({id:k,title:"新步骤",prompt:"",kind:"read",deps:[],harness:h});
+export const newNode=(k:string,h:string):Node=>({id:k,title:"新步骤",prompt:"",kind:"read",deps:[],outputs:[],harness:h});
 export const pair=():Instance[]=>[{harness:"codex",model:"",effort:"",access:"read"},{harness:"claude",model:"",effort:"",access:"read"}];
 export function cleanGraph(g:Graph):Graph{
   return {title:typeof g.title==="string"?g.title:"新工作流",nodes:(g.nodes||[]).map((n,i)=>({
     id:String(n.id||"n"+(i+1)),title:String(n.title||""),kind:n.kind||"read",prompt:String(n.prompt||""),
+    project:typeof n.project==="string"?n.project:undefined,references:Array.isArray(n.references)?n.references.map(String):undefined,outputs:Array.isArray(n.outputs)?n.outputs.map(String):undefined,
     deps:Array.isArray(n.deps)?n.deps.map(String):[],harness:String(n.harness||""),profile:String(n.profile||""),model:String(n.model||""),effort:String(n.effort||""),
     command:n.command||"",condition:n.condition||"all",strict:!!n.strict,team:Array.isArray(n.team)?n.team.filter(m=>!!m&&typeof m==="object"):[],
     x:typeof n.x==="number"?n.x:undefined,y:typeof n.y==="number"?n.y:undefined,input:n.input||""
@@ -35,8 +36,8 @@ export function diff(a:Graph,b:Graph){
    const l=a.nodes.find(n=>n.id===k),r=b.nodes.find(n=>n.id===k);
    if(!l)return "新增 · "+r?.title;
    if(!r)return "移除 · "+l.title;
-   const fields=["title","kind","harness","profile","prompt","deps","condition","command","model","team","effort","strict","input","x","y"] as const;
-   const names=["名称","类型","执行者","指令","前序","条件","命令","模型","实例","强度","通过要求","引用","位置","位置"];
+   const fields=["title","kind","harness","profile","prompt","deps","condition","command","model","team","effort","strict","input","project","references","outputs","x","y"] as const;
+   const names=["名称","类型","执行者","指令","前序","条件","命令","模型","实例","强度","通过要求","引用","目标项目","参考项目","上游答复","位置","位置"];
    const changed=fields.map((f,i)=>JSON.stringify(l[f])===JSON.stringify(r[f])?"":names[i]).filter(Boolean);
    return changed.length?r.title+" · "+[...new Set(changed)].join("、"):"";
  }).filter(Boolean);
@@ -88,11 +89,11 @@ export function flowState(work:()=>Work,session:()=>number){
    change({...graph(),nodes:[...graph().nodes,n]});selection.set(n.id);tab.set("map");
  }
  function remove(id:string){
-   change({...graph(),nodes:graph().nodes.filter(n=>n.id!==id).map(n=>({...n,deps:n.deps.filter(d=>d!==id)}))});selection.set("");
+   change({...graph(),nodes:graph().nodes.filter(n=>n.id!==id).map(n=>({...n,deps:n.deps.filter(d=>d!==id),outputs:n.outputs?.filter(d=>d!==id)}))});selection.set("");
  }
  function link(a:string,b:string){
    const n=graph().nodes.find(n=>n.id===b);if(!n||a===b)return;
-   update(b,{deps:n.deps.includes(a)?n.deps.filter(v=>v!==a):[...n.deps,a]});source.set("");
+   update(b,{outputs:n.outputs?.filter(d=>d!==a),deps:n.deps.includes(a)?n.deps.filter(v=>v!==a):[...n.deps,a]});source.set("");
  }
  return {open,stateOf,intent,fid,version,runId,selection,panelWidth,width,items,current,draft,base,undoList,source,run,number,saved,graph,node,step,tab,preview,stash,select,change,undo,clear,update,add,remove,link};
 }

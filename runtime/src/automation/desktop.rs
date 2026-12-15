@@ -1,20 +1,32 @@
 use super::*;
 use std::{fs, process::Command};
 
-fn agent() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(|p| PathBuf::from(p).join("Library/LaunchAgents/com.legato.app.runtime.plist"))
+fn label(home: &Path) -> String {
+    let (_, id) = crate::spaces::base(home);
+    if id == "default" {
+        "com.legato.app.runtime".to_owned()
+    } else {
+        format!("com.legato.app.runtime.{id}")
+    }
 }
-pub(super) fn login_active() -> bool {
-    cfg!(target_os = "macos") && agent().is_some_and(|p| p.is_file())
+fn agent(home: &Path) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|p| {
+        PathBuf::from(p)
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", label(home)))
+    })
+}
+pub(super) fn login_active(home: &Path) -> bool {
+    cfg!(target_os = "macos") && agent(home).is_some_and(|p| p.is_file())
 }
 pub(super) fn login(home: &Path, on: bool) -> Result<()> {
     ensure!(cfg!(target_os = "macos"), "仅 macOS 支持登录时启动");
     ensure!(
-        home == crate::default_home()? && std::env::var_os("LEGATO_HOME").is_none(),
+        crate::spaces::base(home).0 == crate::default_home()?.canonicalize()?
+            && std::env::var_os("LEGATO_HOME").is_none(),
         "隔离资料库不可修改系统登录项"
     );
-    let file = agent().context("没有用户目录")?;
+    let file = agent(home).context("没有用户目录")?;
     let bin = crate::client::binary()?;
     ensure!(
         bin.parent().is_some_and(|p| p.ends_with("Contents/MacOS")),
@@ -42,10 +54,11 @@ pub(super) fn login(home: &Path, on: bool) -> Result<()> {
     let data = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!-- Legato Runtime -->
-<plist version="1.0"><dict><key>Label</key><string>com.legato.app.runtime</string>
+<plist version="1.0"><dict><key>Label</key><string>{}</string>
 <key>ProgramArguments</key><array><string>{}</string><string>--home</string><string>{}</string><string>serve</string></array>
 <key>RunAtLoad</key><true/><key>ProcessType</key><string>Background</string>
 </dict></plist>"#,
+        label(home),
         escape(&bin),
         escape(home)
     );
@@ -75,12 +88,12 @@ pub(super) fn permission() -> Result<()> {
 }
 pub(crate) fn opened(home: &Path) -> Option<String> {
     if !cfg!(target_os = "macos")
-        || home != crate::default_home().ok()?
+        || crate::spaces::base(home).0 != crate::default_home().ok()?.canonicalize().ok()?
         || std::env::var_os("LEGATO_HOME").is_some()
     {
         return None;
     }
-    let path = home.join("notification-target");
+    let path = crate::spaces::base(home).0.join("notification-target");
     let value = fs::read_to_string(&path).ok()?;
     fs::remove_file(path).ok()?;
     Some(value)
@@ -106,7 +119,11 @@ pub(super) fn deliver(db: &Connection) -> Result<()> {
     for entry in todo {
         let target = s(&entry);
         if db.execute("INSERT OR IGNORE INTO auto_delivered VALUES(?)", [target])? == 1 {
-            let mut child = Command::new(helper()?).arg(target).spawn()?;
+            let home = crate::spaces::home(db)?;
+            let space = crate::spaces::base(&home).1;
+            let mut child = Command::new(helper()?)
+                .arg(format!("{target}:{space}"))
+                .spawn()?;
             std::thread::spawn(move || {
                 let _ = child.wait();
             });

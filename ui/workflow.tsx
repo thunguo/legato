@@ -2,7 +2,7 @@ import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {Menu} from "nsh/desktop";
 import {GraphCanvas} from "./graphCanvas";
-import {type Client,type Harness,type Instance,nameOf,letter} from "./client";
+import {type Client,type Harness,type Instance,nameOf,letter,folderName} from "./client";
 import {type Decision,type Node,type Step,type StepKind,type Graph,cleanGraph,emptyGraph,conditions,kinds,phase,phases,live,pair,diff} from "./flow";
 import {Button,Icon,IconButton,muted,text,row,theme as t,card,center} from "./common";
 import {RoundView} from "./team";
@@ -116,6 +116,8 @@ function Inspector(p:Props&{n:Node}){
  const {c}=p,w=c.wf;
  const set=(patch:Partial<Node>)=>w.update(p.n.id,patch);
  const team=computed(()=>p.n.team||[]);
+ const paths=()=>c.desk().projects;
+ const toggle=(list:string[]|undefined,x:string)=>list?.includes(x)?list.filter(y=>y!==x):[...(list||[]),x];
  const edit=(index:number,x:Partial<Instance>)=>set({team:team().map((m,i)=>i===index?{...m,...x}:m)});
  function kind(k:StepKind){
    const compare=k==="compare";
@@ -142,6 +144,30 @@ function Inspector(p:Props&{n:Node}){
        <Tool id={"kind-"+k()} on={p.n.kind===k()} label={kinds[k()]} action={()=>kind(k())}/>
      }</Each>
    </View>
+   <If when={paths().length>0&&p.n.kind!=="human"}>
+    <View style={{gap:6,backgroundColor:t().fill,borderRadius:10,padding:10}}>
+     <Text style={muted(12,550)}>执行目录</Text>
+     <Button id="node-project" label={p.n.project?folderName(p.n.project):paths().length===1?folderName(paths()[0]):"选择目标项目"} action={()=>choose(paths(),project=>set({project,references:p.n.references?.filter(x=>x!==project)}))}/>
+     <Text style={muted(11)}>{p.n.project||(paths().length===1?paths()[0]:"每个节点只在所选目录执行")}</Text>
+     <If when={paths().length>1&&p.n.project}>
+      <View style={{...row,gap:4,flexWrap:"wrap"}}>
+       <Text style={muted(12)}>仅参考</Text>
+       <Each of={paths().filter(x=>x!==p.n.project)}>{path=>
+        <Tool label={folderName(path())} on={p.n.references?.includes(path())} action={()=>set({references:toggle(p.n.references,path())})}/>
+       }</Each>
+      </View>
+     </If>
+     <If when={p.n.deps.length}>
+      <View style={{...row,gap:4,flexWrap:"wrap"}}>
+       <Text style={muted(12)}>接收答复</Text>
+       <Each of={p.n.deps}>{d=>
+        <Tool label={w.graph().nodes.find(n=>n.id===d())?.title||d()} on={p.n.outputs?.includes(d())} action={()=>set({outputs:toggle(p.n.outputs,d())})}/>
+       }</Each>
+      </View>
+      <Text style={muted(11)}>{paths().length===1&&!p.n.project&&!p.n.outputs?"旧图沿用依赖材料，指定后仅传选中答复。":"只传选中答复。其他文件或补丁请单独引用。"}</Text>
+     </If>
+    </View>
+   </If>
    <Field multi id="node-prompt" value={p.n.prompt} hint="要做什么，交付什么结果…" set={prompt=>set({prompt})}/>
    <If when={["read","write","gate"].includes(p.n.kind)}>
      <Actor c={c} m={p.n as unknown as Instance} apply={set}/>
@@ -191,6 +217,8 @@ function Evidence(p:Props&{st:Step}){
    <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <Text style={text(12,550,tone(p.st))}>{phase(p.st)} · 第 {p.st.version} 版</Text>
      <If when={p.st.compact}><Text style={muted(11)}>早期已压缩</Text></If>
+     <If when={p.st.project}><Text style={muted(11)}>{p.st.project}</Text></If>
+     <If when={p.st.checkpointError}><Text style={text(12,500,t().orange)}>检查点未保存 · {p.st.checkpointError}</Text></If>
      <If when={p.st.input}><Tool label={full()?"收起输入":"查看输入"} action={()=>full.set(!full())}/></If>
      <If when={p.st.output}><Tool label="引用结果" action={()=>c.attach(p.st.title+" · #"+(p.st.turn||w.run()?.id),p.st.output!)}/></If>
      <If when={p.st.state==="failed"||p.st.pass===false}><Button label="重试这一步" action={()=>c.workflow("retry")}/></If>

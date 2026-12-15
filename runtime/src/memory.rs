@@ -31,7 +31,10 @@ fn project(db: &Connection, home: &Path, sid: i64, v: &Value) -> Result<String> 
     }
     ensure!(Path::new(raw).is_absolute(), "需要项目绝对路径");
     let dir = Path::new(raw).canonicalize().context("项目目录不可用")?;
-    ensure!(dir.is_dir() && !dir.starts_with(home), "请选有效的项目目录");
+    ensure!(
+        dir.is_dir() && (!dir.starts_with(home) || dir.starts_with(home.join("branches"))),
+        "请选有效的项目目录"
+    );
     Ok(dir.to_str().context("需要 UTF-8 路径")?.to_string())
 }
 fn check_body(body: &str) -> Result<()> {
@@ -52,7 +55,10 @@ fn insert(
 ) -> Result<i64> {
     check_body(body)?;
     ensure!(
-        matches!(scope, "user" | "project" | "session" | "instruction"),
+        matches!(
+            scope,
+            "workspace" | "user" | "project" | "session" | "instruction"
+        ),
         "未知的记忆范围"
     );
     let local = matches!(scope, "instruction" | "project");
@@ -76,7 +82,7 @@ fn change(db: &Connection, root: &str, sid: i64, v: &Value) -> Result<()> {
     ensure!(item["rev"] == v["rev"], "记录已改变，请刷新后核对");
     let scope = s(&item["scope"]).to_owned();
     ensure!(
-        scope == "user"
+        matches!(scope.as_str(), "workspace" | "user")
             || (scope == "session" && sid > 0 && item["owner"] == sid)
             || (!root.is_empty() && item["root"] == root),
         "记忆不属于此工作区"
@@ -118,7 +124,7 @@ pub(crate) fn pending(db: &Connection) -> Result<Vec<Value>> {
 fn view(db: &Connection, root: &str, sid: i64, v: &Value) -> Result<Value> {
     let entries = rows(
         db,
-        "SELECT json_object('id',id,'scope',scope,'rev',rev,'state',state,'body',body,'source',json(source),'undo',json_type(previous)='object','updated',updated) FROM memories WHERE (scope='user' OR (root=? AND root<>'') OR (owner=? AND owner>0)) AND (state!='deleted' OR json_type(previous)='object') ORDER BY state='pending' DESC,updated DESC,id DESC",
+        "SELECT json_object('id',id,'scope',scope,'rev',rev,'state',state,'body',body,'source',json(source),'shared',json((SELECT json_group_array(space) FROM shares WHERE memory=memories.id)),'undo',json_type(previous)='object','updated',updated) FROM memories WHERE (scope IN ('user','workspace') OR (root=? AND root<>'') OR (owner=? AND owner>0)) AND (state!='deleted' OR json_type(previous)='object') ORDER BY state='pending' DESC,updated DESC,id DESC",
         params![root, sid],
     )?;
     let mut files = vec![];

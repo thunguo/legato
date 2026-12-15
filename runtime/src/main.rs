@@ -14,6 +14,7 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   legato-runtime [--home 目录] <命令>
   doctor                                 检查工具路径，无需登录
   models codex|claude                    查询本机模型与推理档位
+  desk <JSON|->                           工作空间、项目、分支和检查点
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
@@ -78,6 +79,7 @@ fn run() -> Result<Option<Value>> {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
         }
+        ["desk", raw] => store.desk(&serde_json::from_str(&payload(raw)?)?)?,
         ["hub", raw] => store.hub(&serde_json::from_str(&payload(raw)?)?)?,
         ["auto", raw] => store.automation(&serde_json::from_str(&payload(raw)?)?)?,
         ["memory", raw] => store.memory(&serde_json::from_str(&payload(raw)?)?)?,

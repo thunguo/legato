@@ -3,6 +3,7 @@ import { open, test, expect } from "nsh/test";
 test("draft survives switching harness and checking the inbox",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790});
   await app.waitFor("id:composer");
+  await app.clear("id:composer");
   await app.type("id:composer","请审查这段逻辑");
   await app.press("id:target");
   await app.press("id:pick-claude");
@@ -20,6 +21,8 @@ test("draft survives switching harness and checking the inbox",async()=>{
 test("blank messages stay disabled and navigation restores the composer",async()=>{
   const app=await open("./App.tsx",{width:850,height:575});
   await app.waitFor("id:composer");
+  // A previous window can have a saved draft.
+  await app.clear("id:composer");
   expect(app.enabled("id:send")).toBe(false);
   await app.type("id:composer","  ");
   expect(app.enabled("id:send")).toBe(false);

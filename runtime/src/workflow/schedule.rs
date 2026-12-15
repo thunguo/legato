@@ -42,6 +42,14 @@ fn finish_plan(db: &Connection, home: &Path, f: &mut Value) -> Result<()> {
             let key = n["id"].clone();
             if let Some(map) = n.as_object_mut() {
                 map.remove("input");
+                map.remove("references");
+                if let Some(old) = arr(&head(f)["nodes"]).iter().find(|m| {
+                    m["id"] == key
+                        && m["project"] == map.get("project").cloned().unwrap_or_default()
+                        && m["references"].is_array()
+                }) {
+                    map.insert("references".into(), old["references"].clone());
+                }
                 if let Some(old) = arr(&head(f)["nodes"]).iter().find(|m| m["id"] == key)
                     && old["input"].is_string()
                 {
@@ -124,26 +132,67 @@ fn append_result(
 
 fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> Result<Value> {
     let k = s(&n["id"]);
-    let mut inputs = String::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for d in prior {
-        append_result(r, d, &mut seen, &mut inputs);
-    }
-    let goal = arr(&f["requests"])
-        .first()
-        .map(|v| s(&v["text"]))
+    let owner = id(&f["session"]);
+    let paths = crate::spaces::roots(db, owner)?;
+    // Pre-0.8 graphs used dependencies as evidence transfers. Explicit
+    // targets opt in to isolated inputs even on a single-project graph.
+    let scoped = paths.len() > 1
+        || n["project"].is_string()
+        || n["references"].is_array()
+        || (!paths.is_empty() && n["outputs"].is_array());
+    let target = n["project"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| paths.first().map(String::as_str))
         .unwrap_or("");
-    let (seed, compact) = crate::db::compact(arr(&r["seed"]).to_vec());
+    let mut inputs = String::new();
     let mut prompt = String::new();
-    if !goal.is_empty() {
-        prompt.push_str(&format!("工作流目标：{goal}\n"));
+    let mut compact = false;
+    if scoped && n["kind"] != "human" {
+        ensure!(
+            paths.len() <= 1 || !s(&n["project"]).is_empty(),
+            "请先为节点 {k} 选择目标项目"
+        );
+        let mut selected = vec![target];
+        selected.extend(arr(&n["references"]).iter().map(s));
+        for path in selected {
+            ensure!(
+                paths.iter().any(|p| p == path),
+                "项目未关联或已移除 · {path}"
+            );
+            let items = crate::spaces::project_items(db, path)?;
+            let label = if path == target {
+                "执行目录"
+            } else {
+                "仅参考"
+            };
+            prompt.push_str(&format!("[{label}] {path}\n"));
+            for item in items {
+                if !arr(&r["excluded"]).contains(&item["key"]) {
+                    prompt.push_str(&format!("[{}]\n{}\n", s(&item["title"]), s(&item["body"])));
+                }
+            }
+        }
     }
-    if !seed.is_empty() {
-        prompt.push_str(if compact {
-            "会话材料（早期已压缩）\n"
-        } else {
-            "会话原文\n"
-        });
+    if !scoped && let Some(goal) = arr(&f["requests"]).first() {
+        prompt.push_str(&format!("工作流目标：{}\n", s(&goal["text"])));
+    }
+    if scoped || n["outputs"].is_array() {
+        for d in prior {
+            if arr(&n["outputs"]).contains(&json!(d)) {
+                inputs.push_str(&format!(
+                    "上游答复 [{d}]\n{}\n",
+                    s(&r["steps"][d]["output"])
+                ));
+            }
+        }
+    } else {
+        let mut seen = std::collections::BTreeSet::new();
+        for d in prior {
+            append_result(r, d, &mut seen, &mut inputs);
+        }
+        let (seed, compressed) = crate::db::compact(arr(&r["seed"]).to_vec());
+        compact = compressed;
         for m in seed {
             prompt.push_str(&format!(
                 "[{} · {}]\n{}\n",
@@ -173,6 +222,10 @@ fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> 
         return Ok(step);
     }
     let sid = child(db, f, r, k, s(&n["title"]))?;
+    if !target.is_empty() {
+        db.execute("UPDATE sessions SET cwd=? WHERE id=?", params![target, sid])?;
+        step["project"] = json!(target);
+    }
     step["session"] = json!(sid);
     if n["kind"] == "compare" {
         let meta = json!({"team":n["team"],"steps":0,"command":n["command"],"strict":n["strict"],"flow":f["id"]});
@@ -355,6 +408,22 @@ pub(super) fn tick(db: &Connection, home: &Path, f: &mut Value) -> Result<()> {
                         };
                         db.execute_batch("RELEASE wf_node")?;
                     }
+                }
+            }
+            if old["state"] != "done"
+                && st["state"] == "done"
+                && matches!(s(&n["kind"]), "write" | "check" | "gate" | "compare")
+            {
+                let title = format!("{} · {} 完成", s(&f["title"]), s(&n["title"]));
+                match crate::timeline::capture(
+                    db,
+                    id(&f["session"]),
+                    "node",
+                    &title,
+                    st["turn"].as_i64(),
+                ) {
+                    Ok(point) => st["checkpoint"] = json!(point),
+                    Err(e) => st["checkpointError"] = json!(e.to_string()),
                 }
             }
             if st != old {

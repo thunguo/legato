@@ -58,7 +58,7 @@ For a coding task, you can describe the whole workflow in one message.
 
 ## Get started
 
-**Legato 0.7.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.8.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
@@ -71,12 +71,20 @@ Choose **自动** in the composer to see a local recommendation before sending. 
 
 One agent is enough to start. You can even run two instances of the same agent side by side. Each request uses your existing account and may incur charges.
 
+### Work across projects
+
+Use **设置 → 工作空间** to create a second workspace. Each local workspace has its own queue, defaults, and memories. You can share individual personal preferences. The workspace picker appears after you create the second space.
+
+Open the branch icon in a session to link folders or save a checkpoint. In the workflow inspector, choose a target project for each node. Select reference projects and upstream answers separately. The branch icon below a reply continues from that message in the current folders, an independent copy, or a matching historical checkpoint.
+
+Checkpoints cover eligible UTF-8 text up to 192 KiB per file. Preview the diff before restoring. Legato preserves unrecognized edits and lets you open a historical branch to compare them. See [coverage and local data handling](docs/product/v0.8.md).
+
 ### Build the Mac app
 
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.7 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.8 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
 git clone https://github.com/thunguo/legato.git
@@ -141,6 +149,7 @@ Before merging a candidate, Legato checks the affected files against the version
 
 <p align="center">
   <a href="docs/macos.md">Mac guide</a> &nbsp;·&nbsp;
+  <a href="docs/product/v0.8.md">Workspaces and recovery</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.4.md">Workflow guide</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.7.md">Agents, extensions and routing</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.6.md">Local automation</a> &nbsp;·&nbsp;
