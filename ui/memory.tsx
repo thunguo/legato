@@ -1,3 +1,4 @@
+import {ReviewSettings} from "./review";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type MemoryEntry,type Scope,type InputItem,nameOf,folderName} from "./client";
@@ -150,7 +151,7 @@ export function MemoryPage(p:Props){
        </View>
        <CopyText small body={c.projectRoot()}/>
        <View style={{...row,gap:4,flexWrap:"wrap",borderBottomWidth:1,borderColor:t().line,paddingBottom:10}}>
-        <Each of={["概览","会话","工作流","记忆","项目指令"]}>{v=>
+        <Each of={["概览","会话","工作流","记忆","项目指令","持续审查"]}>{v=>
           <Link id={"project-"+v()} label={v()} on={tab()===v()} action={()=>tab.set(v())}/>
         }</Each>
        </View>
@@ -178,6 +179,7 @@ export function MemoryPage(p:Props){
         </View>
        </If>
        <If when={tab()==="记忆"}><List c={c} scope="project"/><Policy c={c}/></If>
+       <If when={tab()==="持续审查"}><ReviewSettings c={c}/></If>
        <If when={tab()==="项目指令"}>
          <List c={c} scope="instruction"/>
          <View style={{gap:8}}>
@@ -249,7 +251,7 @@ function Inputs(p:Props){
     </If>
     <If when={c.materials().length}>
       <Section label="本轮附件 · 在输入框移除"/>
-      <Each of={c.materials()}>{m=><Material c={c} readonly id={"file-"+m().name} label={m().name} value={m().text}/>}</Each>
+      <Each of={c.materials()}>{m=><Material c={c} readonly id={"file-"+m().name} label={m().name+(m().live?" · 动态，以下为选取时原文":" · 快照")} value={m().text}/>}</Each>
     </If>
     <If when={c.library().materials.length}>
        <Section label="已生效的规则与工作流结果"/>

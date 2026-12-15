@@ -1,3 +1,4 @@
+import {Pin} from "./references";
 import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {Menu} from "nsh/desktop";
@@ -26,7 +27,7 @@ export function Source(p:Props&{label:string;value:string}){
  const {c}=p,dragging=signal(false);
  const add=()=>c.addMaterial(p.label,p.value);
  const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)>5,onPanResponderGrant:()=>dragging.set(true),
-   onPanResponderRelease:(_,e)=>{dragging.set(false);if(c.flowVisible()&&e.moveX>=windowSize().width-c.wf.width())add();},
+   onPanResponderRelease:e=>{dragging.set(false);if(c.flowVisible()&&e.pageX>=windowSize().width-c.wf.width())add();},
    onPanResponderTerminate:()=>dragging.set(false)});
  return <View {...pan.panHandlers} role="button" accessibilityLabel="引用到工作流" tooltip="点击或拖到画布 · 引用到选中节点或创建新步骤" onPress={add}
   style={{...row,padding:6,borderRadius:7,gap:4}} hoverStyle={{backgroundColor:t().hover}}>
@@ -66,7 +67,7 @@ export function FlowCards(p:Props&{after:number}){
        <If when={latest()?.output&&r()?.state==="done"}><Body value={latest()?.output||""} lines={5}/></If>
        <View style={{...row,gap:6}}>
          <Text style={{...muted(11),flex:1}}>{r()?"第 "+r()?.version+" 版 · 第 "+r()?.id+" 次运行":f().planning?"由所选 Harness 规划":"工作流"}</Text>
-         <If when={latest()?.output}><Tool label="引用结果" action={()=>c.attach(f().title+" · 运行 "+r()?.id,latest()?.output||"")}/></If>
+         <If when={latest()?.output}><Pin c={c} label="引用结果" source={{kind:"node",session:c.sid(),id:f().id,run:r()?.id,node:Object.keys(r()?.steps||{}).find(k=>r()?.steps[k]===latest())}}/></If>
          <Tool label="查看画布" on action={open}/>
        </View>
      </View>
@@ -220,7 +221,7 @@ function Evidence(p:Props&{st:Step}){
      <If when={p.st.project}><Text style={muted(11)}>{p.st.project}</Text></If>
      <If when={p.st.checkpointError}><Text style={text(12,500,t().orange)}>检查点未保存 · {p.st.checkpointError}</Text></If>
      <If when={p.st.input}><Tool label={full()?"收起输入":"查看输入"} action={()=>full.set(!full())}/></If>
-     <If when={p.st.output}><Tool label="引用结果" action={()=>c.attach(p.st.title+" · #"+(p.st.turn||w.run()?.id),p.st.output!)}/></If>
+     <If when={p.st.output}><Pin c={c} label="引用结果" source={{kind:"node",session:c.sid(),id:w.fid(),run:w.run()?.id,node:w.selection()}}/></If>
      <If when={p.st.state==="failed"||p.st.pass===false}><Button label="重试这一步" action={()=>c.workflow("retry")}/></If>
      <If when={!live(w.run())}><Button label="从这里新开运行" action={()=>c.workflow("restart")}/></If>
      <If when={p.st.state==="human"||["choice","waiting"].includes(p.st.phase||"")}><Button id="flow-inbox" label="去收件箱" action={()=>c.go("inbox")}/></If>

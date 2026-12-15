@@ -713,7 +713,7 @@ pub fn execute(
     );
     ctx.event(
         if diff { "diff" } else { "tool" },
-        &json!({"label":label,"path":path,"key":key,"ok":ok,"body":body}),
+        &json!({"label":label,"path":path,"root":ctx.job.cwd,"key":key,"ok":ok,"body":body}),
     )?;
     ctx.check()?;
     Ok(json!({"ok":ok,"text":text}))

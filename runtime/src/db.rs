@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 8, "此数据目录需要更高版本的 Runtime");
-        if version < 8 {
+        ensure!(version <= 9, "此数据目录需要更高版本的 Runtime");
+        if version < 9 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,7 +94,7 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v08-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v09-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
@@ -125,7 +125,10 @@ impl Store {
             if version < 7 {
                 db.execute_batch(include_str!("v7.sql"))?;
             }
-            db.execute_batch(include_str!("v8.sql"))?;
+            if version < 8 {
+                db.execute_batch(include_str!("v8.sql"))?;
+            }
+            db.execute_batch(include_str!("v9.sql"))?;
             ensure!(
                 !db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
@@ -206,6 +209,10 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut options = options.clone();
+        if !crate::hub::list(&options["refs"]).is_empty() {
+            options["submitted"] = json!(prompt);
+        }
         let existing = tx
             .query_row(
                 "SELECT id,session,harness,prompt,plan_mode FROM turns WHERE client_key=?",
@@ -225,20 +232,20 @@ impl Store {
             ensure!(
                 s == sid
                     && h0 == h
-                    && p == prompt
+                    && (p == prompt || options["submitted"] == prompt)
                     && plan_mode == old_plan
                     && tx.query_row(
                         "SELECT coalesce((SELECT settings FROM run_options WHERE turn=?),'{}')",
                         [id],
                         |r| r.get::<_, Value>(0)
-                    )? == *options,
+                    )? == options,
                 "请求标识已用于另一条消息"
             );
             return Ok(json!({"turn":id,"key":key,"deduplicated":true}));
         }
         let cwd: String = tx
             .query_row(
-                "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts)",
+                "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts)",
                 [sid],
                 |r| r.get(0),
             )
@@ -284,11 +291,30 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
+        let mut job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
             WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND u.state IN ('running','waiting','blocked'))
             AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND g.state IN ('queued','running','paused','choice'))
             ORDER BY t.id LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
-        if let Some(j) = &job {
+        if let Some(j) = &mut job {
+            if !crate::hub::list(&j.options["refs"]).is_empty() {
+                match crate::citations::render(&tx, &j.prompt, &j.options["refs"]) {
+                    Ok(text) => {
+                        j.prompt = text;
+                        tx.execute(
+                            "UPDATE turns SET prompt=? WHERE id=?",
+                            params![j.prompt, j.id],
+                        )?;
+                    }
+                    Err(e) => {
+                        tx.execute(
+                            "UPDATE turns SET state='failed',error=?,ended=unixepoch() WHERE id=?",
+                            params![e.to_string(), j.id],
+                        )?;
+                        tx.commit()?;
+                        return Ok(None);
+                    }
+                }
+            }
             tx.execute(
                 "UPDATE turns SET state='running',started=unixepoch() WHERE id=?",
                 [j.id],
@@ -372,6 +398,7 @@ impl Store {
             [j.id],
         )?;
         crate::memory::after_reply(&tx, &self.home, j)?;
+        crate::review::begin(&tx, j.id, j.sid, &j.cwd)?;
         tx.commit()?;
         Ok(())
     }
@@ -417,7 +444,7 @@ impl Store {
     }
     pub fn list(&self) -> Result<Value> {
         Ok(Value::Array(rows(&self.db,"SELECT json_object('session',s.id,'title',s.title,'cwd',s.cwd,
-        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM consultations WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM classifiers WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
+        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM review_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM consultations WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM classifiers WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
     }
     pub fn show(&self, sid: i64) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;

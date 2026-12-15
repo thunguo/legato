@@ -46,6 +46,56 @@ def wait_for(fn):
         time.sleep(.15)
     raise TimeoutError('runtime timeout: '+str(cli('list')))
 
+def continuous():
+    srv.continuous=True
+    if Path(binary).parent.name=='MacOS':
+        env.pop("LEGATO_BRIDGE",None)
+    file=home/'workspace/compat.ts'
+    file.write_text('function first(items) {\n  return items[0];\n}\n')
+    (file.parent/'test_regression.py').write_text("import unittest, pathlib\nclass Test(unittest.TestCase):\n    def test_first(self):self.assertNotIn('items[1]',pathlib.Path('compat.ts').read_text())\n")
+    sid=cli('new','审查回归',file.parent)['session']
+    spec=dict(enabled=True,rev=0,developer="claude",reviewer="codex",limit=3,command="python3 -m unittest",approveCheck=False)
+    cli('review',encode(dict(action='save',root=str(file.parent),policy=spec)))
+    worker=subprocess.Popen(base+['serve'],start_new_session=True,**options)
+    try:
+        cli('send',sid,'claude','修改首项','--access','auto')
+        def record():
+            rs=cli('review',encode(dict(action='list',session=sid)))
+            return rs[0] if rs else {}
+        def ask():
+            r=record()
+            if r.get('state')=='decision':
+                t=r["log"][-1]["turn"] if r.get("log") else 1
+                raise AssertionError((r["reason"],str(r.get('log',[]))[-640:],str(cli('events',t))[-1000:]))
+            qs=cli('inbox')
+            return qs[0] if qs else None
+        q=wait_for(ask)
+        assert q['fields'][0]['kind']=='command'
+        cli('answer',q['id'],'批准')
+        q=wait_for(ask)
+        assert q['fields'][0]['kind']=='write' and q['session']==sid,q
+        assert 'return items[1];' in file.read_text()
+        cli('answer',q['id'],'批准')
+        q=wait_for(ask)
+        assert q['fields'][0]['kind']=='command'
+        cli('answer',q['id'],'批准')
+        wait_for(lambda:record().get('state') in ['decision','passed'])
+        r=record()
+        assert r['state']=='passed',(r.get("reason"),str(r["log"])[-1100:])
+        assert not r['log'][0]['check']['ok'] and r['log'][3]['check']['ok']
+        assert [s['stage'] for s in r['log']]==['check','review','fix','check','review']
+        assert 'return items.at(0);' in file.read_text()
+        assert len(cli('list'))==1 and not cli('inbox')
+        assert '复核通过' in encode(cli('show',sid)['messages'])
+        print('Continuous review: Claude edit, test, Codex review, approval, repair, recheck, notification OK')
+    finally:
+        if worker.poll() is None:
+            cli('stop')
+            try:worker.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                os.killpg(worker.pid,signal.SIGTERM)
+                worker.wait(timeout=5)
+
 def desktop():
     """Exercise the real macOS window against an isolated, loopback-only worker."""
     from uuid import uuid4
@@ -668,7 +718,9 @@ def workflow():
                 worker.wait(timeout=5)
 
 try:
-    if '--continuity' in sys.argv[2:]:
+    if '--review' in sys.argv[2:]:
+        continuous()
+    elif '--continuity' in sys.argv[2:]:
         continuity()
     elif '--automation' in sys.argv[2:]:
         automation()

@@ -1,6 +1,7 @@
 import { View, Text, Scroll, signal, computed, untracked, PanResponder, windowSize } from "nsh";
 import { ComparisonPanel } from "./team";
-import { Editor, DiffView } from "nsh/base";
+import { Files } from "./editor";
+import { DiffView } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { type Client, type Activity, type Tab, request, nameOf, folderName } from "./client";
 import { Button, Icon, IconButton, Empty, row, theme as t, text, muted } from "./common";
@@ -22,7 +23,7 @@ function Changes(props:Props){
     if(c.draft().trim()||c.materials().length){c.error.set("请先处理输入框中的草稿和附件");return;}
     if(chosen().reduce((sum,a)=>sum+patchOf(a).length,0)>260000){c.error.set("补丁总长度超限，请减少选择");return;}
     c.select(other());c.permission("read");
-    for(const a of chosen())c.attach("Diff "+a.id+" · "+a.data.path,patchOf(a));
+    c.pin(chosen().map(a=>({kind:"diff",session:c.sid(),id:a.id})));
     c.draft.set("Review 刚才的实现，重点审查所选变更。请按严重程度列出问题、位置和修复建议。");
     c.floating.set(false);
   }
@@ -54,76 +55,11 @@ function Changes(props:Props){
         fontFamily="Menlo" fontSize={12} lineHeight={21} softWrap style={{flex:1}}/>
       <View style={{...row,padding:14,borderTopWidth:1,borderColor:t().line,gap:8}}>
         <Text style={{...muted(),flex:1}}>{chosen().length} 份补丁 · 只读</Text>
+        <IconButton label="打开对应文件" icon="square_pen" action={()=>c.locate(file().data.root||c.cwd()!,file().data.path)}/>
         <Button icon={other()} label={"交给 "+nameOf(other())+" 审查"} id="review" action={review} disabled={c.busy()||c.pending()}/>
       </View>
     </View>
   }</If>;
-}
-
-type Item={path:string;folder:boolean};
-type Buffer={path:string;original:string;value:string};
-function Files(props:Props){
-  const {c}=props;
-  const dir=signal("."),items=signal<Item[]>([]),error=signal("");
-  const path=computed(()=>c.cwd()??"");
-  const editor=computed(()=>c.editors()[path()]);
-  const put=(v:Buffer|undefined)=>c.editors.set({...c.editors(),[path()]:v});
-  const dirty=()=>editor()?.original!==editor()?.value;
-  const args=()=>({session:c.sid(),cwd:c.cwd()});
-  let token=0;
-  async function list(name:string){
-    const n=++token;error.set("");
-    try{
-      const rows=await request<Item[]>("files",{...args(),path:name});
-      if(n===token){dir.set(name);items.set(rows);}
-    }catch(e){error.set((e as Error).message)}
-  }
-  function open(entry:Item){
-    if(entry.folder){void list(entry.path);return;}
-    void c.act("read",{...args(),path:entry.path},(value:string)=>put({value,path:entry.path,original:value}));
-  }
-  function save(){
-    const f=editor();if(!f||!dirty())return;
-    void c.act("save",{...args(),path:f.path,before:f.original,text:f.value},()=>{
-      put({...f,original:f.value});
-    });
-  }
-  untracked(()=>void list("."));
-  return <View style={{flex:1}}>
-    <If when={editor()} else={
-      <View style={{flex:1}}>
-        <View style={{...row,padding:10,gap:6}}>
-          <If when={dir()!=="."}><IconButton label="上一级" icon="chevron_left" action={()=>void list(dir().split("/").slice(0,-1).join("/")||".")}/></If>
-          <Text style={{...muted(12,500),flex:1,marginLeft:6,numberOfLines:1}}>{dir()==="."?folderName(path()):dir()}</Text>
-          <IconButton label="刷新文件" icon="rotate_ccw" size={14} action={()=>void list(dir())}/>
-        </View>
-        <If when={error()}><Text style={{...muted(),padding:14}}>{error()}</Text></If>
-        <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:10,paddingBottom:12}}>
-          <Each of={items()} key={f=>f.path}>{f=>
-            <View role="button" onPress={()=>open(f())} hoverStyle={{backgroundColor:t().hover}} style={{...row,height:32,gap:8,paddingHorizontal:9,borderRadius:8}}>
-              <Icon name={f().folder?"folder":"file_diff"} size={15}/>
-              <Text style={{...text(13),flex:1,numberOfLines:1}}>{folderName(f().path)}</Text>
-              <If when={c.editors()[path()]?.path===f().path}><Text style={muted()}>已打开</Text></If>
-            </View>
-          }</Each>
-        </Scroll>
-      </View>
-    }>{f=>
-      <View style={{flex:1}}>
-        <View style={{...row,gap:5,padding:10}}>
-          <If when={!dirty()}><IconButton icon="chevron_left" label="返回文件列表" action={()=>put(undefined)}/></If>
-          <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{dirty()?"● ":""}{f().path}</Text>
-          <If when={dirty()}>
-            <Button label="撤销修改" action={()=>put({...f(),value:f().original})}/>
-            <Button label="保存" primary disabled={c.pending()} action={save}/>
-          </If>
-          <If when={!dirty()}><Button icon="paperclip" label="引用" action={()=>{c.attach(f().path,f().value);c.floating.set(false);}}/></If>
-        </View>
-        <Editor value={f().value} language={f().path} fontFamily="Menlo" fontSize={12} lineHeight={20} readOnly={c.pending()}
-          softWrap style={{flex:1}} onChange={e=>put({...f(),value:e.value})}/>
-      </View>
-    }</If>
-  </View>;
 }
 
 function Log(props:Props){

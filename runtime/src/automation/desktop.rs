@@ -111,7 +111,7 @@ pub(super) fn deliver(db: &Connection) -> Result<()> {
     )?;
     for row in rows(
         db,
-        "SELECT json_object('tag','inbox:'||session) FROM auto_runs WHERE state='waiting' AND 'inbox:'||session NOT IN (SELECT target FROM auto_delivered)",
+        "SELECT json_object('tag','inbox:'||session) FROM (SELECT session FROM auto_runs WHERE state='waiting' UNION SELECT owner AS session FROM reviews WHERE state='decision') WHERE 'inbox:'||session NOT IN (SELECT target FROM auto_delivered)",
         [],
     )? {
         todo.push(row["tag"].clone())

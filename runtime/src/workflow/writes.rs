@@ -36,7 +36,10 @@ pub(crate) fn exclusive<T>(
     f: impl FnOnce(&mut ContextRun<'_>) -> Result<T>,
 ) -> Result<T> {
     let ticket = acquire(ctx.db, ctx.job.id, &ctx.job.cwd, path)?;
-    let result = ctx.check().and_then(|_| f(ctx));
+    let result = ctx
+        .check()
+        .and_then(|_| crate::review::guard(&ctx.db.db, ctx.job.id))
+        .and_then(|_| f(ctx));
     ctx.db
         .db
         .execute("DELETE FROM writers WHERE ticket=?", [ticket])?;

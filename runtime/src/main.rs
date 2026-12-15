@@ -14,11 +14,13 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   legato-runtime [--home 目录] <命令>
   doctor                                 检查工具路径，无需登录
   models codex|claude                    查询本机模型与推理档位
+  cite <JSON|->                           引用快照与变化
+  review <JSON|->                         持续审查与决策
   desk <JSON|->                           工作空间、项目、分支和检查点
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
-  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--refs JSON] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
   hub <JSON|->                           管理执行者、扩展与自动路由
   auto <JSON|->                          自动化、规则历史与通知
   memory <JSON|-> | receipt <轮次ID>      记忆、上下文与实际交付记录
@@ -79,6 +81,8 @@ fn run() -> Result<Option<Value>> {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
         }
+        ["review", raw] => store.review(&serde_json::from_str(&payload(raw)?)?)?,
+        ["cite", raw] => store.cite(&serde_json::from_str(&payload(raw)?)?)?,
         ["desk", raw] => store.desk(&serde_json::from_str(&payload(raw)?)?)?,
         ["hub", raw] => store.hub(&serde_json::from_str(&payload(raw)?)?)?,
         ["auto", raw] => store.automation(&serde_json::from_str(&payload(raw)?)?)?,
@@ -109,6 +113,12 @@ fn run() -> Result<Option<Value>> {
                 match *flag {
                     "--key" => key = it.next().context("需要请求标识")?.to_string(),
                     "--queue" => queue = true,
+                    "--refs" => {
+                        let refs: Value =
+                            serde_json::from_str(it.next().context("请提供引用列表")?)?;
+                        ensure!(refs.is_array(), "引用必须为数组");
+                        options["refs"] = refs;
+                    }
                     "--exclude" => {
                         options["exclude"] = json!(
                             it.next()

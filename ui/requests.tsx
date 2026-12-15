@@ -1,3 +1,4 @@
+import {ReviewCard} from "./review";
 import { View, Text, Scroll, signal } from "nsh";
 import { Input, DiffView } from "nsh/base";
 import { PendingMemory } from "./memory";
@@ -116,6 +117,7 @@ export function Inbox(p:Props){
         }</Each>
         <Each of={c.data().pendingMemory} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
         <Each of={c.data().work.inbox} key={q=>[q.flow,q.run,q.node].join("-")}>{q=><Human c={c} q={q()}/>}</Each>
+        <Each of={c.decisions()} key={r=>r.id}>{r=><ReviewCard c={c} r={r()} inbox/>}</Each>
         <Each of={c.data().decisions} key={g=>g.anchor}>{g=>
           <View style={card()}><RoundView c={c} g={g()} inbox/></View>
         }</Each>
@@ -139,7 +141,7 @@ export function Running(p:Props){
             <Icon name={j().harness} size={23}/>
             <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
-              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
+              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().review?"持续审查 · ":j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
             </View>
             <If when={j().state==="waiting"} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
               <Button label="去回答" primary action={()=>c.go("inbox")}/>

@@ -115,7 +115,7 @@ pub(crate) fn publish(db: &Connection, f: &Value) -> Result<()> {
 }
 
 pub(crate) fn public(db: &Connection, sid: i64) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM classifiers UNION SELECT session FROM auto_drafts UNION SELECT session FROM consultations))",[sid],|r|r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM classifiers UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts UNION SELECT session FROM consultations))",[sid],|r|r.get(0))?)
 }
 
 pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Value>> {

@@ -1,16 +1,19 @@
 pub mod adapter;
 mod automation;
 pub mod catalog;
+mod citations;
 pub mod client;
 mod codex;
 mod connectors;
 mod context;
 mod copies;
 pub mod db;
+mod editor;
 pub mod hub;
 mod inbox;
 mod memory;
 mod resources;
+mod review;
 mod rounds;
 pub mod service;
 mod spaces;
@@ -47,3 +50,6 @@ mod round_tests;
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod review_tests;

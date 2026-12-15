@@ -38,6 +38,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
         tool=self.server.tool
         reply=None
+        if getattr(self.server,'continuous',False):
+            query=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
+            if '只读审查当前变更' in query:
+                fixed="return items.at(0)" in query
+                reply=encode({"pass":fixed,"summary":"复核通过" if fixed else "请修复兼容问题","issues":[] if fixed else [{"path":"compat.ts","line":2,"message":"旧接口在空数组上应保留 undefined 返回值"}]})
+            elif '仅修复下面列出的问题' in query:
+                tool=('mcp__legato__legato_edit',dict(path='compat.ts',old='return items[1];',new='return items.at(0);'))
+                reply='已完成修复'
+            else:
+                tool=('mcp__legato__legato_edit',dict(path='compat.ts',old='return items[0];',new='return items[1];'))
+                reply='已修改首项读取逻辑'
         if getattr(self.server,'auto',False):
             raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
             if 'LEGATO_AUTOMATION_V1' in raw:

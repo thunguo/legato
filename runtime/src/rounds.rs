@@ -185,6 +185,20 @@ fn state(db: &Connection, anchor: i64, next: &str) -> Result<()> {
 pub(crate) fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
     let anchor = id(&g["anchor"]);
     let sid = id(&g["session"]);
+    // Resolve once for the whole group after prerequisites have completed.
+    let mut resolved;
+    let g = if !crate::hub::list(&g["meta"]["refs"]).is_empty() {
+        resolved = g.clone();
+        let prompt = crate::citations::render(db, text(&g["prompt"]), &g["meta"]["refs"])?;
+        db.execute(
+            "UPDATE turns SET prompt=? WHERE id=?",
+            params![prompt, anchor],
+        )?;
+        resolved["prompt"] = json!(prompt);
+        &resolved
+    } else {
+        g
+    };
     let root = Path::new(text(&g["cwd"]));
     let base = copies::folder(home, root, text(&g["token"])).join("base");
     copies::snapshot(root, &base, home)?;
@@ -333,7 +347,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let root: String = tx.query_row(
-            "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM flow_jobs UNION SELECT session FROM auto_drafts)",
+            "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM flow_jobs UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts)",
             [sid],
             |r| r.get(0),
         )?;
@@ -355,7 +369,7 @@ impl Store {
             params![sid, Uuid::new_v4().to_string(), h, ask],
         )?;
         let anchor = tx.last_insert_rowid();
-        let meta = json!({"team":team,"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
+        let meta = json!({"team":team,"refs":v["refs"],"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
         tx.execute(
             "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
             params![anchor, sid, mode, Uuid::new_v4().to_string(), meta],
@@ -378,6 +392,7 @@ impl Store {
     pub fn advance(&mut self) -> Result<()> {
         self.advance_workflows()?;
         self.advance_memory()?;
+        crate::review::advance(&self.db)?;
         // Cleanup is deferred until all worker processes have acknowledged
         // cancellation. Never retry a model request on a cleanup failure.
         for row in rows(&self.db,"SELECT json_object('id',g.anchor,'token',g.token,'cwd',s.cwd)
@@ -630,6 +645,7 @@ impl Store {
                             text(&patch["path"]),
                         )?;
                     }
+                    crate::review::begin(&tx, anchor, sid, text(&g["cwd"]))?;
                     result["selected"] = m["prefs"].clone();
                 }
                 "follow" => {

@@ -38,7 +38,7 @@ fn valid_project(db: &Connection, home: &Path, owner: i64) -> Result<bool> {
     Ok(!Path::new(&cwd(db, owner)?).starts_with(home.join("scratch")))
 }
 fn cwd(db: &Connection, owner: i64) -> Result<String> {
-    db.query_row("SELECT cwd FROM sessions WHERE id=? AND id NOT IN(SELECT session FROM flow_jobs UNION SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts)",[owner],|r|r.get(0)).context("请选择主会话")
+    db.query_row("SELECT cwd FROM sessions WHERE id=? AND id NOT IN(SELECT session FROM flow_jobs UNION SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts)",[owner],|r|r.get(0)).context("请选择主会话")
 }
 pub(crate) fn owner(db: &Connection, session: i64) -> Result<Option<(i64, i64)>> {
     Ok(db.query_row("SELECT w.owner,w.id FROM flow_jobs j JOIN workflows w ON w.id=j.flow WHERE j.session=?",[session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)

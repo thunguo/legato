@@ -163,7 +163,19 @@ pub(crate) fn info(store: &Store, sid: i64) -> Result<Value> {
         let dir = folder(top, s(&place["id"]))?;
         if let Ok(conn) = read(&dir) {
             place["waiting"]=json!(conn.query_row("SELECT (SELECT count(*) FROM questions WHERE state='pending')+(SELECT count(*) FROM memories WHERE state='pending')+(SELECT count(*) FROM rounds WHERE state IN ('choice','paused'))+(SELECT count(*) FROM workflows w,json_each(w.doc,'$.runs') r,json_each(r.value,'$.steps') st WHERE w.active AND json_extract(st.value,'$.state')='human')",[],|r|r.get::<_,i64>(0)).unwrap_or_default());
-            if place["id"] != id && place["waiting"] != 0 {
+            let count = conn
+                .query_row(
+                    "SELECT count(*) FROM reviews WHERE state='decision'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or_default();
+            place["waiting"] = json!(place["waiting"].as_i64().unwrap_or_default() + count);
+            // An inactive space may still use the previous schema until selected.
+            if place["id"] != id
+                && place["waiting"] != 0
+                && conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 9
+            {
                 place["questions"] = Store {
                     db: conn,
                     home: dir,

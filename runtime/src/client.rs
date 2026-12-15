@@ -166,8 +166,8 @@ impl Client {
         let mut sessions = db.list()?;
         let scratch = db.home.join("scratch");
         let mut active = Vec::new();
-        let mut stmt=db.db.prepare("SELECT t.id,coalesce(z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
-        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"extract":r.get::<_,Option<i64>>(8)?.is_some()})))?{
+        let mut stmt=db.db.prepare("SELECT t.id,coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner,rj.review FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"review":r.get::<_,Option<i64>>(9)?,"extract":r.get::<_,Option<i64>>(8)?.is_some()})))?{
             active.push(row?);
         }
         for session in sessions.as_array_mut().unwrap() {
@@ -205,7 +205,7 @@ impl Client {
             }
             sessions.as_array_mut().unwrap().push(v);
         }
-        let data = json!({"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":crate::hub::tools(&db.db)?,"hub":crate::hub::registry(&db.db)?});
         self.previous = Some(stamp);
         Ok(data)
@@ -222,7 +222,7 @@ impl Client {
             return self.snapshot(number(v, "session")?, v["force"] == true);
         }
         // SQLite data_version only changes for commits from other connections.
-        if !(op == "receipt"
+        if !(matches!(op, "receipt" | "read" | "ide" | "files" | "cite")
             || (op == "desk"
                 && matches!(
                     v["action"].as_str(),
@@ -243,6 +243,28 @@ impl Client {
             self.previous = None;
         }
         let db = &mut self.store;
+        if op == "review" {
+            if v["action"] == "continue" {
+                start(db)?;
+            }
+            return db.review(v);
+        }
+        if op == "cite" {
+            return db.cite(v);
+        }
+        let mut enriched;
+        let v = if !crate::hub::list(&v["refs"]).is_empty()
+            && matches!(op, "send" | "flow" | "round")
+        {
+            let full = crate::citations::render(&db.db, string(v, "text")?, &v["refs"])?;
+            enriched = v.clone();
+            if op != "send" {
+                enriched["text"] = json!(full);
+            }
+            &enriched
+        } else {
+            v
+        };
         match op {
             "desk" => {
                 if v["action"] == "consult" {
@@ -334,9 +356,21 @@ impl Client {
                     Ok(crate::hub::ready(&db.db, h)?["cap"]["models"].clone())
                 }
             }
-            "defaults" | "files" | "read" | "save" | "status" | "terminal" => {
+            "ide" | "defaults" | "files" | "read" | "save" | "status" | "terminal" => {
                 let sid = number(v, "session")?;
-                let root = if sid > 0 {
+                let root = if let Some(requested) = v["root"].as_str() {
+                    ensure!(
+                        if sid > 0 {
+                            crate::spaces::roots(&db.db, sid)?
+                                .iter()
+                                .any(|x| x == requested)
+                        } else {
+                            v["cwd"] == requested
+                        },
+                        "文件不属于当前会话的项目"
+                    );
+                    PathBuf::from(requested)
+                } else if sid > 0 {
                     PathBuf::from(db.db.query_row(
                         "SELECT cwd FROM sessions WHERE id=?",
                         [sid],
@@ -365,6 +399,20 @@ impl Client {
                             )?;
                         }
                         Ok(json!(db.db.query_row("SELECT coalesce((SELECT access FROM project_defaults WHERE cwd=?),'read')",[root.to_str()],|r|r.get::<_,String>(0))?))
+                    }
+                    "ide" => crate::editor::open(&root, v),
+                    "read" if v["version"].is_number() => {
+                        let body = crate::workspace::read(&root, string(v, "path")?)?;
+                        let old: String = db.db.query_row(
+                            "SELECT body FROM versions WHERE id=?",
+                            [number(v, "version")?],
+                            |r| r.get(0),
+                        )?;
+                        ensure!(
+                            body == old,
+                            "文件版本已变更，旧行号可能已失效。请从文件列表打开最新内容"
+                        );
+                        Ok(json!(body))
                     }
                     "files" => Ok(json!(crate::workspace::list(&root, string(v, "path")?)?)),
                     "read" => Ok(json!(crate::workspace::read(&root, string(v, "path")?)?)),
@@ -431,7 +479,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 let sent = db.dispatch(
                     sid,
                     h,

@@ -1,4 +1,5 @@
 import { Text, View, Scroll, effect, signal, computed, setColorScheme, platform } from "nsh";
+import {dragReference} from "./references";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
@@ -83,7 +84,9 @@ export function Sidebar(p:Props) {
     return <Each of={q.items} key={s=>s.session}>{s=>{
       const active=()=>c.sid()===s().session&&c.page()==="chat"&&(!q.link||q.link===s().cwd);
       const job=()=>c.data().active.find(a=>a.session===s().session);
-      return <View testID={q.link&&q.link!==s().cwd?"linked-"+q.link+"-"+s().session:"session-"+s().session} role="button" onPress={()=>c.switchTo(s().session)} tooltip={s().title}
+      const source=()=>({kind:"session" as const,session:s().session});
+      const drag=dragReference(c,source);
+      return <View {...drag} onContextMenu={()=>void Menu.popup([{label:"引用到当前会话",onSelect:()=>c.pin(source())}])} testID={q.link&&q.link!==s().cwd?"linked-"+q.link+"-"+s().session:"session-"+s().session} role="button" onPress={()=>c.switchTo(s().session)} tooltip={s().title}
         accessibilityLabel={s().title} style={{...row,...selected(active()),borderRadius:9,paddingLeft:q.inset?38:11,
           paddingRight:10,height:34,gap:6}} hoverStyle={{backgroundColor:active()?t().selected:t().hover}}>
         <Text style={{...text(13,active()?550:400,t().copy),numberOfLines:1,flex:1}}>{s().title}</Text>

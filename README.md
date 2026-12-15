@@ -58,7 +58,7 @@ For a coding task, you can describe the whole workflow in one message.
 
 ## Get started
 
-**Legato 0.8.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.9.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
@@ -79,12 +79,20 @@ Open the branch icon in a session to link folders or save a checkpoint. In the w
 
 Checkpoints cover eligible UTF-8 text up to 192 KiB per file. Preview the diff before restoring. Legato preserves unrecognized edits and lets you open a historical branch to compare them. See [coverage and local data handling](docs/product/v0.8.md).
 
+### From references to a verified fix
+
+Press the paperclip or type `@` to bring in a session, file, or result. Each reference starts as a snapshot. Select **动态引用** to pick up changes at dispatch. The original input remains in the receipt.
+
+Under **项目 → 持续审查**, choose the reviewer, the agent that will fix issues, an optional check, and a limit. Review is off by default. Enabling it can incur additional usage. Fixes require approval unless you explicitly allow automatic edits to files the originating task already changed under automatic access.
+
+Open a finding to view the exact file and line. In the editor, use tabs, folding, find and replace, and selection-based questions. Legato keeps unsaved edits separate from the version on disk. See the [0.9 guide](docs/product/v0.9.md) for scope and limitations.
+
 ### Build the Mac app
 
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.8 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.9 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
 git clone https://github.com/thunguo/legato.git

@@ -1,6 +1,22 @@
-# Legato Runtime 0.8.0
+# Legato Runtime 0.9.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 引用、派发与持续审查
+
+`cite` 与 `review` 读取 JSON 对象。编号只在当前空间有效。下例假设会话 1 已有完成的回答，会话 2 是目标。请以实际生成的引用编号替换示例中的 7。
+
+```sh
+./legato-runtime cite '{"action":"pin","source":{"kind":"session","session":1}}'
+./legato-runtime cite '{"action":"preview","id":7,"live":true}'
+./legato-runtime send 2 codex '核对最新要求' --refs '[{"id":7,"live":true}]'
+./legato-runtime review '{"action":"list","session":2}'
+```
+
+- `pin` 的来源可为 `session`、`file`、`diff`、`node`、`answer` 或 `result`。文件需 `root` 和相对 `path`，Diff 用事件 ID，节点用工作流 ID、`run` 和 `node`，回答与候选用轮次 ID。省略 `live` 时固定选取时的原文。
+- `review` 的 `policy` 读取指定 `root` 的设置，`save` 提交原版本号及编辑后的 `policy`。`developer` 与 `reviewer` 选择执行者，`limit` 为 1 到 10，`command` 为空时跳过测试。`approveCheck` 和 `autoFix` 分别控制检查命令和已自动写入文件的授权。
+- `review` 的 `list` 展示所属会话记录及当前空间待决定的审查。`stop` 与 `continue` 传 `id`、`revision`，后者可带 `note`。继续后重新核对磁盘内容、复核，最多再修复一轮。标准工具审批仍经 `inbox` 与 `answer`。
+- 在 runtime 目录使用 `python3 tests/local_cli.py ./legato-runtime --review` 运行本地模拟模型与实际 CLI 的测试，使用 `python3 tests/review_ui.py ./legato-runtime` 验证 macOS 窗口。执行前请先构建对应版本的 Runtime，也可将命令中的可执行文件路径换成构建结果。
 
 ## 工作空间与检查点
 

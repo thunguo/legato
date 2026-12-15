@@ -15,7 +15,7 @@ use uuid::Uuid;
 fn seq(db: &Connection, sid: i64) -> Result<i64> {
     Ok(db.query_row("SELECT coalesce(max(m.seq),0) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND t.state='done'",[sid],|r|r.get(0))?)
 }
-fn version(db: &Connection, body: &str) -> Result<i64> {
+pub(crate) fn version(db: &Connection, body: &str) -> Result<i64> {
     db.execute("INSERT OR IGNORE INTO versions(body) VALUES(?)", [body])?;
     Ok(db.query_row("SELECT id FROM versions WHERE body=?", [body], |r| r.get(0))?)
 }
@@ -39,7 +39,7 @@ pub fn journal(
     Ok(())
 }
 pub fn before(db: &Connection, child: i64, turn: Option<i64>) -> Result<i64> {
-    let sid=db.query_row("WITH parent(id) AS (SELECT coalesce((SELECT g.parent FROM members m JOIN rounds g ON m.anchor=g.anchor WHERE m.session=?1),?1)) SELECT coalesce((SELECT w.owner FROM flow_jobs j JOIN workflows w ON w.id=j.flow WHERE j.session=parent.id),parent.id) FROM parent",[child],|r|r.get(0))?;
+    let sid=db.query_row("WITH parent(id) AS (SELECT coalesce((SELECT owner FROM review_jobs WHERE session=?1),(SELECT g.parent FROM members m JOIN rounds g ON m.anchor=g.anchor WHERE m.session=?1),?1)) SELECT coalesce((SELECT w.owner FROM flow_jobs j JOIN workflows w ON w.id=j.flow WHERE j.session=parent.id),parent.id) FROM parent",[child],|r|r.get(0))?;
     capture(
         db,
         sid,

@@ -4,6 +4,11 @@ import type { AutomationData } from "./automation";
 import { Runtime } from "legato-native";
 
 export type Harness = string;
+export type Citation={kind:"session"|"file"|"node"|"answer"|"diff"|"result";session:number;id?:number;root?:string;path?:string;node?:string;run?:number};
+export type Material={name:string;text:string;id?:number;source?:Citation;live?:boolean;rev?:string;patch?:string;latest?:string;changed?:boolean};
+export type SourceFile={root:string;path:string;value:string;original:string;line?:number;issue?:string};
+export type ReviewPolicy={enabled:boolean;developer:string;reviewer:string;command:string;approveCheck:boolean;autoFix?:boolean;limit:number;rev:number};
+export type Review={id:number;revision:number;owner:number;origin:number;state:string;stage:string;round:number;root:string;policy:ReviewPolicy;summary?:string;reason:string;test?:string;ok?:boolean;waiting?:number;issues:{message:string;path:string;line:number;version:number}[];log:{turn:number;round:number;stage:string;harness:string;reply?:string;error?:string;files:{path:string;version:number}[]}[];changes:{turn?:number;patches:{path:string;body:string}[]}[]};
 export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:{version?:string;reason?:string;models?:Model[];checked?:number}};
 export type Profile={name:string;target:string;access:Access;prompt:string;model:string;effort:string};
 export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
@@ -12,7 +17,7 @@ export const stateNames:Record<string,string>={ready:"已连接",missing:"未安
 export type Access="read"|"ask"|"auto"|"full";
 export type Model={id:string;title:string;levels:string[]};
 export type Tab="diff"|"files"|"log"|"git";
-export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;path:string;key:string;ok:boolean;body:string}};
+export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
 type Page = "desk" | "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
 export type Scope="workspace"|"user"|"project"|"session"|"instruction";
@@ -27,7 +32,7 @@ export type Instance={profile?:string;harness:Harness;model:string;effort:string
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
-export type Job = { extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
+export type Job = {review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
 export type CodexStatus = {
   phase:"connecting"|"handoff"|"waiting"|"thinking"|"tool"|"retrying"|"fallback"|"replying"|"done";
   transport:"http"|"fallback"|"native"; reused:boolean; forked:boolean;
@@ -35,7 +40,7 @@ export type CodexStatus = {
 };
 export type Turn = Omit<Job, "session"> & {
   round?:Group;codex?:CodexStatus|null;
-  usage?:number; options:{profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  usage?:number; options:{refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "tool"; body: string };
@@ -44,7 +49,7 @@ export type Field = { kind?:"command"|"write";cwd?:string;patch?:string; id: str
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
 type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
-type Snapshot = {desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
+type Snapshot = {reviews:Review[];desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
@@ -56,7 +61,7 @@ export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
 };
-const initial: Snapshot = {desk:{id:"",places:[],projects:[],points:[],links:[],branches:[],advice:[]},hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
+const initial: Snapshot = {reviews:[],desk:{id:"",places:[],projects:[],points:[],links:[],branches:[],advice:[]},hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
 
 export async function request<T>(op: string, args: object = {}): Promise<T> {
@@ -83,13 +88,14 @@ export function client() {
   const instance=computed(()=>team()[index()]);
   const modes=new Map<number,"compare"|"talk">();
   const wf=flowState(()=>data().work,()=>sid());
-  const badge=computed(()=>elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+data().inbox.length+data().decisions.length+data().work.inbox.length);
+  const decisions=computed(()=>data().reviews.filter(r=>r.state==="decision"));
+  const badge=computed(()=>decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+data().inbox.length+data().decisions.length+data().work.inbox.length);
   const runningCount=computed(()=>data().active.filter(j=>!j.flow).length+data().work.running.length);
   const compareId=signal(0),compareMember=signal(0);
   const draft = signal(""), queue = signal(false);
   const drafts = new Map<number,string>(), targets = new Map<number,Choice>();
   const current = computed(() => data().current?.session === sid() ? data().current : null);
-  const jobs = computed(() => data().active.filter(j => j.session === sid()&&!j.flow&&!j.extract));
+  const jobs = computed(() => data().active.filter(j => j.session === sid()&&!j.flow&&!j.extract&&!j.review));
   const selected = computed(() => data().sessions.find(s => s.session === sid()));
   const busy = computed(() => jobs().length > 0 || !!current()?.turns.some(t=>t.round && ["queued","running"].includes(t.round.state)));
   const latest=computed(()=>current()?.turns.at(-1)?.round);
@@ -115,7 +121,12 @@ export function client() {
     return (detail?.messages.filter(m=>m.seq>cursor).reduce((n,m)=>n+encodeURIComponent(m.body).replace(/%[0-9A-F]{2}/g,"_").length,0)??0)>192*1024;
   });
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
-  const editors=signal<Record<string,{path:string;original:string;value:string}|undefined>>({});
+  const editors=signal<Record<string,SourceFile>>({});
+  const editKey=signal(""),jump=signal<{root:string;path:string;line:number;version?:number;issue?:string}|null>(null);
+  function locate(root:string,path:string,line=1,version?:number,issue?:string){
+    if(!cwd())return;
+    jump.set({root,path,line,version,issue});show("files");
+  }
   const focusEvent=signal(0);
   const panel=signal(false), floating=signal(false), tab=signal<Tab>("diff"), archives=signal(false);
   const library=signal(blank),projectRoot=signal(""),inspect=signal(false),excluded=signal<string[]>([]),receipt=signal<Receipt|null>(null);
@@ -195,12 +206,52 @@ export function client() {
       catalog.set({...catalog(),[h]:rows.filter(x=>x.id&&x.title)});
     }catch(e){error.set((e as Error).message)}finally{loading.set(false)}
   }
-  const materials=signal<{name:string;text:string}[]>([]);
-  const savedFiles=new Map<number,ReturnType<typeof materials>>();
-  function attach(name:string,value:string){
-    const list=materials().filter(f=>f.name!==name);
-    if(list.reduce((n,x)=>n+x.text.length,0)+value.length>260000){error.set("引用内容过长，请减少文件或修改数量");return;}
-    materials.set([...list,{name,text:value}]);
+  const materials=signal<Material[]>([]);
+  const savedFiles=new Map<number,Material[]>();
+  const into=signal(false);
+  let dropBox:import("nsh").ViewRef|undefined;
+  function composerBox(v:import("nsh").ViewRef){dropBox=v}
+  async function drop(source:Citation,x:number,y:number){
+    into.set(false);
+    const box=await dropBox?.measure();
+    if(!box||page()!=="chat")return;
+    const point=box.pagePosition,size=box.bounds.size;
+    if(x>=point.x&&x<=point.x+size.width&&y>=point.y&&y<=point.y+size.height)pin(source);
+  }
+  const refArgs=()=>materials().filter(m=>m.id).map(m=>({id:m.id,live:!!m.live}));
+  const plain=()=>materials().filter(m=>!m.id);
+  function addFiles(items:Material[]){
+    const next=[...materials().filter(f=>!items.some(x=>x.id?x.id===f.id:x.name===f.name)),...items];
+    if(next.reduce((n,x)=>n+x.text.length,0)>260000){error.set("引用内容过长，请减少文件或修改数量");return false;}
+    materials.set(next);return true;
+  }
+  async function reuse(t:Turn){
+    if(pending())return;
+    const dest=sid(),space=desk().id;
+    try{
+      const items=await Promise.all((t.options.refs||[]).map(m=>request<Material>("cite",{action:"preview",id:m.id,live:false,_space:space}).then(v=>({name:v.name,id:v.id,text:v.text,rev:v.rev,source:v.source,live:m.live}))));
+      if(!stopped&&dest===sid()&&space===desk().id)addFiles(items);
+    }catch(e){error.set((e as Error).message)}
+  }
+  function attach(name:string,value:string){return addFiles([{name,text:value}]);}
+  function pin(source:Citation|Citation[],done?:()=>void){
+    const dest=sid(),which=desk().id;
+    if(pending())return;
+    pending.set(true);
+    const sources=Array.isArray(source)?source:[source];
+    void Promise.all(sources.map(item=>request<Material>("cite",{action:"pin",source:item,_space:which})))
+      .then(list=>{if(dest===sid()&&!stopped&&addFiles(list)){done?.();floating.set(false)}})
+      .catch(e=>error.set(e.message)).finally(()=>pending.set(false));
+  }
+  const lineDraft=signal<{text:string;files:Material[];choice:Choice;permission:Access}|null>(null);
+  function restoreLine(){
+    const prev=lineDraft();if(!prev)return;
+    lineDraft.set(null);draft.set(prev.text);materials.set(prev.files);select(prev.choice.harness,prev.choice.plan);permission(prev.permission);
+  }
+  function askLine(action:string,body:string,name:string,h:string){
+    if(pending()||multi()||lineDraft()||wf.intent()>=0){error.set("请先完成当前编排或选择单个执行者");return;}
+    lineDraft.set({text:draft(),files:materials(),choice:choice(),permission:access()});
+    select(h);permission("read");draft.set(action);materials.set([{name,text:body}]);floating.set(false);
   }
   const sessions = computed(() => {
     const q = query().trim().toLowerCase();
@@ -275,7 +326,8 @@ export function client() {
   let saveTimer:number|undefined;
   function state(){
     const texts=Object.fromEntries(drafts);texts[sid()]=draft();
-    return {texts,session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+    const attachments=Object.fromEntries(savedFiles);attachments[sid()]=materials();
+    return {texts,attachments,line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
   async function restore(){
@@ -283,7 +335,11 @@ export function client() {
       const saved=await request<ReturnType<typeof state>|null>("desk",{action:"loadUI"});
       if(saved&&!stopped){
         for(const k of Object.keys(saved.texts))drafts.set(Number(k),saved.texts[k]);
-        sid.set(saved.session);project.set(saved.project);draft.set(drafts.get(saved.session)||"");editors.set(saved.editors);
+        sid.set(saved.session);project.set(saved.project);draft.set(drafts.get(saved.session)||"");const tabs:Record<string,SourceFile>={};
+        for(const [k,item] of Object.entries(saved.editors||{})){const root=item.root||k;tabs[JSON.stringify([root,item.path])]={...item,root};}
+        editors.set(tabs);editKey.set(saved.editKey||Object.keys(tabs)[0]||"");
+        for(const [k,a] of Object.entries(saved.attachments||{}))savedFiles.set(Number(k),a);
+        materials.set(savedFiles.get(saved.session)||[]);lineDraft.set(saved.line||null);
         side.set(saved.side);tab.set(saved.tab);panel.set(saved.panel);wf.fid.set(saved.flow);wf.open.set(saved.open);wf.draft.set(saved.graph);wf.base.set(saved.base);
       }
     }catch(e){error.set((e as Error).message)}
@@ -318,7 +374,7 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
-    resetRoute();profile.set("");
+    restoreLine();jump.set(null);resetRoute();profile.set("");
     inspect.set(false);excluded.set([]);receipt.set(null);wf.stash();wf.fid.set(0);wf.open.set(false);modes.set(sid(),mode());drafts.set(sid(),draft());
     savedFiles.set(sid(),materials());
     if(access()==="full") permission("ask");
@@ -441,7 +497,7 @@ export function client() {
   }
   const profile=signal(""),profiles=signal<Profile[]>([]),skills=signal<string[]>([]);
   const rec=signal<Route|null>(null),routeKey=signal(""),classifying=signal(false);
-  const inputKey=()=>JSON.stringify([draft(),sid(),cwd(),access(),materials().map(f=>f.name)]);
+  const inputKey=()=>JSON.stringify([draft(),sid(),cwd(),access(),materials().map(f=>[f.name,f.id,f.live])]);
   const route=computed(()=>target()==="auto"&&routeKey()===inputKey()?rec():null);
   let classification=0;
   function resetRoute(){classification++;rec.set(null);routeKey.set("");classifying.set(false)}
@@ -485,31 +541,32 @@ export function client() {
         (sid()!==0 && !current())) return;
     if(classifying())return;
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
+    if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
     if(autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
     if(planning()){
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
       if(wf.draft()&&wf.fid()===id){error.set("请先保存或放弃画布上的未保存修改");return;}
-      const text=draft()+materials().map(f=>"\n\n[引用 · "+f.name+"]\n"+f.text).join("");
-      workflow("plan",{exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
+      const text=draft()+plain().map(f=>"\n\n[引用 · "+f.name+"]\n"+f.text).join("");
+      workflow("plan",{refs:refArgs(),exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
       return;
     }
     if (jobs().some(j=>j.state==="blocked")) {error.set("请先核对并恢复暂停的队列");return;}
     if (busy() && !confirmed) {queue.set(true);return;}
     const session=sid(),destination=choice(),perm=access(),prefs=config();
-    const text=draft()+materials().map(f=>"\n\n[Legato 附件 · "+f.name+"]\n"+f.text).join("");
+    const text=draft()+plain().map(f=>"\n\n[Legato 附件 · "+f.name+"]\n"+f.text).join("");
     const previous=key();
     queue.set(false);
     const previousGroup=latest();
     if(!excluded().length&&!immediate&&previousGroup?.state==="choice"&&previousGroup.mode==="compare"&&multi()&&mode()==="compare"&&
       JSON.stringify(previousGroup.meta.team.map(p=>[p.harness,p.access,p.model,p.effort]))===JSON.stringify(team().map(p=>[p.harness,p.access,p.model,p.effort]))){
-      decide(previousGroup,{action:"follow",text},()=>{draft.set("");materials.set([])});return;
+      decide(previousGroup,{action:"follow",refs:refArgs(),text},()=>{draft.set("");materials.set([])});return;
     }
     if(!immediate&&!multi()&&current()?.turns.some(t=>t.round?.state==="choice"||t.round?.state==="paused")){
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
     const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?p.access:"read"})):immediate?[{...prefs,harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{session,text,profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    void act("send",{session,text,refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
       drafts.delete(session);savedFiles.delete(session);materials.set([]);
       if(!session&&multi()){
@@ -523,6 +580,7 @@ export function client() {
         configs.set({...configs(),[[v.session,cwd(),target()].join(":")]:prefs});
       }
       batch(()=>{sid.set(v.session);autoBypass.set("");draft.set("");if (!session) project.set(null);});
+      if(lineDraft())setTimeout(restoreLine,0);
     });
   }
   function pick() {
@@ -531,7 +589,7 @@ export function client() {
     });
   }
   function chooseProject(path:string|null){
-    if(cwd()!==path){excluded.set([]);inspect.set(false);teams.set({...teams(),0:[]});materials.set([]);panel.set(false);floating.set(false);}
+    if(cwd()!==path){restoreLine();jump.set(null);excluded.set([]);inspect.set(false);teams.set({...teams(),0:[]});materials.set([]);panel.set(false);floating.set(false);}
     project.set(path);page.set("chat");
     if(path)void request<Access>("defaults",{session:0,cwd:path}).then(value=>projectPrefs.set({...projectPrefs(),[path]:value})).catch(()=>{});
   }
@@ -539,7 +597,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+  return {reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};

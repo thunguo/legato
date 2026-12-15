@@ -1,0 +1,84 @@
+import {View,Text,Scroll,computed,signal,PanResponder} from "nsh";
+import {Menu} from "nsh/desktop";
+import {DiffView} from "nsh/base";
+import {type Citation,type Client,type Material,request} from "./client";
+import {theme as t,Icon,IconButton,Button,text,muted,row} from "./common";
+
+export function dragReference(c:Client,source:()=>Citation){
+  return PanResponder.create({
+    onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)>6||Math.abs(e.dy)>8,
+    onPanResponderGrant:()=>c.into.set(true),
+    onPanResponderTerminate:()=>c.into.set(false),
+    // macOS has no active touches on release. Read the released pointer.
+    onPanResponderRelease:e=>void c.drop(source(),e.pageX,e.pageY)
+  }).panHandlers;
+}
+export function Pin(p:{c:Client;source:Citation;label?:string;id?:string}){
+  const {c}=p;
+  const drag=dragReference(c,()=>p.source);
+  return <View {...drag} role="button" testID={p.id} tooltip="引用到输入框 · 也可拖放" accessibilityLabel={p.label||"引用到输入框"}
+    onPress={()=>c.pin(p.source)} style={{...row,gap:5,padding:7,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+    <Icon name="paperclip" size={14}/><If when={p.label}><Text style={muted(12,500)}>{p.label}</Text></If>
+  </View>;
+}
+export function referenceMenu(c:Client,query="",clear?:()=>void){
+  const items:{label:string;source:Citation}[]=[];
+  const session=c.sid();
+  for(const m of (c.current()?.messages||[]).filter(m=>m.role==="assistant").reverse())
+    items.push({label:"回答 #"+m.seq+" · "+m.body.slice(0,38),source:{kind:"answer",session,id:m.turn}});
+  for(const e of c.changes().slice().reverse())items.push({label:"Diff #"+e.id+" · "+e.data.path,source:{kind:"diff",session,id:e.id}});
+  for(const f of c.wf.items())for(const r of f.runs.slice().reverse())for(const [node,a] of Object.entries(r.steps))
+    if(a.output)items.push({label:"节点 · "+a.title+" · "+f.title+" #"+r.id,source:{kind:"node",session,id:f.id,node,run:r.id}});
+  for(const s of c.data().sessions)if(!s.archived)items.push({label:"会话 #"+s.session+" · "+s.title,source:{kind:"session",session:s.session}});
+  const visible=items.filter(m=>m.label.toLowerCase().includes(query.toLowerCase())).slice(0,60);
+  void Menu.popup([
+    ...(c.cwd()?[{label:"浏览项目文件…",onSelect:()=>{clear?.();c.show("files")}}]:[]),
+    ...visible.map(m=>({label:m.label,onSelect:()=>c.pin(m.source,clear)})),
+    ...(!visible.length?[{label:"暂无匹配的会话或结果",disabled:true}]:[])
+  ]);
+}
+const key=(m:Material)=>m.id?"pin-"+m.id:m.name;
+export function Attachments(p:{c:Client}){
+  const {c}=p,active=signal(""),view=signal<Material|null>(null),changes=signal(true);
+  const item=computed(()=>c.materials().find(m=>key(m)===active()));
+  let token=0;
+  async function preview(f:Material){
+    const n=++token;active.set(key(f));view.set(null);changes.set(true);
+    if(!f.id){view.set(f);return}
+    try{
+      const v=await request<Material>("cite",{action:"preview",id:f.id,live:!!f.live,_space:c.desk().id});
+      if(token===n)view.set(v);
+    }catch(e){if(token===n){view.set(f);c.error.set((e as Error).message)}}
+  }
+  function toggle(f:Material){
+    const next={...f,live:!f.live};
+    c.materials.update(ms=>ms.map(m=>key(m)===key(f)?next:m));void preview(next);
+  }
+  return <View style={{gap:5}}>
+    <Scroll horizontal style={{height:31}} contentStyle={{gap:6,paddingHorizontal:8,flexDirection:"row"}}>
+      <Each of={c.materials()} key={key}>{f=>
+        <View style={{...row,borderRadius:9,backgroundColor:active()===key(f())?t().faint:t().fill,paddingLeft:9,gap:3}}>
+          <View role="button" testID={"cite-"+key(f())} onPress={()=>active()===key(f())?active.set(""):void preview(f())} style={{...row,height:30,gap:5}}>
+            <Icon name={f().live?"rotate_ccw":"paperclip"} size={12} color={f().live?t().blue:t().muted}/>
+            <Text style={{...muted(12),maxWidth:180,numberOfLines:1}}>{f().name}</Text>
+            <Text style={text(11,500,f().live?t().blue:t().muted)}>{f().live?"动态":"快照"}</Text>
+          </View>
+          <IconButton label="移除引用" icon="x" size={12} action={()=>c.materials.update(list=>list.filter(x=>key(x)!==key(f())))}/>
+        </View>
+      }</Each>
+    </Scroll>
+    <If when={item()}>{m=>
+      <View style={{padding:10,gap:7,borderRadius:12,borderWidth:1,borderColor:t().line}}>
+        <View style={{...row,gap:6,flexWrap:"wrap"}}>
+          <Text style={{...muted(),flex:1,numberOfLines:1}}>{m().rev||"选区"}{view()?.changed?" · 来源有更新":""}{m().live?" · 发送时取最新":" · 固定原文"}</Text>
+          <If when={view()?.patch}><Button label={changes()?"查看正文":"查看变化"} action={()=>changes.update(v=>!v)}/></If>
+          <If when={m().id&&m().source?.kind!=="answer"}><Button id="cite-toggle" label={m().live?"改为快照":"动态引用"} action={()=>toggle(m())}/></If>
+          <IconButton icon="rotate_ccw" label="核对最新版本" action={()=>void preview(m())}/>
+        </View>
+        <If when={changes()&&view()?.patch} else={<Scroll style={{maxHeight:120}}><View selectable><Text style={{...text(12),lineHeight:18}}>{view()?.text||"正在核对…"}</Text></View></Scroll>}>
+          <DiffView patch={view()?.patch||""} layout="unified" fontFamily="Menlo" fontSize={11} lineHeight={18} style={{height:112}}/>
+        </If>
+      </View>
+    }</If>
+  </View>;
+}

@@ -1,3 +1,4 @@
+import {Pin} from "./references";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input,TextView,DiffView} from "nsh/base";
 import {type Client,type Harness,type Group,type Member,type Instance,nameOf,states,letter,accessName} from "./client";
@@ -222,7 +223,7 @@ function Compare(p:GroupProps){
               <Link label="追问" action={()=>{selectMember(m());action("follow")}}/>
               </If>
               <If when={!p.inbox&&!!m().reply}>
-                <Link label="引用" action={()=>c.attach(slotName(m())+" · #"+m().turn,m().reply)}/>
+                <Pin c={c} label="引用" source={{kind:"result",session:c.sid(),id:m().turn}}/>
               </If>
             </View>
           </If>

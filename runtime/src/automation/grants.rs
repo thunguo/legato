@@ -11,7 +11,9 @@ pub(crate) fn granted(db: &Connection, turn: i64, kind: &str, target: &str) -> R
         a.rev=r.rev AND a.ended IS NULL AND r.removed=0 AND coalesce(a.graph_version,1)=1 AND settings.paused=0
         AND coalesce(a.member,'original')='original')
         FROM auto_turns a JOIN auto_rules r ON r.id=a.rule CROSS JOIN auto_settings settings WHERE a.turn=?",[turn],|r|r.get(0)).optional()?;
-    let Some(v) = info else { return Ok(false) };
+    let Some(v) = info else {
+        return crate::review::granted(db, turn, kind, target);
+    };
     let spec = &v["spec"];
     ensure!(spec["access"] != "read", "自动化仅允许只读分析");
     if v["current"] != 1 || spec["access"] != "scope" {
