@@ -1,0 +1,79 @@
+import {open,test,expect} from "nsh/test";
+test("project, write approval, diff, review, fix",async()=>{
+  const app=await open("./App.tsx",{width:1320,height:820});
+  const wait=async(s:string)=>app.waitFor(s,{timeout:20000});
+  await wait("MARKER");
+  await app.press("id:session-1");
+  await wait("id:access");
+  await app.press("id:target");
+  await app.press("id:pick-claude");
+  await app.press("id:access");
+  await app.wait(200);
+  // ACCESSSHOT
+  await app.press("id:access-ask");
+  await app.type("id:composer","让空数组也能正确返回，保留旧接口。");
+  await app.press("id:send");
+  await wait("去审批");
+  await app.press("收件箱");
+  await wait("批准");
+  await app.press("批准");
+  await app.wait(300);
+  // APPROVALSHOT
+  await app.press("确认决定");
+  await wait("没有待处理的请求");
+  await app.press("返回会话");
+  await wait("查看 Diff");
+  await app.waitUntil(()=>app.count("label:复制回复")===1,{timeout:20000});
+  await app.press("id:work");
+  await wait("id:review");
+  await app.wait(400);
+  // PATCHSHOT
+  await app.press("id:review");
+  await app.waitUntil(()=>app.value("id:composer").includes("Review"),{timeout:4000});
+  await app.press("id:send");
+  await app.waitUntil(()=>app.count("label:复制回复")===2,{timeout:22000});
+  await app.press("id:target");
+  await app.press("id:pick-claude");
+  await app.type("id:composer","修复第二个问题。");
+  await app.press("id:send");
+  await wait("去审批");
+  await app.press("收件箱");
+  await wait("批准");
+  await app.press("批准");
+  await app.press("确认决定");
+  await wait("没有待处理的请求");
+  await app.press("返回会话");
+  await app.waitUntil(()=>app.count("label:复制回复")===3,{timeout:22000});
+  await app.wait(350);
+  // REVIEWSHOT
+  await app.press("id:tab-files");
+  await wait("compat.ts");
+  await app.press("compat.ts");
+  await wait("引用");
+  await app.press("引用");
+  await wait("label:移除引用");
+  await app.press("id:tab-log");
+  await wait("打开系统终端");
+  await app.press("id:tab-git");
+  await wait("工作区状态");
+  expect(app.value("id:composer")).toBe("");
+  await app.press("label:移除引用");
+  await app.type("id:composer","@compat.ts");
+  await app.press("引用 compat.ts");
+  await wait("label:移除引用");
+  await app.press("label:移除引用");
+  await app.type("id:composer","#");
+  await app.press("#Codex");
+  await app.type("id:composer","/review");
+  await app.press("/review  变更");
+  await wait("id:review");
+  await app.press("label:在独立窗口打开");
+  await app.waitUntil(()=>!!app.window("workspace").state(),{timeout:6000});
+  await app.window("workspace").pressClose();
+  await wait("id:review");
+  await app.setViewport(870,610);
+  await app.wait(320);
+  // NARROWSHOT
+  expect(app.shows("id:composer")).toBe(true);
+},125000);
+

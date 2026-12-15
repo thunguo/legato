@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "legato-native",
+      "version": "0.1.0",
+      "path": "ext/legato-native",
+      "module": "legato-native"
+    }
+  ]
+}

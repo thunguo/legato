@@ -1,0 +1,22 @@
+{
+  "name": "Legato",
+  "id": "com.legato.app",
+  "version": "0.2.0",
+  "build": 2,
+  "nsh": ">=0.9.0",
+  "dependencies": {
+    "legato-native": {
+      "path": "ext/legato-native"
+    }
+  },
+  "icon": {
+    "macos": "assets/Legato-1024.png",
+    "linux": "assets/Legato.png",
+    "windows": "assets/Legato.png",
+    "ios": "assets/Legato-1024.png",
+    "android": "assets/Legato.png"
+  },
+  "window": {
+    "title": "Legato"
+  }
+}

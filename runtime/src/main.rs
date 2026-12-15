@@ -1,0 +1,132 @@
+mod chat;
+use anyhow::{Context, Result, bail, ensure};
+use db::Store;
+use legato_runtime::{adapter, db, default_home, service};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const USAGE: &str = r#"Legato Runtime · 本机会话
+  legato-runtime [--home 目录] <命令>
+  doctor                                 检查工具路径，无需登录
+  models codex|claude                    查询本机模型与推理档位
+  new <标题> [工作目录]                   创建会话，默认使用独立空目录
+  chat <会话ID> codex|claude             交互模式，需先启动 serve
+  list | show <会话ID>                   查看会话、逐条原文及原生绑定
+  send <会话ID> codex|claude <消息|-> [--key 标识] [--queue] [--plan] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  serve | status | stop                  独立工作进程、查询、停止接收并等待完成
+  once                                   处理一项任务后退出，与 serve 互斥
+  events <任务ID> [上次事件ID]            读取增量事件
+  inbox | answer <请求ID> <答案|->        待答问题，多项用 JSON 对象
+  cancel <任务ID> | release <会话ID>     请求停止或恢复暂停队列
+  reset <会话ID> codex|claude            解除本地绑定，保留会话原文
+send 只入队，使用 serve 或 once 执行。实际派发会调用本机 Harness。
+消息或答案为 - 时读取标准输入。数据目录可通过 LEGATO_HOME 指定。"#;
+
+fn payload(value: &str) -> Result<String> {
+    if value != "-" {
+        return Ok(value.to_owned());
+    }
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+fn run() -> Result<Option<Value>> {
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let home = if args.first().is_some_and(|v| v == "--home") {
+        ensure!(args.len() >= 3, "请提供目录和命令");
+        let path = PathBuf::from(&args[1]);
+        args.drain(..2);
+        Some(path)
+    } else {
+        None
+    };
+    let a = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(a.as_slice(), [] | ["help" | "--help" | "-h"]) {
+        println!("{USAGE}");
+        return Ok(None);
+    }
+    if a == ["doctor"] {
+        let script = adapter::bridge().ok();
+        let sdk = script.as_ref().and_then(|p| p.parent()).is_some_and(|d| {
+            d.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json")
+                .is_file()
+        });
+        return Ok(Some(
+            json!({"codex":adapter::executable("codex").ok(),"claude":adapter::executable("claude").ok(),
+            "node":adapter::executable("node").ok(),"bridge":script,"sdk_installed":sdk,"auth":"unchecked"}),
+        ));
+    }
+    let mut store = Store::open(&match home {
+        Some(p) => p,
+        None => default_home()?,
+    })?;
+    let result = match a.as_slice() {
+        ["new", title] => store.create(title, None)?,
+        ["new", title, path] => store.create(title, Some(Path::new(path)))?,
+        ["chat", id, h] => {
+            chat::chat(&mut store, id.parse()?, h)?;
+            return Ok(None);
+        }
+        ["list"] => store.list()?,
+        ["models", h] => legato_runtime::catalog::models(h, &store.home)?,
+        ["show", id] => store.show(id.parse()?)?,
+        ["send", id, h, message, opts @ ..] => {
+            let mut key = Uuid::new_v4().to_string();
+            let mut queue = false;
+            let mut options = json!({});
+            let mut plan_mode = false;
+            let mut it = opts.iter();
+            while let Some(flag) = it.next() {
+                match *flag {
+                    "--key" => key = it.next().context("需要请求标识")?.to_string(),
+                    "--queue" => queue = true,
+                    "--access" | "--model" | "--effort" => {
+                        options[&flag[2..]] = json!(it.next().context("需要选项值")?)
+                    }
+                    "--plan" => plan_mode = true,
+                    _ => bail!("无法识别的选项 {flag}"),
+                }
+            }
+            store.dispatch(
+                id.parse()?,
+                h,
+                &payload(message)?,
+                &key,
+                queue,
+                plan_mode,
+                &options,
+            )?
+        }
+        ["events", id] => store.events(id.parse()?, 0)?,
+        ["events", id, after] => store.events(id.parse()?, after.parse()?)?,
+        ["inbox"] => store.inbox()?,
+        ["answer", id, value] => store.answer(id.parse()?, &payload(value)?)?,
+        ["cancel", id] => store.cancel(id.parse()?)?,
+        ["reset", sid, h] => store.reset(sid.parse()?, h)?,
+        ["release", sid] => store.release(sid.parse()?)?,
+        ["serve"] => {
+            service::serve(&mut store)?;
+            return Ok(None);
+        }
+        ["once"] => service::once(&mut store)?,
+        ["status"] => service::status(&store, false)?,
+        ["stop"] => service::status(&store, true)?,
+        _ => bail!("命令或参数无效。请使用 --help"),
+    };
+    Ok(Some(result))
+}
+fn main() {
+    match run() {
+        Ok(Some(value)) => println!("{value}"),
+        Ok(None) => (),
+        Err(err) => {
+            eprintln!("{}", json!({"error":format!("{err:#}")}));
+            std::process::exit(1)
+        }
+    }
+}

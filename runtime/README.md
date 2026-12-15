@@ -1,0 +1,97 @@
+# Legato Runtime 0.2
+
+Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 在这台 Mac 上试用
+
+本机项目的 runtime 目录已放入 macOS arm64 可执行文件和本地 SDK 依赖。从压缩包恢复或在别的设备开发，请先完成下面的源码构建。以下命令均在 runtime 目录运行。
+
+```sh
+./legato-runtime doctor
+./legato-runtime serve
+```
+
+在另一个终端也进入 runtime，创建会话。用返回的 session 数字替换示例中的 1。
+
+```sh
+./legato-runtime new "兼容性审查"
+./legato-runtime chat 1 claude
+```
+
+在对话中逐行输入。切换命令只改变下一条消息的目标，发送后才会访问所选工具。退出 chat 不会停止独立服务。
+
+```text
+记住两条约束。必须兼容 v1，空数组不能报错。请提出一个实现方案。
+/codex
+逐条审查刚才的方案，给出两项改进建议。
+/claude
+只解释第二项，指出它对应哪条约束。
+/history
+/exit
+```
+
+- `/plan` 选择 Codex 的计划模式，可触发结构化提问。用 `/codex` 或 `/claude` 改选。`chat` 一次只收一行，多行输入可从标准输入交给 `send`。
+- `doctor` 只定位程序和 SDK 文件，不检查用户账号。使用真实服务前请先在执行机通过官方工具完成适用的登录。真实消息和允许转交的历史会交给所选 Harness，可能使用网络及账户额度。
+- `new "名称" "/绝对路径"` 可以绑定已有项目。省略目录会创建独立空目录。Claude 保留用户级登录设置，用 SDK 内的 MCP 工具请求项目操作。Codex 经 App Server 动态工具发起同样的请求，原生命令沙箱保持 read-only。Rust 负责校验与提交。尚未审核所有原生扩展、外部工具和沙箱组合，请先用不含私密资料的独立目录。不要据此授权无人值守写操作。
+
+## 项目工具与审批
+
+使用 `models codex` 或 `models claude` 查看可选模型。`send` 支持 `--model ID`、`--effort 档位` 和 `--access read|ask|auto|full`。省略权限按只读处理。`chat` 也保持只读。`--plan` 不能同时请求修改权限。`auto` 会直接编辑，`full` 允许本轮直接使用全部已支持的命令，详情见[权限范围](../docs/macos.md)。
+
+`send 1 claude "修复空值处理" --access ask` 在已绑定项目的第 1 个会话中请求修复。运行 `serve` 时可从另一个终端使用 `inbox`，确认路径与预览后执行 `answer 5 批准` 或 `answer 5 '{"decision":"拒绝","feedback":"请保留旧接口"}'`。将示例编号替换为实际请求编号。`show` 的 `activity` 保留操作与结果。已经发生的工具效果在轮次失败时也会作为带来源的历史材料保留，避免切换后重复改动。
+
+## 遇到登录或额度问题
+
+- 在运行服务的设备上用 `claude auth status` 或 `codex login status` 确认相应工具能看到登录。工具能识别账号时，服务端仍可能因余额、用量限制或所选模型拒绝请求。
+- 一轮失败后用 `show 1` 核对 `turns` 中的任务状态及错误。失败的轮次保留在任务列表，不会作为已完成对话交给下一个工具。恢复账号可用性后自行决定是否重新发送。已暂停的排队任务需要显式恢复。
+
+## 终端与服务
+
+| 命令 | 行为 |
+| --- | --- |
+| `status` / `serve` / `stop` | 查询是否有本地执行进程，启动服务，或让服务停止取新任务并等待当前任务结束。待答题时可从另一个终端处理或取消 |
+| `list` / `show 1` | 列出会话或查看某会话的任务、完整已完成消息、原生绑定及每轮交接位置 |
+| `send 1 codex - --key review-v1` | 从标准输入读到 EOF 并入队。同一请求标识配相同参数可安全查询原任务 ID，参数冲突时报错 |
+| `send 1 claude "继续" --queue` | 同一会话忙时显式排队，真正开始时才装配前序结果。不同会话可同时工作，默认最多四项 |
+| `once` | 没有 serve 时处理一项就绪任务，返回会话快照。执行结果以 turns 内的 state 为准 |
+| `events 3 0` | 读取任务 3 在事件 0 之后的第一批增量，最多 200 条。下一次传末条事件 ID |
+| `inbox` / `answer 5 "v1"` | 读取全局待答问题和来源，用返回的请求 ID 作答。同一请求只有首份有效答案能被提交 |
+| `cancel 3` | 请求停止任务 3。队列内可直接撤销。已派发时需要原生确认，无确认时标记 unknown |
+| `release 1` | 核对异常结果后，释放该会话后续暂停的任务。不会重发失败的那一轮 |
+| `reset 1 codex` | 空闲时解除指定入口的本地绑定，保留原文。下一轮重新建原生线程并交接已完成历史 |
+
+多项问题用 `answer 5 '{"1":"v1","2":["a","b"]}'`。键以 inbox 中 fields 的 id 为准。命令行参数可能进入 shell 历史，敏感内容建议用 `-` 从标准输入读入。提交成功只表示写入队列，需看后续任务状态。
+
+## 本地数据与出错恢复
+
+使用 `--home 目录` 或环境变量 `LEGATO_HOME` 可指定单独的数据目录，服务与所有客户端须指向同一个目录。macOS 默认在 `~/Library/Application Support/com.legato.app`，Linux 默认在 `$XDG_DATA_HOME/legato` 或 `~/.local/share/legato`，Windows 默认在 `%LOCALAPPDATA%\Legato`。本地目录包含明文 SQLite 数据库及工作目录，使用本机权限保护，暂未加密。不要把它放入源码仓库或在多个设备间直接同步。
+
+服务通过文件锁选定一个执行进程。开始运行后写入原生线程标识相关事件。只有成功完成的任务才会把用户原文、提问与回答、最终回复及该工具的位置放在同一个事务中提交。切换时只补齐缺失的消息，按 `handoff.transferred` 可查。Claude 以带来源的用户文本接收，Codex 尽量保留原有角色。这里的交接位置表示 Runtime 已派发并完成的范围，工具内部压缩及隐藏状态无法据此还原。
+
+服务异常退出时，重启将遗留的 running、waiting 标成 unknown，撤回待答请求、丢弃该工具可能已变化的绑定，并将同会话后续排队的任务标成 blocked。异常输入仍可从 turns 查看。不会自动重复原生操作。Claude 执行中取消未取到原生回执时同样保留 unknown。操作前先核对原生记录。空闲 300 秒的通信超时不含等待用户答题的时间。
+
+## 从源码构建
+
+需要 Rust 1.89+、C 工具链和相应的本机 CLI。SQLite 随 Rust 依赖构建。使用 Claude 时另需 Node.js 与 SDK。开发版使用机器上的 Node.js，最终分发方式尚未确定。Codex 单独运行不需要 Node.js。
+
+```sh
+cargo build --release --locked
+npm ci --prefix bridge --ignore-scripts --omit=optional --no-audit --no-fund
+./target/release/legato-runtime doctor
+```
+
+将上面各条命令中的 `./legato-runtime` 替换为 `./target/release/legato-runtime`。Windows 的可执行文件加 .exe。程序查找 PATH 和常用位置，可通过 `LEGATO_CODEX`、`LEGATO_CLAUDE`、`LEGATO_NODE`、`LEGATO_BRIDGE` 指定受信任的绝对路径。macOS 在没有独立 Codex 时也检查已验证过的 ChatGPT 内置路径。原生配置由对应 CLI 管理。
+
+## 验证
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+python3 tests/local_cli.py ./target/release/legato-runtime
+python3 tests/local_cli.py ./target/release/legato-runtime --projects
+python3 tests/local_cli.py ./target/release/legato-runtime --permissions
+```
+
+集成测试要求 macOS、sandbox-exec、Python 3、已安装的 Codex、Claude Code 和 Node.js，以及上面的 npm 依赖。使用空 HOME、临时数据库、独立空工作区和只允许回环的网络策略。真实 CLI 连接模拟服务，检查原始请求的标记、会话恢复、重复投递、收件箱回传、活动轮中断与登录和额度错误的区分。测试不会验证商业账号或线上推理效果。
+
+早期验证环境为 macOS 27.0.1 arm64、Rust 1.100.0、Node.js 26.11.1、Claude Code 2.1.328、Agent SDK 0.3.273。Codex 已测独立 CLI 0.172.0 和 ChatGPT 内置 CLI 0.177.4。存储测试和本地往返测试通过。v0.2 验收使用独立 Codex CLI 和 Claude Code。新增的项目工具、文本附件与压缩策略详见[客户端手册](../docs/macos.md)。

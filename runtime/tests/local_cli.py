@@ -1,0 +1,307 @@
+"""macOS only. Actual Codex + Claude SDK, simulated model responses, no user account."""
+import json, os, shutil, sys, subprocess, tempfile, time, signal
+from pathlib import Path
+from fixture import fixture, marks, check, claude_env, codex_args, encode
+
+if sys.platform != 'darwin' or not __debug__:
+    raise SystemExit('Requires macOS sandbox-exec and enabled assertions.')
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(__file__).resolve().parents[1]
+srv = fixture()
+port = srv.server_port
+home = Path(tempfile.mkdtemp(prefix="legato-e2e-")).resolve()
+for name in ('.codex','.claude','workspace','tmp'):
+    (home/name).mkdir()
+(home/'.codex/config.toml').write_text('\n'.join(codex_args(port)[1:-1:2])+'\n')
+env = dict(PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', HOME=str(home),
+           LEGATO_HOME=str(home/'runtime'), TMPDIR=str(home/'tmp')+'/',
+           CODEX_HOME=str(home/'.codex'), CLAUDE_CONFIG_DIR=str(home/'.claude'),
+           LEGATO_BRIDGE=str(root/'bridge/claude.mjs'), LANG='en_US.UTF-8',
+           NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost',
+           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',DISABLE_AUTOUPDATER='1',
+           DISABLE_TELEMETRY='1',**claude_env(port))
+for cmd in ('codex','claude','node'):
+    key='LEGATO_'+cmd.upper()
+    env[key]=os.environ.get(key) or shutil.which(cmd)
+    assert env[key],cmd+' missing'
+policy = ('(version 1)(allow default)(deny network*)'
+          f'(allow network-outbound (remote tcp "localhost:{port}"))'
+          '(deny file-write* (subpath "/Users"))'
+          f'(allow file-write* (subpath {json.dumps(str(home))}))'
+          '(deny process-exec (literal "/usr/bin/security"))'
+          f'(deny file-read* (subpath {json.dumps(str(Path.home()/"Library/Keychains"))}))')
+base = ['/usr/bin/sandbox-exec','-p',policy,binary]
+options = {'cwd':home/'workspace','env':env,'text':True,'stdout':subprocess.PIPE,'stderr':subprocess.PIPE}
+
+def cli(*args, fail=False):
+    r=subprocess.run(base+list(map(str,args)),timeout=40,**options)
+    assert bool(r.returncode)==fail, (args[:2],r.stderr[:320])
+    return json.loads(r.stderr if fail else r.stdout)
+
+def wait_for(fn):
+    end=time.monotonic()+20
+    while time.monotonic()<end:
+        value=fn()
+        if value:return value
+        time.sleep(.15)
+    raise TimeoutError('runtime timeout: '+str(cli('list')))
+
+def desktop():
+    """Exercise the real macOS window against an isolated, loopback-only worker."""
+    from uuid import uuid4
+    import shlex
+    marker="Fixture-"+uuid4().hex[:10]
+    project='--project-ui' in sys.argv
+    file=home/'workspace/compat.ts'
+    if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
+    session=cli('new',marker,*([home/'workspace'] if project else []))['session']
+    assert session==1
+    assert shutil.which('nsh'),"nsh is required"
+    # Let the UI start the worker on first send. The executable it sees can
+    # only start the isolated worker using the synthetic credentials above.
+    launcher=home/'test-worker'
+    tool_env=env.copy()
+    if Path(binary).parent.name=='MacOS':
+        tool_env.pop('LEGATO_BRIDGE')
+    args=['/usr/bin/env','-i',*[k+'='+v for k,v in tool_env.items()],*base,'serve']
+    launcher.write_text('#!/bin/sh\nexec '+shlex.join(args)+'\n')
+    launcher.chmod(0o700)
+    tmp=root.parent/(marker+'.test.tsx')
+    try:
+        assert not cli('status')['worker']
+        case=(root/('tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        if os.environ.get('LEGATO_TEST_SHOTS'):
+            for tag in ('SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW'):
+                name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
+                case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
+        tmp.write_text(case)
+        srv.tool=('request_user_input',{'questions':[{'id':'choice','header':'兼容性','question':'保留哪个版本？','options':[
+            {'label':'v1','description':'保留旧版'},{'label':'v2','description':'升级'}]}]})
+        # Offer a tool only to Codex's last (plan mode) request.
+        srv.guard_prompt='第四轮'
+        if project:
+            srv.fix=True
+            srv.guard_prompt='让空数组'
+            srv.tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (items.length === 0) return undefined;\n  return items[0];'})
+        child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
+        child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
+        run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if project:
+            doc=cli('show',1)
+            print('project states',[(t['harness'],t['state'],t.get('error')) for t in doc['turns']],flush=True)
+            assert run.returncode==0 and cli('status')['worker']
+            a,b,c=doc['turns']
+            assert a['native']==c['native'] and a['options']['access']=='ask' and c['options']['access']=='ask'
+            assert b['options']['access']=='read' and 'items.length' in file.read_text()
+            assert 'items.length' in encode([x for x in srv.requests if x[0]=='codex'])
+            assert '空数组测试' in encode(srv.requests[-1])
+            assert 'first([])' in file.with_name('compat.test.ts').read_text()
+            assert len([e for e in doc['activity'] if e['kind']=='diff'])==2
+            print('desktop project approval + diff + review + return OK',flush=True)
+            return
+        doc=cli('show',2) if len(cli('list'))>1 else {'turns':[]}
+        print('turn states',[(t['harness'],t['state'],t.get('error')) for t in doc['turns']],flush=True)
+        assert run.returncode==0 and cli('status')['worker']
+        a,b,c=doc['turns']
+        assert a['native']==c['native'] and b['native']!=a['native']
+        assert b['handoff']['transferred']==[1,2] and c['handoff']['transferred']==[3,4]
+        assert '第一轮' in encode(srv.requests[1]) and '第二轮' in encode(srv.requests[2])
+        assert 'v1' in encode(srv.tool_result) and not cli('inbox')
+        assert [m['role'] for m in cli('show',3)['messages']]==['user','question','answer','assistant']
+        print('desktop relay and answer verified',flush=True)
+    finally:
+        tmp.unlink(missing_ok=True)
+        if cli('status')['worker']:
+            cli('stop')
+            for s in cli('list'):
+                for t in cli('show',s['session'])['turns']:
+                    if t['state'] in ('waiting','running'):
+                        cli('cancel',t['turn'])
+            wait_for(lambda:not cli('status')['worker'])
+
+def relay():
+    session=cli('new','测试会话')['session']
+    assert session==1
+    ids={}
+    for i,(h,indices) in enumerate([('claude',[0]),('codex',[0,1,2]),('claude',[0,1,2,3,4])]):
+        key=f'test-{i}'
+        t=cli('send',session,h,marks[i*2],'--key',key)['turn']
+        assert cli('send',session,h,marks[i*2],'--key',key)['deduplicated']
+        doc=cli('once')
+        turn=doc['turns'][-1]
+        assert turn['state']=='done',turn
+        assert len(doc['messages'])==2*i+2
+        assert turn['handoff']['transferred']==[[],[1,2],[3,4]][i]
+        assert ids.setdefault(h,turn['native'])==turn['native']
+        assert srv.requests[-1][0]==h
+        check(srv.requests[-1][1],indices)
+        assert cli('events',t)
+        print('turn',t,h,turn['handoff'],flush=True)
+    assert [m['body'] for m in cli('show',session)['messages'][:5]]==marks
+    assert len(ids)==2 and len(srv.requests)==3
+    assert cli('once')=={'idle':True}
+
+def errors():
+    for status,detail,expect in [(403,'用户额度不足','额度受限'),(403,'Not logged in','登录不可用')]:
+        srv.failure=(status,detail+' fixture-private-detail')
+        sid=cli('new','失败不进入原文')['session']
+        tid=cli('send',sid,'claude','合成测试')['turn']
+        doc=cli('once')
+        failed=doc['turns'][-1]
+        assert failed['state']=='failed' and expect in failed['error'],failed
+        assert not doc['messages'] and not doc['bindings']
+        assert 'fixture-private-detail' not in encode([doc,cli('events',tid)])
+        print('error classification',status,expect,'OK',flush=True)
+    srv.failure=None
+
+def questions():
+    worker=subprocess.Popen(base+['serve'],start_new_session=True,**options)
+    try:
+        wait_for(lambda:cli('status')['worker'])
+        cli('once',fail=True)
+        # Switch twice through the terminal client. The new Codex turn reuses its native thread.
+        typed='\n'.join(['/codex','再看一遍','/claude','结束检查','/exit',''])
+        chat=subprocess.run(base+['chat','1','claude'],input=typed,timeout=40,**options)
+        assert chat.returncode==0,(chat.stderr[:210],chat.stdout[-240:])
+        view=cli('show',1)
+        turns=view['turns']
+        assert len(turns)==5 and all(t['state']=='done' for t in turns),turns[-2:]
+        assert turns[3]['native']==turns[1]['native'] and turns[4]['native']==turns[0]['native']
+        assert turns[3]['handoff']['transferred']==[5,6] and turns[4]['handoff']['transferred']==[7,8]
+        assert marks[4] in encode(srv.requests[-2][1]) and '再看一遍' in encode(srv.requests[-1][1])
+        print('chat switching + native reuse OK',flush=True)
+        for h in ['claude','codex']:
+            q='保留哪个版本？'
+            opts=[{'label':'v1','description':'保留旧版'},{'label':'v2','description':'升级'}]
+            if h=='claude':
+                srv.tool=('AskUserQuestion',{'questions':[{'question':q,'header':'兼容性','multiSelect':False,'options':opts}]})
+            else:
+                srv.tool=('request_user_input',{'questions':[{'id':'choice','header':'兼容性','question':q,'options':opts}]})
+            srv.tool_result=None
+            sid=cli('new','独立问答')['session']
+            t=cli('send',sid,h,'确认版本',*(['--plan'] if h=='codex' else []))['turn']
+            source=wait_for(lambda:cli('inbox') or (cli('show',sid)['turns'][-1]['state'] not in ('running','waiting','queued') and ['finished']))
+            assert source[0]!='finished',(h,cli('show',sid)['turns'][-1])
+            req=source[0]
+            assert req['turn']==t and req['fields'][0]['question']==q
+            assert cli('inbox')==source
+            cli('answer',req['id'],'v1')
+            cli('answer',req['id'],'v2',fail=True)
+            wait_for(lambda:cli('show',sid)['turns'][-1]['state'] not in ['queued','waiting','running'])
+            doc=cli('show',sid)
+            assert doc['turns'][-1]['state']=='done',doc['turns']
+            assert 'v1' in encode(srv.tool_result)
+            assert [x['role'] for x in doc['messages']]==['user','question','answer','assistant']
+            assert not cli('inbox')
+            print('question',h,'OK',flush=True)
+        srv.tool=None
+        srv.delay=True
+        sid=cli('new','停止执行')['session']
+        t=cli('send',sid,'codex','等待中断')['turn']
+        assert srv.started.wait(10)
+        cli('cancel',t)
+        wait_for(lambda:cli('show',sid)['turns'][-1]['state']!='running')
+        assert cli('show',sid)['turns'][-1]['state']=='cancelled',cli('show',sid)['turns']
+        assert cli('events',t)[-1]['kind']=='interrupted'
+        print('active cancellation OK',flush=True)
+        srv.release.set()
+        cli('stop')
+        assert worker.wait(timeout=8)==0
+    finally:
+        if worker.poll() is None:
+            os.killpg(worker.pid,signal.SIGTERM)
+            worker.wait(timeout=4)
+
+def permissions():
+    for h in ['claude','codex']:
+        models=cli('models',h)
+        assert models and all(m['id'] and m['title'] and isinstance(m['levels'],list) for m in models),models
+        print(h,len(models),'models, native listing OK',flush=True)
+    assert not srv.requests
+    path=home/'workspace/notes.md'
+    for case,h in [('deny','claude'),('stale','codex'),('read','claude'),('reject-command','codex'),('approve-command','claude'),('auto','codex')]:
+        path.write_text('before')
+        sid=cli('new',case,path.parent)['session']
+        command=case.endswith('command')
+        name='legato_run' if command else 'legato_edit'
+        args={'command':'python3 -m unittest'} if command else {'path':path.name,'old':'before','new':'after'}
+        srv.tool=(('mcp__legato__' if h=='claude' else '')+name,args)
+        srv.tool_result=None
+        mode=case if case in ('read','auto') else 'ask'
+        t=cli('send',sid,h,'项目验证','--access',mode)['turn']
+        process=subprocess.Popen(base+['once'],**options)
+        try:
+            if mode=='ask':
+                req=wait_for(lambda:cli('inbox') or process.poll()!=None)
+                assert isinstance(req,list),(case,cli('events',t))
+                assert req[0]['fields'][0]['kind']==('command' if command else 'write')
+                q=req[0]['id']
+                if case=='stale':path.write_text('manual change')
+                cli('answer',q,'ok',fail=True)
+                decision='批准' if case in ('stale','approve-command') else '拒绝'
+                cli('answer',q,encode({'decision':decision,'feedback':'keep original'}))
+                cli('answer',q,'批准',fail=True)
+            out,err=process.communicate(timeout=25)
+            assert not process.returncode,err
+            doc=json.loads(out)
+            log=doc['activity'][-1]['data']
+            assert doc['turns'][-1]['state']=='done',doc['turns']
+            assert log['ok']==(case in ('auto','approve-command')),(case,log)
+            assert path.read_text()=={'auto':'after','stale':'manual change'}.get(case,'before')
+            if case in ('deny','reject-command'):assert 'keep original' in encode(srv.tool_result)
+            if case=='stale':assert '文件已改变' in log['body']
+            print(case,h,'OK',flush=True)
+        finally:
+            if process.poll() is None:process.kill();process.wait()
+
+def projects():
+    for h in ['claude','codex']:
+        sid=cli('new','项目写入',home/'workspace')['session']
+        path=home/'workspace'/(h+'.txt')
+        path.write_text('original\n')
+        srv.tool=(('mcp__legato__' if h=='claude' else '')+'legato_edit',{'path':path.name,'old':'original','new':'verified-'+h})
+        srv.tool_result=None
+        t=cli('send',sid,h,'调整文件','--access','ask')['turn']
+        process=subprocess.Popen(base+['once'],**options)
+        try:
+            req=wait_for(lambda:cli('inbox') or process.poll()!=None)
+            print(h,'tools',srv.offered,'events',encode(cli('events',t))[:750],str(srv.tool_result)[:300],flush=True)
+            assert isinstance(req,list),cli('show',sid)['turns']
+            assert path.read_text()=='original\n' and '+verified-'+h in req[0]['fields'][0]['patch']
+            cli('answer',req[0]['id'],'批准')
+            out,err=process.communicate(timeout=25)
+            assert not process.returncode,err
+            assert path.read_text()=='verified-'+h+'\n',out[:400]
+            assert json.loads(out)['turns'][-1]['state']=='done',out[:600]
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        srv.tool=None
+        next_h='codex' if h=='claude' else 'claude'
+        cli('send',sid,next_h,'Review 刚才的实现')
+        view=cli('once')
+        assert view['turns'][-1]['state']=='done',view['turns']
+        assert '+verified-'+h in encode(srv.requests[-1]),srv.requests[-1]
+        if h=='codex':
+            cli('send',sid,h,'检查一下文件位置')
+            continued=cli('once')
+            assert continued['turns'][-1]['state']=='done' and 'legato_edit' in srv.offered,srv.offered
+        print(h,'approved, on-disk diff and review transfer OK',flush=True)
+try:
+    if '--permissions' in sys.argv[2:]:
+        permissions()
+    elif '--projects' in sys.argv[2:]:
+        projects()
+    elif '--desktop'  in sys.argv[2:]:
+        desktop()
+    else:
+        relay()
+        errors()
+        questions()
+finally:
+    srv.release.set()
+    srv.shutdown()
+    srv.server_close()
+    shutil.rmtree(home)
+

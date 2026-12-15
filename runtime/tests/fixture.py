@@ -1,0 +1,94 @@
+"""Local test server. Model responses are synthetic."""
+import json, threading, hashlib, gzip, uuid, http.server
+marks=['U1·兼容 v1；不要改旧接口。\n记录号 042。','A1·已保留旧接口，并增加适配层。','U2·逐项检查兼容性。','A2·① 保留旧字段。② 补上空数组测试。','U3·只处理第二项。']
+def encode(v):return json.dumps(v,ensure_ascii=False,separators=(',',':'))
+def blocks(raw):
+    for m in raw:
+        if m.get('role') not in ('user','assistant'):continue
+        c=m.get('content',[])
+        if isinstance(c,str):yield m['role'],c
+        else:
+            for x in c:
+                if isinstance(x,dict) and 'text' in x:yield m['role'],x['text']
+def check(rows,ids):
+    seq=[]
+    for role,t in rows:
+        for i in sorted((i for i,x in enumerate(marks) if x in t),key=lambda i:t.index(marks[i])):
+            seq.extend([{'id':i+1,'role':role,'literal':True}]*t.count(marks[i]))
+    assert [x['id']-1 for x in seq]==ids,seq
+    return seq
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a):pass
+    def reply(self,data,mime='application/json',status=200):
+        body=data.encode()
+        self.send_response(status); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(body))); self.end_headers()
+        try:self.wfile.write(body)
+        except BrokenPipeError:pass
+    def do_GET(self):
+        self.reply('{"data":[],"object":"list"}')
+    def do_POST(self):
+        raw=self.rfile.read(int(self.headers.get('Content-Length','0')))
+        if self.headers.get('Content-Encoding')=='gzip':raw=gzip.decompress(raw)
+        if not raw.startswith(b'{'):self.send_error(400);return
+        msg=json.loads(raw)
+        if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
+        self.server.offered=[x.get('name','') for x in msg.get('tools',[])]
+        if self.path.split('?')[0].endswith('/responses'):
+            self.server.payload=msg.get('input',[])
+            rows=list(blocks(self.server.payload))
+            self.server.requests.append(('codex',rows))
+            if self.server.delay:
+                self.server.started.set();self.server.release.wait(12)
+            item={'type':'message','id':'msg_L2','role':'assistant','status':'completed','content':[{'type':'output_text','text':marks[3],'annotations':[]}]}
+            if self.server.tool and self.server.guard_prompt in encode(rows):
+                self.server.offered=[x.get('name','') for x in msg.get('tools',[])]
+                self.server.request_paths=[x.get('name') for x in msg.get('tools',[]) if 'request_user_input' in encode(x)]
+                results=[x for x in msg['input'] if x.get('type')=='function_call_output']
+                if not results:
+                    item={'type':'function_call','id':'fc_fixture','call_id':'call_qa','name':self.server.tool[0],'arguments':encode(self.server.tool[1]),'status':'completed'}
+                else:self.server.tool_result=results
+            events=[('response.created',{'response':{'id':'resp_L2','status':'in_progress','output':[]}}),
+                    ('response.output_item.added',{'output_index':0,'item':dict(item,status='in_progress',content=[])}),
+                    ('response.output_text.delta',{'item_id':'msg_L2','output_index':0,'content_index':0,'delta':marks[3]}),
+                    ('response.output_item.done',{'output_index':0,'item':item}),
+                    ('response.completed',{'response':{'id':'resp_L2','status':'completed','output':[item]}})]
+            if item['type']=='function_call':
+                events.pop(2);events[1][1]['item']=dict(item,status='in_progress',arguments='')
+        elif '/messages' in self.path:
+            if self.server.failure:
+                status,detail=self.server.failure
+                return self.reply(encode({'type':'error','error':{'type':'authentication_error','message':detail}}),status=status)
+            self.server.payload=msg['messages']
+            rows=list(blocks(self.server.payload))
+            self.server.requests.append(('claude',rows))
+            fixing=self.server.fix and '修复第二个问题' in encode(rows)
+            finish='end_turn'
+            content={'type':'text','text':marks[1] if marks[4] not in encode(rows) else '收到第二项。'}
+            if self.server.fix:content['text']='在 `first()` 中增加了空数组判断，原有调用方式保持不变。'
+            if fixing:content['text']='已补上空数组测试，保留旧接口。'
+            start={'type':'text','text':''}
+            delta={'type':'text_delta','text':content['text']}
+            call='toolu_legato2' if fixing else 'toolu_legato1'
+            if self.server.tool and self.server.guard_prompt in encode(rows) and not any('tool_result' in encode(x) and call in encode(x) for x in msg['messages']):
+                obj=(self.server.tool[0],{'path':'compat.test.ts','old':'','new':"import { first } from './compat';\nimport assert from 'node:assert/strict';\nassert.equal(first([]), undefined);\n"}) if fixing else self.server.tool
+                finish='tool_use'
+                content={'type':'tool_use','id':call,'name':obj[0],'input':obj[1]}
+                start=dict(content,input={});delta={'type':'input_json_delta','partial_json':encode(obj[1])}
+            if self.server.tool and self.server.guard_prompt in encode(rows) and finish=='end_turn':
+                self.server.tool_result=[v for m in msg['messages'] if isinstance(m.get('content'),list) for v in m['content'] if v.get('type')=='tool_result']
+            obj={'id':'msg_'+uuid.uuid4().hex,'type':'message','role':'assistant','model':msg['model'],'content':[],'stop_reason':None,'stop_sequence':None,'usage':{'input_tokens':101,'output_tokens':1}}
+            if not msg.get('stream'):return self.reply(encode(dict(obj,content=[content],stop_reason=finish)))
+            events=[('message_start',{'message':obj}),('content_block_start',{'index':0,'content_block':start}),('content_block_delta',{'index':0,'delta':delta}),
+                    ('content_block_stop',{'index':0}),('message_delta',{'delta':{'stop_reason':finish,'stop_sequence':None},'usage':{'output_tokens':23}}),('message_stop',{})]
+        else:return self.send_error(404)
+        self.reply(''.join('event: '+e+'\ndata: '+encode(dict(d,type=e))+'\n\n' for e,d in events),'text/event-stream')
+def fixture():
+    server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    server.requests=[];server.tool=None;server.tool_result=None;server.failure=None;server.guard_prompt=''
+    server.fix=False;server.delay=False;server.started=threading.Event();server.release=threading.Event()
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    return server
+def claude_env(port):
+    return {'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{port}','ANTHROPIC_API_KEY':'local-fixture-only','ANTHROPIC_MODEL':'claude-sonnet-4-6'}
+def codex_args(port):
+    return ['-c','model_provider="fixture"','-c','model_providers.fixture.name="LegatoFixture"','-c',f'model_providers.fixture.base_url="http://127.0.0.1:{port}/v1"','-c','model_providers.fixture.wire_api="responses"','-c','model="gpt-5.4"','app-server']

@@ -1,0 +1,31 @@
+pub mod adapter;
+pub mod catalog;
+pub mod client;
+mod codex;
+pub mod db;
+mod inbox;
+pub mod service;
+mod transport;
+mod workspace;
+use anyhow::{Context, Result};
+use std::{env, path::PathBuf};
+
+pub fn default_home() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("LEGATO_HOME") {
+        return Ok(path.into());
+    }
+    #[cfg(target_os = "macos")]
+    let path = PathBuf::from(env::var_os("HOME").context("请指定 --home")?)
+        .join("Library/Application Support/com.legato.app");
+    #[cfg(windows)]
+    let path = PathBuf::from(env::var_os("LOCALAPPDATA").context("请指定 --home")?).join("Legato");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let path = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|s| PathBuf::from(s).join(".local/share")))
+        .context("请指定 --home")?
+        .join("legato");
+    Ok(path)
+}
+#[cfg(test)]
+mod tests;

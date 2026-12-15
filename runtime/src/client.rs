@@ -1,0 +1,416 @@
+//! Local desktop client. The process holding worker.lock is the only executor.
+use crate::{adapter, db::Store, default_home, service};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub struct Client {
+    store: Store,
+    previous: Option<(i64, i64, bool, bool)>,
+}
+
+fn binary() -> Result<PathBuf> {
+    if let Some(p) = env::var_os("LEGATO_RUNTIME") {
+        let p = PathBuf::from(p);
+        ensure!(
+            p.is_absolute() && p.is_file(),
+            "LEGATO_RUNTIME 必须指向可执行文件"
+        );
+        return Ok(p);
+    }
+    let name = if cfg!(windows) {
+        "legato-runtime.exe"
+    } else {
+        "legato-runtime"
+    };
+    let exe = env::current_exe()?;
+    let dir = exe.parent().context("应用目录不可用")?;
+    let sibling = dir.join(name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    if dir.ends_with("Contents/MacOS") {
+        bail!("缺少内置 Runtime，请重新打包应用")
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [root.join("target/release").join(name), root.join(name)]
+        .into_iter()
+        .find(|p| p.is_file())
+        .context("请先在 runtime 目录编译 legato-runtime")
+}
+
+fn start(db: &Store) -> Result<()> {
+    let state = service::status(db, false)?;
+    ensure!(state["draining"] != true, "服务正在停止，请稍后再试");
+    if state["worker"] == true {
+        return Ok(());
+    }
+    let mut cmd = Command::new(binary()?);
+    cmd.arg("--home")
+        .arg(&db.home)
+        .arg("serve")
+        .current_dir(&db.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    // Reap on exit while the window is alive. Quitting the UI never kills the worker.
+    let mut child = cmd.spawn().context("无法启动 Runtime")?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    for _ in 0..80 {
+        thread::sleep(Duration::from_millis(40));
+        let state = service::status(db, false)?;
+        if state["worker"] == true && state["draining"] == false {
+            return Ok(());
+        }
+    }
+    bail!("未收到 Runtime 的启动确认，请检查本地目录与可执行文件")
+}
+
+fn bridge_file() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("LEGATO_BRIDGE") {
+        return Some(path.into());
+    }
+    binary()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("bridge/claude.mjs")))
+        .filter(|p| p.is_file())
+        .or_else(|| adapter::bridge().ok())
+}
+
+fn tools() -> Value {
+    let sdk = bridge_file()
+        .filter(|p| p.is_file())
+        .and_then(|p| {
+            p.parent()
+                .map(|d| d.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json"))
+        })
+        .is_some_and(|p| p.is_file());
+    json!({"codex":adapter::executable("codex").is_ok(),"claude":adapter::executable("claude").is_ok(),
+        "node":adapter::executable("node").is_ok(),"sdk":sdk,"runtime":binary().is_ok()})
+}
+
+pub fn pick_folder() -> Result<Value> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "选择 Legato 项目目录")"#,
+            ])
+            .output()?;
+        if !out.status.success() {
+            if String::from_utf8_lossy(&out.stderr).contains("-128") {
+                return Ok(Value::Null);
+            }
+            bail!("无法打开目录选择器")
+        }
+        let path =
+            PathBuf::from(String::from_utf8(out.stdout)?.trim_end_matches('\n')).canonicalize()?;
+        Ok(json!(path))
+    }
+    #[cfg(not(target_os = "macos"))]
+    bail!("请在 macOS 上选择项目")
+}
+
+fn number(v: &Value, name: &str) -> Result<i64> {
+    v[name]
+        .as_i64()
+        .filter(|n| *n >= 0)
+        .context("无效的本地编号")
+}
+fn string<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
+    v[name].as_str().context("缺少文本参数")
+}
+
+impl Client {
+    pub fn open() -> Result<Self> {
+        Ok(Self {
+            store: Store::open(&default_home()?)?,
+            previous: None,
+        })
+    }
+    fn snapshot(&mut self, sid: i64, force: bool) -> Result<Value> {
+        let db = &self.store;
+        let status = service::status(db, false)?;
+        // Read the revision before the data, so a concurrent commit is never skipped.
+        let revision: i64 = db.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let stamp = (
+            sid,
+            revision,
+            status["worker"] == true,
+            status["draining"] == true,
+        );
+        if !force && self.previous == Some(stamp) {
+            return Ok(Value::Null);
+        }
+        let mut sessions = db.list()?;
+        let scratch = db.home.join("scratch");
+        let mut active = Vec::new();
+        let mut stmt=db.db.prepare("SELECT id,session,state,harness FROM turns WHERE state IN ('queued','running','waiting','blocked') ORDER BY id")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?})))?{
+            active.push(row?);
+        }
+        for session in sessions.as_array_mut().unwrap() {
+            if Path::new(session["cwd"].as_str().unwrap()).starts_with(&scratch) {
+                session["cwd"] = Value::Null;
+            }
+        }
+        let mut view = Value::Null;
+        if sid > 0 {
+            view = db.show(sid)?;
+            for turn in view["turns"].as_array_mut().unwrap() {
+                if matches!(turn["state"].as_str(), Some("running" | "waiting")) {
+                    let partial:String=db.db.query_row(
+                        "SELECT coalesce(group_concat(piece,''),'') FROM (SELECT json_extract(data,'$') AS piece FROM events WHERE turn=? AND kind='delta' ORDER BY id)",
+                        [turn["turn"].as_i64().unwrap()],|r|r.get(0))?;
+                    turn["partial"] = json!(partial);
+                }
+            }
+        }
+        let data = json!({"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,
+            "worker":stamp.2,"draining":stamp.3,"tools":tools()});
+        self.previous = Some(stamp);
+        Ok(data)
+    }
+    fn handle(&mut self, v: &Value) -> Result<Value> {
+        let op = string(v, "op")?;
+        if op == "snapshot" {
+            return self.snapshot(number(v, "session")?, v["force"] == true);
+        }
+        // SQLite data_version only changes for commits from other connections.
+        self.previous = None;
+        let db = &mut self.store;
+        match op {
+            "rename" => {
+                let title = string(v, "title")?.trim();
+                ensure!(
+                    !title.is_empty() && title.chars().count() <= 100,
+                    "名称需要 1 到 100 个字符"
+                );
+                ensure!(
+                    db.db.execute(
+                        "UPDATE sessions SET title=? WHERE id=?",
+                        rusqlite::params![title, number(v, "session")?]
+                    )? == 1,
+                    "找不到会话"
+                );
+                Ok(json!(true))
+            }
+            "archive" => {
+                let sid = number(v, "session")?;
+                if v["archive"] == true {
+                    ensure!(db.db.execute("INSERT OR IGNORE INTO archived SELECT id FROM sessions WHERE id=? AND NOT EXISTS(SELECT 1 FROM turns WHERE session=sessions.id AND state IN ('queued','waiting','running','blocked'))",[sid])?==1,"请先结束会话中的任务");
+                } else {
+                    db.db
+                        .execute("DELETE FROM archived WHERE session=?", [sid])?;
+                }
+                Ok(json!(true))
+            }
+            "models" => crate::catalog::models(string(v, "harness")?, &db.home),
+            "defaults" | "files" | "read" | "save" | "status" | "terminal" => {
+                let sid = number(v, "session")?;
+                let root = if sid > 0 {
+                    PathBuf::from(db.db.query_row(
+                        "SELECT cwd FROM sessions WHERE id=?",
+                        [sid],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                } else {
+                    PathBuf::from(string(v, "cwd")?)
+                };
+                ensure!(
+                    root.is_absolute()
+                        && root.is_dir()
+                        && root.canonicalize()? == root
+                        && !root.starts_with(db.home.join("scratch")),
+                    "请选择项目文件夹"
+                );
+                match op {
+                    "defaults" => {
+                        if let Some(access) = v["access"].as_str() {
+                            ensure!(
+                                matches!(access, "read" | "ask" | "auto"),
+                                "不能保存完全访问"
+                            );
+                            db.db.execute(
+                                "INSERT OR REPLACE INTO project_defaults(cwd,access) VALUES(?,?)",
+                                rusqlite::params![root.to_str(), access],
+                            )?;
+                        }
+                        Ok(json!(db.db.query_row("SELECT coalesce((SELECT access FROM project_defaults WHERE cwd=?),'read')",[root.to_str()],|r|r.get::<_,String>(0))?))
+                    }
+                    "files" => Ok(json!(crate::workspace::list(&root, string(v, "path")?)?)),
+                    "read" => Ok(json!(crate::workspace::read(&root, string(v, "path")?)?)),
+                    "save" => crate::workspace::manual(
+                        &root,
+                        string(v, "path")?,
+                        string(v, "before")?,
+                        string(v, "text")?,
+                    ),
+                    "terminal" => crate::workspace::terminal(&root),
+                    _ => Ok(json!(crate::workspace::git_status(&root)?)),
+                }
+            }
+            "start" => {
+                start(db)?;
+                service::status(db, false)
+            }
+            "stop" => service::status(db, true),
+            "send" => {
+                let mut sid = number(v, "session")?;
+                let h = string(v, "harness")?;
+                let text = string(v, "text")?;
+                ensure!(!text.trim().is_empty(), "请输入内容");
+                ensure!(matches!(h, "claude" | "codex"), "请选择可用的工具");
+                let plan = v["plan"] == true;
+                ensure!(!plan || h == "codex", "只有 Codex 支持计划模式");
+                let tools = tools();
+                ensure!(tools[h] == true, "本机未找到对应 CLI");
+                if h == "claude" {
+                    ensure!(
+                        tools["node"] == true && tools["sdk"] == true,
+                        "需要 Node.js 与 Claude Agent SDK"
+                    )
+                }
+                if sid == 0
+                    && let Some(path) = v["cwd"].as_str()
+                {
+                    ensure!(
+                        Path::new(path).is_absolute() && Path::new(path).is_dir(),
+                        "项目目录已不可用"
+                    )
+                }
+                if service::status(db, false)?["worker"] != true {
+                    let queued: bool = db.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE state='queued')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(!queued, "已有待执行任务，请先在本机菜单中启动服务");
+                }
+                start(db)?;
+                if sid == 0 {
+                    let title = text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(40)
+                        .collect::<String>();
+                    sid = db.create(&title, v["cwd"].as_str().map(Path::new))?["session"]
+                        .as_i64()
+                        .unwrap();
+                }
+                let settings = json!({"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let sent = db.dispatch(
+                    sid,
+                    h,
+                    text,
+                    &Uuid::new_v4().to_string(),
+                    v["queue"] == true,
+                    plan,
+                    &settings,
+                )?;
+                Ok(json!({"session":sid,"turn":sent["turn"]}))
+            }
+            "answer" => db.answer(number(v, "id")?, string(v, "answer")?),
+            "cancel" => db.cancel(number(v, "id")?),
+            "release" => db.release(number(v, "session")?),
+            _ => bail!("无法识别的客户端操作"),
+        }
+    }
+    pub fn request(&mut self, raw: &str) -> String {
+        match serde_json::from_str::<Value>(raw)
+            .map_err(Into::into)
+            .and_then(|v| self.handle(&v))
+        {
+            Ok(data) => json!({"data":data}).to_string(),
+            Err(e) => json!({"error":e.to_string()}).to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn desktop_observes_external_commits_and_closes_answer_once() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut ui = Client {
+            store: Store::open(tmp.path())?,
+            previous: None,
+        };
+        let mut worker = Store::open(tmp.path())?;
+        let first = ui.snapshot(0, false)?;
+        assert_eq!(first["sessions"], json!([]));
+        assert!(ui.snapshot(0, false)?.is_null());
+        worker.create("测试", None)?;
+        worker.enqueue(1, "codex", "版本", "a", false, true)?;
+        let job = worker.claim()?.unwrap();
+        worker.event(job.id, "delta", &json!("需要"))?;
+        worker.event(job.id, "delta", &json!("确认"))?;
+        let next = ui.snapshot(1, false)?;
+        assert_eq!(next["sessions"][0]["cwd"], Value::Null);
+        assert_eq!(next["current"]["turns"][0]["partial"], "需要确认");
+        assert!(ui.snapshot(1, false)?.is_null());
+        worker.ask(
+            job.id,
+            "q",
+            &[json!({"id":"v","question":"版本？","free":true})],
+        )?;
+        let inbox = ui.snapshot(1, false)?;
+        assert_eq!(inbox["inbox"][0]["turn"], job.id);
+        let answer = json!({"op":"answer","id":1,"answer":"v1"});
+        ui.handle(&answer)?;
+        assert!(ui.handle(&answer).is_err());
+        assert_eq!(ui.snapshot(1, false)?["inbox"], json!([]));
+        worker.forwarded(job.id, 1)?;
+        worker.commit(&job, "test", "id", "继续兼容")?;
+        let done = ui.snapshot(1, false)?;
+        assert_eq!(done["current"]["messages"][3]["body"], "继续兼容");
+        assert_eq!(done["active"], json!([]));
+        assert!(done["current"]["turns"][0].get("partial").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_dispatch_before_launch() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut ui = Client {
+            store: Store::open(tmp.path())?,
+            previous: None,
+        };
+        for v in [
+            json!({"op":"send","text":" ","session":0,"harness":"codex"}),
+            json!({"op":"send","text":"hi","session":0,"harness":"unknown"}),
+            json!({"op":"send","text":"hi","session":0,"harness":"claude","plan":true}),
+            json!({"op":"unknown"}),
+        ] {
+            assert!(ui.handle(&v).is_err());
+        }
+        assert_eq!(ui.store.list()?, json!([]));
+        assert_eq!(service::status(&ui.store, false)?["worker"], false);
+        Ok(())
+    }
+}

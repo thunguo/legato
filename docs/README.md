@@ -1,0 +1,41 @@
+# Legato 产品文档 V1.0
+
+2026 年 12 月 15 日　·　产品定义与验收基线
+
+先读 [产品需求文档](PRD.md)。它定义了从一次普通对话到多工具协作、图执行、审批和后台自动化的完整体验。**V1.0 指文档版本。** [项目运行说明](../README.md) 包括 Native Shell 的 macOS 客户端及 [独立运行服务](architecture/runtime.md)。本文档不代表产品已经发布。
+
+## 如何使用
+
+| 要回答的问题 | 阅读顺序 |
+| --- | --- |
+| 产品服务谁，边界在哪里 | [定位](product/vision.md) → [术语](product/glossary.md) → [信息架构](product/information-architecture.md) |
+| 哪些行为已经确认 | [需求与验收](product/requirements.md) → [跨模块验收场景](product/acceptance.md) |
+| 哪些问题还要决定或实验 | [产品决策与工程验证](product/decisions.md) |
+| 普通聊天和协作如何衔接 | [会话](design/session.md) → [输入区](design/composer.md) → [工作流](design/workflow.md) |
+| 首次启动、项目和后台任务 | [本地开始与项目](design/project.md) → [独立运行与自动化](architecture/runtime.md) |
+| 不回原会话如何处理决定 | [收件箱](design/inbox.md) → [移动端](design/mobile.md) |
+| macOS 用什么检验视觉与交互 | [视觉规范](design/design-system.md) → [窗口布局](design/layout.md) |
+| 如何验证接入和交接 | [职责划分](architecture/overview.md) → [Harness 接入](architecture/harness.md) → [上下文](architecture/context.md) |
+| Rust 和 Node.js 各自负责什么 | [架构决定与协议实验](architecture/sdk-bridge.md) |
+| 执行状态、文件与设备如何协作 | [调度与交互信道](architecture/orchestration.md) → [工作区](architecture/workspace-sync.md) → [云端边界](architecture/cloud.md) |
+
+## 状态与变更规则
+
+- **已确认需求** 使用 R 编号。产品承诺以需求表为准，主文档提供情境和解释。R01–R18 保留原编号，新增 R19–R35 覆盖后续讨论。
+- **待决问题** 使用 Q 编号。已解决部分保留来由，未决表只列剩余问题。建议默认值、画面位置和原型取舍不自动升级为已确认需求。
+- **待实测假设** 使用 V 编号。交互演示、真实 Harness、本机后台及跨设备实测分别记录。在取得证据前不把候选接口当成完整兼容。
+- **工程建议** 说明实现需保留的事实和验证边界。[ADR 001](architecture/sdk-bridge.md) 记录已确认的进程边界。具体数据模型、通信格式、同步与加密协议仍待验证。
+
+## 本次归并
+
+本版以历轮产品讨论、实现前决策纪要和 Legato Studio 的逐项审批版为依据。早期建议与已确认需求冲突时，按最新决定更新本套文档。原型里的样例模型、设备、倒计时和文件均为演示数据。
+
+| 原资料中的分歧 | V1.0 的处理 |
+| --- | --- |
+| 多选发送与工作流启动 | 固定独立并行、主持讨论、切换派发和只读自动执行规则 |
+| 收件箱与写入 | 一组请求分项处理，批准与工作完成分别记录 |
+| 项目指令与记忆 | 用户维护项目指令，所选 Harness 可提取并更新项目记忆，提供来源与撤销 |
+| 账号、运行与自动化 | 本地无需账号，后台可独立运行，每次自动化有独立会话 |
+| 普通写入与候选合入 | 普通获准写入当前工作区，竞争候选使用同一起点的独立副本 |
+
+后续决定先更新需求编号、未决项和验收，再同步关联页面。验证记录附平台、工具版本、复现步骤和结果。

@@ -1,0 +1,42 @@
+import { mount, View, Text, platform } from "nsh";
+import { Window } from "nsh/desktop";
+import { client } from "./ui/client";
+import { Sidebar, Header, navigation } from "./ui/navigation";
+import { Panel } from "./ui/panel";
+import { Chat } from "./ui/chat";
+import { Inbox, Running } from "./ui/requests";
+import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
+
+function App(){
+  const c=client();
+  const nav=navigation(c);
+  return <View style={{flex:1,flexDirection:"row"}}>
+    <If when={c.visibleSide()}><Sidebar c={c} nav={nav}/></If>
+    <View style={{flex:1,minWidth:0,backgroundColor:theme().paper}}>
+      <Header c={c} nav={nav}/>
+      <If when={c.error()}>
+        <View role="alert" style={{...row,paddingHorizontal:22,paddingVertical:4,gap:8}}>
+          <Icon name="circle_alert" color={theme().orange}/>
+          <Text style={{...text(13,400,theme().orange),flex:1}}>{c.error()}</Text>
+          <IconButton icon="x" label="关闭提示" action={()=>c.error.set("")}/>
+        </View>
+      </If>
+      <If when={c.ready()&&!c.data().worker&&c.data().active.length}>
+        <View style={{...row,paddingHorizontal:22,paddingVertical:5,gap:8}}>
+          <Text style={{...text(13,400,theme().orange),flex:1}}>本地服务已停止，任务状态需要核对。</Text>
+          <Button label="启动服务" action={()=>void c.act("start")}/>
+        </View>
+      </If>
+      <If when={c.page()==="chat"}><Chat c={c}/></If>
+      <If when={c.page()==="inbox"}><Inbox c={c}/></If>
+      <If when={c.page()==="running"}><Running c={c}/></If>
+    </View>
+    <Panel c={c}/>
+  </View>;
+}
+
+mount(()=><Window id="main" title="Legato" titleBar={platform.os==="macos"?{style:"hidden",height:58}:undefined}
+  defaultSize={{width:1220,height:790}} minSize={{width:820,height:540}} restoreBounds defaultPosition="center">
+  {App}
+</Window>);
+

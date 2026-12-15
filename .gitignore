@@ -1,0 +1,78 @@
+# Native Shell 和 Rust 构建产物，保留 nsh.lock 和各 crate 的 Cargo.lock
+.nsh/
+target/
+/runtime/legato-runtime
+/runtime/legato-runtime.exe
+/build/
+/dist/
+/out/
+
+# Node.js 桥接依赖和 TypeScript 缓存，保留 package-lock.json
+node_modules/
+*.tsbuildinfo
+.npm/
+.cache/
+
+# Python 测试环境和桌面集成测试临时入口
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/Fixture-??????????.test.tsx
+/coverage/
+
+# Runtime 本地会话、SQLite 辅助文件、升级备份和原子写入临时文件
+/.legato-home/
+legato.sqlite3
+legato.sqlite3-*
+before-v*-*.sqlite3
+worker.lock
+.legato-????????-????-????-????-????????????
+
+# 本地配置与签名凭据，保留可共享的配置示例
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.jks
+*.keystore
+key.properties
+
+# 平台工具缓存和安装包
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.dSYM/
+.gradle/
+.cxx/
+local.properties
+*.app/
+*.dmg
+*.ipa
+*.apk
+*.aab
+*.msix
+*.AppImage
+/Legato*.zip
+
+# 本机编辑器、系统文件与日志
+.idea/
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+*.log

@@ -1,0 +1,153 @@
+use crate::db::Store;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{TransactionBehavior, params};
+use serde_json::{Value, json};
+
+impl Store {
+    pub fn inbox(&self) -> Result<Value> {
+        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',t.session,'title',s.title,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session WHERE q.state='pending' AND t.state='waiting' AND t.cancel=0 ORDER BY q.id")?;
+        let list = st
+            .query_map([], |row| row.get::<_, Value>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Value::Array(list))
+    }
+    pub fn ask(&mut self, turn: i64, key: &str, fields: &[Value]) -> Result<i64> {
+        ensure!(!fields.is_empty(), "问题列表为空");
+        let mut unique = std::collections::HashSet::new();
+        for f in fields {
+            let id = f["id"].as_str().context("缺少问题标识")?;
+            ensure!(
+                !id.is_empty() && unique.insert(id) && f["question"].is_string(),
+                "问题格式无效"
+            );
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            tx.execute(
+                "UPDATE turns SET state='waiting' WHERE id=? AND state='running' AND cancel=0",
+                [turn]
+            )? == 1,
+            "任务已过期"
+        );
+        tx.execute(
+            "INSERT INTO questions(turn,native_key,fields,state) VALUES(?,?,?,'pending')",
+            params![turn, key, json!(fields)],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+    pub fn answer(&mut self, id: i64, raw: &str) -> Result<Value> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let fields:Value=tx.query_row("SELECT fields FROM questions q JOIN turns t ON q.turn=t.id WHERE q.id=? AND q.state='pending' AND t.state='waiting' AND t.cancel=0",[id],|r|r.get(0)).context("请求已处理或已失效")?;
+        let fields = fields.as_array().context("问题格式无效")?;
+        let mut supplied: Value = if fields.len() == 1 && !raw.trim_start().starts_with('{') {
+            json!({(fields[0]["id"].as_str().unwrap()):raw})
+        } else {
+            serde_json::from_str(raw).context("多项回答需要以问题 ID 为键的 JSON")?
+        };
+        let note = if fields[0]["kind"].is_string() {
+            supplied
+                .as_object_mut()
+                .and_then(|o| o.remove("feedback"))
+                .and_then(|s| s.as_str().map(|n| n.chars().take(2000).collect::<String>()))
+        } else {
+            None
+        };
+        ensure!(
+            supplied
+                .as_object()
+                .is_some_and(|o| o.len() == fields.len()),
+            "回答数量不匹配"
+        );
+        let mut output = json!({});
+        for f in fields {
+            let id = f["id"].as_str().unwrap();
+            let values = match &supplied[id] {
+                Value::String(v) => vec![json!(v)],
+                Value::Array(arr) if f["multi"] == true => arr.clone(),
+                _ => anyhow::bail!("回答类型错误"),
+            };
+            ensure!(
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+                "请填写完整答案"
+            );
+            if let Some(options) = f["options"]
+                .as_array()
+                .filter(|o| !o.is_empty() && f["free"] == false)
+            {
+                ensure!(
+                    values
+                        .iter()
+                        .all(|v| options.iter().any(|opt| opt["label"] == *v)),
+                    "请使用提供的选项"
+                );
+            }
+            output[id] = json!(values);
+        }
+        if let Some(note) = note {
+            output["feedback"] = json!(note);
+        }
+        tx.execute(
+            "UPDATE questions SET answer=?,state='submitted' WHERE id=?",
+            params![output, id],
+        )?;
+        tx.commit()?;
+        Ok(json!({"id":id,"state":"submitted"}))
+    }
+    pub fn submission(&self, id: i64) -> Result<Option<Value>> {
+        Ok(self.db.query_row(
+            "SELECT answer FROM questions WHERE id=? AND state IN ('pending','submitted')",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn forwarded(&mut self, turn: i64, id: i64) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(tx.execute("UPDATE questions SET state='forwarded' WHERE id=? AND turn=? AND state='submitted'",params![id,turn])?==1,"找不到待回复请求");
+        ensure!(
+            tx.execute(
+                "UPDATE turns SET state='running' WHERE id=? AND state='waiting'",
+                [turn]
+            )? == 1,
+            "会话已结束"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn cancel(&self, id: i64) -> Result<Value> {
+        ensure!(
+            self.db.execute(
+                "UPDATE turns SET cancel=1,
+          ended=CASE WHEN state IN ('queued','blocked') THEN unixepoch() ELSE ended END,
+          state=CASE WHEN state IN ('queued','blocked') THEN 'cancelled' ELSE state END
+          WHERE id=? AND cancel=0 AND state IN ('queued','blocked','waiting','running')",
+                [id]
+            )? == 1,
+            "该任务已结束或正在停止"
+        );
+        Ok(json!({"turn":id,"cancel_requested":true}))
+    }
+    pub fn cancelled(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT cancel FROM turns WHERE id=?", [id], |r| r.get(0))?)
+    }
+    pub fn release(&self, sid: i64) -> Result<Value> {
+        let n = self.db.execute(
+            "UPDATE turns SET state='queued' WHERE state='blocked' AND session=?",
+            [sid],
+        )?;
+        ensure!(n > 0, "没有待恢复队列");
+        Ok(json!({"session":sid,"released":n}))
+    }
+}

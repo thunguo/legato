@@ -1,0 +1,126 @@
+// Private JSONL link. stdin carries one dispatch plus answers; stdout carries events only.
+import {z} from 'zod'
+import { query, createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
+import { createInterface } from 'node:readline'
+import { stdin, stdout } from 'node:process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+
+const lines = createInterface({input: stdin, crlfDelay: Infinity})
+const controller = new AbortController()
+let id, stream, reason
+const pending = new Map()
+const emit = (type, data = {}) => stdout.write(JSON.stringify({v: 1, id, type, ...data}) + '\n')
+const denied = () => ({behavior: 'deny', message: 'Only questions are enabled in this session.'})
+function stop() {
+  for (const release of pending.values()) release(null)
+  pending.clear()
+  controller.abort()
+}
+lines.on('close', stop)
+const boot = once(lines, 'line')
+emit('ready')
+try {
+  const [raw] = await boot
+  const start = JSON.parse(raw)
+  if (start.v !== 1 || start.type !== 'start' || !start.id) throw Error('bad request')
+  id = start.id
+  lines.on('line', line => {
+    let answer
+    try { answer = JSON.parse(line) } catch { stop(); return }
+    if (answer.v !== 1 || answer.type !== 'answer' || answer.id !== id) return
+    pending.get(answer.key)?.(answer.answer)
+    pending.delete(answer.key)
+  })
+
+  const specs = start.specs || []
+  const allowedTools = specs.map(s=>'mcp__legato__'+s.name)
+  const tools = specs.map(s=>tool(s.name,s.description,
+    Object.fromEntries(s.inputSchema.required.map(k=>[k,z.string()])),
+    async args=>{
+      const key=randomUUID()
+      const result=await new Promise(resolve=>{
+        pending.set(key,resolve)
+        emit('tool',{key,name:s.name,args})
+      })
+      return {content:[{type:'text',text:result?.text || '(empty)'}],isError:!result?.ok}
+    }))
+  async function canUseTool(name, input, options) {
+    if (allowedTools.includes(name)) return {behavior:'allow',updatedInput:input}
+    if (name !== 'AskUserQuestion' || !input.questions?.length) return denied()
+    const key = randomUUID()
+    const fields = input.questions.map((q, i) => ({
+      id: String(i + 1), question: q.question, options: q.options,
+      multi: Boolean(q.multiSelect), free: true,
+    }))
+    const result = await new Promise(resolve => {
+      pending.set(key, resolve)
+      options.signal.addEventListener('abort', () => {
+        if (pending.delete(key)) emit('withdrawn', {key})
+        resolve(null)
+      }, {once: true})
+      emit('question', { key, fields })
+    })
+    if (!result) return denied()
+    const answers = Object.fromEntries(fields.map(q => [q.question, result[q.id].join(', ')]))
+    return {behavior:'allow', updatedInput:{...input,answers}}
+  }
+
+  if(start.catalog){
+    stream=query({prompt:(async function*(){})(), options:{
+      pathToClaudeCodeExecutable:start.cli, tools:[],settingSources:['user'],persistSession:false,
+      strictMcpConfig:true,extraArgs:{'safe-mode':null},abortController:controller
+    }})
+    const models=await stream.supportedModels()
+    emit('catalog',{models:models.map(m=>({id:m.value,title:m.displayName,levels:m.supportedEffortLevels||[]}))})
+  } else {
+  stream = query({
+    prompt: (async function* () {
+      yield {type:'user', session_id:id, message:{role:'user',content:start.prompt},parent_tool_use_id:null}
+    })(),
+    options: {
+      pathToClaudeCodeExecutable:start.cli, cwd:process.cwd(), abortController:controller,
+      systemPrompt:{type:'preset', preset:'claude_code',append:start.instructions||''},
+      ...(start.resume ? {resume:id} : {sessionId:id}),
+      ...(start.model ? {model:start.model} : {}),
+      ...(start.effort ? {effort:start.effort} : {}),
+      ...(tools.length ? {allowedTools,mcpServers:{legato:createSdkMcpServer({name:'legato',tools,alwaysLoad:true,timeout:1800000})}} : {}),
+      tools:['AskUserQuestion'], canUseTool, permissionMode:'default',
+      // On Claude Code 2.1.328, --restricted and empty sources both hide user OAuth.
+      // Keep project settings and customizations out, and route project actions through the Runtime.
+      settingSources:['user'], strictMcpConfig:true, extraArgs:{'safe-mode':null},
+      persistSession:true, includePartialMessages:true,
+    }
+  })
+  for await (const msg of stream) {
+    if (msg.type === 'system' && msg.subtype === 'init') {
+      if (msg.session_id !== id) throw Error('wrong session')
+      emit('accepted')
+    }
+    if (msg.type === 'stream_event' && msg.event.delta?.type === 'text_delta') {
+      emit('delta', {text:msg.event.delta.text})
+    }
+    if (msg.type === 'assistant' && msg.error) {
+      // Some endpoints label a depleted balance as an authentication error (403).
+      // Send only the category to the runtime, never the provider's full error.
+      const quota = msg.message?.content?.some(block => block.type === 'text'
+        && /额度不足|余额不足|insufficient (?:quota|credits|balance)|credit balance is too low/i.test(block.text))
+      if (quota || ['billing_error','account_on_hold','rate_limit'].includes(msg.error)) reason = 'quota'
+      else if (['authentication_failed','oauth_org_not_allowed','verification_required'].includes(msg.error)) reason = 'auth'
+      else if (msg.error === 'model_not_found') reason = 'model'
+    }
+    if (msg.type !== 'result') continue
+    if (msg.session_id !== id || msg.is_error || msg.subtype !== 'success') throw Error('no result')
+    emit('done', {text:msg.result})
+    break
+  }
+  }
+} catch {
+  emit('error', {reason})
+  process.exitCode = 1
+} finally {
+  stream?.close()
+  lines.close()
+  stdin.destroy()
+}
+
