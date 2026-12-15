@@ -63,7 +63,11 @@ pub fn private_dir(path: &Path) -> Result<()> {
     builder.recursive(true).create(path)?;
     Ok(())
 }
-fn rows(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Value>> {
+pub(crate) fn rows(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Value>> {
     let mut st = db.prepare(sql)?;
     let data = st.query_map(params, |r| r.get::<_, Value>(0))?;
     Ok(data.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -76,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 2, "此数据目录需要更高版本的 Runtime");
-        if version < 2 {
+        ensure!(version <= 3, "此数据目录需要更高版本的 Runtime");
+        if version < 3 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -90,16 +94,20 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v02-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v03-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
                 )?;
             }
-            db.execute_batch(concat!("BEGIN IMMEDIATE;", include_str!("v2.sql")))?;
-            // Earlier project threads were created without the dynamic tool registry.
-            // Start them anew from the complete Legato transcript after migration.
-            db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
+            db.execute_batch("BEGIN IMMEDIATE;")?;
+            if version < 2 {
+                db.execute_batch(include_str!("v2.sql"))?;
+                // Earlier project threads were created without the dynamic tool registry.
+                // Start them anew from the complete Legato transcript after migration.
+                db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
+            }
+            db.execute_batch(include_str!("v3.sql"))?;
             db.execute_batch("COMMIT;")?;
         }
         Ok(Self { db, home })
@@ -209,10 +217,18 @@ impl Store {
             access == "read" || !Path::new(&cwd).starts_with(self.home.join("scratch")),
             "请先选择项目"
         );
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members WHERE session=?)",
+                [sid],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "候选请从所属会话继续"
+        );
         tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
         let busy=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=? AND state IN ('running','waiting','queued','blocked'))",[sid],|r|r.get::<_,bool>(0))?;
         ensure!(
-            !busy || queue,
+            queue || (!busy && !tx.query_row("SELECT EXISTS(SELECT 1 FROM rounds WHERE parent=? AND state IN ('queued','running','paused','choice'))",[sid],|r|r.get::<_,bool>(0))?),
             "会话已有任务。要等待前序结果，请显式传入 --queue"
         );
         let blocked = tx.query_row(
@@ -239,6 +255,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
             WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND u.state IN ('running','waiting','blocked'))
+            AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND g.state IN ('queued','running','paused','choice'))
             ORDER BY t.id LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
         if let Some(j) = &job {
             tx.execute(
@@ -273,8 +290,12 @@ impl Store {
         } else {
             (None, 0)
         };
-        let history=rows(&self.db,"SELECT json_object('seq',m.seq,'role',m.role,'body',m.body,'harness',t.harness)
+        let mut history=rows(&self.db,"SELECT json_object('seq',m.seq,'role',m.role,'body',m.body,'harness',t.harness)
         FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND m.seq>? AND (t.state='done' OR m.role='tool') ORDER BY m.seq",params![j.sid,cursor])?;
+        if native.is_none() && let Some(mut seed)=self.db.query_row("SELECT g.seed FROM members m JOIN rounds g ON g.anchor=m.anchor WHERE m.session=?",[j.sid],|r|r.get::<_,Value>(0)).optional()? {
+            let list=seed.as_array_mut().context("历史快照不可用")?;
+            list.append(&mut history); history=std::mem::take(list);
+        }
         let (history, compressed) = compact(history);
         let handoff = json!({"mode":if compressed{"compressed"}else if !history.is_empty(){"verbatim"}else if native.is_some(){"resume"}else{"new"},
             "cursor":cursor,"transferred":history.iter().map(|m|&m["seq"]).collect::<Vec<_>>()});
@@ -336,7 +357,7 @@ impl Store {
                 tx.execute("DELETE FROM bindings WHERE (session,harness)=(SELECT session,harness FROM turns WHERE id=?)",[id])?;
             }
             tx.execute("UPDATE questions SET state='expired' WHERE turn=? AND state NOT IN ('closed','expired')",[id])?;
-            tx.execute("UPDATE turns SET state='blocked' WHERE state='queued' AND session=(SELECT session FROM turns WHERE id=?)",[id])?;
+
         }
         tx.commit()?;
         Ok(())
@@ -366,7 +387,7 @@ impl Store {
     }
     pub fn list(&self) -> Result<Value> {
         Ok(Value::Array(rows(&self.db,"SELECT json_object('session',s.id,'title',s.title,'cwd',s.cwd,
-        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s ORDER BY s.id DESC",[])?))
+        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) ORDER BY s.id DESC",[])?))
     }
     pub fn show(&self, sid: i64) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
@@ -382,6 +403,11 @@ impl Store {
             "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
+        for turn in data["turns"].as_array_mut().unwrap() {
+            if let Some(round) = crate::rounds::view(&tx, turn["turn"].as_i64().unwrap())? {
+                turn["round"] = round;
+            }
+        }
         data["messages"] = Value::Array(rows(
             &tx,
             "SELECT json_object('seq',m.seq,'turn',m.turn,'harness',t.harness,'role',m.role,'body',m.body) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? ORDER BY m.seq",

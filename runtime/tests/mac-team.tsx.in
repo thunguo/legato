@@ -1,0 +1,67 @@
+import {open,test,expect} from "nsh/test";
+test("parallel project, fusion, decision, repeated instance and discussion",async()=>{
+  const app=await open("./App.tsx",{width:1340,height:856});
+  const wait=async(s:string)=>app.waitFor(s,{timeout:24000});
+  const press=async(s:string)=>{await wait(s);await app.press(s)};
+  await wait("MARKER");
+  await press("id:session-1");
+  await press("id:access"); await press("id:access-ask");
+  await press("id:target");await press("id:add-claude");
+  await app.type("id:composer","分别实现空数组保护，保留现有的接口。");
+  await app.wait(250);
+  // MULTISHOT
+  await press("id:send");
+  await app.waitUntil(()=>app.count("前往收件箱")===2,{timeout:30000});
+  await press("收件箱");
+  await app.wait(200);
+  // GROUPEDSHOT
+  for(const i of [1,2])await press("id:approve-"+i);
+  for(const i of [1,2]){
+    await press("id:submit-"+i);
+    await app.waitUntil(()=>app.count("id:question-"+i)===0,{timeout:6000});
+  }
+  await press("返回会话");
+  await wait("id:fusion");
+  await app.wait(350);
+  // COMPARESHOT
+  await press("id:round-diff-0");
+  await wait("候选变更 · 同一快照");
+  await app.wait(250);
+  expect(app.count("id:adopt-0")).toBe(1);
+  // DIFFSHOT
+  await press("label:关闭工作面板");
+  await press("id:fusion");
+  await app.type("id:round-input","采用 A 的显式判断并保留 B 的返回类型。");
+  await press("id:run-extra");
+  await wait("前往收件箱");
+  await press("收件箱");
+  await press("id:approve-3");await press("id:submit-3");
+  await wait("id:adopt-2");
+  await press("id:adopt-2");
+  await app.wait(280);
+  // MERGESHOT
+  await press("id:confirm-merge");
+  await wait("没有待处理的请求");
+  await press("返回会话");
+  await wait("已采纳");
+  expect(app.count("id:instance-0")).toBe(0);
+  await press("新会话");
+  await press("id:target");await press("id:pick-codex");
+  await press("id:target");await press("id:add-codex");
+  await wait("id:instance-1");
+  await app.type("id:composer","分别独立给出两份详细建议");
+  await press("id:send");
+  await wait("id:fusion");await wait("id:candidate-tab-1");
+  await press("id:candidate-tab-0");
+  await app.wait(250);
+  // LONGSHOT
+  await press("id:adopt-0");
+  await wait("已采纳");
+  await press("id:target");await press("id:add-claude");
+  await press("id:mode-talk");
+  await app.type("id:composer","讨论如何兼容历史接口。");
+  await press("id:send");
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("双方同意")),{timeout:35000});
+  await app.wait(300);
+  // TALKSHOT
+},165000);

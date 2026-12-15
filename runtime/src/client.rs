@@ -165,8 +165,8 @@ impl Client {
         let mut sessions = db.list()?;
         let scratch = db.home.join("scratch");
         let mut active = Vec::new();
-        let mut stmt=db.db.prepare("SELECT id,session,state,harness FROM turns WHERE state IN ('queued','running','waiting','blocked') ORDER BY id")?;
-        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?})))?{
+        let mut stmt=db.db.prepare("SELECT t.id,coalesce(g.parent,t.session),t.state,t.harness,m.slot,g.anchor FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?})))?{
             active.push(row?);
         }
         for session in sessions.as_array_mut().unwrap() {
@@ -186,7 +186,7 @@ impl Client {
                 }
             }
         }
-        let data = json!({"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,
+        let data = json!({"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":tools()});
         self.previous = Some(stamp);
         Ok(data)
@@ -200,6 +200,16 @@ impl Client {
         self.previous = None;
         let db = &mut self.store;
         match op {
+            "round" => {
+                let action = string(v, "action")?;
+                if matches!(
+                    action,
+                    "follow" | "fuse" | "review" | "invite" | "intervene" | "resume"
+                ) {
+                    start(db)?;
+                }
+                db.round_action(number(v, "anchor")?, v)
+            }
             "rename" => {
                 let title = string(v, "title")?.trim();
                 ensure!(
@@ -319,6 +329,9 @@ impl Client {
                     sid = db.create(&title, v["cwd"].as_str().map(Path::new))?["session"]
                         .as_i64()
                         .unwrap();
+                }
+                if v["team"].is_array() {
+                    return db.launch_round(sid, v);
                 }
                 let settings = json!({"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 let sent = db.dispatch(

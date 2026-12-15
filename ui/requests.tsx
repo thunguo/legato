@@ -1,6 +1,7 @@
 import { View, Text, Scroll, signal } from "nsh";
 import { Input, DiffView } from "nsh/base";
-import { type Client, type Field, type Question, nameOf, states } from "./client";
+import { RoundView } from './team';
+import { type Client, type Field, type Question, nameOf, states, letter } from "./client";
 import { Button, Empty, Icon, card, column, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client};
@@ -34,7 +35,7 @@ function Request(p:Props & {q:Question}) {
   }
   return <View style={card()} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
-      <Icon name={p.q.harness} size={19}/><Text style={text(13,600)}>{nameOf(p.q.harness)}</Text>
+      <Icon name={p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{nameOf(p.q.harness)}</Text>
       <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.title}</Text>
       <View role="button" onPress={()=>c.switchTo(p.q.session)} style={{...row,gap:4,padding:4}}>
         <Text style={text(12,500,t().blue)}>查看会话</Text><Icon name="arrow_right" size={13} color={t().blue}/>
@@ -56,7 +57,7 @@ function Request(p:Props & {q:Question}) {
           </If>
         </If>
         <Each of={f().options}>{o=>
-          <View role="button" onPress={()=>toggle(f(),o().label)} accessibilityLabel={o().label}
+          <View testID={f().kind?(o().label==="批准"?"approve-":"reject-")+p.q.id:undefined} role="button" onPress={()=>toggle(f(),o().label)} accessibilityLabel={o().label}
             accessibilityState={{selected:selected(f(),o().label)}} hoverStyle={{backgroundColor:t().hover}}
             style={{...row,gap:10,borderRadius:10,paddingHorizontal:12,paddingVertical:10,borderWidth:1,
               borderColor:selected(f(),o().label)?t().blue:t().border, backgroundColor:selected(f(),o().label)?t().faint:"transparent"}}>
@@ -84,10 +85,18 @@ function Request(p:Props & {q:Question}) {
 
 export function Inbox(p:Props){
   const {c}=p;
-  return <If when={c.data().inbox.length} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
+  return <If when={c.badge()>0} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
     <Scroll style={{flex:1}} contentStyle={{padding:28}}>
       <View style={{...column,gap:16}}>
-        <Each of={c.data().inbox} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
+        <Each of={[...new Set(c.data().inbox.map(q=>q.anchor??-q.id))]} key={k=>k}>{key=>
+          <View style={{gap:9}}>
+            <If when={key()>0}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
+            <Each of={c.data().inbox.filter(q=>(q.anchor??-q.id)===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
+          </View>
+        }</Each>
+        <Each of={c.data().decisions} key={g=>g.anchor}>{g=>
+          <View style={card()}><RoundView c={c} g={g()} inbox/></View>
+        }</Each>
       </View>
     </Scroll>
   </If>;
@@ -102,7 +111,7 @@ export function Running(p:Props){
             <Icon name={j().harness} size={23}/>
             <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
-              <Text style={muted()}>{nameOf(j().harness)} · {states[j().state]}</Text>
+              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
             </View>
             <If when={j().state==="waiting"} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
               <Button label="去回答" primary action={()=>c.go("inbox")}/>

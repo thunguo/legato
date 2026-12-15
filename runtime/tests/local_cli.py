@@ -51,7 +51,8 @@ def desktop():
     from uuid import uuid4
     import shlex
     marker="Fixture-"+uuid4().hex[:10]
-    project='--project-ui' in sys.argv
+    team='--team-ui' in sys.argv
+    project='--project-ui' in sys.argv or team
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
@@ -69,9 +70,9 @@ def desktop():
     tmp=root.parent/(marker+'.test.tsx')
     try:
         assert not cli('status')['worker']
-        case=(root/('tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        case=(root/('tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
         if os.environ.get('LEGATO_TEST_SHOTS'):
-            for tag in ('SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW'):
+            for tag in ('SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
                 case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
         tmp.write_text(case)
@@ -83,9 +84,26 @@ def desktop():
             srv.fix=True
             srv.guard_prompt='让空数组'
             srv.tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (items.length === 0) return undefined;\n  return items[0];'})
+        if team:
+            srv.fix=False;srv.team=True;srv.tool=None;srv.guard_prompt=''
         child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
         child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
         run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if team:
+            doc=cli('show',1)
+            print('rounds',[(t['round']['state'],[(m['state'],m['error']) for m in t['round']['members']]) for t in doc['turns']],flush=True)
+            assert run.returncode==0
+            first=doc['turns'][0]['round']
+            assert first['picked']==first['members'][2]['session'] and 'items.length > 0' in file.read_text()
+            assert len(cli('list'))==2
+            second=cli('show',cli('list')[0]['session'])['turns']
+            pair=second[0]['round']['members']
+            assert len(pair)==2 and pair[0]['session']!=pair[1]['session']
+            native=[cli('show',m['session'])['turns'][0]['native'] for m in pair]
+            assert native[0] and native[0]!=native[1]
+            assert len(second[1]['round']['lines'])==3 and second[1]['round']['state']=='done',second[1]['round']['state']
+            print('desktop parallel, fusion, merge, duplicate instances and discussion OK',flush=True)
+            return
         if project:
             doc=cli('show',1)
             print('project states',[(t['harness'],t['state'],t.get('error')) for t in doc['turns']],flush=True)
@@ -113,6 +131,8 @@ def desktop():
         tmp.unlink(missing_ok=True)
         if cli('status')['worker']:
             cli('stop')
+            for q in cli('inbox'):
+                cli('cancel',q['turn'])
             for s in cli('list'):
                 for t in cli('show',s['session'])['turns']:
                     if t['state'] in ('waiting','running'):

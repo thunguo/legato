@@ -34,7 +34,7 @@ export function Permission(props:Props){
             </View>
           </View>
         }>
-          <Each of={Object.keys(details) as Access[]}>{a=>
+          <Each of={(Object.keys(details) as Access[]).filter(a=>!c.multi()||a!=="full")}>{a=>
             <View testID={"access-"+a()} role="button" disabled={c.choice().plan&&a()!=="read"} onPress={()=>select(a())}
               hoverStyle={{backgroundColor:t().hover}} style={{...row,gap:8,padding:10,borderRadius:10,
                 opacity:c.choice().plan&&a()!=="read"?0.4:1,backgroundColor:c.access()===a()?t().fill:"transparent"}}>
@@ -44,7 +44,7 @@ export function Permission(props:Props){
               <If when={a()===c.access()}><Icon name="check" color={t().blue}/></If>
             </View>
           }</Each>
-          <If when={c.access()!=="full"&&!c.choice().plan}>
+          <If when={!c.multi()&&c.access()!=="full"&&!c.choice().plan}>
             <View style={{height:1,backgroundColor:t().line,margin:5}}/>
             <View role="button" onPress={()=>{c.remember();close();}} style={{...row,borderRadius:9,padding:10}} hoverStyle={{backgroundColor:t().hover}}>
               <Text style={text(12,500,t().blue)}>将「{accessName[c.access()]}」记为此项目默认权限</Text>

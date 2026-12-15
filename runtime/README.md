@@ -1,4 +1,4 @@
-# Legato Runtime 0.2.1
+# Legato Runtime 0.3.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
 
@@ -62,6 +62,21 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 
 多项问题用 `answer 5 '{"1":"v1","2":["a","b"]}'`。键以 inbox 中 fields 的 id 为准。命令行参数可能进入 shell 历史，敏感内容建议用 `-` 从标准输入读入。提交成功只表示写入队列，需看后续任务状态。
 
+## 多实例轮次
+
+启动 `serve` 后，可在另一个终端提交下列只读比较。请替换会话 ID。提交会调用两次本机 Harness。
+
+```sh
+./legato-runtime round 1 '{"mode":"compare","team":[{"harness":"codex"},{"harness":"claude"}],"text":"分别给出兼容旧客户端的建议"}'
+./legato-runtime decisions
+./legato-runtime show 1
+```
+
+- `round` 返回的 `turn` 是主会话里的轮次 ID。`mode` 可选 `compare` 或 `talk`，后者由第一个实例主持。第一个实例和第二个实例可以同名。每项都可指定 `model`、`effort` 和 `access`。运行中可显式指定 `"queue":true` 或 `"immediate":true`。
+- `decisions` 返回等待选择的比较或暂停的讨论。`inbox` 仍列出问题和分项授权。成员使用 `members[].session`，核对当前候选版本使用 `members[].turn`。`show` 的主时间线看 `turns[].round.state`，每个成员另有自己的状态和历史。
+- `decide 7 '{"action":"follow","member":3,"text":"补充测试"}'` 表示在第 7 轮追问成员 3。`decide 7 '{"action":"adopt","member":3,"turn":12}'` 只采纳已核对且无文件修改的结果。若有修改，请在界面检查并确认补丁。窗口与终端共用同一项决定。
+- `review` 或 `fuse` 传 `sources` 成员 ID 数组、`prefs` 执行配置和 `text` 要求。讨论可 `pause`、`resume`、`intervene`、`invite`、`end`。详见[客户端操作与限制](../docs/macos.md)。
+
 ## 本地数据与出错恢复
 
 使用 `--home 目录` 或环境变量 `LEGATO_HOME` 可指定单独的数据目录，服务与所有客户端须指向同一个目录。macOS 默认在 `~/Library/Application Support/com.legato.app`，Linux 默认在 `$XDG_DATA_HOME/legato` 或 `~/.local/share/legato`，Windows 默认在 `%LOCALAPPDATA%\Legato`。本地目录包含明文 SQLite 数据库及工作目录，使用本机权限保护，暂未加密。不要把它放入源码仓库或在多个设备间直接同步。
@@ -91,6 +106,7 @@ python3 tests/local_cli.py ./target/release/legato-runtime
 python3 tests/local_cli.py ./target/release/legato-runtime --projects
 python3 tests/local_cli.py ./target/release/legato-runtime --permissions
 python3 tests/local_cli.py ./target/release/legato-runtime --transport
+python3 tests/local_cli.py ./target/release/legato-runtime --desktop --team-ui
 ```
 
 集成测试要求 macOS、sandbox-exec、Python 3、已安装的 Codex、Claude Code 和 Node.js，以及上面的 npm 依赖。使用空 HOME、临时数据库、独立空工作区和只允许回环的网络策略。真实 CLI 连接模拟服务，检查原始请求的标记、会话恢复、重复投递、收件箱回传、活动轮中断与登录和额度错误的区分。测试不会验证商业账号或线上推理效果。

@@ -1,4 +1,5 @@
 import { View, Text, Scroll, signal, computed, untracked, PanResponder, windowSize } from "nsh";
+import { ComparisonPanel } from "./team";
 import { Editor, DiffView } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { type Client, type Activity, type Tab, request, nameOf, folderName } from "./client";
@@ -178,7 +179,7 @@ function Contents(props:Props){
       <IconButton icon={c.floating()?"panel_right":"external_link"} label={c.floating()?"放回主窗口":"在独立窗口打开"} action={()=>c.floating.update(v=>!v)} size={15}/>
       <IconButton icon="x" label="关闭工作面板" action={()=>{c.floating.set(false);c.panel.set(false);}}/>
     </View>
-    <If when={c.tab()==="diff"}><Changes c={c}/></If>
+    <If when={c.tab()==="diff"}><If when={c.compareGroup()} else={<Changes c={c}/>}>{g=><ComparisonPanel c={c} g={g()}/>}</If></If>
     <If when={c.tab()==="log"}><Log c={c}/></If>
     <If when={c.tab()==="files"}><Files c={c}/></If>
     <If when={c.tab()==="git"}><Git c={c}/></If>

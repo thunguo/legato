@@ -1,0 +1,287 @@
+use super::{
+    copies,
+    db::{Job, Store},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+use tempfile::{TempDir, tempdir};
+
+fn setup() -> (TempDir, Store) {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("project");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("note.txt"), "dirty\n").unwrap();
+    fs::write(path.join(".env"), "private").unwrap();
+    let db = Store::open(&tmp.path().join("store")).unwrap();
+    db.create("test", Some(&path)).unwrap();
+    (tmp, db)
+}
+fn group(mode: &str) -> Value {
+    json!({"text":"inspect","mode":mode,"team":[{"harness":"codex","model":"one","access":"ask"},{"harness":"codex","model":"two","access":"ask"}]})
+}
+fn complete(db: &mut Store, job: &Job, answer: &str) {
+    db.commit(job, "source", &format!("thread-{}", job.sid), answer)
+        .unwrap();
+}
+fn two(db: &mut Store) -> (Job, Job) {
+    db.launch_round(1, &group("compare")).unwrap();
+    db.advance().unwrap();
+    let a = db.claim().unwrap().unwrap();
+    let b = db.claim().unwrap().unwrap();
+    assert_ne!(a.sid, b.sid);
+    assert_ne!(a.cwd, b.cwd);
+    assert!(!Path::new(&a.cwd).join(".env").exists());
+    assert_ne!(a.options["model"], b.options["model"]);
+    assert_eq!(db.list().unwrap().as_array().unwrap().len(), 1);
+    (a, b)
+}
+fn edit(db: &mut Store, j: &Job, new: &str) {
+    copies::save(
+        db,
+        j.sid,
+        Path::new(&j.cwd),
+        "note.txt",
+        Some("dirty\n"),
+        new,
+    )
+    .unwrap();
+}
+#[test]
+fn isolated_edits_fuse_into_new_copy_then_merge_once() {
+    let (tmp, mut db) = setup();
+    let file = tmp.path().join("project/note.txt");
+    let (a, b) = two(&mut db);
+    edit(&mut db, &a, "A\n");
+    edit(&mut db, &b, "B\n");
+    complete(&mut db, &a, "a-data");
+    complete(&mut db, &b, "b-data");
+    db.advance().unwrap();
+    let d = db.decisions().unwrap();
+    assert_eq!(d[0]["state"], "choice");
+    assert_eq!(db.show(1).unwrap()["messages"], json!([]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "dirty\n");
+    db.round_action(1,&json!({"action":"fuse","prefs":{"harness":"claude","access":"ask"},"sources":[a.sid,b.sid],"text":"combine"})).unwrap();
+    let f = db.claim().unwrap().unwrap();
+    assert!(
+        f.prompt.contains("a-data")
+            && f.prompt.contains("b-data")
+            && f.prompt.contains("+A")
+            && f.prompt.contains("+B")
+    );
+    assert_ne!(a.cwd, f.cwd);
+    edit(&mut db, &f, "AB\n");
+    complete(&mut db, &f, "combined");
+    db.advance().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "dirty\n");
+    assert_eq!(
+        fs::read_to_string(Path::new(&a.cwd).join("note.txt")).unwrap(),
+        "A\n"
+    );
+    let mut pick = json!({"action":"adopt","member":f.sid,"turn":f.id});
+    assert!(db.round_action(1, &pick).is_err());
+    pick["merge"] = json!(true);
+    db.round_action(1, &pick).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "AB\n");
+    assert!(db.round_action(1, &pick).is_err());
+    assert_eq!(db.decisions().unwrap(), json!([]));
+    db.advance().unwrap();
+    assert!(!Path::new(&f.cwd).exists());
+    let view = db.show(1).unwrap();
+    assert_eq!(view["turns"][0]["round"]["picked"], f.sid);
+    assert!(!view["messages"].to_string().contains("a-data"));
+    assert!(view["messages"].to_string().contains("combine"));
+    assert_eq!(
+        view["turns"][0]["round"]["members"][2]["patches"][0]["path"],
+        "note.txt"
+    );
+}
+#[test]
+fn conflict_preflight_prevents_partial_write_and_keeps_choice() {
+    let (tmp, mut db) = setup();
+    let (a, b) = two(&mut db);
+    copies::save(&mut db, a.sid, Path::new(&a.cwd), "a.txt", None, "new").unwrap();
+    edit(&mut db, &a, "A");
+    complete(&mut db, &a, "first");
+    db.end(b.id, "failed", "offline", true).unwrap();
+    db.advance().unwrap();
+    fs::write(tmp.path().join("project/note.txt"), "manual").unwrap();
+    assert!(
+        db.round_action(
+            1,
+            &json!({"action":"adopt","member":a.sid,"turn":a.id,"merge":true})
+        )
+        .is_err()
+    );
+    assert!(!tmp.path().join("project/a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("project/note.txt")).unwrap(),
+        "manual"
+    );
+    assert_eq!(db.decisions().unwrap()[0]["state"], "choice");
+}
+#[test]
+fn compare_follow_keeps_branches_separate_and_only_selected_enters_parent() {
+    let (_tmp, mut db) = setup();
+    let (a, b) = two(&mut db);
+    complete(&mut db, &a, "secret-a");
+    complete(&mut db, &b, "selected-b");
+    db.advance().unwrap();
+    db.round_action(1, &json!({"action":"follow","text":"more"}))
+        .unwrap();
+    let left = db.claim().unwrap().unwrap();
+    let right = db.claim().unwrap().unwrap();
+    assert_eq!(left.sid, a.sid);
+    assert_eq!(right.sid, b.sid);
+    assert_ne!(
+        db.plan(&left, "source").unwrap().native,
+        db.plan(&right, "source").unwrap().native
+    );
+    complete(&mut db, &left, "a-final");
+    complete(&mut db, &right, "b-final");
+    db.advance().unwrap();
+    assert!(
+        db.round_action(1, &json!({"action":"adopt","member":b.sid,"turn":b.id}))
+            .is_err()
+    );
+    db.round_action(1, &json!({"action":"adopt","member":b.sid,"turn":right.id}))
+        .unwrap();
+    db.enqueue(1, "claude", "next", "next", false, false)
+        .unwrap();
+    let j = db.claim().unwrap().unwrap();
+    let quote = db.plan(&j, "source").unwrap().quoted_prompt("next");
+    assert!(
+        !quote.contains("secret-a") && quote.contains("b-final") && quote.contains("selected-b")
+    );
+}
+#[test]
+fn host_and_users_control_discussion() {
+    let (_tmp, mut db) = setup();
+    db.launch_round(1, &group("talk")).unwrap();
+    db.advance().unwrap();
+    let a = db.claim().unwrap().unwrap();
+    assert_eq!(a.options["access"], "read");
+    db.round_action(1, &json!({"action":"pause"})).unwrap();
+    complete(&mut db, &a, "opening");
+    db.advance().unwrap();
+    assert!(db.claim().unwrap().is_none());
+    let b = db.decisions().unwrap()[0]["members"][1]["session"].clone();
+    db.round_action(1, &json!({"action":"intervene","member":b,"text":"cost?"}))
+        .unwrap();
+    let guest = db.claim().unwrap().unwrap();
+    assert!(guest.prompt.contains("cost?") && guest.prompt.contains("opening"));
+    complete(&mut db, &guest, "feedback\n[LEGATO_END]");
+    db.advance().unwrap();
+    let host = db.claim().unwrap().unwrap();
+    assert_eq!(host.sid, a.sid);
+    assert!(host.prompt.contains("feedback"));
+    complete(&mut db, &host, "summary\n[LEGATO_END]");
+    db.advance().unwrap();
+    let view = db.show(1).unwrap();
+    assert_eq!(view["turns"][0]["round"]["state"], "done");
+    assert!(
+        view["messages"][1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("cost?")
+    );
+}
+#[test]
+fn side_branch_freezes_partial_before_main_finishes() {
+    let (_tmp, mut db) = setup();
+    db.enqueue(1, "claude", "work", "main", false, false)
+        .unwrap();
+    let main = db.claim().unwrap().unwrap();
+    db.event(main.id, "delta", &json!("at-click")).unwrap();
+    db.launch_round(
+        1,
+        &json!({"mode":"side","team":[{"harness":"codex"}],"text":"review","immediate":true}),
+    )
+    .unwrap();
+    db.event(main.id, "delta", &json!("later")).unwrap();
+    let b = db.claim().unwrap().unwrap();
+    complete(&mut db, &main, "final");
+    let p = db.plan(&b, "source").unwrap().quoted_prompt("review");
+    assert!(p.contains("at-click") && !p.contains("later") && !p.contains("final"));
+}
+
+#[test]
+fn queued_compare_waits_for_user_choice_and_receives_only_selected_result() {
+    let (_tmp, mut db) = setup();
+    let (a, b) = two(&mut db);
+    let mut next = group("compare");
+    next["queue"] = json!(true);
+    db.launch_round(1, &next).unwrap();
+    complete(&mut db, &a, "a-raw");
+    complete(&mut db, &b, "b-raw");
+    db.advance().unwrap();
+    assert!(db.claim().unwrap().is_none());
+    db.round_action(1, &json!({"action":"adopt","member":b.sid,"turn":b.id}))
+        .unwrap();
+    db.advance().unwrap();
+    let j = db.claim().unwrap().unwrap();
+    let prompt = db.plan(&j, "source").unwrap().quoted_prompt("next");
+    assert!(prompt.contains("b-raw") && !prompt.contains("a-raw"));
+}
+#[test]
+fn failed_turn_does_not_dispatch_dependent_group_or_queued_turn() {
+    let (_tmp, mut db) = setup();
+    db.enqueue(1, "codex", "main", "main", false, false)
+        .unwrap();
+    let main = db.claim().unwrap().unwrap();
+    let mut next = group("compare");
+    next["queue"] = json!(true);
+    db.launch_round(1, &next).unwrap();
+    db.enqueue(1, "claude", "after", "after", true, false)
+        .unwrap();
+    db.end(main.id, "failed", "offline", false).unwrap();
+    db.advance().unwrap();
+    assert!(db.claim().unwrap().is_none());
+    let view = db.show(1).unwrap();
+    assert_eq!(view["turns"][1]["round"]["state"], "failed");
+    assert_eq!(view["turns"][2]["state"], "blocked");
+    db.release(1).unwrap();
+    assert_eq!(db.claim().unwrap().unwrap().prompt, "after");
+}
+#[test]
+fn review_uses_only_checked_branch_and_cannot_write() {
+    let (_tmp, mut db) = setup();
+    let (a, b) = two(&mut db);
+    complete(&mut db, &a, "private-a");
+    complete(&mut db, &b, "checked-b");
+    db.advance().unwrap();
+    db.round_action(
+        1,
+        &json!({"action":"review","prefs":{"harness":"claude","access":"auto"},"sources":[b.sid]}),
+    )
+    .unwrap();
+    let j = db.claim().unwrap().unwrap();
+    assert_eq!(j.options["access"], "read");
+    assert!(j.prompt.contains("checked-b") && !j.prompt.contains("private-a"));
+    complete(&mut db, &j, "reviewed");
+    db.advance().unwrap();
+    assert_eq!(db.decisions().unwrap()[0]["members"][2]["kind"], "review");
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn candidate_check_can_write_only_inside_copy() {
+    let (_tmp, mut db) = setup();
+    let (j, _) = two(&mut db);
+    let root = Path::new(&j.cwd);
+    let peer = root.parent().unwrap().join("base/note.txt");
+    let mut cmd = std::process::Command::new("/usr/bin/touch");
+    cmd.arg(root.join("check-result"));
+    let r = crate::workspace::candidate_command(root, cmd)
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{:?}", r);
+    assert!(root.join("check-result").exists());
+    let mut cmd = std::process::Command::new("/usr/bin/touch");
+    cmd.arg(peer.with_file_name("outside"));
+    let r = crate::workspace::candidate_command(root, cmd)
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(!r.status.success());
+    assert!(!peer.with_file_name("outside").exists());
+}

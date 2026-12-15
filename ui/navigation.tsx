@@ -98,7 +98,7 @@ export function Sidebar(p:Props) {
     </If>
     <View style={{marginTop:4}}>
       <NavItem label="新会话" icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint="⌘ N" action={()=>nav.newChat()}/>
-      <NavItem label="收件箱" icon="inbox" active={c.page()==="inbox"} count={c.data().inbox.length} action={()=>c.go("inbox")}/>
+      <NavItem label="收件箱" icon="inbox" active={c.page()==="inbox"} count={c.badge()} action={()=>c.go("inbox")}/>
       <NavItem label="运行中" icon="activity" active={c.page()==="running"} count={c.data().active.length} action={()=>c.go("running")}/>
     </View>
     <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
@@ -194,7 +194,7 @@ export function Header(p:Props) {
     </If>
     <View style={{flex:1}}/>
     <If when={!c.visibleSide()}><IconButton icon="square_pen" label="新会话" action={()=>nav.newChat()}/></If>
-    <If when={!c.visibleSide()&&c.data().inbox.length}><IconButton icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
+    <If when={!c.visibleSide()&&c.badge()}><IconButton icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
     <View style={{...row,borderRadius:18,borderColor:t().line,borderWidth:1,backgroundColor:t().raised,padding:1,boxShadow:"0 1px 4px #00000008"}}>
       <If when={c.cwd()&&c.page()==="chat"}>
         <IconButton id="work" icon="panel_right" label="工作面板" color={c.panel()?t().blue:t().muted} action={()=>{if(c.floating())c.floating.set(false);else if(c.panel())c.panel.set(false);else c.show(c.changes().length?"diff":"files");}}/>

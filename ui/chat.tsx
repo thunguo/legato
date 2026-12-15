@@ -1,5 +1,6 @@
 import { View, Text, Image, Scroll, Overlay, Clipboard, signal, computed, effect, cleanup,
   type InputRef, type ViewRef, type ScrollRef } from "nsh";
+import { RoundView,TeamBar } from "./team";
 import { Permission, Models } from "./options";
 import { Input, TextView } from "nsh/base";
 import { type Client, type Harness, type Turn, type CodexStatus, nameOf, states } from "./client";
@@ -19,7 +20,7 @@ function Target(p:Props & {focus:()=>void}) {
     <View role="button" testID="target" accessibilityLabel="切换 Harness" ref={v=>anchor=v}
       onPress={()=>{open.update(v=>!v); if(open())void c.refresh(true);}}
       style={{...row,gap:7,borderRadius:9,paddingHorizontal:8,height:32}} hoverStyle={{backgroundColor:t().hover}}>
-      <Icon name={c.target()} size={19}/><Text style={text(13,500)}>{nameOf(c.target())}{c.choice().plan?" · 计划":""}</Text>
+      <Icon name={c.target()} size={19}/><Text style={text(13,500)}>{c.multi()?String.fromCharCode(65+c.index())+" · "+nameOf(c.target()):nameOf(c.target())}{c.choice().plan?" · 计划":""}</Text>
       <Icon name="chevron_down" size={12}/>
     </View>
     <If when={open()}>
@@ -27,7 +28,7 @@ function Target(p:Props & {focus:()=>void}) {
         onPressOutside={()=>open.set(false)}
         style={{padding:5,borderRadius:16,width:262,borderColor:t().border,borderWidth:1,backgroundColor:t().raised,
           boxShadow:"0 6px 32px #0000001f, 0 2px 5px #0000000d"}}>
-        <Text style={{...muted(11,550),marginTop:6,marginBottom:5,marginLeft:10}}>下一条消息发给</Text>
+        <Text style={{...muted(11,550),marginTop:6,marginBottom:5,marginLeft:10}}>{c.multi()?"切换为单独发送":"下一条消息发给"}</Text>
         <Each of={["codex","claude"] as const}>{h=>
           <View role="button" testID={"pick-"+h()} accessibilityLabel={nameOf(h())} onPress={()=>choose(h())}
             hoverStyle={{backgroundColor:t().hover}} style={{...row,paddingHorizontal:10,paddingVertical:10,borderRadius:10,gap:10,
@@ -41,7 +42,19 @@ function Target(p:Props & {focus:()=>void}) {
             </If>
           </View>
         }</Each>
-        <If when={c.target()==="codex"}>
+        <If when={c.team().length<4}>
+          <View style={{height:1,backgroundColor:t().line,margin:5}}/>
+          <Text style={{...muted(11,550),margin:8}}>添加实例 · 支持同款工具</Text>
+          <View style={{...row,paddingHorizontal:5,gap:5,paddingBottom:4}}>
+            <Each of={["codex","claude"] as const}>{h=>
+              <View role="button" testID={"add-"+h()} disabled={!!c.unavailable(h())} onPress={()=>{c.add(h());open.set(false);p.focus()}}
+                hoverStyle={{backgroundColor:t().line}} style={{...row,borderRadius:8,backgroundColor:t().fill,gap:5,flex:1,paddingHorizontal:6,height:31,opacity:c.unavailable(h())?.length?0.45:1}}>
+                <Icon name="plus" size={13}/><Text style={text(12,500)}>{nameOf(h())}</Text>
+              </View>
+            }</Each>
+          </View>
+        </If>
+        <If when={c.target()==="codex"&&!c.multi()}>
           <View style={{backgroundColor:t().line,height:1,margin:5}}/>
           <View role="button" testID="plan" onPress={()=>choose("codex",!c.choice().plan)} hoverStyle={{backgroundColor:t().hover}}
             style={{...row,gap:10,height:34,paddingHorizontal:11,borderRadius:9}}>
@@ -87,7 +100,7 @@ function Composer(p:Props) {
   const focused=signal(false),height=signal(48);
   const focus=()=>input?.focus();
   const canSend=()=>c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
-  const running=computed(()=>c.jobs().find(j=>j.state==="running"||j.state==="waiting"));
+  const running=computed(()=>c.jobs().find(j=>!j.anchor&&(j.state==="running"||j.state==="waiting")));
   const stopping=()=>!!running()&&!c.draft().trim();
   effect(()=>{
     c.sid();
@@ -97,6 +110,7 @@ function Composer(p:Props) {
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
     <Shortcuts c={c}/>
+    <If when={c.multi()}><TeamBar c={c}/></If>
     <If when={c.materials().length}>
       <Scroll horizontal style={{height:30}} contentStyle={{gap:6,paddingHorizontal:8,flexDirection:"row"}}>
         <Each of={c.materials()} key={f=>f.name}>{f=>
@@ -110,7 +124,7 @@ function Composer(p:Props) {
     <If when={c.transfer()}>
       <View style={{...row,gap:7,paddingHorizontal:10}}>
         <Icon name="corner_down_right" size={14} color={t().blue}/>
-        <Text style={{...muted(),flex:1}}>{c.willCompact()?"长记录可能压缩":"原文转交"} · 将向 {nameOf(c.target())} 补入 {c.transfer()} 条记录{c.target()==="claude"?"，按来源标注为文本":""}</Text>
+        <Text style={{...muted(),flex:1}}>{c.willCompact()?"长记录可能压缩":"原文转交"} · 将向 {c.multi()?"各实例":nameOf(c.target())} 补入 {c.transfer()} 条记录{c.target()==="claude"?"，按来源标注为文本":""}</Text>
       </View>
     </If>
     <If when={c.missing()}>
@@ -120,8 +134,9 @@ function Composer(p:Props) {
       </View>
     </If>
     <If when={c.queue()}>
-      <View style={{...row,gap:8,paddingHorizontal:7}}>
-        <Text style={{...muted(),flex:1}}>当前任务尚未结束。排队后将带上它的结果。</Text>
+      <View style={{...row,gap:6,paddingHorizontal:7,flexWrap:"wrap"}}>
+        <Text style={{...muted(),width:"100%"}}>排队会等待前序结果。立即并行会固定当前进度，独立执行。</Text>
+        <If when={!c.choice().plan}><Button label="立即并行" id="run-now" action={()=>c.send(true,true)}/></If>
         <Button label="取消" action={()=>c.queue.set(false)}/>
         <Button label="排队等结果" primary action={()=>c.send(true)}/>
       </View>
@@ -129,7 +144,7 @@ function Composer(p:Props) {
     <View style={{padding:1,borderRadius:24,backgroundColor:t().border,backgroundImage:focused()?t().focus:undefined,boxShadow:t().shadow}}>
       <View style={{backgroundColor:t().raised,borderRadius:23,padding:13,gap:9}}>
         <Input ref={v=>input=v} testID="composer" accessibilityLabel="消息" multiline autoFocus submitBehavior="submit"
-          placeholder={c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？"}
+          placeholder={c.multi()?(c.mode()==="talk"?"想一起讨论什么？":c.latest()?.state==="choice"?"继续追问已选实例…":"发送给 "+c.team().length+" 个实例…"):c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？"}
           autoCorrect={false} readonly={c.pending()} value={c.draft()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onChange={e=>{c.draft.set(e.value);c.queue.set(false);}}
           onContentSizeChange={e=>height.set(Math.max(48,Math.min(154,Math.ceil(e.size.height))))}
@@ -141,7 +156,7 @@ function Composer(p:Props) {
           <If when={!c.sid()&&!c.cwd()}><IconButton icon="plus" size={20} label="选择项目目录" action={c.pick} color={t().copy}/></If>
           <Target c={c} focus={focus}/><Models c={c}/>
           <View style={{flex:1}}/>
-          <If when={c.cwd()}><Permission c={c}/></If>
+          <If when={c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <View testID={stopping()?"stop":"send"} role="button" accessibilityLabel={stopping()?"停止任务":"发送"}
             tooltip={stopping()?"停止任务":"回车发送，Shift + 回车换行"} disabled={stopping()?c.pending():!canSend()}
             onPress={()=>{const job=running(); if(stopping()&&job) void c.act("cancel",{id:job.turn}); else c.send();}}
@@ -251,6 +266,8 @@ function Conversation(p:Props) {
                 <Text style={{...muted(11),marginTop:5,numberOfLines:1}}>↳ {part().split("]")[0]}</Text>
               }</Each>
             </View>
+            <If when={turn().round}>{g=><RoundView c={c} g={g()}/>}</If>
+            <If when={!turn().round}>
             <View style={{gap:10}}>
               <View style={{...row,gap:8}}>
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
@@ -278,6 +295,7 @@ function Conversation(p:Props) {
               }</Each>
               <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>
             </View>
+            </If>
           </View>
         }</Each>
       </View>

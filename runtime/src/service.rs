@@ -50,8 +50,10 @@ pub fn once(store: &mut Store) -> Result<Value> {
     let lease = lock(&store.home)?;
     lease.try_lock().context("已有 Runtime 在运行")?;
     store.recover()?;
+    store.advance()?;
     if let Some(job) = store.claim()? {
         worker(store, &job, &Sessions::default())?;
+        store.advance()?;
         return store.show(job.sid);
     }
     Ok(json!({"idle":true}))
@@ -67,6 +69,7 @@ pub fn serve(store: &mut Store) -> Result<()> {
     let mut pool: Vec<(i64, thread::JoinHandle<Result<()>>)> = Vec::new();
     loop {
         sessions.expire();
+        store.advance()?;
         let mut i = 0;
         while i < pool.len() {
             if pool[i].1.is_finished() {

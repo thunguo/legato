@@ -2,8 +2,10 @@ pub mod adapter;
 pub mod catalog;
 pub mod client;
 mod codex;
+mod copies;
 pub mod db;
 mod inbox;
+mod rounds;
 pub mod service;
 mod transport;
 mod workspace;
@@ -29,3 +31,6 @@ pub fn default_home() -> Result<PathBuf> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod round_tests;

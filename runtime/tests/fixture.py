@@ -36,6 +36,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not raw.startswith(b'{'):self.send_error(400);return
         msg=json.loads(raw)
         if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
+        tool=self.server.tool
+        reply=None
+        if getattr(self.server,'team',False):
+            raw_text=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
+            if '讨论主题' in raw_text:
+                if '当前发言者 B' in raw_text and '/messages' in self.path:
+                    reply='建议保留旧接口，并给新增字段提供默认值。'
+                elif '建议保留旧接口' in raw_text:
+                    reply='双方同意保留旧接口，新增字段使用默认值。\n[LEGATO_END]'
+                else:reply='建议保留现有客户端的读取逻辑。请 B 检查兼容性。'
+            elif '分别独立给出' in raw_text:
+                reply='### 渐进迁移方案\\n\\n'.replace('\\n','\n') + ('先固定边界条件，再验证新旧调用方式都能得到一致的返回值。' * 12)
+            elif '分别实现空数组' in raw_text:
+                fusion='融合给定方案' in raw_text
+                claude='/messages' in self.path
+                new=('return items.length > 0 ? items[0] : undefined;' if fusion else
+                     'return items.at(0);' if claude else 'if (!items.length) return undefined;\n  return items[0];')
+                tool=(('mcp__legato__' if claude else '')+'legato_edit',{'path':'compat.ts','old':'return items[0];','new':new})
+                reply='已保留显式判断和原返回类型，空数组会返回 `undefined`。' if fusion else ('用 `at(0)` 直接读取首项。空数组返回 `undefined`，需要支持 ES2022。' if claude else '增加显式的空数组保护。保持原有索引访问方式，旧客户端也能使用。')
         self.server.offered=[x.get('name','') for x in msg.get('tools',[])]
         if self.path.split('?')[0].endswith('/responses'):
             self.server.payload=msg.get('input',[])
@@ -44,16 +63,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.server.delay:
                 self.server.started.set();self.server.release.wait(12)
             item={'type':'message','id':'msg_L2','role':'assistant','status':'completed','content':[{'type':'output_text','text':marks[3],'annotations':[]}]}
-            if self.server.tool and self.server.guard_prompt in encode(rows):
+            if reply:item['content'][0]['text']=reply
+            if tool and self.server.guard_prompt in encode(rows):
                 self.server.offered=[x.get('name','') for x in msg.get('tools',[])]
                 self.server.request_paths=[x.get('name') for x in msg.get('tools',[]) if 'request_user_input' in encode(x)]
                 results=[x for x in msg['input'] if x.get('type')=='function_call_output']
                 if not results:
-                    item={'type':'function_call','id':'fc_fixture','call_id':'call_qa','name':self.server.tool[0],'arguments':encode(self.server.tool[1]),'status':'completed'}
+                    item={'type':'function_call','id':'fc_fixture','call_id':'call_qa','name':tool[0],'arguments':encode(tool[1]),'status':'completed'}
                 else:self.server.tool_result=results
             events=[('response.created',{'response':{'id':'resp_L2','status':'in_progress','output':[]}}),
                     ('response.output_item.added',{'output_index':0,'item':dict(item,status='in_progress',content=[])}),
-                    ('response.output_text.delta',{'item_id':'msg_L2','output_index':0,'content_index':0,'delta':marks[3]}),
+                    ('response.output_text.delta',{'item_id':'msg_L2','output_index':0,'content_index':0,'delta':reply or marks[3]}),
                     ('response.output_item.done',{'output_index':0,'item':item}),
                     ('response.completed',{'response':{'id':'resp_L2','status':'completed','output':[item]}})]
             if item['type']=='function_call':
@@ -70,11 +90,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             content={'type':'text','text':marks[1] if marks[4] not in encode(rows) else '收到第二项。'}
             if self.server.fix:content['text']='在 `first()` 中增加了空数组判断，原有调用方式保持不变。'
             if fixing:content['text']='已补上空数组测试，保留旧接口。'
+            if reply:content['text']=reply
             start={'type':'text','text':''}
             delta={'type':'text_delta','text':content['text']}
             call='toolu_legato2' if fixing else 'toolu_legato1'
-            if self.server.tool and self.server.guard_prompt in encode(rows) and not any('tool_result' in encode(x) and call in encode(x) for x in msg['messages']):
-                obj=(self.server.tool[0],{'path':'compat.test.ts','old':'','new':"import { first } from './compat';\nimport assert from 'node:assert/strict';\nassert.equal(first([]), undefined);\n"}) if fixing else self.server.tool
+            if tool and self.server.guard_prompt in encode(rows) and not any('tool_result' in encode(x) and call in encode(x) for x in msg['messages']):
+                obj=(self.server.tool[0],{'path':'compat.test.ts','old':'','new':"import { first } from './compat';\nimport assert from 'node:assert/strict';\nassert.equal(first([]), undefined);\n"}) if fixing else tool
                 finish='tool_use'
                 content={'type':'tool_use','id':call,'name':obj[0],'input':obj[1]}
                 start=dict(content,input={});delta={'type':'input_json_delta','partial_json':encode(obj[1])}

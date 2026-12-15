@@ -65,7 +65,7 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
     )
 }
 
-fn validate(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn validate(root: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(
         root.is_absolute() && root.is_dir() && root.canonicalize()? == root,
         "原项目路径已改变"
@@ -159,7 +159,7 @@ fn search(root: &Path, q: &str) -> Result<String> {
 }
 
 #[cfg(unix)]
-mod files {
+pub(crate) mod files {
     use super::*;
     use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
     use std::os::unix::fs::MetadataExt;
@@ -206,11 +206,11 @@ mod files {
         );
         Ok(Some((text, m.permissions())))
     }
-    pub(super) fn read(root: &Path, rel: &str) -> Result<Option<String>> {
+    pub(crate) fn read(root: &Path, rel: &str) -> Result<Option<String>> {
         let path = validate(root, rel)?;
         Ok(snapshot(&parent(root, rel)?, path.file_name().unwrap())?.map(|p| p.0))
     }
-    pub(super) fn save(root: &Path, rel: &str, before: Option<&str>, after: &str) -> Result<()> {
+    pub(crate) fn save(root: &Path, rel: &str, before: Option<&str>, after: &str) -> Result<()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SERIAL.lock().map_err(|_| anyhow::anyhow!("写入锁不可用"))?;
         let path = validate(root, rel)?;
@@ -247,9 +247,9 @@ mod files {
     }
 }
 #[cfg(not(unix))]
-mod files {
+pub(crate) mod files {
     use super::*;
-    pub(super) fn read(root: &Path, rel: &str) -> Result<Option<String>> {
+    pub(crate) fn read(root: &Path, rel: &str) -> Result<Option<String>> {
         let p = validate(root, rel)?;
         ensure!(
             p.canonicalize()?.starts_with(root)
@@ -259,7 +259,7 @@ mod files {
         );
         Ok(Some(fs::read_to_string(p)?))
     }
-    pub(super) fn save(_: &Path, _: &str, _: Option<&str>, _: &str) -> Result<()> {
+    pub(crate) fn save(_: &Path, _: &str, _: Option<&str>, _: &str) -> Result<()> {
         bail!("当前平台尚不支持本地编辑")
     }
 }
@@ -290,7 +290,7 @@ pub fn terminal(root: &Path) -> Result<Value> {
     bail!("此平台不支持外部终端 {}", root.display())
 }
 
-fn patch(rel: &str, old: Option<&str>, new: &str) -> Result<String> {
+pub(crate) fn patch(rel: &str, old: Option<&str>, new: &str) -> Result<String> {
     let dir = tempfile::tempdir()?;
     let a = dir.path().join("before");
     let b = dir.path().join("after");
@@ -399,6 +399,42 @@ fn program(line: &str) -> Result<Command> {
     }
     cmd.env("CI", "1").env("GIT_TERMINAL_PROMPT", "0");
     Ok(cmd)
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn candidate_command(root: &Path, command: Command) -> Result<Command> {
+    // Keep the same allowlisted executable and arguments. In particular, do
+    // not evaluate a project-supplied string in a shell.
+    ensure!(root.canonicalize()? == root, "候选目录已改变");
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-D")
+        .arg(format!(
+            "LEGATO_COPY={}",
+            root.to_str().context("目录编码不支持")?
+        ))
+        .arg("-p")
+        .arg(
+            r#"(version 1)
+        (allow default)
+        (deny network*)
+        (deny file-write*)
+        (allow file-write* (subpath (param "LEGATO_COPY")) (literal "/dev/null"))"#,
+        )
+        .arg(command.get_program())
+        .args(command.get_args())
+        .env_clear();
+    for (k, v) in command.get_envs() {
+        if let Some(value) = v {
+            cmd.env(k, value);
+        }
+    }
+    cmd.env("TMPDIR", root)
+        .env("npm_config_cache", root.join(".npm-cache"))
+        .env("CARGO_NET_OFFLINE", "true");
+    Ok(cmd)
+}
+#[cfg(not(target_os = "macos"))]
+fn candidate_command(_: &Path, _: Command) -> Result<Command> {
+    bail!("当前系统尚未支持候选副本的隔离检查")
 }
 fn run(
     root: &Path,
@@ -523,19 +559,40 @@ pub fn execute(
                     &patch,
                 )?;
                 ctx.check()?;
-                files::save(&root, path, before.as_deref(), &after)?;
+                if crate::copies::is_member(ctx.db, ctx.job.sid)? {
+                    crate::copies::save(
+                        ctx.db,
+                        ctx.job.sid,
+                        &root,
+                        path,
+                        before.as_deref(),
+                        &after,
+                    )?;
+                } else {
+                    files::save(&root, path, before.as_deref(), &after)?;
+                }
                 Ok((true, patch))
             }
             "legato_run" => {
                 let line = field("command")?;
                 let cmd = program(line)?;
+                let candidate = crate::copies::is_member(ctx.db, ctx.job.sid)?;
+                let cmd = if candidate {
+                    candidate_command(&root, cmd)?
+                } else {
+                    cmd
+                };
                 approve(
                     ctx,
                     p,
                     key,
                     "command",
                     &format!("允许运行 {line} 吗？"),
-                    "命令将以当前用户身份执行，可能触发项目脚本、修改文件或访问网络。",
+                    if candidate {
+                        "在副本内运行项目脚本，限制联网及副本外写入。仅批准可信项目的命令。"
+                    } else {
+                        "命令将以当前用户身份执行，可能触发项目脚本、修改文件或访问网络。"
+                    },
                 )?;
                 ctx.check()?;
                 run(&root, cmd, || ctx.check())

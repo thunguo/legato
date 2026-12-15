@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 impl Store {
     pub fn inbox(&self) -> Result<Value> {
-        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',t.session,'title',s.title,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session WHERE q.state='pending' AND t.state='waiting' AND t.cancel=0 ORDER BY q.id")?;
+        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(g.parent,t.session),'title',coalesce(ps.title,s.title),'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor LEFT JOIN sessions ps ON ps.id=g.parent WHERE q.state='pending' AND t.state='waiting' AND t.cancel=0 ORDER BY q.id")?;
         let list = st
             .query_map([], |row| row.get::<_, Value>(0))?
             .collect::<rusqlite::Result<_>>()?;

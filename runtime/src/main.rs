@@ -18,6 +18,8 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
   send <会话ID> codex|claude <消息|-> [--key 标识] [--queue] [--plan] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  round <会话ID> <JSON|->                并行比较或协作讨论
+  decisions | decide <轮次ID> <JSON|->    查看和处理候选或暂停的讨论
   serve | status | stop                  独立工作进程、查询、停止接收并等待完成
   once                                   处理一项任务后退出，与 serve 互斥
   events <任务ID> [上次事件ID]            读取增量事件
@@ -73,6 +75,13 @@ fn run() -> Result<Option<Value>> {
             return Ok(None);
         }
         ["list"] => store.list()?,
+        ["round", sid, options] => {
+            store.launch_round(sid.parse()?, &serde_json::from_str(&payload(options)?)?)?
+        }
+        ["decide", id, options] => {
+            store.round_action(id.parse()?, &serde_json::from_str(&payload(options)?)?)?
+        }
+        ["decisions"] => store.decisions()?,
         ["models", h] => legato_runtime::catalog::models(h, &store.home)?,
         ["show", id] => store.show(id.parse()?)?,
         ["send", id, h, message, opts @ ..] => {
