@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 3, "此数据目录需要更高版本的 Runtime");
-        if version < 3 {
+        ensure!(version <= 4, "此数据目录需要更高版本的 Runtime");
+        if version < 4 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,7 +94,7 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v03-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v04-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
@@ -107,7 +107,10 @@ impl Store {
                 // Start them anew from the complete Legato transcript after migration.
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
             }
-            db.execute_batch(include_str!("v3.sql"))?;
+            if version < 3 {
+                db.execute_batch(include_str!("v3.sql"))?;
+            }
+            db.execute_batch(include_str!("v4.sql"))?;
             db.execute_batch("COMMIT;")?;
         }
         Ok(Self { db, home })
@@ -211,7 +214,11 @@ impl Store {
             return Ok(json!({"turn":id,"key":key,"deduplicated":true}));
         }
         let cwd: String = tx
-            .query_row("SELECT cwd FROM sessions WHERE id=?", [sid], |r| r.get(0))
+            .query_row(
+                "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM flow_jobs)",
+                [sid],
+                |r| r.get(0),
+            )
             .context("会话不存在")?;
         ensure!(
             access == "read" || !Path::new(&cwd).starts_with(self.home.join("scratch")),
@@ -363,6 +370,7 @@ impl Store {
         Ok(())
     }
     pub fn recover(&mut self) -> Result<()> {
+        self.db.execute("DELETE FROM writers WHERE turn IN (SELECT id FROM turns WHERE state IN ('cancelled','unknown','failed','done'))",[])?;
         let ids = rows(
             &self.db,
             "SELECT json_object('id',id) FROM turns WHERE state IN ('running','waiting')",
@@ -387,7 +395,7 @@ impl Store {
     }
     pub fn list(&self) -> Result<Value> {
         Ok(Value::Array(rows(&self.db,"SELECT json_object('session',s.id,'title',s.title,'cwd',s.cwd,
-        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) ORDER BY s.id DESC",[])?))
+        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) ORDER BY s.id DESC",[])?))
     }
     pub fn show(&self, sid: i64) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
@@ -447,7 +455,7 @@ fn record_tools(tx: &Connection, id: i64) -> Result<()> {
 
 // Budget for newly transferred material only. Keep the newest complete exchange,
 // exact decisions and constraints. No edits to the canonical messages table.
-fn compact(mut history: Vec<Value>) -> (Vec<Value>, bool) {
+pub(crate) fn compact(mut history: Vec<Value>) -> (Vec<Value>, bool) {
     const LIMIT: usize = 192 * 1024;
     let mut used = 0;
     let mut cut = history.len();

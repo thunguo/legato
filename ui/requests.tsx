@@ -1,5 +1,6 @@
 import { View, Text, Scroll, signal } from "nsh";
 import { Input, DiffView } from "nsh/base";
+import { Human } from "./workflow";
 import { RoundView } from './team';
 import { type Client, type Field, type Question, nameOf, states, letter } from "./client";
 import { Button, Empty, Icon, card, column, row, theme as t, muted, text } from "./common";
@@ -8,7 +9,7 @@ type Props={c:Client};
 type Answers=Record<string,string[]>;
 function Request(p:Props & {q:Question}) {
   const {c}=p;
-  const feedback=signal("");
+  const feedback=signal(""),full=signal(false);
   const picked=signal<Answers>({}),typed=signal<Record<string,string>>({});
   const selected=(f:Field,label:string)=>!!picked()[f.id]?.includes(label);
   function toggle(f:Field,label:string) {
@@ -36,13 +37,16 @@ function Request(p:Props & {q:Question}) {
   return <View style={card()} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
       <Icon name={p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{nameOf(p.q.harness)}</Text>
-      <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.title}</Text>
+      <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.flow?"工作流 "+p.q.flow+" · 运行 "+p.q.run+" · "+(p.q.node||"拟图"):p.q.title}</Text>
       <View role="button" onPress={()=>c.switchTo(p.q.session)} style={{...row,gap:4,padding:4}}>
         <Text style={text(12,500,t().blue)}>查看会话</Text><Icon name="arrow_right" size={13} color={t().blue}/>
       </View>
     </View>
     <If when={p.q.prompt!==p.q.title}><View selectable style={{paddingVertical:10,paddingHorizontal:12,backgroundColor:t().fill,borderRadius:10}}>
-      <Text style={{...text(13,400,t().copy),lineHeight:20}}>{p.q.prompt}</Text>
+      <Text style={{...text(13,400,t().copy),lineHeight:20,numberOfLines:p.q.flow&&!full()?4:undefined}}>{p.q.prompt}</Text>
+      <If when={p.q.flow}><View role="button" style={{paddingTop:6}} onPress={()=>full.set(!full())}>
+        <Text style={text(12,500,t().blue)}>{full()?"收起":"完整上下文"}</Text>
+      </View></If>
     </View></If>
     <Each of={p.q.fields} key={f=>f.id}>{f=>
       <View style={{gap:7}}>
@@ -88,12 +92,13 @@ export function Inbox(p:Props){
   return <If when={c.badge()>0} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
     <Scroll style={{flex:1}} contentStyle={{padding:28}}>
       <View style={{...column,gap:16}}>
-        <Each of={[...new Set(c.data().inbox.map(q=>q.anchor??-q.id))]} key={k=>k}>{key=>
+        <Each of={[...new Set(c.data().inbox.map(q=>q.flow?"workflow-"+q.flow+"-"+q.run:String(q.anchor??-q.id)))]} key={k=>k}>{key=>
           <View style={{gap:9}}>
-            <If when={key()>0}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
-            <Each of={c.data().inbox.filter(q=>(q.anchor??-q.id)===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
+            <If when={!key().startsWith("-")}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
+            <Each of={c.data().inbox.filter(q=>(q.flow?"workflow-"+q.flow+"-"+q.run:String(q.anchor??-q.id))===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
           </View>
         }</Each>
+        <Each of={c.data().work.inbox} key={q=>[q.flow,q.run,q.node].join("-")}>{q=><Human c={c} q={q()}/>}</Each>
         <Each of={c.data().decisions} key={g=>g.anchor}>{g=>
           <View style={card()}><RoundView c={c} g={g()} inbox/></View>
         }</Each>
@@ -103,10 +108,16 @@ export function Inbox(p:Props){
 }
 export function Running(p:Props){
   const {c}=p;
-  return <If when={c.data().active.length} else={<Empty title="没有运行中的任务" icon="activity" detail="执行、排队和等待回答的任务会出现在这里。"/>}>
+  return <If when={c.runningCount()} else={<Empty title="没有运行中的任务" icon="activity" detail="执行、排队和等待回答的任务会出现在这里。"/>}>
     <Scroll style={{flex:1}} contentStyle={{padding:28}}>
       <View style={{...column,gap:10}}>
-        <Each of={c.data().active} key={j=>j.turn}>{j=>
+        <Each of={c.data().work.running} key={w=>w.flow}>{w=>
+          <View style={{...card(),...row}}><Icon name="git_branch" color={t().blue}/>
+            <Text style={{...text(14,550),flex:1}}>{w().title}</Text>
+            <Button label="查看画布" action={()=>{c.switchTo(w().session);c.openFlow(w().flow)}}/>
+          </View>
+        }</Each>
+        <Each of={c.data().active.filter(j=>!j.flow)} key={j=>j.turn}>{j=>
           <View style={{...card(),...row}}>
             <Icon name={j().harness} size={23}/>
             <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>

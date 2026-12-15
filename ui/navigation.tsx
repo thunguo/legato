@@ -8,7 +8,7 @@ import type { IconName } from "./icons";
 export function navigation(c:Client) {
   function search() { if(!c.visibleSide())c.panel.set(false);c.side.set(true);c.searching.set(true); }
   function newChat(cwd:string|null=null) {c.switchTo(0,cwd);}
-  function toggle() {if(c.side()&&!c.visibleSide()){c.panel.set(false);}else c.side.update(s=>!s);}
+  function toggle() {if(c.flowVisible()&&!c.visibleSide()){c.wf.open.set(false);c.side.set(true);return;}if(c.side()&&!c.visibleSide()){c.panel.set(false);}else c.side.update(s=>!s);}
   function toggleTheme() {setColorScheme(dark()?"light":"dark");}
   function project() {if(c.sid())newChat();c.pick();}
   function device() {
@@ -32,6 +32,8 @@ export function navigation(c:Client) {
         {label:"搜索会话",shortcut:"mod+k",onSelect:search}]},
       {label:"会话",submenu:[{label:"收件箱",shortcut:"mod+i",onSelect:()=>c.go("inbox")},
         {label:"运行中",onSelect:()=>c.go("running")},sep,
+        {label:"工作流画布",shortcut:"mod+shift+w",onSelect:c.toggleFlow},
+        {label:"新建工作流",onSelect:()=>c.planWith(0)},
         {label:"切换到 Codex",shortcut:"mod+1",onSelect:()=>c.select("codex")},
         {label:"切换到 Claude Code",shortcut:"mod+2",onSelect:()=>c.select("claude")},
         {label:"Codex 计划模式",onSelect:()=>c.select("codex",true)}]},
@@ -99,7 +101,7 @@ export function Sidebar(p:Props) {
     <View style={{marginTop:4}}>
       <NavItem label="新会话" icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint="⌘ N" action={()=>nav.newChat()}/>
       <NavItem label="收件箱" icon="inbox" active={c.page()==="inbox"} count={c.badge()} action={()=>c.go("inbox")}/>
-      <NavItem label="运行中" icon="activity" active={c.page()==="running"} count={c.data().active.length} action={()=>c.go("running")}/>
+      <NavItem label="运行中" icon="activity" active={c.page()==="running"} count={c.runningCount()} action={()=>c.go("running")}/>
     </View>
     <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
       <View style={group}><Text style={muted(12,550)}>项目</Text>
@@ -194,8 +196,11 @@ export function Header(p:Props) {
     </If>
     <View style={{flex:1}}/>
     <If when={!c.visibleSide()}><IconButton icon="square_pen" label="新会话" action={()=>nav.newChat()}/></If>
-    <If when={!c.visibleSide()&&c.badge()}><IconButton icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
+    <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
     <View style={{...row,borderRadius:18,borderColor:t().line,borderWidth:1,backgroundColor:t().raised,padding:1,boxShadow:"0 1px 4px #00000008"}}>
+      <If when={c.page()==="chat"}>
+        <IconButton id="flow-panel" icon="git_branch" label="工作流画布" color={c.flowVisible()?t().blue:t().muted} action={c.toggleFlow}/>
+      </If>
       <If when={c.cwd()&&c.page()==="chat"}>
         <IconButton id="work" icon="panel_right" label="工作面板" color={c.panel()?t().blue:t().muted} action={()=>{if(c.floating())c.floating.set(false);else if(c.panel())c.panel.set(false);else c.show(c.changes().length?"diff":"files");}}/>
       </If>

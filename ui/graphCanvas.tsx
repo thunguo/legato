@@ -1,0 +1,112 @@
+import {Canvas,View,Text,signal,computed,PanResponder,effect} from "nsh";
+import {type Client,type Harness,nameOf} from "./client";
+import {type Graph,type Node,kinds,phase,conditions} from "./flow";
+import {Button,Icon,IconButton,row,muted,text,theme as t,center} from "./common";
+
+const W=202,H=82,GAP=42;
+export function arrange(g:Graph){
+ const levels=new Map<string,number>();
+ function depth(k:string,path:string[]):number{
+   if(levels.has(k))return levels.get(k)!;
+   const n=g.nodes.find(n=>n.id===k);
+   if(!n||path.includes(k))return 0;
+   const pos=n.deps.length?1+Math.max(...n.deps.map(p=>depth(p,[...path,k]))):0;
+   levels.set(k,pos);return pos;
+ }
+ const lanes=g.nodes.map(n=>depth(n.id,[]));
+ const count=Math.max(1,...lanes.map(x=>lanes.filter(y=>y===x).length));
+ return g.nodes.map((n,i)=>{
+   const peers=lanes.filter(l=>l===lanes[i]).length;
+   const column=lanes.slice(0,i).filter(l=>l===lanes[i]).length;
+   return {id:n.id,x:n.x??((count-peers)/2+column)*(W+30),y:n.y??lanes[i]*(H+GAP)};
+ });
+}
+type Props={c:Client};
+type Point={x:number;y:number};
+function MoveNode(p:Props&{n:Node;pos:Point;zoom:number;move:(x:number,y:number)=>void;end:()=>void}){
+ const wf=p.c.wf;
+ const active=()=>wf.selection()===p.n.id;
+ const state=()=>wf.run()?.version===wf.number()?wf.run()?.steps[p.n.id]:undefined;
+ const tone=()=>state()?.state==="done"&&state()?.pass!==false?t().green:state()?.state==="active"&&state()?.phase!=="choice"&&state()?.phase!=="waiting"?t().blue:state()&&state()?.state!=="skipped"?t().orange:t().muted;
+ const named=()=>p.n.kind==="compare"?p.n.team?.map(m=>m.harness==="codex"||m.harness==="claude"?nameOf(m.harness):m.harness||"待绑定").join(" + "):p.n.kind==="human"?"由你决定":p.n.kind==="check"?"本机命令":p.n.harness==="codex"||p.n.harness==="claude"?nameOf(p.n.harness as Harness):p.n.harness||"待绑定";
+ const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)+Math.abs(e.dy)>4,
+   onPanResponderMove:(_,e)=>p.move(e.dx/p.zoom,e.dy/p.zoom),onPanResponderRelease:()=>p.end(),onPanResponderTerminate:()=>p.end()});
+ function choose(){
+   if(wf.source()){wf.link(wf.source(),p.n.id);wf.source.set("");return;}
+   wf.selection.set(active()?"":p.n.id);
+ }
+ return <View {...pan.panHandlers} role="button" testID={"node-"+p.n.id} onPress={choose} accessibilityLabel={p.n.title}
+   tooltip={p.n.prompt||"编辑步骤"} style={{position:"absolute",left:p.pos.x,top:p.pos.y,
+    width:W*p.zoom,height:H*p.zoom,padding:11*p.zoom,gap:6*p.zoom,backgroundColor:t().raised,borderRadius:14*p.zoom,
+    borderColor:active()||wf.source()===p.n.id?t().blue:t().border,borderWidth:active()?1.5:1,boxShadow:"0 2px 6px #0000000a"}}
+   hoverStyle={{borderColor:t().blue}}>
+    <View style={{...row,gap:5*p.zoom}}>
+      <Icon name={p.n.kind==="compare"?"git_branch":p.n.kind==="human"?"inbox":p.n.kind==="check"?"terminal":p.n.harness==="claude"?"claude":p.n.harness==="codex"?"codex":"circle_alert"} size={16*p.zoom}/>
+      <Text style={{...text(13*p.zoom,600),flex:1,numberOfLines:1}}>{p.n.title||"未命名"}</Text>
+      <View style={{width:6*p.zoom,height:6*p.zoom,borderRadius:5,backgroundColor:tone()}}/>
+    </View>
+    <Text style={{...muted(11*p.zoom),numberOfLines:1}}>{named()}</Text>
+    <View style={{...row,gap:5}}>
+      <Text style={text(11*p.zoom,500,tone())}>{state()?phase(state()):kinds[p.n.kind]}</Text>
+      <View style={{flex:1}}/>
+      <Text style={muted(10*p.zoom)}>{p.n.deps.length?conditions[p.n.condition||"all"]:"起点"}</Text>
+    </View>
+ </View>;
+}
+
+export function GraphCanvas(p:Props){
+ const {c}=p,w=c.wf;
+ const width=signal(480),height=signal(470),scale=signal(0),offset=signal({x:0,y:0}),drag=signal({id:"",x:0,y:0});
+ const layout=computed(()=>arrange(w.graph()));
+ const bounds=computed(()=>{
+   const xs=layout().map(n=>n.x),ys=layout().map(n=>n.y);
+   const left=Math.min(...xs,0),top=Math.min(...ys,0);
+   return {x:left,y:top,w:Math.max(...xs,0)+W-left,h:Math.max(...ys,0)+H-top};
+ });
+ const zoom=computed(()=>scale()||Math.max(.36,Math.min(1,(width()-42)/bounds().w,(height()-74)/bounds().h)));
+ function fit(){scale.set(0);offset.set({x:0,y:0});}
+ effect(()=>{w.fid();w.version();fit()});
+ const positions=computed(()=>layout().map(n=>({
+   id:n.id,x:width()/2+offset().x+(n.x+(drag().id===n.id?drag().x:0)-bounds().x-bounds().w/2)*zoom(),
+   y:(height()-44)/2+offset().y+(n.y+(drag().id===n.id?drag().y:0)-bounds().y-bounds().h/2)*zoom()
+ })));
+ const pos=(k:string)=>positions().find(n=>n.id===k)??{x:0,y:0};
+ let start={x:0,y:0};
+ const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=offset()},
+    onPanResponderMove:(_,e)=>offset.set({x:start.x+e.dx,y:start.y+e.dy})});
+ function moveEnd(){
+   const d=drag(),from=layout().find(n=>n.id===d.id);
+   if(from){
+     // Freeze auto-layout coordinates on the first drag.
+     const nodes=w.graph().nodes.map(n=>{const q=layout().find(a=>a.id===n.id)!;return {...n,x:q.x+(n.id===d.id?d.x:0),y:q.y+(n.id===d.id?d.y:0)};});
+     const z=zoom(),b=bounds();scale.set(z);drag.set({id:"",x:0,y:0});w.change({...w.graph(),nodes});
+     offset.update(o=>({x:o.x+(bounds().x-b.x+(bounds().w-b.w)/2)*z,y:o.y+(bounds().y-b.y+(bounds().h-b.h)/2)*z}));
+   }
+ }
+ const setZoom=(z:number)=>scale.set(Math.max(.25,Math.min(1.6,z)));
+ return <View testID="graph-canvas" onLayout={e=>{width.set(e.bounds.size.width);height.set(e.bounds.size.height)}} style={{flex:1,minHeight:100,overflow:"hidden",backgroundColor:t().paper}}>
+   <Canvas {...pan.panHandlers} style={{position:"absolute",left:0,top:0,right:0,bottom:0}}
+    onPinchEnd={e=>setZoom(zoom()*e.scale)} draw={(cx,size)=>{
+      const z=zoom();cx.fillStyle=t().line;
+      for(let i=offset().x%20;i<size.width;i+=20)for(let j=offset().y%20;j<size.height;j+=20)cx.fillRect(i,j,1.4,1.4);
+      for(const n of w.graph().nodes)for(const parent of n.deps){
+        const a=pos(parent),b=pos(n.id),x=a.x+W*z/2,y=a.y+H*z,u=b.x+W*z/2,v=b.y;
+        const color=w.selection()===n.id||w.selection()===parent?t().blue:w.stateOf(parent)?.state==="done"?t().green:t().muted;
+        cx.strokeStyle=color;cx.lineWidth=1.3;cx.beginPath();cx.moveTo(x,y);cx.bezierCurveTo(x,y+Math.max(18,(v-y)/2),u,v-Math.max(18,(v-y)/2),u,v);cx.stroke();
+        cx.beginPath();cx.moveTo(u-3,v-5);cx.lineTo(u,v-1);cx.lineTo(u+3,v-5);cx.stroke();
+      }
+    }}/>
+   <Each of={w.graph().nodes} key={n=>n.id}>{n=>
+     <MoveNode c={c} n={n()} pos={pos(n().id)} zoom={zoom()} move={(x,y)=>drag.set({id:n().id,x,y})} end={moveEnd}/>
+   }</Each>
+   <View style={{position:"absolute",bottom:10,alignSelf:"center",...row,gap:3,backgroundColor:t().raised,borderRadius:12,padding:3,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
+     <View role="button" accessibilityLabel="缩小" onPress={()=>setZoom(zoom()/1.2)} style={{...center,width:27,height:27}}><Text style={text(18)}>−</Text></View>
+     <View role="button" onPress={fit} accessibilityLabel="适合窗口" tooltip="适合窗口"><Text style={muted(12,550)}>{Math.round(zoom()*100)}%</Text></View>
+     <IconButton icon="plus" label="放大" size={14} action={()=>setZoom(zoom()*1.2)}/>
+     <IconButton icon="rotate_ccw" label="撤销编辑" size={14} action={w.undo}/>
+     <IconButton icon="git_branch" label="自动排列" size={15} action={()=>{w.change({...w.graph(),nodes:w.graph().nodes.map(n=>({...n,x:undefined,y:undefined}))});fit()}}/>
+     <Button label="加节点" id="add-node" action={()=>w.add("","新步骤",c.target())}/>
+   </View>
+   <If when={w.source()}><View style={{position:"absolute",top:8,alignSelf:"center"}}><Button label="点选下游节点 · 取消连线" action={()=>w.source.set("")}/></View></If>
+ </View>;
+}

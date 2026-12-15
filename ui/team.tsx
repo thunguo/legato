@@ -129,6 +129,13 @@ function Compare(p:GroupProps){
     focus.set(m.session);
     if(synced())c.compareMember.set(m.session);
   }
+  function blocked(m:Member){
+    if(!p.g.flow)return "";
+    if(m.kind==="review")return "审查意见仅供参考";
+    if(p.g.meta.team.some(a=>a.access==="ask")&&!m.patches.length)return "还没有可合入的补丁";
+    if(p.g.meta.strict&&!m.checks.some(ch=>ch.turn===m.turn&&ch.check&&ch.ok))return "需通过本次检查才能合入";
+    return "";
+  }
   const ready=computed(()=>p.g.members.filter(m=>m.state==="done"));
   const sources=computed(()=>ready().filter(m=>picked().includes(m.session)));
   const confirm=computed(()=>p.g.members.find(m=>m.session===accept()));
@@ -190,7 +197,10 @@ function Compare(p:GroupProps){
           <If when={m().state==="waiting"}><Link label="前往收件箱" accent action={()=>c.go("inbox")}/></If>
           <If when={m().checks.length}>
             <Each of={m().checks}>{check=>
-              <Text style={text(12,500,check().ok?t().green:t().orange)}>{check().label} · {check().ok?"通过":"未通过"}</Text>
+              <View style={{gap:4}}>
+                <Text style={text(12,500,check().ok?t().green:t().orange)}>{check().label} · {check().ok?"通过":"未通过"}</Text>
+                <If when={p.g.flow&&check().body}><Answer body={check().body}/></If>
+              </View>
             }</Each>
           </If>
           <If when={m().patches.length}>
@@ -206,7 +216,9 @@ function Compare(p:GroupProps){
           <If when={m().state==="done"}>
             <View style={{...row,marginTop:"auto",gap:4,flexWrap:"wrap"}}>
               <If when={p.g.state==="choice"}>
-              <Button id={"adopt-"+m().slot} label={m().patches.length?"采纳并合入…":"采用此回答"} action={()=>choose(m())}/>
+              <If when={blocked(m())} else={<Button id={"adopt-"+m().slot} label={m().patches.length?"采纳并合入…":"采用此回答"} action={()=>choose(m())}/>}>
+                <Text style={muted(12)}>{blocked(m())}</Text>
+              </If>
               <Link label="追问" action={()=>{selectMember(m());action("follow")}}/>
               </If>
               <If when={!p.inbox&&!!m().reply}>

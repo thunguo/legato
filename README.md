@@ -4,12 +4,15 @@ Legato 是一个以对话为中心的 AI 工作台，目标是在同一会话中
 
 **[产品需求文档 V1.0](docs/PRD.md)** · [文档导航](docs/README.md) · [需求与验收](docs/product/requirements.md) · [产品决策与验证](docs/product/decisions.md) · [架构总览](docs/architecture/overview.md)
 
-**[0.4 工作流规划](docs/product/v0.4.md)** · **[macOS 客户端使用说明](docs/macos.md)** · [Runtime 终端](runtime/README.md) · [界面设计](docs/BRIEF.md)
+**[0.4 工作流与验收](docs/product/v0.4.md)** · **[macOS 客户端使用说明](docs/macos.md)** · [Runtime 终端](runtime/README.md) · [界面设计](docs/BRIEF.md)
 
-macOS 0.3 支持在同一会话里并行比较、协作讨论和融合方案。打开输入框的 Harness 菜单添加实例，可重复选择同一工具。比较后由你选择继续跟谁对话，合入项目还要核对实际补丁。支持本机 Codex 和 Claude Code。启动应用不会发起推理。升级前先在旧版「本机」菜单停止服务，首次启动新版会备份旧数据库并升级到 v3。见[升级与使用说明](docs/macos.md)。
+**macOS 0.4.0** 支持从对话生成工作流、在画布上改图、并行运行多张图、比较与融合候选、在收件箱逐项决定。按 `⌘⇧W` 打开画布，或在输入框的执行者菜单里选择「编排工作流」。主会话和后台图可以同时工作。当前接入本机 Codex 和 Claude Code。
+
+**从旧版升级前**，先在「本机」菜单停止旧服务并退出旧版。新版会在原数据目录备份旧库，再升级到 v4。启动应用不会发起推理。[升级与使用说明](docs/macos.md) · [真实窗口截图](docs/macos/GRAPH.png)
 
 ## 代码入口
 
+- [画布](ui/graphCanvas.tsx)、[节点与版本界面](ui/workflow.tsx)、[工作流状态](ui/flow.ts) 连接 [Rust 工作流服务](runtime/src/workflow.rs)。[图校验](runtime/src/workflow/graph.rs)、[调度与证据](runtime/src/workflow/schedule.rs)、[写入队列与检查](runtime/src/workflow/writes.rs) 负责执行边界。
 - [实例与候选界面](ui/team.tsx) 支持短答并排、长答标签、同组追问和收件箱决策。[轮次调度](runtime/src/rounds.rs) 与 [候选工作区](runtime/src/copies.rs) 管理发言顺序、独立执行、结果采纳和冲突检查。
 - [App.tsx](App.tsx) 挂载 Native Shell 窗口。[会话与输入框](ui/chat.tsx)、[导航与系统菜单](ui/navigation.tsx)、[收件箱与运行中](ui/requests.tsx) 读取[界面状态](ui/client.ts)。[选项](ui/options.tsx) 管理本轮权限和模型配置，[工作面板](ui/panel.tsx) 查看实际输出或编辑文本。[项目工具](runtime/src/workspace.rs) 统一处理两种 CLI 的项目操作。
 - [legato-native](ext/legato-native/src/lib.rs) 通过异步请求将本机操作投递到独立线程。[Rust 客户端](runtime/src/client.rs) 与终端共用一套 SQLite 存储和接口，执行只发生在持有服务锁的 Runtime 中。详见 [ADR 001](docs/architecture/sdk-bridge.md)。

@@ -1,6 +1,26 @@
-# Legato Runtime 0.3.0
+# Legato Runtime 0.4.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 工作流命令
+
+以下命令在 `runtime` 目录运行。先启动 `./legato-runtime serve`，在另一个终端使用已有主会话 ID。拟图会调用选定的本机 Harness。`flows 0` 可单独读取全局人工请求、运行列表和模板。
+
+```sh
+./legato-runtime flow '{"action":"plan","session":1,"harness":"codex","text":"让 #Codex 检查文档，然后 #Claude Code 只读审查结论"}'
+./legato-runtime flows 1
+```
+
+也可以直接提交手写图。以下示例仅保存，无需模型调用。将命令返回的 `session`、`flow` 和最新 `rev` 一并传给 `run`。若服务未启动，运行请求会保存在本机，启动服务后调度。
+
+```sh
+./legato-runtime flow '{"action":"save","session":1,"base":0,"graph":{"title":"交付复核","nodes":[{"id":"confirm","title":"交付确认","kind":"human","deps":[],"prompt":"是否交给 Codex 检查？"},{"id":"review","title":"检查","kind":"read","harness":"codex","deps":["confirm"],"condition":"yes","prompt":"只读核对兼容性风险。"}]}}'
+```
+
+- `flow -` 从标准输入读取 JSON。`validate` 校验结构和执行入口，`save` 与 `plan` 使用 `base` 指定已有版本数，`template` 使用 `version`。草稿的基线过旧会拒绝写入。图定义和校验见 [graph.rs](src/workflow/graph.rs)。
+- `pause`、`resume`、`stop`、`retry`、`restart`、`preview`、`apply`、`consult`、`reply` 带上 `session`、`flow`、`run` 和最新 `rev`。步骤操作还需 `node`。`apply` 逐项比对上次 `preview` 返回的完整预览对象。若状态有变，重新预览。人工决定用 `pass` 布尔值和可选 `text`。追问用 `harness` 与 `text`。
+- `inbox` 和 `answer` 处理工具提问与审批，`decisions` 和 `decide` 处理候选，`flows` 返回人工节点。`flow_log` 记录事件，`flow_jobs` 将执行任务映射回图和节点。见 [调度器](src/workflow/schedule.rs) 和 [本机写入队列](src/workflow/writes.rs)。
+- 升级前停止旧服务。首次迁移会生成 `before-v04-*.sqlite3`，升级至 SQLite 用户版本 4。备份包含原始明文数据。
 
 ## 在这台 Mac 上试用
 
@@ -107,6 +127,10 @@ python3 tests/local_cli.py ./target/release/legato-runtime --projects
 python3 tests/local_cli.py ./target/release/legato-runtime --permissions
 python3 tests/local_cli.py ./target/release/legato-runtime --transport
 python3 tests/local_cli.py ./target/release/legato-runtime --desktop --team-ui
+python3 tests/local_cli.py ./target/release/legato-runtime --desktop --project-ui
+python3 tests/local_cli.py ./target/release/legato-runtime --desktop
+python3 tests/local_cli.py ./target/release/legato-runtime --workflow
+python3 tests/local_cli.py ./target/release/legato-runtime --desktop --flow-ui
 ```
 
 集成测试要求 macOS、sandbox-exec、Python 3、已安装的 Codex、Claude Code 和 Node.js，以及上面的 npm 依赖。使用空 HOME、临时数据库、独立空工作区和只允许回环的网络策略。真实 CLI 连接模拟服务，检查原始请求的标记、会话恢复、重复投递、收件箱回传、活动轮中断与登录和额度错误的区分。测试不会验证商业账号或线上推理效果。

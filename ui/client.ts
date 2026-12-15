@@ -1,4 +1,5 @@
 import { windowSize, batch, cleanup, computed, signal, untracked } from "nsh";
+import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import { Runtime } from "legato-native";
 
 export type Harness = "codex" | "claude";
@@ -11,10 +12,10 @@ type Page = "chat" | "inbox" | "running";
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
 export type Session = { archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
 export type Instance={harness:Harness;model:string;effort:string;access:Access};
-export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{label:string;ok:number;body:string}[]};
-export type Group={anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
+export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
+export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
-export type Job = { slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
+export type Job = { flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
 export type CodexStatus = {
   phase:"connecting"|"handoff"|"waiting"|"thinking"|"tool"|"retrying"|"fallback"|"replying"|"done";
   transport:"http"|"fallback"|"native"; reused:boolean; forked:boolean;
@@ -29,7 +30,7 @@ type Message = { turn: number; seq: number; role: "user" | "assistant" | "questi
 type Detail = Session & { activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
 export type Field = { kind?:"command"|"write";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
-type Snapshot = { decisions:Group[];
+type Snapshot = { work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
@@ -41,7 +42,7 @@ export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
 };
-const initial: Snapshot = { decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
+const initial: Snapshot = { work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
 
 export async function request<T>(op: string, args: object = {}): Promise<T> {
@@ -60,12 +61,14 @@ export function client() {
   const team=computed(()=>teams()[sid()]??[]),multi=computed(()=>team().length>1);
   const instance=computed(()=>team()[index()]);
   const modes=new Map<number,"compare"|"talk">();
-  const badge=computed(()=>data().inbox.length+data().decisions.length);
+  const wf=flowState(()=>data().work,()=>sid());
+  const badge=computed(()=>data().inbox.length+data().decisions.length+data().work.inbox.length);
+  const runningCount=computed(()=>data().active.filter(j=>!j.flow).length+data().work.running.length);
   const compareId=signal(0),compareMember=signal(0);
   const draft = signal(""), queue = signal(false);
   const drafts = new Map<number,string>(), targets = new Map<number,Choice>();
   const current = computed(() => data().current?.session === sid() ? data().current : null);
-  const jobs = computed(() => data().active.filter(j => j.session === sid()));
+  const jobs = computed(() => data().active.filter(j => j.session === sid()&&!j.flow));
   const selected = computed(() => data().sessions.find(s => s.session === sid()));
   const busy = computed(() => jobs().length > 0 || !!current()?.turns.some(t=>t.round && ["queued","running"].includes(t.round.state)));
   const latest=computed(()=>current()?.turns.at(-1)?.round);
@@ -92,8 +95,10 @@ export function client() {
   const editors=signal<Record<string,{path:string;original:string;value:string}|undefined>>({});
   const focusEvent=signal(0);
   const panel=signal(false), floating=signal(false), tab=signal<Tab>("diff"), archives=signal(false);
+  const flowVisible=computed(()=>wf.open()&&page()==="chat"&&!panel());
+  const planning=computed(()=>wf.intent()>=0||(wf.intent()===-1&&!multi()&&!choice().plan&&plannerText(draft())));
   const visiblePanel=computed(()=>panel()&&!!cwd()&&page()==="chat"&&!floating());
-  const visibleSide=computed(()=>side()&&(!visiblePanel()||windowSize().width>=1090));
+  const visibleSide=computed(()=>side()&&(flowVisible()?windowSize().width>=wf.width()+704:(!visiblePanel()||windowSize().width>=1090)));
   const changes=computed(()=>current()?.activity.filter(a=>a.kind==="diff")??[]);
   const events=computed(()=>{
     const a=current()?.activity||[];
@@ -142,7 +147,7 @@ export function client() {
   }
   function decide(g:Group,args:object,done?:()=>void){
     void act("round",{anchor:g.anchor,...args},(r:{selected?:Instance})=>{
-      if(r.selected){
+      if(r.selected&&!g.flow){
         const selected=r.selected;
         targets.set(g.session,{harness:selected.harness,plan:false});
         teams.set({...teams(),[g.session]:[]});
@@ -222,7 +227,7 @@ export function client() {
       if (!stopped) {
         const soon=refreshAgain;
         refreshAgain=false;
-        timer=setTimeout(()=>refresh(soon),soon?0:data().active.length?160:1300);
+        timer=setTimeout(()=>refresh(soon),soon?0:data().active.length?160:data().work.running.length?500:1300);
       }
     }
   }
@@ -232,7 +237,7 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
-    modes.set(sid(),mode());drafts.set(sid(),draft());
+    wf.stash();wf.fid.set(0);wf.open.set(false);modes.set(sid(),mode());drafts.set(sid(),draft());
     savedFiles.set(sid(),materials());
     if(access()==="full") permission("ask");
     targets.set(sid(),choice());
@@ -272,9 +277,49 @@ export function client() {
       void refresh(true);
     }
   }
+  function openFlow(id?:number,run=0,v=0){
+    panel.set(false);floating.set(false);page.set("chat");
+    wf.select(id??(wf.fid()||wf.items()[0]?.id||0),run,v);
+  }
+  function toggleFlow(){
+    if(flowVisible()){wf.open.set(false);wf.intent.set(-1);}
+    else openFlow();
+  }
+  function planWith(id:number){
+    if(multi())select(target());
+    if(!flowVisible()||wf.fid()!==id)openFlow(id);
+    wf.intent.set(id);queue.set(false);
+  }
+  function workflow(action:string,args:Record<string,unknown>={},done?:(r:any)=>void){
+    const f=wf.current();
+    void act("flow",{action,flow:wf.fid(),session:sid(),rev:f?.rev??0,cwd:cwd(),base:wf.base(),run:wf.run()?.id,node:wf.selection(),...args},r=>{
+      if(action==="save"||action==="plan"){
+        if(action==="save")wf.clear();
+        if(!sid()){targets.set(r.session,choice());sid.set(r.session);project.set(null);}
+        if(action==="plan"){draft.set("");materials.set([]);drafts.delete(0);savedFiles.delete(0);}
+        wf.intent.set(-1);openFlow(r.flow);
+      }
+      if(action==="run"||action==="restart"){wf.runId.set(0);wf.version.set(0);wf.tab.set("map");wf.selection.set("");}
+      done?.(r);
+    });
+  }
+  function addMaterial(title:string,body:string){
+    if(!flowVisible())openFlow();
+    if(wf.node())wf.update(wf.selection(),{input:[wf.node()?.input,"["+title+"]\n"+body].filter(Boolean).join("\n")});
+    else wf.add("["+title+"]\n"+body,title,target());
+    wf.tab.set("map");
+  }
   function send(confirmed=false,immediate=false) {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
+    if(planning()){
+      const id=Math.max(0,wf.intent());
+      const f=wf.items().find(f=>f.id===id);
+      if(wf.draft()&&wf.fid()===id){error.set("请先保存或放弃画布上的未保存修改");return;}
+      const text=draft()+materials().map(f=>"\n\n[引用 · "+f.name+"]\n"+f.text).join("");
+      workflow("plan",{flow:id,base:f?.versions.length||0,harness:target(),...config(),text});
+      return;
+    }
     if (jobs().some(j=>j.state==="blocked")) {error.set("请先核对并恢复暂停的队列");return;}
     if (busy() && !confirmed) {queue.set(true);return;}
     const session=sid(),destination=choice(),perm=access(),prefs=config();
@@ -291,7 +336,7 @@ export function client() {
     }
     const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?p.access:"read"})):immediate?[{...prefs,harness:target(),access:perm==="full"?"ask":perm}]:undefined;
     void act("send",{session,text,...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
-      targets.set(v.session,destination);
+      wf.intent.set(-1);targets.set(v.session,destination);
       drafts.delete(session);savedFiles.delete(session);materials.set([]);
       if(!session&&multi()){
         teams.set({...teams(),[v.session]:team(),0:[]});modes.set(v.session,mode());
@@ -320,7 +365,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+  return {wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};

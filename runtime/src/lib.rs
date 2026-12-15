@@ -8,6 +8,7 @@ mod inbox;
 mod rounds;
 pub mod service;
 mod transport;
+mod workflow;
 mod workspace;
 use anyhow::{Context, Result};
 use std::{env, path::PathBuf};

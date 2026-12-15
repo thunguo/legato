@@ -52,7 +52,8 @@ def desktop():
     import shlex
     marker="Fixture-"+uuid4().hex[:10]
     team='--team-ui' in sys.argv
-    project='--project-ui' in sys.argv or team
+    flow='--flow-ui' in sys.argv
+    project='--project-ui' in sys.argv or team or flow
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
@@ -70,9 +71,9 @@ def desktop():
     tmp=root.parent/(marker+'.test.tsx')
     try:
         assert not cli('status')['worker']
-        case=(root/('tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        case=(root/('tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
         if os.environ.get('LEGATO_TEST_SHOTS'):
-            for tag in ('SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
+            for tag in ('GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
                 case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
         tmp.write_text(case)
@@ -86,9 +87,23 @@ def desktop():
             srv.tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (items.length === 0) return undefined;\n  return items[0];'})
         if team:
             srv.fix=False;srv.team=True;srv.tool=None;srv.guard_prompt=''
+        if flow:
+            srv.fix=False;srv.flow=True;srv.tool=None;srv.guard_prompt=''
         child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
         child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
         run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if flow:
+            work=cli('flows',1)
+            print('workflow states',[(f['title'],f.get('error'),[(r['version'],r['state'],[(k,st.get('phase'),st.get('state')) for k,st in r['steps'].items()]) for r in f['runs']]) for f in work['items']],flush=True)
+            assert run.returncode==0 and len(work['items'])==1
+            f=work['items'][0]
+            assert len(f['versions'])==2 and f['runs'][0]['version']==2 and f['runs'][0]['state']=='done'
+            assert 'if (!items.length)' in file.read_text()
+            assert '检查了真实补丁' in f['runs'][0]['steps']['review']['output']
+            assert 'compat.ts' not in encode(work['templates']) and len(work['templates'])==1
+            assert len(cli('list'))==1 and not work['inbox']
+            print('desktop workflow proposal, apply, approval, review and template OK',flush=True)
+            return
         if team:
             doc=cli('show',1)
             print('rounds',[(t['round']['state'],[(m['state'],m['error']) for m in t['round']['members']]) for t in doc['turns']],flush=True)
@@ -392,8 +407,95 @@ def projects():
             continued=cli('once')
             assert continued['turns'][-1]['state']=='done' and 'legato_edit' in srv.offered,srv.offered
         print(h,'approved, on-disk diff and review transfer OK',flush=True)
+def workflow():
+    """Exercise a composite node, including real command receipts and fusion."""
+    srv.team=True
+    srv.guard_prompt=''
+    srv.tool=None
+    file=home/'workspace/compat.ts'
+    initial='export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n'
+    file.write_text(initial)
+    # Only a third implementation passes this intentionally strict fixture.
+    (home/'workspace/test_compat.py').write_text(
+        "import pathlib, unittest\nclass Check(unittest.TestCase):\n"
+        " def test_guard(self):\n  self.assertIn('items.length > 0',pathlib.Path('compat.ts').read_text())\n")
+    team=[dict(harness=h,access='ask') for h in ('claude','codex')]
+    graph=dict(title='兼容空数组',nodes=[
+        dict(id='inspect',title='定位',kind='read',harness='codex',deps=[],prompt='定位边界问题'),
+        dict(id='pair',title='竞争实现',kind='compare',team=team,strict=True,
+             command='python3 -m unittest',deps=['inspect'],prompt='分别实现空数组保护'),
+        dict(id='review',title='审查',kind='read',harness='codex',deps=['pair'],prompt='只审查最终合入的差异')])
+    saved=cli('flow',encode(dict(action='save',graph=graph,cwd=str(file.parent))))
+    sid=saved['session']
+    cli('flow',encode(dict(saved,action='run')))
+    # macOS denies a second sandbox inside a sandbox. Put the loopback-only
+    # policy on the two model subprocess trees. Each local check separately
+    # uses the production deny-network / candidate-only write sandbox.
+    import shlex
+    isolated=env.copy()
+    for key in ('LEGATO_CODEX','LEGATO_NODE'):
+        wrapper=home/key
+        wrapper.write_text('#!/bin/sh\nexec '+shlex.join(['/usr/bin/sandbox-exec','-p',policy,env[key]])+' "$@"\n')
+        wrapper.chmod(0o700)
+        isolated[key]=str(wrapper)
+    worker=subprocess.Popen([binary,'serve'],start_new_session=True,**dict(options,env=isolated))
+    def step():
+        return cli('flows',sid)['items'][0]['runs'][0]
+    def approvals(expected):
+        received=set()
+        end=time.monotonic()+50
+        while time.monotonic()<end:
+            assert worker.poll() is None
+            assert file.read_text()==initial
+            for q in cli('inbox'):
+                assert q['session']==sid and q['flow']==saved['flow'] and q['node']=='pair'
+                field=q['fields'][0]
+                assert field['kind'] in ('write','command')
+                if field['kind']=='command':assert 'python3 -m unittest' in field['question']
+                received.add((q['slot'],field['kind']))
+                cli('answer',q['id'],'批准')
+            choices=cli('decisions')
+            if choices:
+                assert received=={(i,k) for i in expected for k in ('write','command')},received
+                return choices[0]
+            if step()['state']=='failed':break
+            time.sleep(.16)
+        raise AssertionError(encode(step())[-1800:])
+    try:
+        pair=approvals([0,1])
+        anchor=pair['anchor']
+        def pick(m,fail=False):
+            return cli('decide',anchor,encode(dict(action='adopt',member=m['session'],turn=m['turn'],merge=True)),fail=fail)
+        assert len(pair['members'])==2
+        for m in pair['members']:
+            check=m['checks'][-1]
+            assert check['check'] and not check['ok'] and 'AssertionError' in check['body'],check
+            assert '通过回执' in encode(pick(m,fail=True))
+        assert 'review' not in step()['steps']
+        cli('decide',anchor,encode(dict(action='fuse',prefs=team[1],sources=[m['session'] for m in pair['members']],text='生成第三个实现')))
+        c=approvals([2])['members'][-1]
+        assert c['checks'][-1]['ok'],c['checks']
+        assert 'review' not in step()['steps']
+        pick(c)
+        wait_for(lambda:step()['state']=='done')
+        prompt=step()['steps']['review']['input']
+        assert '合入 compat.ts' in prompt and 'items.length > 0' in prompt and '运行 python3' in prompt
+        assert 'items.at(0)' not in prompt and 'if (!items.length)' not in prompt
+        assert 'items.length > 0' in file.read_text() and not cli('decisions')
+        assert len(cli('list'))==1 and '合入 compat.ts' in encode(srv.requests[-1])
+        print('workflow competing implementations, failed checks, fusion, explicit merge and review OK',flush=True)
+    finally:
+        if worker.poll() is None:
+            cli('stop')
+            try:worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(worker.pid,signal.SIGTERM)
+                worker.wait(timeout=5)
+
 try:
-    if '--transport' in sys.argv[2:]:
+    if '--workflow' in sys.argv[2:]:
+        workflow()
+    elif '--transport' in sys.argv[2:]:
         transport()
     elif '--permissions' in sys.argv[2:]:
         permissions()

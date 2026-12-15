@@ -1,5 +1,6 @@
 import { View, Text, Image, Scroll, Overlay, Clipboard, signal, computed, effect, cleanup,
   type InputRef, type ViewRef, type ScrollRef } from "nsh";
+import { FlowCards,Source } from "./workflow";
 import { RoundView,TeamBar } from "./team";
 import { Permission, Models } from "./options";
 import { Input, TextView } from "nsh/base";
@@ -42,6 +43,10 @@ function Target(p:Props & {focus:()=>void}) {
             </If>
           </View>
         }</Each>
+        <View role="button" testID="plan-workflow" onPress={()=>{open.set(false);c.planWith(0);p.focus()}}
+          style={{...row,gap:10,borderRadius:10,padding:10}} hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="git_branch" size={19}/><Text style={text(13,550)}>编排工作流</Text>
+        </View>
         <If when={c.team().length<4}>
           <View style={{height:1,backgroundColor:t().line,margin:5}}/>
           <Text style={{...muted(11,550),margin:8}}>添加实例 · 支持同款工具</Text>
@@ -110,6 +115,13 @@ function Composer(p:Props) {
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
     <Shortcuts c={c}/>
+    <If when={c.planning()}>
+      <View style={{...row,gap:7,paddingHorizontal:8}}>
+        <Icon name="git_branch" color={t().blue}/>
+        <Text style={{...text(12,550,t().blue),flex:1,numberOfLines:1}}>{c.wf.intent()>0?"调整 · "+c.wf.current()?.title:"新工作流"} · {nameOf(c.target())} 拟图</Text>
+        <IconButton icon="x" label="作为普通消息发送" action={()=>c.wf.intent.set(-2)}/>
+      </View>
+    </If>
     <If when={c.multi()}><TeamBar c={c}/></If>
     <If when={c.materials().length}>
       <Scroll horizontal style={{height:30}} contentStyle={{gap:6,paddingHorizontal:8,flexDirection:"row"}}>
@@ -144,7 +156,7 @@ function Composer(p:Props) {
     <View style={{padding:1,borderRadius:24,backgroundColor:t().border,backgroundImage:focused()?t().focus:undefined,boxShadow:t().shadow}}>
       <View style={{backgroundColor:t().raised,borderRadius:23,padding:13,gap:9}}>
         <Input ref={v=>input=v} testID="composer" accessibilityLabel="消息" multiline autoFocus submitBehavior="submit"
-          placeholder={c.multi()?(c.mode()==="talk"?"想一起讨论什么？":c.latest()?.state==="choice"?"继续追问已选实例…":"发送给 "+c.team().length+" 个实例…"):c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？"}
+          placeholder={c.planning()?(c.wf.intent()>0?"说说要调整哪些步骤…":"描述分工、执行顺序和完成条件…"):c.multi()?(c.mode()==="talk"?"想一起讨论什么？":c.latest()?.state==="choice"?"继续追问已选实例…":"发送给 "+c.team().length+" 个实例…"):c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？"}
           autoCorrect={false} readonly={c.pending()} value={c.draft()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onChange={e=>{c.draft.set(e.value);c.queue.set(false);}}
           onContentSizeChange={e=>height.set(Math.max(48,Math.min(154,Math.ceil(e.size.height))))}
@@ -156,7 +168,7 @@ function Composer(p:Props) {
           <If when={!c.sid()&&!c.cwd()}><IconButton icon="plus" size={20} label="选择项目目录" action={c.pick} color={t().copy}/></If>
           <Target c={c} focus={focus}/><Models c={c}/>
           <View style={{flex:1}}/>
-          <If when={c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
+          <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <View testID={stopping()?"stop":"send"} role="button" accessibilityLabel={stopping()?"停止任务":"发送"}
             tooltip={stopping()?"停止任务":"回车发送，Shift + 回车换行"} disabled={stopping()?c.pending():!canSend()}
             onPress={()=>{const job=running(); if(stopping()&&job) void c.act("cancel",{id:job.turn}); else c.send();}}
@@ -249,7 +261,7 @@ function Conversation(p:Props) {
   const end=()=>scroll?.scrollToEnd({animated:false});
   effect(()=>{c.sid();follow.set(true);});
   effect(()=>{
-    c.stream();
+    c.stream(); c.wf.items().length;
     if(!follow()) return;
     const f=requestAnimationFrame(end);
     return ()=>cancelAnimationFrame(f);
@@ -258,6 +270,7 @@ function Conversation(p:Props) {
     <Scroll ref={v=>scroll=v} style={{flex:1}} testID="history" contentStyle={{paddingHorizontal:40,paddingTop:20,paddingBottom:22}}
       onScroll={e=>follow.set(e.contentSize.height-e.size.height-e.offset.y<64)}>
       <View selectable style={{...column,gap:24}}>
+        <FlowCards c={c} after={0}/>
         <Each of={c.stream()} key={job=>job.turn}>{turn=>
           <View style={{gap:17}}>
             <View style={{alignSelf:"flex-end",maxWidth:"82%",backgroundColor:t().fill,paddingHorizontal:16,paddingVertical:11,borderRadius:19}}>
@@ -281,6 +294,7 @@ function Conversation(p:Props) {
                   <Icon name={e().kind==="action"?"activity":e().kind==="diff"?"file_diff":e().data.ok?"check":"circle_alert"} size={14}
                     color={e().kind==="action"?t().blue:e().data.ok?t().green:t().orange}/>
                   <Text style={{...muted(12,500),numberOfLines:1,flexShrink:1}}>{e().data.label}</Text>
+                  <If when={e().kind==="diff"}><Source c={c} label={"Diff · "+e().data.label} value={e().data.body}/></If>
                   <Text style={muted(11)}>{e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未完成"):e().kind==="diff"?"查看 Diff":e().data.ok?"":"未执行成功"}</Text>
                   <Icon name="chevron_right" size={12}/>
                 </View>
@@ -288,6 +302,7 @@ function Conversation(p:Props) {
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool")} key={m=>m.seq}>{m=>
                 <If when={m().role==="assistant"} else={<Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text>}>
                   <Body value={m().body}/><View style={row}><Copy value={m().body}/>
+                    <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
                     <IconButton label="编辑后重发" icon="square_pen" size={14} action={()=>c.compose(turn().prompt,turn().harness)}/>
                     <IconButton label="重新生成草稿" icon="rotate_ccw" size={14} action={()=>c.compose("请结合目前的上下文，重新回答这条消息。\n"+turn().prompt,turn().harness)}/>
                   </View>
@@ -296,6 +311,7 @@ function Conversation(p:Props) {
               <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>
             </View>
             </If>
+            <FlowCards c={c} after={turn().turn}/>
           </View>
         }</Each>
       </View>
@@ -310,7 +326,7 @@ export function Chat(p:Props) {
   const {c}=p;
   return <View style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
     <If when={c.sid()}><Conversation c={c}/></If>
-    <View style={{paddingHorizontal:c.visiblePanel()?16:36,paddingBottom:c.sid()?24:86,gap:30}}>
+    <View style={{paddingHorizontal:c.visiblePanel()||c.flowVisible()?16:36,paddingBottom:c.sid()?24:86,gap:30}}>
       <If when={!c.sid()}><Image src={dark()?Dark:Light} accessibilityLabel="Legato"
         style={{alignSelf:"center",width:170,height:62,objectFit:"contain"}}/></If>
       <Composer c={c}/>

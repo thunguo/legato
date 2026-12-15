@@ -1,0 +1,412 @@
+import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
+import {Input} from "nsh/base";
+import {Menu} from "nsh/desktop";
+import {GraphCanvas} from "./graphCanvas";
+import {type Client,type Harness,type Instance,nameOf,letter} from "./client";
+import {type Decision,type Node,type Step,type StepKind,type Graph,cleanGraph,emptyGraph,conditions,kinds,phase,phases,live,pair,diff} from "./flow";
+import {Button,Icon,IconButton,muted,text,row,theme as t,card,center} from "./common";
+import {RoundView} from "./team";
+type Props={c:Client};
+const actor=(h:string)=>h==="codex"||h==="claude"?nameOf(h):h||"选择执行者";
+const tone=(a?:Step)=>a?.pass===false||a?.state==="failed"||a?.state==="human"||a?.phase==="choice"||a?.phase==="waiting"?t().orange:a?.state==="done"?t().green:a?.state==="active"?t().blue:t().muted;
+const choose=(options:string[],cb:(s:string,i:number)=>void)=>void Menu.popup(options.map((label,i)=>({label,onSelect:()=>cb(label,i)})));
+function Tool(p:{label:string;action:()=>void;on?:boolean;id?:string}){
+ return <View role="button" accessibilityLabel={p.label} onPress={()=>p.action()} testID={p.id}
+   style={{...center,borderRadius:8,paddingHorizontal:8,height:28,backgroundColor:p.on?t().faint:"transparent"}}
+   hoverStyle={{backgroundColor:t().hover}}><Text style={text(12,500,p.on?t().blue:t().muted)}>{p.label}</Text></View>;
+}
+function Field(p:{id?:string;value:string;hint:string;set:(x:string)=>void;multi?:boolean}){
+ return <Input testID={p.id} value={p.value} multiline={!!p.multi} submitBehavior={p.multi?"newline":"blurAndSubmit"} placeholder={p.hint}
+   onChange={e=>p.set(e.value)} style={{...text(13),height:p.multi?76:33,padding:8,backgroundColor:t().fill,borderRadius:8,borderColor:t().line,borderWidth:1,placeholderColor:t().muted}} focusStyle={{borderColor:t().blue}}/>;
+}
+function Body(p:{value:string;lines?:number}){
+ return <View selectable><Text style={{...text(13,400,t().copy),lineHeight:20,numberOfLines:p.lines}}>{p.value}</Text></View>;
+}
+export function Source(p:Props&{label:string;value:string}){
+ const {c}=p,dragging=signal(false);
+ const add=()=>c.addMaterial(p.label,p.value);
+ const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)>5,onPanResponderGrant:()=>dragging.set(true),
+   onPanResponderRelease:(_,e)=>{dragging.set(false);if(c.flowVisible()&&e.moveX>=windowSize().width-c.wf.width())add();},
+   onPanResponderTerminate:()=>dragging.set(false)});
+ return <View {...pan.panHandlers} role="button" accessibilityLabel="引用到工作流" tooltip="点击或拖到画布 · 引用到选中节点或创建新步骤" onPress={add}
+  style={{...row,padding:6,borderRadius:7,gap:4}} hoverStyle={{backgroundColor:t().hover}}>
+   <Icon name="git_branch" color={dragging()?t().blue:t().muted} size={15}/>
+   <If when={dragging()}><Text style={muted(11)}>拖至画布</Text></If>
+ </View>;
+}
+export function FlowCards(p:Props&{after:number}){
+ const {c}=p;
+ return <Each of={c.wf.items().filter(f=>(f.after||0)===p.after).reverse()} key={f=>f.id}>{f=>{
+   const r=computed(()=>f().runs.at(-1));
+   const nodes=computed(()=>f().versions[(r()?.version||f().versions.length)-1]?.nodes||[]);
+   const latest=computed(()=>nodes().map(n=>r()?.steps[n.id]).reverse().find(st=>st?.output));
+   const open=()=>c.openFlow(f().id,r()?.id,r()?.version);
+   return <View style={{gap:12}}>
+     <If when={f().requests[0]?.text}><View style={{alignSelf:"flex-end",backgroundColor:t().fill,padding:13,borderRadius:16,maxWidth:"92%"}}>
+       <Body value={f().requests[0]?.text||""} lines={5}/>
+     </View></If>
+     <View style={{...card(),gap:10}} testID={"flow-card-"+f().id}>
+       <View role="button" onPress={open} style={{...row,gap:8}}>
+         <Icon name="git_branch" color={t().blue}/><Text style={{...text(14,600),flex:1,numberOfLines:1}}>{f().title}</Text>
+         <Text style={muted(12)}>{f().planning?"正在拟图":f().error?"待调整":r()?phases[r()!.state]:"已保存"}</Text>
+         <Icon name="chevron_right" size={13}/>
+       </View>
+       <View style={{...row,gap:5,flexWrap:"wrap"}}>
+         <Each of={nodes()} key={n=>n.id}>{(n,i)=>
+           <View role="button" onPress={()=>{open();c.wf.selection.set(n().id)}} style={{...row,gap:4}}>
+             <If when={i()>0}><Icon name={n().deps.includes(nodes()[i()-1]?.id)?"arrow_right":"git_branch"} size={11}/></If>
+             <View style={{...row,gap:5,borderRadius:7,backgroundColor:t().fill,padding:7}}>
+               <View style={{width:6,height:6,borderRadius:4,backgroundColor:tone(r()?.steps[n().id])}}/>
+               <Text style={{...text(11,500,t().copy),maxWidth:135,numberOfLines:1}}>{n().title}</Text>
+             </View>
+           </View>
+         }</Each>
+       </View>
+       <If when={f().error}><Body value={f().error||""}/></If>
+       <If when={latest()?.output&&r()?.state==="done"}><Body value={latest()?.output||""} lines={5}/></If>
+       <View style={{...row,gap:6}}>
+         <Text style={{...muted(11),flex:1}}>{r()?"第 "+r()?.version+" 版 · 第 "+r()?.id+" 次运行":f().planning?"由所选 Harness 规划":"工作流"}</Text>
+         <If when={latest()?.output}><Tool label="引用结果" action={()=>c.attach(f().title+" · 运行 "+r()?.id,latest()?.output||"")}/></If>
+         <Tool label="查看画布" on action={open}/>
+       </View>
+     </View>
+   </View>;
+ }}</Each>;
+}
+
+export function Human(p:Props&{q:Decision}){
+ const {c}=p,note=signal(""),expanded=signal(false);
+ const respond=(action:string,pass?:boolean)=>c.workflow(action,{flow:p.q.flow,run:p.q.run,session:p.q.session,rev:p.q.rev,node:p.q.node,pass,text:note(),harness:c.target()},()=>note.set(""));
+ return <View style={card()} testID={"human-"+p.q.node}>
+   <View style={{...row,gap:7}}><Icon name="inbox" color={t().blue}/><Text style={{...text(14,600),flex:1}}>{p.q.title} · {p.q.step.title}</Text>
+     <Tool label="查看画布" action={()=>{c.switchTo(p.q.session);c.openFlow(p.q.flow,p.q.run,p.q.version)}}/>
+   </View>
+   <Body value={p.q.step.question||""}/>
+   <Body value={p.q.step.input||""} lines={expanded()?undefined:5}/>
+   <Tool label={expanded()?"收起":"完整上下文"} action={()=>expanded.set(!expanded())}/>
+   <Each of={p.q.step.questions||[]} key="index">{q=><View style={{gap:5}}><Body value={q().text}/><Body value={q().answer||"正在追问…"}/></View>}</Each>
+   <Field id="human-note" hint="补充决定，或先追问…" value={note()} set={s=>note.set(s)} multi/>
+   <View style={{...row,gap:7,flexWrap:"wrap"}}>
+     <Button label={"追问 "+nameOf(c.target())} disabled={!note().trim()||!!p.q.step.consult} action={()=>respond("consult")}/>
+     <View style={{flex:1}}/>
+     <Button label="拒绝" disabled={!!p.q.step.consult} action={()=>respond("reply",false)}/>
+     <Button id="human-yes" label="通过" primary disabled={!!p.q.step.consult} action={()=>respond("reply",true)}/>
+   </View>
+ </View>;
+}
+const commands=["cargo test","cargo check","npm test","npm run build","python3 -m unittest","git diff","git status --short"];
+function Actor(p:{m:Partial<Instance>&{harness:string};apply:(x:Partial<Instance>)=>void;access?:boolean}){
+ return <View style={{gap:6}}>
+   <View style={{...row,gap:4,flexWrap:"wrap"}}>
+     <Each of={["codex","claude"] as const}>{h=>
+       <Tool label={nameOf(h())} on={p.m.harness===h()} action={()=>p.apply({harness:h(),model:"",effort:""})}/>
+     }</Each>
+     <If when={p.access}><Tool label={p.m.access==="ask"?"写前询问":"只读"} on={p.m.access==="ask"} action={()=>p.apply({access:p.m.access==="ask"?"read":"ask"})}/></If>
+     <Tool label={p.m.effort||"推理强度"} action={()=>choose(["默认","low","medium","high","xhigh","max"],(s,i)=>p.apply({effort:i?s:""}))}/>
+   </View>
+   <Field value={p.m.model||""} hint="默认模型 · 可填写本机模型 ID" set={model=>p.apply({model})}/>
+ </View>;
+}
+function Inspector(p:Props&{n:Node}){
+ const {c}=p,w=c.wf;
+ const set=(patch:Partial<Node>)=>w.update(p.n.id,patch);
+ const team=computed(()=>p.n.team||[]);
+ const edit=(index:number,x:Partial<Instance>)=>set({team:team().map((m,i)=>i===index?{...m,...x}:m)});
+ function kind(k:StepKind){
+   const compare=k==="compare";
+   set({kind:k,team:compare?pair():[],harness:p.n.harness||c.target(),command:k==="check"?"cargo test":"",strict:false});
+ }
+ function material(){
+   const sources=[...c.materials(),...(c.current()?.messages||[]).filter(m=>m.role==="assistant").map(m=>({name:"回答 #"+m.seq,text:m.body})),
+     ...c.changes().map(a=>({name:"Diff · "+a.data.label,text:a.data.body})),
+     ...w.items().flatMap(f=>f.runs.flatMap(r=>Object.values(r.steps).flatMap(st=>{
+       const title=f.title+" · 运行 "+r.id+" · "+st.title;
+       return [...(st.output?[{name:title,text:st.output}]:[]),
+         ...(st.evidence||[]).filter(e=>!!e.body).map(e=>({name:title+" · "+(e.label||"检查回执"),text:e.body})),
+         ...(st.group?.members||[]).filter(m=>m.state==="done").map(m=>({
+           name:title+" · 候选 "+letter(m.slot),text:[m.reply,...m.patches.map(d=>d.patch),...m.checks.map(c=>c.body)].join("\n")
+         }))];
+     })))];
+   if(!sources.length){c.error.set("请先在输入框引用文件、回答或变更");return;}
+   choose(sources.map(m=>m.name),(_,i)=>c.addMaterial(sources[i].name,sources[i].text));
+ }
+ return <View style={{gap:9}}>
+   <Field id="node-title" hint="步骤名称" value={p.n.title} set={title=>set({title})}/>
+   <View style={{...row,gap:3,flexWrap:"wrap"}}>
+     <Each of={Object.keys(kinds) as StepKind[]}>{k=>
+       <Tool id={"kind-"+k()} on={p.n.kind===k()} label={kinds[k()]} action={()=>kind(k())}/>
+     }</Each>
+   </View>
+   <Field multi id="node-prompt" value={p.n.prompt} hint="要做什么，交付什么结果…" set={prompt=>set({prompt})}/>
+   <If when={["read","write","gate"].includes(p.n.kind)}>
+     <Actor m={p.n as unknown as Instance} apply={set}/>
+   </If>
+   <If when={p.n.kind==="compare"}>
+     <Each of={team()} key="index">{(m,i)=>
+       <View style={{gap:4}}>
+         <View style={{...row}}><Text style={{...muted(12,550),flex:1}}>候选 {letter(i())} · {actor(m().harness)}</Text>
+           <If when={team().length>2}><IconButton icon="x" label="移除" action={()=>set({team:team().filter((_,j)=>i()!==j)})}/></If>
+         </View>
+         <Actor m={m()} apply={x=>edit(i(),x)} access/>
+       </View>
+     }</Each>
+     <If when={team().length<4}><Tool label="添加实例" action={()=>set({team:[...team(),pair()[0]]})}/></If>
+   </If>
+   <If when={p.n.kind==="check"||p.n.kind==="compare"}>
+     <View style={{...row,gap:6,flexWrap:"wrap"}}>
+       <Button label={p.n.command||"选择逐份检查命令"} action={()=>choose(p.n.kind==="compare"?["不运行",...commands]:commands,x=>set({command:x==="不运行"?"":x,strict:x==="不运行"?false:p.n.strict}))}/>
+       <If when={p.n.kind==="compare"&&p.n.command}><Tool label="仅通过可合入" on={p.n.strict} action={()=>set({strict:!p.n.strict})}/></If>
+     </View>
+   </If>
+   <View style={{...row,gap:4,flexWrap:"wrap"}}>
+     <Text style={muted(12)}>前序</Text>
+     <Each of={w.graph().nodes.filter(n=>n.id!==p.n.id)} key={n=>n.id}>{n=>
+       <Tool label={n().title} on={p.n.deps.includes(n().id)} action={()=>w.link(n().id,p.n.id)}/>
+     }</Each>
+     <Tool label="连接下游…" on={!!w.source()} action={()=>{w.source.set(p.n.id);w.selection.set("")}}/>
+   </View>
+   <If when={p.n.deps.length}><View style={{...row,gap:4,flexWrap:"wrap"}}>
+     <Text style={muted(12)}>启动条件</Text>
+     <Each of={Object.keys(conditions)}>{k=><Tool label={conditions[k()]} on={(p.n.condition||"all")===k()} action={()=>set({condition:k()})}/>}</Each>
+   </View></If>
+   <If when={p.n.input}><Body value={p.n.input||""}/><Tool label="移除引用" action={()=>set({input:""})}/></If>
+   <View style={{...row,gap:6}}>
+     <Tool label="引用材料" action={material}/>
+     <Tool label="添加下游" action={()=>w.add("","新步骤",c.target())}/>
+     <View style={{flex:1}}/>
+     <Tool label="删除节点" action={()=>w.remove(p.n.id)}/>
+   </View>
+ </View>;
+}
+
+function Evidence(p:Props&{st:Step}){
+ const {c}=p,w=c.wf;
+ const full=signal(false);
+ return <View style={{gap:8}}>
+   <View style={{...row,gap:6,flexWrap:"wrap"}}>
+     <Text style={text(12,550,tone(p.st))}>{phase(p.st)} · 第 {p.st.version} 版</Text>
+     <If when={p.st.compact}><Text style={muted(11)}>早期已压缩</Text></If>
+     <If when={p.st.input}><Tool label={full()?"收起输入":"查看输入"} action={()=>full.set(!full())}/></If>
+     <If when={p.st.output}><Tool label="引用结果" action={()=>c.attach(p.st.title+" · #"+(p.st.turn||w.run()?.id),p.st.output!)}/></If>
+     <If when={p.st.state==="failed"||p.st.pass===false}><Button label="重试这一步" action={()=>c.workflow("retry")}/></If>
+     <If when={!live(w.run())}><Button label="从这里新开运行" action={()=>c.workflow("restart")}/></If>
+     <If when={p.st.state==="human"||["choice","waiting"].includes(p.st.phase||"")}><Button id="flow-inbox" label="去收件箱" action={()=>c.go("inbox")}/></If>
+   </View>
+   <If when={full()}><Body value={p.st.input||""}/></If>
+   <If when={p.st.queue}><Body value={"正在等候写入 · "+p.st.queue}/></If>
+   <If when={p.st.progress?.label}><Text style={muted(12)}>{p.st.progress?.label}</Text></If>
+   <If when={p.st.progress?.text}><Body value={p.st.progress?.text||""} lines={8}/></If>
+   <If when={p.st.output}><Body value={p.st.output||""}/></If>
+   <Each of={p.st.evidence||[]} key="index">{e=>
+     <View style={{padding:9,gap:6,borderRadius:8,backgroundColor:t().fill}}>
+       <View style={{...row}}><Text style={{...muted(12,550),flex:1}}>{e().label}</Text><Tool label="引用" action={()=>c.attach(e().label,e().body)}/></View>
+       <Body value={e().body}/>
+     </View>
+   }</Each>
+   <If when={p.st.group}>{g=><RoundView c={c} g={g()} inbox/>}</If>
+ </View>;
+}
+function Timeline(p:Props){
+ const {c}=p,w=c.wf,open=signal(0);
+ const actions:Record<string,string>={pause:"暂停调度",resume:"继续调度",stop:"停止运行",retry:"重试步骤",reply:"人工决定",consult:"追问",apply:"应用新版本"};
+ return <View style={{gap:12}}>
+   <Text style={text(14,600)}>版本与运行</Text>
+   <View style={{...row,gap:5,flexWrap:"wrap"}}>
+     <Each of={w.current()?.versions||[]} key="index">{(g,i)=>
+       <Tool label={"第 "+(i()+1)+" 版"} on={w.number()===i()+1} action={()=>{w.version.set(i()+1);w.selection.set("");w.tab.set("map")}}/>
+     }</Each>
+   </View>
+   <Each of={w.current()?.runs.slice().reverse()||[]} key={r=>r.id}>{r=>
+     <View style={{...row,gap:7}}>
+       <Text style={{...text(13,500),flex:1}}>第 {r().id} 次 · 第 {r().version} 版 · {phases[r().state]}</Text>
+       <Tool label="查看运行" action={()=>{w.version.set(r().version);w.runId.set(r().id);w.selection.set("");w.tab.set("map")}}/>
+     </View>
+   }</Each>
+   <Each of={w.current()?.events||[]} key={v=>v.id}>{v=>
+     <View style={{gap:6}}>
+       <View role="button" onPress={()=>open.set(open()===v().id?0:v().id)} style={{...row,gap:6}}>
+         <Icon name={open()===v().id?"chevron_down":"chevron_right"} size={13}/>
+         <Text style={{...muted(12),flex:1}}>运行 {v().run} · V{v().version} · {v().detail.title||v().node||"工作流"} · {actions[v().detail.action||""]||phase(v().detail)}</Text>
+         <Text style={muted(11)}>#{v().id}</Text>
+       </View>
+       <If when={open()===v().id}>
+         <Text style={muted(12)}>{new Date(v().at*1000).toLocaleString()}</Text>
+         <Body value={[v().detail.input,v().detail.output,v().detail.pass==null?"":v().detail.pass?"通过":"未通过",v().detail.text,...(v().detail.evidence||[]).map(e=>e.body)].filter(Boolean).join("\n")||actions[v().detail.action||""]||phase(v().detail)}/>
+       </If>
+     </View>
+   }</Each>
+ </View>;
+}
+function Impact(p:Props){
+ const {c}=p,w=c.wf,info=()=>w.preview()!;
+ return <If when={w.preview()}>{data=>
+   <View style={{gap:11}}>
+     <Text style={text(15,570)}>第 {data().preview.from} 版 → 第 {data().preview.to} 版</Text>
+     <Text style={muted(12)}>仅切换本次运行的计划，保留已有文件修改。未受影响的分支继续。</Text>
+     <Text style={text(13,550)}>受影响的节点</Text>
+     <Each of={data().preview.affected} key="index">{n=><Body value={n().title+" · "+(n().removed?"移除":phases[n().before]||"待开始")}/>}</Each>
+     <If when={!data().preview.affected.length}><Body value="仅显示变化，无需重跑步骤。"/></If>
+     <Text style={text(13,550)}>已完成的修改</Text>
+     <If when={!data().preview.writes.length}><Body value="尚无文件修改"/></If>
+     <Each of={data().preview.writes} key="index">{d=><View style={{gap:5}}><Text style={muted(11)}>{d().node} · {d().slot==null?"当前目录":"副本 "+letter(d().slot!)}</Text><Body value={d().body}/></View>}</Each>
+     <Text style={text(13,550)}>需重新申请的权限</Text>
+     <If when={!data().preview.grants.length}><Body value="没有需要重新申请的权限"/></If>
+     <Each of={data().preview.grants} key="index">{n=><Body value={[n().title,kinds[n().kind],n().command].filter(Boolean).join(" · ")}/>}</Each>
+     <View style={{...row,gap:6,flexWrap:"wrap"}}>
+       <Button label="取消" action={()=>w.tab.set("map")}/>
+       <Button label="刷新预览" action={()=>c.workflow("preview",{},r=>w.preview.set(r))}/>
+       <Button label="确认应用" id="flow-apply" primary action={()=>c.workflow("apply",{preview:info().preview,rev:info().rev},()=>{w.version.set(0);w.tab.set("map");w.selection.set("")})}/>
+     </View>
+   </View>
+ }</If>;
+}
+function Library(p:Props){
+ const {c}=p,w=c.wf,title=signal("");
+ function use(g:Graph){
+    if(w.draft()&&w.fid()===0){c.error.set("请先保存或放弃当前草稿");return;}
+    c.openFlow(0);w.change(cleanGraph(g));w.tab.set("map");
+ }
+ return <View style={{gap:13}}>
+   <Text style={text(14,600)}>工作流模板</Text>
+   <Body value="仅保留结构、条件和参数位。使用时重新填写任务、命令和执行者，审批按本次操作申请。"/>
+   <If when={w.number()&&!w.draft()}>
+     <Field value={title()} id="template-name" set={x=>title.set(x)} hint="输入通用模板名称…"/>
+     <Button id="save-template" label={"将第 "+w.number()+" 版存为模板"} disabled={!title().trim()} action={()=>c.workflow("template",{version:w.number(),title:title()},()=>title.set(""))}/>
+   </If>
+   <Each of={c.data().work.templates} key={g=>g.id}>{g=>
+     <View style={{...card(),...row}}>
+       <Text style={{...text(13,550),flex:1}}>{g().title} · {g().graph.nodes.length} 步</Text>
+       <Button id={"use-"+g().id} label="使用" action={()=>use(g().graph)}/>
+     </View>
+   }</Each>
+   <If when={!c.data().work.templates.length}><Text style={muted(13)}>还没有模板。先保存工作流，再来这里复用。</Text></If>
+ </View>;
+}
+function Proposal(p:Props){
+ const {c}=p,w=c.wf;
+ const before=computed(()=>cleanGraph(w.current()?.versions.at(-1)||emptyGraph()));
+ return <If when={w.current()?.proposal}>{g=>
+   <View style={{gap:9}}>
+     <Text style={text(14,600)}>拟议修改 · {String(g().title||"待调整")}</Text>
+     <Each of={diff(before(),cleanGraph(g()))}>{d=><Body value={d()}/>}</Each>
+     <Each of={cleanGraph(g()).nodes} key="index">{n=><Body value={n().title+" · "+actor(n().harness)+"\n"+n().prompt}/>}</Each>
+     <View style={{...row,gap:7}}>
+       <Button label="放弃建议" action={()=>c.workflow("drop",{},()=>w.tab.set("map"))}/>
+       <Button label="在画布中编辑" primary id="edit-proposal" disabled={!!w.draft()} action={()=>{w.version.set(0);w.change(cleanGraph(g()));w.tab.set("map")}}/>
+     </View>
+   </View>
+ }</If>;
+}
+
+function Controls(p:Props){
+ const {c}=p,w=c.wf,r=w.run;
+ const status=signal(""),stopping=signal(false);
+ const next=()=>w.current()?.versions.length||0;
+ const saving=()=>c.workflow("save",{graph:w.graph(),base:w.base()},()=>status.set(""));
+ return <View style={{gap:6,paddingHorizontal:13,paddingBottom:8,borderBottomWidth:1,borderColor:t().line}}>
+    <View style={{...row,gap:4,flexWrap:"wrap"}}>
+      <Tool label="画布" on={w.tab()==="map"} action={()=>w.tab.set("map")}/>
+      <Tool label="步骤" on={w.tab()==="nodes"} action={()=>w.tab.set("nodes")}/>
+      <Tool id="history-flow" label="历史" on={w.tab()==="history"} action={()=>w.tab.set("history")}/>
+      <Tool id="flow-templates" label="模板" on={w.tab()==="templates"} action={()=>w.tab.set("templates")}/>
+      <View style={{flex:1}}/>
+      <If when={w.current()?.planning} else={<Tool id="edit-flow" label={w.fid()?"对话改图":"描述目标"} action={()=>c.planWith(w.fid())}/>}>
+        <Tool label="停止拟图" action={()=>c.workflow("cancelPlan",{turn:w.current()?.planning?.turn})}/>
+      </If>
+    </View>
+    <If when={w.current()?.error}><Body value={w.current()?.error||""} lines={4}/></If>
+    <If when={w.current()?.proposal}><Button id="see-proposal" label="查看拟议修改" action={()=>w.tab.set("proposal")}/></If>
+    <If when={w.draft()}>
+      <Field id="flow-title" hint="工作流名称" value={w.graph().title} set={title=>w.change({...w.graph(),title})}/>
+      <View style={{...row,gap:4,flexWrap:"wrap"}}>
+        <Tool label="放弃修改" action={()=>{w.clear();status.set("")}}/>
+        <Button label="校验" action={()=>c.workflow("validate",{graph:w.graph()},()=>status.set("校验通过"))}/>
+        <View style={{flex:1}}/><Text style={muted(11)}>{status()}</Text>
+        <Button id="flow-save" primary label={w.base()?"保存为下一版":"保存工作流"} disabled={c.pending()} action={saving}/>
+      </View>
+    </If>
+    <If when={!w.draft()&&next()>0}>
+      <View style={{...row,gap:5,flexWrap:"wrap"}}>
+        <Text style={muted(12,550)}>V{w.number()}{r()?"  ·  运行 "+r()?.id+" / V"+r()?.version+" · "+phases[r()!.state]:""}</Text>
+        <View style={{flex:1}}/>
+        <If when={live(r())} else={<Button id="flow-start" primary label={r()?"再次运行":"运行"} disabled={c.pending()||w.number()!==next()} action={()=>c.workflow("run")}/>}>
+          <If when={next()>(r()?.version||0)}><Button id="flow-preview" label="立即应用…" action={()=>c.workflow("preview",{},v=>{w.preview.set(v);w.tab.set("impact")})}/></If>
+          <Button id="flow-pause" label={r()?.state==="paused"?"继续":"暂停"} action={()=>c.workflow(r()?.state==="paused"?"resume":"pause")}/>
+          <Tool label={stopping()?"确认停止":"停止"} id="flow-stop" action={()=>{if(!stopping()){stopping.set(true);return;}c.workflow("stop",{},()=>stopping.set(false))}}/>
+          <If when={stopping()}><Tool label="取消" action={()=>stopping.set(false)}/></If>
+        </If>
+      </View>
+    </If>
+ </View>;
+}
+
+export function FlowPanel(p:Props){
+ const {c}=p,w=c.wf;
+ let start=0;
+ const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=w.width()},onPanResponderMove:(_,e)=>w.panelWidth.set(start-e.dx)});
+ function pick(){
+   const list=w.items();
+   choose([...list.map(f=>f.title+" · "+f.id),"新工作流"],(_,i)=>c.openFlow(list[i]?.id||0));
+ }
+ return <View style={{width:w.width(),flexDirection:"row",backgroundColor:t().paper}} testID="flow-board">
+   <View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center"}} hoverStyle={{backgroundColor:t().faint}}>
+     <View style={{width:1,flex:1,backgroundColor:t().border}}/>
+   </View>
+   <View style={{flex:1,minWidth:0}}>
+     <View style={{...row,height:56,gap:6,paddingHorizontal:13}} desktop={{windowDrag:true}}>
+       <Icon name="git_branch" color={t().blue}/>
+       <View role="button" onPress={pick} style={{...row,gap:4,flex:1}}>
+         <Text style={{...text(14,600),flexShrink:1,numberOfLines:1}}>{w.current()?.title||"工作流"}</Text>
+         <Icon name="chevron_down" size={13}/>
+       </View>
+       <IconButton id="new-flow" label="新工作流" icon="plus" action={()=>c.planWith(0)}/>
+       <IconButton id="close-flow" label="收起画布" icon="x" action={c.toggleFlow}/>
+     </View>
+     <Controls c={c}/>
+     <If when={w.tab()==="map"}>
+       <If when={w.graph().nodes.length} else={
+         <View style={{...center,flex:1,padding:24,gap:14}}>
+           <Icon name="git_branch" size={29} color={t().blue}/>
+           <Text style={text(16,570)}>{w.current()?.planning?"正在拟定工作流…":"从一个目标开始"}</Text>
+           <Text style={{...muted(13),textAlign:"center",lineHeight:21}}>在左侧描述分工和完成条件，或手动添加第一步。</Text>
+           <If when={!w.current()?.planning}><View style={{...row,gap:7,flexWrap:"wrap"}}>
+             <Button id="first-node" label="添加步骤" action={()=>w.add("","第一步",c.target())}/>
+             <Button primary label="用对话规划" action={()=>c.planWith(w.fid())}/>
+           </View></If>
+         </View>}>
+          <GraphCanvas c={c}/>
+       </If>
+       <If when={w.node()}>{n=>
+         <View style={{maxHeight:"48%",borderTopWidth:1,borderColor:t().border}}>
+           <View style={{...row,gap:6,paddingHorizontal:14,paddingVertical:5}}>
+             <Text style={{...text(13,600),flex:1,numberOfLines:1}}>{n().id} · {n().title}</Text>
+             <IconButton label="收起详情" icon="x" id="close-step" action={()=>w.selection.set("")}/>
+           </View>
+           <Scroll style={{flexShrink:1}} contentStyle={{paddingHorizontal:16,paddingBottom:22,gap:11}}>
+             <If when={w.step()}>{st=><Evidence c={c} st={st()}/>}</If>
+             <Inspector c={c} n={n()}/>
+           </Scroll>
+         </View>
+       }</If>
+     </If>
+     <If when={w.tab()!=="map"}>
+       <Scroll style={{flex:1}} contentStyle={{padding:18,gap:13}}>
+          <If when={w.tab()==="impact"}><Impact c={c}/></If>
+          <If when={w.tab()==="templates"}><Library c={c}/></If>
+          <If when={w.tab()==="history"}><Timeline c={c}/></If>
+          <If when={w.tab()==="proposal"}><Proposal c={c}/></If>
+          <If when={w.tab()==="nodes"}>
+            <Each of={w.graph().nodes} key={n=>n.id}>{n=>
+              <View role="button" style={{...row,gap:6,paddingVertical:9}} onPress={()=>{w.selection.set(n().id);w.tab.set("map")}}>
+                <Icon name="activity" color={tone(w.stateOf(n().id))}/>
+                <Text style={{...text(13,500),flex:1}}>{n().title} · {kinds[n().kind]}</Text>
+                <Text style={muted(12)}>{phase(w.stateOf(n().id))}</Text><Icon name="chevron_right" size={13}/>
+              </View>
+            }</Each>
+            <Button label="添加步骤" action={()=>w.add("","新步骤",c.target())}/>
+          </If>
+       </Scroll>
+     </If>
+   </View>
+ </View>;
+}

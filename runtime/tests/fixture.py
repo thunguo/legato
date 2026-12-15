@@ -38,6 +38,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
         tool=self.server.tool
         reply=None
+        if getattr(self.server,'flow',False):
+            raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
+            if 'LEGATO_GRAPH_V1' in raw:
+                def node(key,title,kind,harness,deps,prompt):
+                    return dict(id=key,title=title,kind=kind,harness=harness,deps=deps,prompt=prompt)
+                graph=[node('inspect','定位空数组问题','read','codex',[],'检查数组首项读取逻辑'),
+                       node('implement','补充边界处理','write','claude',['inspect'],'为 compat.ts 实现 guard，保留原有接口')]
+                dep='implement'
+                if '增加一个人工确认节点' in raw:
+                    graph.append(node('confirm','核对修改范围','human','codex',['implement'],'补丁已就绪。是否交给 Codex 审查？'))
+                    dep='confirm'
+                graph.append(node('review','复核兼容性','read','codex',[dep],'审查这次实际提交的补丁'))
+                reply=encode(dict(title='空数组兼容性修复',nodes=graph))
+            elif '本节点任务：为 compat.ts 实现 guard' in raw:
+                tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (!items.length) return undefined;\n  return items[0];'})
+                reply='已增加空数组保护，原接口保持不变。'
+            elif '本节点任务：审查这次' in raw:
+                reply='检查了真实补丁，没有改变已有接口。' if 'if (!items.length)' in raw else '未收到补丁'
+            else:
+                reply='已定位到 compat.ts 中的 first 函数。'
         if getattr(self.server,'team',False):
             raw_text=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
             if '讨论主题' in raw_text:

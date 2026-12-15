@@ -1,0 +1,55 @@
+import {open,test,expect} from "nsh/test";
+test("plan, edit, apply, approve, pass evidence to review and reuse a template",async()=>{
+  const app=await open("./App.tsx",{width:1370,height:875});
+  const wait=async(s:string)=>app.waitFor(s,{timeout:25000});
+  const press=async(s:string)=>{await wait(s);await app.press(s)};
+  const gone=async(s:string)=>app.waitUntil(()=>app.count(s)===0,{timeout:8000});
+  await wait("MARKER");
+  await press("id:session-1");
+  await app.type("id:composer","让 #Codex 定位空数组问题，#Claude Code 修改，然后由 #Codex 审查。");
+  await press("id:send");
+  await wait("id:flow-card-1");await wait("id:node-implement");
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("等待审批")),{timeout:30000});
+  await app.wait(360);
+  // GRAPHSHOT
+  await press("id:node-implement");
+  await wait("id:node-prompt");
+  await app.wait(300);
+  // STEPSHOT
+  await press("id:close-step");
+  await press("id:edit-flow");
+  await app.type("id:composer","在最后的审查之前增加一个人工确认节点");
+  await press("id:send");
+  await press("id:see-proposal");await press("id:edit-proposal");await press("id:flow-save");
+  await press("id:flow-preview");await wait("id:flow-apply");
+  await app.wait(300);
+  // IMPACTSHOT
+  await press("id:flow-apply");await gone("id:flow-apply");
+  await press("id:top-inbox");await press("id:approve-1");await press("id:submit-1");
+  await wait("id:human-confirm");await app.wait(250);
+  // DECIDESHOT
+  await app.type("id:human-note","按当前版本审查");await press("id:human-yes");
+  await wait("没有待处理的请求");await press("返回会话");
+  await wait("id:flow-start");
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("检查了真实补丁")),{timeout:18000});
+  await app.wait(300);
+  // FINISHSHOT
+  await press("id:flow-templates");await app.type("id:template-name","兼容性检查");await press("id:save-template");
+  await wait("id:use-1");
+  await press("id:history-flow");await wait("版本与运行");
+  await app.wait(270);
+  // TIMESHOT
+  await press("id:flow-templates");
+  await press("id:use-1");
+  await wait("id:node-n1");
+  await press("id:node-n1");
+  await wait("id:node-prompt");
+  expect(app.value("id:node-prompt")).toBe("");
+  await app.type("id:node-prompt","独立填写新任务");
+  await press("id:close-step");
+  await press("id:add-node");
+  await wait("id:node-n5");
+  await press("id:close-step");
+  await press("id:close-flow");
+  await wait("id:composer");
+},170000);

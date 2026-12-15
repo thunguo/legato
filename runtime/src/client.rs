@@ -96,7 +96,7 @@ fn bridge_file() -> Option<PathBuf> {
         .or_else(|| adapter::bridge().ok())
 }
 
-fn tools() -> Value {
+pub(crate) fn tools() -> Value {
     let sdk = bridge_file()
         .filter(|p| p.is_file())
         .and_then(|p| {
@@ -165,8 +165,8 @@ impl Client {
         let mut sessions = db.list()?;
         let scratch = db.home.join("scratch");
         let mut active = Vec::new();
-        let mut stmt=db.db.prepare("SELECT t.id,coalesce(g.parent,t.session),t.state,t.harness,m.slot,g.anchor FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
-        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?})))?{
+        let mut stmt=db.db.prepare("SELECT t.id,coalesce(w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?})))?{
             active.push(row?);
         }
         for session in sessions.as_array_mut().unwrap() {
@@ -186,7 +186,7 @@ impl Client {
                 }
             }
         }
-        let data = json!({"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":tools()});
         self.previous = Some(stamp);
         Ok(data)
@@ -200,6 +200,24 @@ impl Client {
         self.previous = None;
         let db = &mut self.store;
         match op {
+            "flow" => {
+                if matches!(
+                    v["action"].as_str(),
+                    Some(
+                        "plan"
+                            | "run"
+                            | "resume"
+                            | "retry"
+                            | "restart"
+                            | "apply"
+                            | "reply"
+                            | "consult"
+                    )
+                ) {
+                    start(db)?;
+                }
+                db.flow(v)
+            }
             "round" => {
                 let action = string(v, "action")?;
                 if matches!(
@@ -228,7 +246,7 @@ impl Client {
             "archive" => {
                 let sid = number(v, "session")?;
                 if v["archive"] == true {
-                    ensure!(db.db.execute("INSERT OR IGNORE INTO archived SELECT id FROM sessions WHERE id=? AND NOT EXISTS(SELECT 1 FROM turns WHERE session=sessions.id AND state IN ('queued','waiting','running','blocked'))",[sid])?==1,"请先结束会话中的任务");
+                    ensure!(db.db.execute("INSERT OR IGNORE INTO archived SELECT id FROM sessions WHERE id=? AND NOT EXISTS(SELECT 1 FROM workflows WHERE owner=sessions.id AND active=1) AND NOT EXISTS(SELECT 1 FROM turns WHERE session=sessions.id AND state IN ('queued','waiting','running','blocked'))",[sid])?==1,"请先结束会话中的任务");
                 } else {
                     db.db
                         .execute("DELETE FROM archived WHERE session=?", [sid])?;

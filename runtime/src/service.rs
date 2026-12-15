@@ -27,10 +27,17 @@ fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
     let result = (|| -> Result<()> {
         ctx.check()?;
         ensure!(Path::new(&job.cwd).is_dir(), "原工作目录不可用");
+        if job.options["check"].is_string() {
+            let output = crate::workflow::post_check(&mut ctx)?.context("缺少命令结果")?;
+            ctx.check()?;
+            return ctx.db.commit(job, "local", "local-check", &output);
+        }
         let adapter = adapter::load(&job.harness)?;
         let source = adapter.source()?;
         let plan = ctx.db.plan(job, &source)?;
         let reply = adapter.run(&mut ctx, &plan)?;
+        ctx.check()?;
+        crate::workflow::post_check(&mut ctx)?;
         ctx.check()?;
         ctx.db.commit(job, &source, &reply.native, &reply.text)
     })();

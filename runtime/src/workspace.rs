@@ -354,7 +354,7 @@ fn approve(
     }
 }
 
-fn program(line: &str) -> Result<Command> {
+pub(crate) fn program(line: &str) -> Result<Command> {
     let (exe, args): (&str, &[&str]) = match line {
         "cargo test" => ("cargo", &["test"]),
         "cargo check" => ("cargo", &["check"]),
@@ -433,10 +433,10 @@ pub(crate) fn candidate_command(root: &Path, command: Command) -> Result<Command
     Ok(cmd)
 }
 #[cfg(not(target_os = "macos"))]
-fn candidate_command(_: &Path, _: Command) -> Result<Command> {
+pub(crate) fn candidate_command(_: &Path, _: Command) -> Result<Command> {
     bail!("当前系统尚未支持候选副本的隔离检查")
 }
-fn run(
+pub(crate) fn run(
     root: &Path,
     mut cmd: Command,
     mut check: impl FnMut() -> Result<()>,
@@ -569,7 +569,9 @@ pub fn execute(
                         &after,
                     )?;
                 } else {
-                    files::save(&root, path, before.as_deref(), &after)?;
+                    crate::workflow::exclusive(ctx, path, |_| {
+                        files::save(&root, path, before.as_deref(), &after)
+                    })?;
                 }
                 Ok((true, patch))
             }
@@ -595,7 +597,7 @@ pub fn execute(
                     },
                 )?;
                 ctx.check()?;
-                run(&root, cmd, || ctx.check())
+                crate::workflow::exclusive(ctx, "*", |ctx| run(&root, cmd, || ctx.check()))
             }
             _ => unreachable!(),
         }

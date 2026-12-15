@@ -23,7 +23,7 @@ fn access(p: &Value) -> &str {
     p["access"].as_str().unwrap_or("read")
 }
 
-fn validate(p: &Value, project: bool) -> Result<()> {
+pub(crate) fn validate(p: &Value, project: bool) -> Result<()> {
     ensure!(
         matches!(text(&p["harness"]), "claude" | "codex"),
         "请选择已支持的 Harness"
@@ -47,7 +47,7 @@ fn validate(p: &Value, project: bool) -> Result<()> {
     Ok(())
 }
 
-fn enqueue(db: &Connection, sid: i64, p: &Value, prompt: &str) -> Result<i64> {
+pub(crate) fn enqueue(db: &Connection, sid: i64, p: &Value, prompt: &str) -> Result<i64> {
     ensure!(
         !prompt.trim().is_empty() && prompt.len() <= 4 * 1024 * 1024,
         "消息为空或材料超过 4 MiB"
@@ -116,7 +116,7 @@ fn participants(db: &Connection, anchor: i64) -> Result<Vec<Value>> {
         )?);
         m["checks"] = json!(rows(
             db,
-            "SELECT json_object('label',json_extract(data,'$.label'),'ok',json_extract(data,'$.ok'),'body',json_extract(data,'$.body')) FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind='tool' AND json_extract(data,'$.label') LIKE '运行 %' ORDER BY e.id",
+            "SELECT json_object('turn',e.turn,'check',json_extract(data,'$.workflowCheck'),'label',json_extract(data,'$.label'),'ok',json_extract(data,'$.ok'),'body',json_extract(data,'$.body')) FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind='tool' AND json_extract(data,'$.label') LIKE '运行 %' ORDER BY e.id",
             [id(&m["session"])]
         )?);
     }
@@ -150,7 +150,7 @@ pub(crate) fn view(db: &Connection, anchor: i64) -> Result<Option<Value>> {
     Ok(Some(g))
 }
 
-fn context(db: &Connection, sid: i64, partial: bool) -> Result<Value> {
+pub(crate) fn context(db: &Connection, sid: i64, partial: bool) -> Result<Value> {
     let mut seed = rows(
         db,
         "SELECT json_object('seq',m.seq,'role',m.role,'body',m.body,'harness',t.harness) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND (t.state='done' OR m.role='tool') ORDER BY m.seq",
@@ -186,7 +186,7 @@ fn state(db: &Connection, anchor: i64, next: &str) -> Result<()> {
     Ok(())
 }
 
-fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
+pub(crate) fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
     let anchor = id(&g["anchor"]);
     let sid = id(&g["session"]);
     let root = Path::new(text(&g["cwd"]));
@@ -374,6 +374,7 @@ impl Store {
     // The worker owns scheduling. An IMMEDIATE transaction prevents double
     // dispatch if an inbox decision races with an automatic transition.
     pub fn advance(&mut self) -> Result<()> {
+        self.advance_workflows()?;
         // Cleanup is deferred until all worker processes have acknowledged
         // cancellation. Never retry a model request on a cleanup failure.
         for row in rows(&self.db,"SELECT json_object('id',g.anchor,'token',g.token,'cwd',s.cwd)
@@ -437,6 +438,11 @@ impl Store {
             if let Some(g) = view(&self.db, id(&row["anchor"]))?
                 && matches!(text(&g["state"]), "choice" | "paused")
             {
+                let mut g = g;
+                if let Some((parent, fid)) = crate::workflow::owner(&self.db, id(&g["session"]))? {
+                    g["session"] = json!(parent);
+                    g["flow"] = json!(fid);
+                }
                 list.push(g);
             }
         }
@@ -444,6 +450,17 @@ impl Store {
     }
 
     pub fn round_action(&mut self, anchor: i64, v: &Value) -> Result<Value> {
+        if v["action"] == "adopt" && v["merge"] == true {
+            let ticket = crate::workflow::merge_ticket(self, anchor)?;
+            let result = self.decide_round(anchor, v);
+            self.db
+                .execute("DELETE FROM writers WHERE ticket=?", [ticket])?;
+            result
+        } else {
+            self.decide_round(anchor, v)
+        }
+    }
+    fn decide_round(&mut self, anchor: i64, v: &Value) -> Result<Value> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -523,6 +540,7 @@ impl Store {
                         .filter(|m| m["state"] == "done")
                         .context("请选择已完成的候选")?;
                     let files = m["patches"].as_array().unwrap();
+                    crate::workflow::check_selection(&tx, anchor, m, &g, files)?;
                     ensure!(
                         files.is_empty() || v["merge"] == true,
                         "合入文件需要明确确认"
@@ -618,6 +636,12 @@ impl Store {
                     let review = op == "review";
                     if review {
                         p["access"] = json!("read");
+                    }
+                    if g["meta"]["flow"].is_number() {
+                        ensure!(
+                            matches!(access(&p), "ask" | "read"),
+                            "工作流候选写入需要逐项申请"
+                        );
                     }
                     let sources = v["sources"].as_array().context("请勾选候选")?;
                     let mut used = Vec::new();

@@ -2,6 +2,7 @@ import { mount, View, Text, platform } from "nsh";
 import { Window } from "nsh/desktop";
 import { client } from "./ui/client";
 import { Sidebar, Header, navigation } from "./ui/navigation";
+import { FlowPanel } from "./ui/workflow";
 import { Panel } from "./ui/panel";
 import { Chat } from "./ui/chat";
 import { Inbox, Running } from "./ui/requests";
@@ -31,6 +32,7 @@ function App(){
       <If when={c.page()==="inbox"}><Inbox c={c}/></If>
       <If when={c.page()==="running"}><Running c={c}/></If>
     </View>
+    <If when={c.flowVisible()}><FlowPanel c={c}/></If>
     <Panel c={c}/>
   </View>;
 }
