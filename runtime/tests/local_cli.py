@@ -254,6 +254,90 @@ def permissions():
         finally:
             if process.poll() is None:process.kill();process.wait()
 
+def transport():
+    """A/B using a real Codex App Server and local HTTP only. No account needed."""
+    wrapper=home/'codex-probe'
+    pidfile=home/'starts'
+    import shlex
+    wrapper.write_text('#!/bin/sh\necho $$ >> '+shlex.quote(str(pidfile))+'\nexec '+shlex.quote(env['LEGATO_CODEX'])+' "$@"\n')
+    wrapper.chmod(0o700)
+    env['LEGATO_CODEX']=str(wrapper)
+    config=home/'.codex/config.toml'
+    (home/'.codex/auth.json').write_text(encode({'OPENAI_API_KEY':'sk-local-test-only'}))
+    config.write_text(f'model="gpt-5.4"\nopenai_base_url="http://127.0.0.1:{port}/v1"\n')
+    before=config.read_bytes()
+    project=home/'workspace'
+    sid=cli('new','旧版原生线程',project)['session']
+    env['LEGATO_CODEX_TRANSPORT']='native'
+    tid=cli('send',sid,'codex','original-marker')['turn']
+    old=cli('once')
+    old_turn=old['turns'][0]
+    print('control',srv.upgrades,old_turn['codex'],flush=True)
+    assert old_turn['state']=='done' and srv.upgrades>0 and len(srv.requests)==1,old_turn
+    env.pop('LEGATO_CODEX_TRANSPORT')
+    srv.upgrades=0
+    def launch():
+        proc=subprocess.Popen(base+['serve'],start_new_session=True,**options)
+        wait_for(lambda:cli('status')['worker'])
+        return proc
+    def turn(sid,marker,h='codex',flags=()):
+        previous=len(srv.requests)
+        start=time.monotonic()
+        tid=cli('send',sid,h,marker,*flags)['turn']
+        def finished():
+            t=cli('show',sid)['turns'][-1]
+            return t if t['turn']==tid and t['state'] not in ('running','queued','waiting') else None
+        t=wait_for(finished)
+        print(marker,round(time.monotonic()-start,3),t['codex'],flush=True)
+        assert t['state']=='done' and len(srv.requests)==previous+1 and srv.upgrades==0,(t,srv.upgrades)
+        if h=='codex':
+            meta=t['codex']
+            assert meta['transport']=='http' and meta['retries']==0
+            assert 0<=meta['readyMs']<=meta['firstMs']<=meta['elapsedMs']
+        return t
+    worker=launch()
+    try:
+        migrated=turn(sid,'migrate-1')
+        assert migrated['codex']['forked'] and migrated['native']!=old_turn['native']
+        assert 'original-marker' in encode(srv.requests[-1]) and 'legato_edit' in srv.offered
+        before_count=len(pidfile.read_text().splitlines())
+        turn(sid,'claude-bridge',h='claude')
+        again=turn(sid,'reuse-2')
+        assert again['codex']['reused'] and again['native']==migrated['native']
+        assert before_count==len(pidfile.read_text().splitlines())
+        assert 'claude-bridge' in encode(srv.requests[-1])
+        other=cli('new','isolated',project)['session']
+        cold=turn(other,'new-session-3')
+        assert not cold['codex']['reused'] and 'original-marker' not in encode(srv.requests[-1])
+        pid=int(pidfile.read_text().splitlines()[-1])
+        os.kill(pid,signal.SIGKILL) # Only the isolated test child, after its turn has completed.
+        time.sleep(.3)
+        restored=turn(other,'restored-4')
+        assert not restored['codex']['reused'] and cold['native']==restored['native']
+        assert 'new-session-3' in encode(srv.requests[-1])
+        assert turn(sid,'reuse-5')['codex']['reused']
+        changed=turn(sid,'change-permission-6',flags=('--access','ask'))
+        assert not changed['codex']['reused'] and changed['native']==again['native']
+        assert config.read_bytes()==before
+        config.write_bytes(before+b'# edited in fixture\n')
+        refreshed=turn(sid,'config-7',flags=('--access','ask'))
+        assert not refreshed['codex']['reused'] and refreshed['native']==changed['native']
+        cli('stop')
+        assert worker.wait(timeout=10)==0
+        env['LEGATO_CODEX_TRANSPORT']='native'
+        count=len(srv.requests)
+        cli('send',sid,'codex','native-8')
+        restored_native=cli('once')['turns'][-1]
+        assert restored_native['state']=='done' and restored_native['codex']['forked']
+        assert restored_native['native']!=changed['native'] and srv.upgrades>0
+        assert len(srv.requests)==count+1 and 'config-7' in encode(srv.requests[-1])
+        assert config.read_bytes()==before+b'# edited in fixture\n'
+        print('HTTP transport, history, warm reuse, isolation, recovery, options and native rollback OK',flush=True)
+    finally:
+        if worker.poll() is None:
+            os.killpg(worker.pid,signal.SIGTERM)
+            worker.wait(timeout=5)
+
 def projects():
     for h in ['claude','codex']:
         sid=cli('new','项目写入',home/'workspace')['session']
@@ -289,7 +373,9 @@ def projects():
             assert continued['turns'][-1]['state']=='done' and 'legato_edit' in srv.offered,srv.offered
         print(h,'approved, on-disk diff and review transfer OK',flush=True)
 try:
-    if '--permissions' in sys.argv[2:]:
+    if '--transport' in sys.argv[2:]:
+        transport()
+    elif '--permissions' in sys.argv[2:]:
         permissions()
     elif '--projects' in sys.argv[2:]:
         projects()

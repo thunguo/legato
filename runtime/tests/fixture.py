@@ -25,6 +25,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:self.wfile.write(body)
         except BrokenPipeError:pass
     def do_GET(self):
+        if self.headers.get('Upgrade','').lower()=='websocket':
+            self.server.upgrades+=1
+            # Simulate a network path which cannot upgrade the connection.
+            return self.reply('{}',status=400)
         self.reply('{"data":[],"object":"list"}')
     def do_POST(self):
         raw=self.rfile.read(int(self.headers.get('Content-Length','0')))
@@ -84,6 +88,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply(''.join('event: '+e+'\ndata: '+encode(dict(d,type=e))+'\n\n' for e,d in events),'text/event-stream')
 def fixture():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    server.upgrades=0
     server.requests=[];server.tool=None;server.tool_result=None;server.failure=None;server.guard_prompt=''
     server.fix=False;server.delay=False;server.started=threading.Event();server.release=threading.Event()
     threading.Thread(target=server.serve_forever,daemon=True).start()

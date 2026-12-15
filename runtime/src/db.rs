@@ -379,7 +379,7 @@ impl Store {
             .context("会话不存在")?;
         data["turns"] = Value::Array(rows(
             &tx,
-            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
+            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
         data["messages"] = Value::Array(rows(

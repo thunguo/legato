@@ -16,6 +16,7 @@ test("desktop session sends, switches and answers", async () => {
   await app.type("id:composer","第二轮 · 检查兼容性");
   await app.submit("id:composer");
   await app.waitUntil(()=>app.texts().some(v=>v.includes("空数组测试")),{timeout:20000});
+  await app.waitUntil(()=>app.texts().some(v=>v.includes("首字")),{timeout:5000});
   await app.press("id:target");
   await app.press("id:pick-claude");
   await app.type("id:composer","第三轮 · 请解释第二项");

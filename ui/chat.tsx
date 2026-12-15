@@ -2,7 +2,7 @@ import { View, Text, Image, Scroll, Overlay, Clipboard, signal, computed, effect
   type InputRef, type ViewRef, type ScrollRef } from "nsh";
 import { Permission, Models } from "./options";
 import { Input, TextView } from "nsh/base";
-import { type Client, type Harness, type Turn, nameOf, states } from "./client";
+import { type Client, type Harness, type Turn, type CodexStatus, nameOf, states } from "./client";
 import { Button, Icon, IconButton, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
 import Dark from "../docs/design/reference/Legato-Dark.svg";
@@ -185,10 +185,35 @@ function questionText(role:string,body:string) {
   } catch {return body;}
 }
 
+const stages:Record<CodexStatus["phase"],string>={
+  connecting:"正在连接 Codex", handoff:"正在补入历史记录", waiting:"等待模型响应",
+  thinking:"正在推理",tool:"正在执行工具",retrying:"连接中断，正在重试",
+  fallback:"已切换到 HTTP，等待响应",replying:"正在回复",done:"正在保存回复",
+};
+const duration=(ms:number)=>ms<1000?ms+" ms":(ms/1000).toFixed(1)+" 秒";
+function CodexTime(p:{info:CodexStatus}){
+  function detail(){
+    const v=p.info;
+    const route=v.transport==="native"?"原生连接":v.transport==="http"?"HTTP 流式":"回退到 HTTP";
+    return [route,v.reused?"复用进程":"新进程",v.forked?"已从原线程分支":"",
+      v.readyMs==null?"":"就绪 "+duration(v.readyMs),v.retries?"重试 "+v.retries+" 次":"",
+      "总耗时 "+duration(v.elapsedMs)].filter(Boolean).join(" · ");
+  }
+  return <View tooltip={detail()} style={{flexShrink:1}}>
+    <Text style={{...muted(11),numberOfLines:1}}>{p.info.firstMs==null?"用时 "+duration(p.info.elapsedMs):"首字 "+duration(p.info.firstMs)}</Text>
+  </View>;
+}
+
 function InProgress(p:{c:Client;turn:Turn}){
   const {c}=p;
   const ended=()=>["failed","cancelled","unknown"].includes(p.turn.state);
-  const status=()=>p.turn.cancel_requested&&!ended()?"正在停止":states[p.turn.state];
+  function status(){
+    if(p.turn.cancel_requested&&!ended())return "正在停止";
+    const info=p.turn.codex;
+    if(p.turn.state!=="running"||!info)return states[p.turn.state];
+    const suffix=info.phase==="retrying"?" · 第 "+info.retries+" 次":"";
+    return (stages[info.phase]??states.running)+suffix;
+  }
   return <View style={{gap:9}}>
     <If when={p.turn.partial}><Text style={{...text(15,400,t().copy),lineHeight:24}}>{p.turn.partial}</Text></If>
     <View style={{...row,gap:8}}>
@@ -231,7 +256,8 @@ function Conversation(p:Props) {
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
                 <If when={turn().handoff?.mode==="verbatim"}><Text style={muted(11)}>原文转交 · {turn().handoff?.transferred.length} 条</Text></If>
                 <If when={turn().handoff?.mode==="compressed"}><Text style={muted(11)}>早期已压缩 · 原文已保留</Text></If>
-                <If when={turn().options.model}><Text style={muted(11)}>{turn().options.model}</Text></If>
+                <If when={turn().options.model}><Text style={{...muted(11),numberOfLines:1,flexShrink:1}}>{turn().options.model}</Text></If>
+                <If when={turn().state==="done"?turn().codex:undefined}>{info=><CodexTime info={info()}/>}</If>
               </View>
               <Each of={c.events().filter(e=>e.turn===turn().turn)} key={e=>e.id}>{e=>
                 <View role="button" onPress={()=>{c.focusEvent.set(e().id);c.show(e().kind==="diff"?"diff":"log")}} style={{...row,gap:7,borderRadius:7,paddingVertical:3}}>

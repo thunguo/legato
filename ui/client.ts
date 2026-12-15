@@ -11,7 +11,13 @@ type Page = "chat" | "inbox" | "running";
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
 export type Session = { archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
 export type Job = { turn: number; session: number; state: State; harness: Harness };
+export type CodexStatus = {
+  phase:"connecting"|"handoff"|"waiting"|"thinking"|"tool"|"retrying"|"fallback"|"replying"|"done";
+  transport:"http"|"fallback"|"native"; reused:boolean; forked:boolean;
+  readyMs:number|null; firstMs:number|null; elapsedMs:number; retries:number;
+};
 export type Turn = Omit<Job, "session"> & {
+  codex?:CodexStatus|null;
   options:{access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; transferred: number[] } | null;
 };

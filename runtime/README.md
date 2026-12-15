@@ -1,4 +1,4 @@
-# Legato Runtime 0.2
+# Legato Runtime 0.2.1
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
 
@@ -90,6 +90,7 @@ cargo clippy --locked --all-targets -- -D warnings
 python3 tests/local_cli.py ./target/release/legato-runtime
 python3 tests/local_cli.py ./target/release/legato-runtime --projects
 python3 tests/local_cli.py ./target/release/legato-runtime --permissions
+python3 tests/local_cli.py ./target/release/legato-runtime --transport
 ```
 
 集成测试要求 macOS、sandbox-exec、Python 3、已安装的 Codex、Claude Code 和 Node.js，以及上面的 npm 依赖。使用空 HOME、临时数据库、独立空工作区和只允许回环的网络策略。真实 CLI 连接模拟服务，检查原始请求的标记、会话恢复、重复投递、收件箱回传、活动轮中断与登录和额度错误的区分。测试不会验证商业账号或线上推理效果。

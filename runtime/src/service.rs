@@ -1,10 +1,11 @@
 use crate::{
     adapter::{self, ContextRun},
+    codex::Sessions,
     db::{Job, Store},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{fs::File, path::Path, thread, time::Duration};
+use std::{fs::File, path::Path, sync::Arc, thread, time::Duration};
 
 pub(crate) fn lock(home: &Path) -> Result<File> {
     Ok(File::options()
@@ -14,8 +15,9 @@ pub(crate) fn lock(home: &Path) -> Result<File> {
         .write(true)
         .open(home.join("worker.lock"))?)
 }
-fn worker(db: &mut Store, job: &Job) -> Result<()> {
+fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
     let mut ctx = ContextRun {
+        sessions,
         job,
         db,
         sent: false,
@@ -49,7 +51,7 @@ pub fn once(store: &mut Store) -> Result<Value> {
     lease.try_lock().context("已有 Runtime 在运行")?;
     store.recover()?;
     if let Some(job) = store.claim()? {
-        worker(store, &job)?;
+        worker(store, &job, &Sessions::default())?;
         return store.show(job.sid);
     }
     Ok(json!({"idle":true}))
@@ -61,8 +63,10 @@ pub fn serve(store: &mut Store) -> Result<()> {
     store.recover()?;
     store.db.execute("UPDATE service SET stopping=0", [])?;
     println!("{}", json!({"state":"ready","home":store.home}));
+    let sessions = Arc::new(Sessions::default());
     let mut pool: Vec<(i64, thread::JoinHandle<Result<()>>)> = Vec::new();
     loop {
+        sessions.expire();
         let mut i = 0;
         while i < pool.len() {
             if pool[i].1.is_finished() {
@@ -85,9 +89,10 @@ pub fn serve(store: &mut Store) -> Result<()> {
             && let Some(job) = store.claim()?
         {
             let home = store.home.clone();
+            let sessions = sessions.clone();
             pool.push((
                 job.id,
-                thread::spawn(move || worker(&mut Store::open(&home)?, &job)),
+                thread::spawn(move || worker(&mut Store::open(&home)?, &job, &sessions)),
             ));
             continue;
         }

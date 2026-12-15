@@ -5,7 +5,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Command};
+use std::{path::PathBuf, time::Instant};
+mod session;
+pub(crate) use session::Sessions;
 
 pub struct Codex {
     pub cli: PathBuf,
@@ -83,163 +85,230 @@ impl Adapter for Codex {
         source(&self.cli, "CODEX_HOME", "app-server")
     }
     fn run(&self, ctx: &mut ContextRun<'_>, plan: &Plan) -> Result<Reply> {
-        let mut p = Process::start(
-            Command::new(&self.cli)
-                .arg("app-server")
-                .current_dir(&ctx.job.cwd),
-        )?;
-        request(
-            ctx,
-            &mut p,
-            1,
-            "initialize",
-            json!({"clientInfo":{"name":"legato","title":"Legato","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
-        )?;
-        p.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))?;
-        let mut params = json!({"cwd":ctx.job.cwd,"sandbox":"read-only","approvalPolicy":"never"});
-        let (specs, instructions) = crate::workspace::specs(ctx);
-        if !specs.is_empty() {
-            params["developerInstructions"] = json!(instructions);
-            params["config"] =
-                json!({"features.shell_tool":false,"features.apply_patch_freeform":false});
-            if plan.native.is_none() {
-                params["dynamicTools"] = json!(specs);
-            }
+        let mut timing = Timing::new();
+        timing.phase(ctx, "connecting")?;
+        let (mut live, reused, forked) = session::acquire(&self.cli, ctx, plan)?;
+        timing.reused = reused;
+        timing.forked = forked;
+        timing.transport = live.transport;
+        timing.ready = Some(timing.ms());
+        let result = run_turn(ctx, plan, &mut live, &mut timing);
+        if result.is_ok() {
+            timing.phase(ctx, "done")?;
+            ctx.sessions.put(live);
         }
-        if ctx.job.options["model"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-        {
-            params["model"] = ctx.job.options["model"].clone();
+        result
+    }
+}
+
+struct Timing {
+    start: Instant,
+    reused: bool,
+    forked: bool,
+    transport: &'static str,
+    ready: Option<u64>,
+    reply: Option<u64>,
+    retries: u32,
+    replying: bool,
+}
+impl Timing {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            reused: false,
+            forked: false,
+            transport: "native",
+            ready: None,
+            reply: None,
+            retries: 0,
+            replying: false,
         }
-        let method = if let Some(id) = &plan.native {
-            params["threadId"] = json!(id);
-            "thread/resume"
-        } else {
-            "thread/start"
-        };
-        let opened = request(ctx, &mut p, 2, method, params)?;
-        let native = opened["thread"]["id"]
-            .as_str()
-            .context("Codex 未返回线程 ID")?
-            .to_owned();
-        ensure!(
-            plan.native.as_ref().is_none_or(|prev| *prev == native),
-            "Codex 原生会话不匹配"
-        );
-        ctx.event("native", &json!(native))?;
-        if !plan.history.is_empty() {
-            let items:Vec<_>=plan.history.iter().map(|m|{
+    }
+    fn ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    fn phase(&mut self, ctx: &ContextRun<'_>, phase: &str) -> Result<()> {
+        self.replying = phase == "replying";
+        ctx.event("codex_status",&json!({"phase":phase,"transport":self.transport,"reused":self.reused,"forked":self.forked,"readyMs":self.ready,"firstMs":self.reply,"elapsedMs":self.ms(),"retries":self.retries}))
+    }
+    fn first(&mut self, ctx: &ContextRun<'_>) -> Result<()> {
+        if self.reply.is_none() {
+            self.reply = Some(self.ms());
+        }
+        if !self.replying {
+            self.phase(ctx, "replying")?;
+        }
+        Ok(())
+    }
+}
+fn run_turn(
+    ctx: &mut ContextRun<'_>,
+    plan: &Plan,
+    live: &mut session::Live,
+    timing: &mut Timing,
+) -> Result<Reply> {
+    let native = live.native.clone();
+    let p = &mut live.process;
+    ctx.event("native", &json!(native))?;
+    if !plan.history.is_empty() {
+        timing.phase(ctx, "handoff")?;
+        let items:Vec<_>=plan.history.iter().map(|m|{
                 let assistant=m["role"]=="assistant";
                 let text=format!("[Legato 历史引用 · {} · {}]\n{}",m["harness"].as_str().unwrap(),m["role"].as_str().unwrap(),m["body"].as_str().unwrap());
                 json!({"type":"message","role":if assistant{"assistant"}else{"user"},"content":[{"type":if assistant{"output_text"}else{"input_text"},"text":text}]})
             }).collect();
-            ctx.check()?;
-            ctx.sent = true;
-            request(
-                ctx,
-                &mut p,
-                3,
-                "thread/inject_items",
-                json!({"threadId":native,"items":items}),
-            )?;
-        }
         ctx.check()?;
         ctx.sent = true;
-        let mut start = json!({"threadId":native,"input":[{"type":"text","text":ctx.job.prompt}]});
-        if ctx.job.options["effort"]
+        request(
+            ctx,
+            p,
+            3,
+            "thread/inject_items",
+            json!({"threadId":native,"items":items}),
+        )?;
+    }
+    ctx.check()?;
+    ctx.sent = true;
+    let mut start = json!({"threadId":native,"input":[{"type":"text","text":ctx.job.prompt}]});
+    if ctx.job.options["effort"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        start["effort"] = ctx.job.options["effort"].clone();
+    }
+    if ctx.job.plan_mode {
+        let model = live
+            .model
             .as_str()
-            .is_some_and(|s| !s.is_empty())
+            .context("Codex 未返回计划模式需要的模型 ID")?;
+        start["collaborationMode"] = json!({"mode":"plan","settings":{"model":model,"reasoning_effort":start["effort"],"developer_instructions":null}});
+    }
+    timing.phase(ctx, "waiting")?;
+    let started = request(ctx, p, 4, "turn/start", start)?;
+    let turn = started["turn"]["id"]
+        .as_str()
+        .context("缺少 Codex 轮次 ID")?;
+    let mut replies = Vec::new();
+    let mut deltas = String::new();
+    loop {
+        let msg = match ctx.receive(p) {
+            Ok(msg) => msg,
+            Err(e) => {
+                if ctx.cancelled {
+                    interrupt(ctx, p, &native, turn)?;
+                }
+                return Err(e);
+            }
+        };
+        let m = msg["method"].as_str().unwrap_or("");
+        let a = &msg["params"];
+        if a["threadId"].as_str().is_some_and(|t| t != native)
+            || a["turnId"].as_str().is_some_and(|t| t != turn)
         {
-            start["effort"] = ctx.job.options["effort"].clone();
+            if msg.get("id").is_some() {
+                deny(p, &msg)?;
+            }
+            continue;
         }
-        if ctx.job.plan_mode {
-            let model = opened["model"]
-                .as_str()
-                .context("Codex 未返回计划模式需要的模型 ID")?;
-            start["collaborationMode"] = json!({"mode":"plan","settings":{"model":model,"reasoning_effort":start["effort"],"developer_instructions":null}});
-        }
-        let started = request(ctx, &mut p, 4, "turn/start", start)?;
-        let turn = started["turn"]["id"]
-            .as_str()
-            .context("缺少 Codex 轮次 ID")?;
-        let mut replies = Vec::new();
-        let mut deltas = String::new();
-        loop {
-            let msg = match ctx.receive(&mut p) {
-                Ok(msg) => msg,
-                Err(e) => {
+        match m {
+            "error" if a["willRetry"] == true => {
+                // App Server may coalesce the first notification. Only keep the
+                // numeric counter; never log native errors containing headers or URLs.
+                let attempt = a["error"]["message"]
+                    .as_str()
+                    .and_then(|s| s.split_once('/'))
+                    .and_then(|(prefix, _)| prefix.split_whitespace().last())
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0);
+                timing.retries = timing.retries.saturating_add(1).max(attempt);
+                timing.phase(ctx, "retrying")?;
+            }
+            "warning"
+                if a["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Falling back from WebSockets")) =>
+            {
+                timing.transport = "fallback";
+                live.transport = "fallback";
+                timing.phase(ctx, "fallback")?;
+            }
+            "item/started"
+                if matches!(
+                    a["item"]["type"].as_str(),
+                    Some("reasoning" | "commandExecution")
+                ) =>
+            {
+                timing.phase(
+                    ctx,
+                    if a["item"]["type"] == "reasoning" {
+                        "thinking"
+                    } else {
+                        "tool"
+                    },
+                )?;
+            }
+            "item/tool/call" if msg.get("id").is_some() => {
+                ensure!(
+                    a["threadId"] == native && a["turnId"] == turn,
+                    "工具调用不属于当前任务"
+                );
+                timing.phase(ctx, "tool")?;
+                let result = crate::workspace::execute(
+                    ctx,
+                    p,
+                    &msg["id"].to_string(),
+                    a["tool"].as_str().unwrap_or(""),
+                    &a["arguments"],
+                )?;
+                timing.phase(ctx, "waiting")?;
+                p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"success":result["ok"],"contentItems":[{"type":"inputText","text":result["text"]}]}}))?;
+            }
+            "item/completed" if a["item"]["type"] == "commandExecution" => {
+                let command = a["item"]["command"].as_str().unwrap_or_default();
+                let output = a["item"]["aggregatedOutput"].as_str().unwrap_or_default();
+                timing.phase(ctx, "waiting")?;
+                ctx.event("tool",&json!({"label":command,"ok":a["item"]["exitCode"]==0,"body":format!("{}\n{}",command,output)}))?;
+            }
+            "item/tool/requestUserInput" if msg.get("id").is_some() => {
+                if let Err(e) = input(ctx, p, &msg) {
                     if ctx.cancelled {
-                        interrupt(ctx, &mut p, &native, turn)?;
+                        interrupt(ctx, p, &native, turn)?;
                     }
                     return Err(e);
                 }
-            };
-            let m = msg["method"].as_str().unwrap_or("");
-            let a = &msg["params"];
-            if a["threadId"].as_str().is_some_and(|t| t != native)
-                || a["turnId"].as_str().is_some_and(|t| t != turn)
-            {
-                if msg.get("id").is_some() {
-                    deny(&mut p, &msg)?;
-                }
-                continue;
             }
-            match m {
-                "item/tool/call" if msg.get("id").is_some() => {
-                    ensure!(
-                        a["threadId"] == native && a["turnId"] == turn,
-                        "工具调用不属于当前任务"
-                    );
-                    let result = crate::workspace::execute(
-                        ctx,
-                        &mut p,
-                        &msg["id"].to_string(),
-                        a["tool"].as_str().unwrap_or(""),
-                        &a["arguments"],
-                    )?;
-                    p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"success":result["ok"],"contentItems":[{"type":"inputText","text":result["text"]}]}}))?;
-                }
-                "item/completed" if a["item"]["type"] == "commandExecution" => {
-                    let command = a["item"]["command"].as_str().unwrap_or_default();
-                    let output = a["item"]["aggregatedOutput"].as_str().unwrap_or_default();
-                    ctx.event("tool",&json!({"label":command,"ok":a["item"]["exitCode"]==0,"body":format!("{}\n{}",command,output)}))?;
-                }
-                "item/tool/requestUserInput" if msg.get("id").is_some() => {
-                    if let Err(e) = input(ctx, &mut p, &msg) {
-                        if ctx.cancelled {
-                            interrupt(ctx, &mut p, &native, turn)?;
-                        }
-                        return Err(e);
+            "item/agentMessage/delta" => {
+                if let Some(s) = a["delta"].as_str() {
+                    if !s.is_empty() {
+                        timing.first(ctx)?;
                     }
+                    deltas.push_str(s);
+                    ctx.event("delta", &a["delta"])?;
                 }
-                "item/agentMessage/delta" => {
-                    if let Some(s) = a["delta"].as_str() {
-                        deltas.push_str(s);
-                        ctx.event("delta", &a["delta"])?;
-                    }
-                }
-                "item/completed" if a["item"]["type"] == "agentMessage" => {
-                    if let Some(s) = a["item"]["text"].as_str() {
-                        replies.push(s.to_string())
-                    }
-                }
-                "thread/compacted" => ctx.event("native_compaction", &json!(true))?,
-                "turn/completed" if a["turn"]["id"] == turn => {
-                    if a["turn"]["status"] != "completed" {
-                        ctx.terminal_error = true;
-                        bail!("Codex 未完成本轮，请检查原生登录和模型可用性")
-                    }
-                    let text = if replies.is_empty() {
-                        deltas
-                    } else {
-                        replies.join("\n\n")
-                    };
-                    return Ok(Reply { native, text });
-                }
-                _ if msg.get("id").is_some() => deny(&mut p, &msg)?,
-                _ => (),
             }
+            "item/completed" if a["item"]["type"] == "agentMessage" => {
+                if let Some(s) = a["item"]["text"].as_str() {
+                    if !s.is_empty() {
+                        timing.first(ctx)?;
+                    }
+                    replies.push(s.to_string())
+                }
+            }
+            "thread/compacted" => ctx.event("native_compaction", &json!(true))?,
+            "turn/completed" if a["turn"]["id"] == turn => {
+                if a["turn"]["status"] != "completed" {
+                    ctx.terminal_error = true;
+                    bail!("Codex 未完成本轮，请检查原生登录和模型可用性")
+                }
+                let text = if replies.is_empty() {
+                    deltas
+                } else {
+                    replies.join("\n\n")
+                };
+                return Ok(Reply { native, text });
+            }
+            _ if msg.get("id").is_some() => deny(p, &msg)?,
+            _ => (),
         }
     }
 }

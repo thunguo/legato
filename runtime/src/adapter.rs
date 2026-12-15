@@ -20,6 +20,7 @@ pub trait Adapter {
     fn run(&self, ctx: &mut ContextRun<'_>, plan: &Plan) -> Result<Reply>;
 }
 pub struct ContextRun<'a> {
+    pub(crate) sessions: &'a crate::codex::Sessions,
     pub job: &'a Job,
     pub db: &'a mut Store,
     pub sent: bool,
