@@ -4,7 +4,11 @@
 
 **已确认目标**　R03–R06、R17、R35。目标覆盖七类工具，用户只装客户端或只装 CLI 都应能被识别。优先复用已经安装且可授权的入口。尽可能保留原生能力，不要求配置新的供应商密钥。
 
-## 证据与缺口
+## 0.7 接入状态
+
+2026 年 12 月 16 日，macOS 版将七类入口与用户添加的 ACP 执行者放在同一个本机注册表。发现只查找程序，点击「检查连接」才启动对应的协议检查。可以在[版本验收记录](../product/v0.7.md)逐项核对安装样本、会话创建和在线推理的区别。
+
+## 早期证据与缺口
 
 2026 年 12 月 15 日在 macOS arm64 上，七类工具、八个入口均返回协议响应。四类工具使用隔离安装样本。模拟服务验证了 Claude Code 与 Codex 的短原文往返、测试 PNG 传递及问答回传。Claude Code 与 Codex 已通过短文本在线往返。其余工具的在线行为、客户端单装、分发授权与其他平台仍待验证。见 [进程架构及验证范围](sdk-bridge.md)。
 
@@ -15,7 +19,7 @@
 | Antigravity | [agy acp](https://antigravity.google/docs/cli/acp/) 在隔离环境握手成功，建会要求认证 | 单次运行退出后如何继续、如何中断、是否支持双向请求，单装桌面版能否调用 |
 | OpenCode | [OpenCode API](https://opencode.ai/docs/build/api) 提供会话、派发消息和分支操作 | 服务发现与认证、版本差异、项目目录归属和交互事件 |
 | Pi | [RPC Mode](https://docs.pi.dev/latest/rpc) 说明如何经标准输入输出驱动常驻子进程 | 验证执行完成边界、能力扩展、重连后的历史恢复和取消 |
-| DSH | 暂按 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 评估，官方仓库给出 `dsh` 及插件体系 | 确认目标发行版与入口，验证事件、权限、历史与插件差异，避免同名命令误判 |
+| DSH | 本版按 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 评估，官方仓库给出 `dsh` 及插件体系 | 确认目标发行版与入口，验证事件、权限、历史与插件差异，避免同名命令误判 |
 | Kimi Code | [新版 Kimi Code CLI ACP](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp) 可双向通信，隔离样本建会要求认证 | 分开检查 CLI 协议版本、用户交互事件和仅安装桌面客户端的路径 |
 
 ## 建议发现流程

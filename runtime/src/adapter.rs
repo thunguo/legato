@@ -102,6 +102,24 @@ pub fn executable(name: &str) -> Result<PathBuf> {
             return Ok(p);
         }
     }
+    if cfg!(target_os = "macos") {
+        let paired = match name {
+            "agy" => Some("Antigravity"),
+            "opencode" => Some("OpenCode"),
+            "kimi" => Some("Kimi Code"),
+            "codex" => Some("Codex"),
+            "claude" => Some("Claude"),
+            _ => None,
+        };
+        if let Some(app) = paired {
+            for sub in ["Resources", "Resources/bin", "Resources/app/bin"] {
+                let file = PathBuf::from(format!("/Applications/{app}.app/Contents/{sub}/{name}"));
+                if file.is_file() {
+                    return Ok(file);
+                }
+            }
+        }
+    }
     if name == "codex" && cfg!(target_os = "macos") {
         let p = PathBuf::from(
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",

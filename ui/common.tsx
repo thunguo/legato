@@ -20,11 +20,17 @@ export const card = () => ({backgroundColor:theme().raised,borderColor:theme().b
 export const text = (size=13,weight=400,color=theme().ink) => ({fontSize:size,fontWeight:weight,color});
 export const muted = (size=12,weight=400) => text(size,weight,theme().muted);
 
-export function Icon(p:{name:IconName;size?:number;color?:string}) {
+const marks:Record<string,string>={antigravity:"A",pi:"π",kimi:"K",dsh:"D",opencode:"O"};
+export function Icon(p:{name:string;size?:number;color?:string}) {
   const brand=()=>p.name==="claude"||p.name==="codex";
-  return <Image src={icons[p.name]} fadeDuration={0}
+  const size=()=>p.size??16;
+  return <If when={marks[p.name]} else={<Image src={Object.prototype.hasOwnProperty.call(icons,p.name)?icons[p.name as IconName]:p.name==="auto"?icons.git_branch:icons.layers} fadeDuration={0}
     style={{width:p.size??16,height:p.size??16,flexShrink:0,objectFit:"contain",
-      tintColor:brand()?undefined:p.color??theme().muted}}/>;
+      tintColor:brand()?undefined:p.color??theme().muted}}/>}>
+    <View style={{...center,width:size(),height:size(),borderRadius:size()*0.28,borderWidth:1,borderColor:theme().border,backgroundColor:theme().fill}}>
+      <Text style={text(Math.round(size()*0.66),650,p.color??theme().copy)}>{marks[p.name]}</Text>
+    </View>
+  </If>;
 }
 export function IconButton(p:{id?:string;icon:IconName;label:string;action:()=>void;size?:number;color?:string}) {
   return <View testID={p.id} role="button" accessibilityLabel={p.label} tooltip={p.label} onPress={()=>p.action()}
@@ -33,7 +39,7 @@ export function IconButton(p:{id?:string;icon:IconName;label:string;action:()=>v
       <Icon name={p.icon} size={p.size??16} color={p.color}/>
     </View>;
 }
-export function Button(p:{id?:string;label:string;icon?:IconName;primary?:boolean;disabled?:boolean;action:()=>void}) {
+export function Button(p:{id?:string;label:string;icon?:string;primary?:boolean;disabled?:boolean;action:()=>void}) {
   return <View role="button" testID={p.id} disabled={p.disabled} accessibilityLabel={p.label} onPress={()=>p.action()}
     style={{...row,...center,gap:6,paddingHorizontal:12,height:30,borderRadius:9,
       backgroundColor:p.primary?"#345ddd":theme().fill,opacity:p.disabled?0.45:1}}

@@ -52,7 +52,7 @@ fn finish_plan(db: &Connection, home: &Path, f: &mut Value) -> Result<()> {
     }
     let ok = graph::validate(&g, project)
         .and_then(|_| graph::bindings(&g, s(&arr(&f["requests"]).last().unwrap()["text"])))
-        .and_then(|_| graph::available(&g));
+        .and_then(|_| graph::available(db, &g));
     if ok.is_ok() && arr(&f["versions"]).is_empty() {
         set_graph(f, g);
         start_run(db, f, None)?;
@@ -196,7 +196,7 @@ fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> 
         } else {
             "read"
         };
-        let cfg = json!({"harness":if n["kind"]=="check"{"codex"}else{s(&n["harness"])},"model":n["model"],"effort":n["effort"],"access":access});
+        let cfg = json!({"harness":if n["kind"]=="check"{"codex"}else{s(&n["harness"])},"profile":n["profile"],"model":n["model"],"effort":n["effort"],"access":access});
         let extra = match s(&n["kind"]) {
             "gate" => "\n只返回 JSON {\"pass\":true或false,\"evidence\":\"判断所依据的事实\"}。",
             "write" => "\n必须用 legato_edit 提交真实文本修改，说明结果。不要自行运行后续节点。",

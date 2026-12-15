@@ -1,6 +1,21 @@
-# Legato Runtime 0.6.0
+# Legato Runtime 0.7.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
+
+## 执行者与扩展
+
+`hub` 接收 JSON 或 `-` 读取标准输入。管理操作只修改指定 `LEGATO_HOME` 的 SQLite 数据。输出可能包含本机路径、已分配技能和启动参数。分享前检查内容，参数里不要填写凭证。
+
+```sh
+./legato-runtime hub '{"action":"list"}'
+./legato-runtime hub '{"action":"settings","cwd":""}'
+./legato-runtime hub '{"action":"recommend","text":"审查刚才的改动","access":"read"}'
+```
+
+- `add` 接收 `title`、可执行文件绝对路径 `path` 和字符串数组 `args`。`probe` 与 `remove` 使用返回的 `id`。检查连接会启动对应程序。`send` 的执行者可以是 `auto`、内置 ID 或通过检查的自定义 ID。`--profile` 可指定与执行者匹配的配置名。
+- `preview` 传 `change` 和可选的项目 `cwd`。`change.op` 可用 `skill`、`mcp`、`profile`、`rule`、`routing` 或 `undo`。核对结果后，`apply` 用相同范围、相同变更和完整 `preview`。有同名冲突时需 `confirm`，启用备用时另需 `allowFallback`。
+- `recommend` 只跑本地规则。`classify` 将任务正文和可用候选交给指定工具，需运行服务或 `once`。`classified` 用 `turn` 查询结果。实际派发与分类分别计费，取决于所选工具。
+- macOS 离线测试可运行 `python3 tests/hub_cli.py ./legato-runtime`。追加 `--desktop` 需要 Native Shell。协议双向测试使用临时目录和本地模拟执行者。见[验收范围](../docs/product/v0.7.md)。
 
 ## 自动化
 

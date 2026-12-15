@@ -194,7 +194,7 @@ impl Store {
                 if h.is_empty() {
                     db.execute("DELETE FROM extraction_policy WHERE root=?", [&root])?;
                 } else {
-                    ensure!(matches!(h, "codex" | "claude"), "请选择执行者");
+                    ensure!(crate::hub::valid(h), "请选择执行者");
                     db.execute(
                         "INSERT OR REPLACE INTO extraction_policy VALUES(?,?)",
                         params![root, h],
@@ -214,7 +214,7 @@ impl Store {
 
 fn extract(db: &Connection, home: &Path, sid: i64, t: i64, h: &str) -> Result<i64> {
     ensure!(
-        context::public(db, sid)? && matches!(h, "codex" | "claude"),
+        context::public(db, sid)? && crate::hub::valid(h),
         "请选择主会话与执行者"
     );
     let original:String=db.query_row("SELECT prompt FROM turns WHERE id=? AND session=? AND state='done' AND id NOT IN (SELECT anchor FROM rounds)",params![t,sid],|r|r.get(0)).context("请选择一轮已完成的主会话对话")?;

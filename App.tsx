@@ -4,6 +4,7 @@ import { client } from "./ui/client";
 import { Sidebar, Header, navigation } from "./ui/navigation";
 import { FlowPanel } from "./ui/workflow";
 import { Panel } from "./ui/panel";
+import { Hub } from "./ui/hub";
 import { Chat } from "./ui/chat";
 import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage, Inspector } from "./ui/memory";
@@ -32,6 +33,7 @@ function App(){
       </If>
       <If when={c.page()==="chat"}><Chat c={c}/></If>
       <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
+      <If when={c.page()==="hub"}><Hub c={c}/></If>
       <If when={c.page()==="inbox"}><Inbox c={c}/></If>
       <If when={c.page()==="automation"}><Automation c={c}/></If>
       <If when={c.page()==="notifications"}><Notifications c={c}/></If>

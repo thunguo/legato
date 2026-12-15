@@ -206,7 +206,7 @@ impl Client {
             sessions.as_array_mut().unwrap().push(v);
         }
         let data = json!({"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
-            "worker":stamp.2,"draining":stamp.3,"tools":tools()});
+            "worker":stamp.2,"draining":stamp.3,"tools":crate::hub::tools(&db.db)?,"hub":crate::hub::registry(&db.db)?});
         self.previous = Some(stamp);
         Ok(data)
     }
@@ -217,6 +217,11 @@ impl Client {
         }
         // SQLite data_version only changes for commits from other connections.
         if !(op == "receipt"
+            || (op == "hub"
+                && matches!(
+                    v["action"].as_str(),
+                    Some("list" | "recommend" | "settings" | "classified" | "preview" | "choices")
+                ))
             || (op == "auto"
                 && matches!(
                     v["action"].as_str(),
@@ -228,6 +233,12 @@ impl Client {
         }
         let db = &mut self.store;
         match op {
+            "hub" => {
+                if v["action"] == "classify" {
+                    start(db)?;
+                }
+                db.hub(v)
+            }
             "auto" => {
                 if matches!(
                     v["action"].as_str(),
@@ -298,7 +309,14 @@ impl Client {
                 }
                 Ok(json!(true))
             }
-            "models" => crate::catalog::models(string(v, "harness")?, &db.home),
+            "models" => {
+                let h = string(v, "harness")?;
+                if crate::hub::native(h) {
+                    crate::catalog::models(h, &db.home)
+                } else {
+                    Ok(crate::hub::ready(&db.db, h)?["cap"]["models"].clone())
+                }
+            }
             "defaults" | "files" | "read" | "save" | "status" | "terminal" => {
                 let sid = number(v, "session")?;
                 let root = if sid > 0 {
@@ -353,10 +371,10 @@ impl Client {
                 let h = string(v, "harness")?;
                 let text = string(v, "text")?;
                 ensure!(!text.trim().is_empty(), "请输入内容");
-                ensure!(matches!(h, "claude" | "codex"), "请选择可用的工具");
+                ensure!(crate::hub::valid(h), "请选择可用的工具");
                 let plan = v["plan"] == true;
                 ensure!(!plan || h == "codex", "只有 Codex 支持计划模式");
-                let tools = tools();
+                let tools = crate::hub::tools(&db.db)?;
                 ensure!(tools[h] == true, "本机未找到对应 CLI");
                 if h == "claude" {
                     ensure!(
@@ -396,7 +414,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 let sent = db.dispatch(
                     sid,
                     h,

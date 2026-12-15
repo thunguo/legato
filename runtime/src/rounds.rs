@@ -25,7 +25,7 @@ fn access(p: &Value) -> &str {
 
 pub(crate) fn validate(p: &Value, project: bool) -> Result<()> {
     ensure!(
-        matches!(text(&p["harness"]), "claude" | "codex"),
+        crate::hub::valid(text(&p["harness"])),
         "请选择已支持的 Harness"
     );
     ensure!(
@@ -61,7 +61,7 @@ pub(crate) fn enqueue(db: &Connection, sid: i64, p: &Value, prompt: &str) -> Res
         "INSERT INTO run_options VALUES(?,?)",
         params![
             tid,
-            json!({"model":p["model"],"effort":p["effort"],"access":access(p)})
+            json!({"profile":p["profile"],"model":p["model"],"effort":p["effort"],"access":access(p)})
         ],
     )?;
     Ok(tid)

@@ -34,7 +34,7 @@ export function Permission(props:Props){
             </View>
           </View>
         }>
-          <Each of={(Object.keys(details) as Access[]).filter(a=>!c.multi()||a!=="full")}>{a=>
+          <Each of={(Object.keys(details) as Access[]).filter(a=>c.grants().includes(a)&&(!c.multi()||a!=="full"))}>{a=>
             <View testID={"access-"+a()} role="button" disabled={c.choice().plan&&a()!=="read"} onPress={()=>select(a())}
               hoverStyle={{backgroundColor:t().hover}} style={{...row,gap:8,padding:10,borderRadius:10,
                 opacity:c.choice().plan&&a()!=="read"?0.4:1,backgroundColor:c.access()===a()?t().fill:"transparent"}}>

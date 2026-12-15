@@ -26,7 +26,7 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
         json!({"type":"function","name":name,"description":desc,"deferLoading":false,
           "inputSchema":{"type":"object","properties":props,"required":keys,"additionalProperties":false}})
     };
-    let tools = vec![
+    let mut tools = vec![
         add(
             "legato_list",
             "List files and directories. Use . for the root.",
@@ -53,6 +53,9 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
             &["command"],
         ),
     ];
+    if crate::resources::servers(ctx).is_ok_and(|s| !s.is_empty()) {
+        tools.push(add("legato_mcp","Use an enabled server. Set tool to empty for tools/list. input is a JSON object encoded as a string.",&["server","tool","input"]));
+    }
     let perm = ctx.job.options["access"].as_str().unwrap_or("read");
     let mode = if perm == "read" {
         "Read only. Do not modify or run commands."
@@ -526,6 +529,7 @@ pub fn execute(
     let field = |k: &str| args[k].as_str().context("缺少工具参数");
     let path = field("path").unwrap_or("");
     let label = match name {
+        "legato_mcp" => format!("MCP · {} / {}", field("server")?, field("tool")?),
         "legato_list" => format!("列出 {path}"),
         "legato_read" => format!("读取 {path}"),
         "legato_search" => format!("搜索 {}", field("query")?),
@@ -536,6 +540,21 @@ pub fn execute(
     ctx.event("action", &json!({"label":label,"key":key}))?;
     let operation = (|| -> Result<(bool, String)> {
         match name {
+            "legato_mcp" => {
+                ensure!(
+                    ctx.job.options["access"] == "ask" && !ctx.job.plan_mode,
+                    "MCP 需逐次审批"
+                );
+                approve(
+                    ctx,
+                    p,
+                    key,
+                    "command",
+                    &format!("允许调用 {label} 吗？"),
+                    field("input")?,
+                )?;
+                Ok((true, crate::resources::call(ctx, args)?))
+            }
             "legato_list" => Ok((true, json!(list(&root, path)?).to_string())),
             "legato_read" => Ok((true, read(&root, path)?)),
             "legato_search" => Ok((true, search(&root, field("query")?)?)),

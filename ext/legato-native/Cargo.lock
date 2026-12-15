@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "legato-runtime"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -742,6 +742,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tempfile",
+ "toml",
  "uuid",
 ]
 

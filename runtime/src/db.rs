@@ -13,7 +13,7 @@ pub struct Store {
     pub home: PathBuf,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Job {
     pub id: i64,
     pub sid: i64,
@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 6, "此数据目录需要更高版本的 Runtime");
-        if version < 6 {
+        ensure!(version <= 7, "此数据目录需要更高版本的 Runtime");
+        if version < 7 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,13 +94,13 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v06-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v07-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
                 )?;
             }
-            db.execute_batch("BEGIN IMMEDIATE;")?;
+            db.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
             if version < 2 {
                 db.execute_batch(include_str!("v2.sql"))?;
                 // Earlier project threads were created without the dynamic tool registry.
@@ -119,8 +119,19 @@ impl Store {
                     crate::context::publish(&db, &doc)?;
                 }
             }
-            db.execute_batch(include_str!("v6.sql"))?;
-            db.execute_batch("COMMIT;")?;
+            if version < 6 {
+                db.execute_batch(include_str!("v6.sql"))?;
+            }
+            db.execute_batch(include_str!("v7.sql"))?;
+            ensure!(
+                !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "升级校验失败"
+            );
+            db.execute_batch("COMMIT; PRAGMA foreign_keys=ON;")?;
         }
         Ok(Self { db, home })
     }
@@ -184,7 +195,7 @@ impl Store {
             "推理强度无效"
         );
         ensure!(!plan_mode || h == "codex", "--plan 只适用于 Codex");
-        ensure!(matches!(h, "codex" | "claude"), "请选择 codex 或 claude");
+        ensure!(crate::hub::valid(h), "请选择已注册的工具");
         ensure!(
             !prompt.trim().is_empty() && !key.trim().is_empty(),
             "消息和请求标识不能为空"
@@ -298,15 +309,16 @@ impl Store {
                 },
             )
             .optional()?;
-        let (native, cursor) = if let Some((n, c, s)) = binding {
-            ensure!(
-                s == source,
-                "原生入口或配置目录发生变化，核对后用 reset 解除旧绑定"
-            );
-            (Some(n), c)
-        } else {
-            (None, 0)
-        };
+        let (native, cursor) =
+            if let Some((n, c, s)) = binding.filter(|_| crate::hub::native(&j.harness)) {
+                ensure!(
+                    s == source,
+                    "原生入口或配置目录发生变化，核对后用 reset 解除旧绑定"
+                );
+                (Some(n), c)
+            } else {
+                (None, 0)
+            };
         let (history, rebuild, compressed) = crate::context::select(&self.db, j, cursor)?;
         let (native, cursor) = if rebuild { (None, 0) } else { (native, cursor) };
         let handoff = json!({"mode":if compressed{"compressed"}else if !history.is_empty(){"verbatim"}else if native.is_some(){"resume"}else{"new"},
@@ -401,7 +413,7 @@ impl Store {
     }
     pub fn list(&self) -> Result<Value> {
         Ok(Value::Array(rows(&self.db,"SELECT json_object('session',s.id,'title',s.title,'cwd',s.cwd,
-        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
+        'access',coalesce((SELECT access FROM project_defaults WHERE cwd=s.cwd),'read'),'archived',EXISTS(SELECT 1 FROM archived WHERE session=s.id),'last_state',(SELECT state FROM turns WHERE session=s.id ORDER BY id DESC LIMIT 1)) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM classifiers WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM members WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM flow_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM memory_jobs WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_drafts WHERE session=s.id) AND NOT EXISTS(SELECT 1 FROM auto_runs WHERE session=s.id AND visible=0) ORDER BY s.id DESC",[])?))
     }
     pub fn show(&self, sid: i64) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
@@ -414,7 +426,7 @@ impl Store {
             .context("会话不存在")?;
         data["turns"] = Value::Array(rows(
             &tx,
-            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
+            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
         for turn in data["turns"].as_array_mut().unwrap() {

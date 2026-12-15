@@ -7,7 +7,7 @@ import {type Decision,type Node,type Step,type StepKind,type Graph,cleanGraph,em
 import {Button,Icon,IconButton,muted,text,row,theme as t,card,center} from "./common";
 import {RoundView} from "./team";
 type Props={c:Client};
-const actor=(h:string)=>h==="codex"||h==="claude"?nameOf(h):h||"选择执行者";
+const actor=(h:string)=>nameOf(h)||"选择执行者";
 const tone=(a?:Step)=>a?.pass===false||a?.state==="failed"||a?.state==="human"||a?.phase==="choice"||a?.phase==="waiting"?t().orange:a?.state==="done"?t().green:a?.state==="active"?t().blue:t().muted;
 const choose=(options:string[],cb:(s:string,i:number)=>void)=>void Menu.popup(options.map((label,i)=>({label,onSelect:()=>cb(label,i)})));
 function Tool(p:{label:string;action:()=>void;on?:boolean;id?:string}){
@@ -95,15 +95,20 @@ export function Human(p:Props&{q:Decision}){
  </View>;
 }
 const commands=["cargo test","cargo check","npm test","npm run build","python3 -m unittest","git diff","git status --short"];
-function Actor(p:{m:Partial<Instance>&{harness:string};apply:(x:Partial<Instance>)=>void;access?:boolean}){
+function Actor(p:{c:Client;m:Partial<Instance>&{harness:string};apply:(x:Partial<Instance>)=>void;access?:boolean}){
  return <View style={{gap:6}}>
    <View style={{...row,gap:4,flexWrap:"wrap"}}>
-     <Each of={["codex","claude"] as const}>{h=>
-       <Tool label={nameOf(h())} on={p.m.harness===h()} action={()=>p.apply({harness:h(),model:"",effort:""})}/>
+     <Each of={p.c.choices()}>{h=>
+       <Tool label={nameOf(h())} on={p.m.harness===h()} action={()=>p.apply({harness:h(),profile:"",model:"",effort:""})}/>
      }</Each>
      <If when={p.access}><Tool label={p.m.access==="ask"?"写前询问":"只读"} on={p.m.access==="ask"} action={()=>p.apply({access:p.m.access==="ask"?"read":"ask"})}/></If>
      <Tool label={p.m.effort||"推理强度"} action={()=>choose(["默认","low","medium","high","xhigh","max"],(s,i)=>p.apply({effort:i?s:""}))}/>
    </View>
+   <If when={p.c.profiles().length}>
+    <View style={{...row,gap:4,flexWrap:"wrap"}}>
+     <Each of={p.c.profiles()}>{v=><Tool label={v().name} on={p.m.profile===v().name} action={()=>p.apply(p.m.profile===v().name?{profile:"",model:"",effort:""}:{harness:v().target,profile:v().name,model:v().model,effort:v().effort})}/>}</Each>
+    </View>
+   </If>
    <Field value={p.m.model||""} hint="默认模型 · 可填写本机模型 ID" set={model=>p.apply({model})}/>
  </View>;
 }
@@ -139,7 +144,7 @@ function Inspector(p:Props&{n:Node}){
    </View>
    <Field multi id="node-prompt" value={p.n.prompt} hint="要做什么，交付什么结果…" set={prompt=>set({prompt})}/>
    <If when={["read","write","gate"].includes(p.n.kind)}>
-     <Actor m={p.n as unknown as Instance} apply={set}/>
+     <Actor c={c} m={p.n as unknown as Instance} apply={set}/>
    </If>
    <If when={p.n.kind==="compare"}>
      <Each of={team()} key="index">{(m,i)=>
@@ -147,7 +152,7 @@ function Inspector(p:Props&{n:Node}){
          <View style={{...row}}><Text style={{...muted(12,550),flex:1}}>候选 {letter(i())} · {actor(m().harness)}</Text>
            <If when={team().length>2}><IconButton icon="x" label="移除" action={()=>set({team:team().filter((_,j)=>i()!==j)})}/></If>
          </View>
-         <Actor m={m()} apply={x=>edit(i(),x)} access/>
+         <Actor c={c} m={m()} apply={x=>edit(i(),x)} access/>
        </View>
      }</Each>
      <If when={team().length<4}><Tool label="添加实例" action={()=>set({team:[...team(),pair()[0]]})}/></If>

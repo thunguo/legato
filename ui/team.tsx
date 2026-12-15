@@ -100,7 +100,7 @@ function Discussion(p:GroupProps){
         <If when={p.g.members.length<4}><Link label="邀请" action={()=>inviting.update(v=>!v)}/></If>
       </View>
       <If when={inviting()}>
-        <View style={{...row,gap:6}}><Each of={["codex","claude"] as const}>{h=>
+        <View style={{...row,gap:6}}><Each of={c.agents()}>{h=>
           <Button label={nameOf(h())} icon={h()} disabled={!!c.unavailable(h())} action={()=>c.decide(p.g,{action:"invite",prefs:{harness:h(),access:"read",model:"",effort:""}},()=>inviting.set(false))}/>
         }</Each></View>
       </If>
@@ -264,7 +264,7 @@ function Compare(p:GroupProps){
             <Text style={muted(12)}>执行配置 · {tool()==="review"||!write()?"只读":"写入前询问"}</Text>
             <Tabs members={p.g.members} selected={executor()?0:p.g.members[handler()]?.session} choose={m=>{handler.set(m.slot);executor.set(null)}}/>
             <View style={{...row,flexWrap:"wrap",gap:3}}>
-              <Each of={["codex","claude"] as const}>{h=>
+              <Each of={c.agents()}>{h=>
                 <If when={!c.unavailable(h())}><Link label={nameOf(h())+" 默认"} accent={executor()===h()} action={()=>executor.set(h())}/></If>
               }</Each>
               <If when={tool()==="fuse"&&project()}>

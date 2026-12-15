@@ -17,7 +17,8 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
-  send <会话ID> codex|claude <消息|-> [--key 标识] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  hub <JSON|->                           管理执行者、扩展与自动路由
   auto <JSON|->                          自动化、规则历史与通知
   memory <JSON|-> | receipt <轮次ID>      记忆、上下文与实际交付记录
   flows <会话ID> | flow <JSON|->          查询或控制工作流和模板
@@ -77,6 +78,7 @@ fn run() -> Result<Option<Value>> {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
         }
+        ["hub", raw] => store.hub(&serde_json::from_str(&payload(raw)?)?)?,
         ["auto", raw] => store.automation(&serde_json::from_str(&payload(raw)?)?)?,
         ["memory", raw] => store.memory(&serde_json::from_str(&payload(raw)?)?)?,
         ["receipt", id] => store.receipt(id.parse()?)?,
@@ -90,6 +92,9 @@ fn run() -> Result<Option<Value>> {
             store.round_action(id.parse()?, &serde_json::from_str(&payload(options)?)?)?
         }
         ["decisions"] => store.decisions()?,
+        ["models", h] if !legato_runtime::hub::native(h) => {
+            legato_runtime::hub::ready(&store.db, h)?["cap"]["models"].clone()
+        }
         ["models", h] => legato_runtime::catalog::models(h, &store.home)?,
         ["show", id] => store.show(id.parse()?)?,
         ["send", id, h, message, opts @ ..] => {
@@ -110,7 +115,7 @@ fn run() -> Result<Option<Value>> {
                                 .collect::<Vec<_>>()
                         )
                     }
-                    "--access" | "--model" | "--effort" => {
+                    "--access" | "--model" | "--effort" | "--profile" => {
                         options[&flag[2..]] = json!(it.next().context("需要选项值")?)
                     }
                     "--plan" => plan_mode = true,

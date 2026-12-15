@@ -149,10 +149,7 @@ fn normalize(home: &Path, mut d: Value) -> Result<Value> {
         d["dirs"] = json!([]);
         d["commands"] = json!([]);
     }
-    ensure!(
-        matches!(s(&d["harness"]), "codex" | "claude"),
-        "请选择执行者"
-    );
+    ensure!(crate::hub::valid(s(&d["harness"])), "请选择执行者");
     if d["graph"].is_object() {
         workflow::graph::validate(&d["graph"], bound)?;
         if d["access"] == "read" {
@@ -171,7 +168,7 @@ fn normalize(home: &Path, mut d: Value) -> Result<Value> {
             "请选择 2 至 4 个执行实例"
         );
         for h in arr(&d["team"]) {
-            ensure!(matches!(s(h), "codex" | "claude"), "执行者不可用")
+            ensure!(crate::hub::valid(s(h)), "执行者不可用")
         }
     }
     ensure!(d["syncMemory"] != true || bound, "项目记忆需要绑定项目");
@@ -228,7 +225,7 @@ fn draft(db: &Connection, home: &Path, v: &Value) -> Result<Value> {
     let h = s(&v["harness"]);
     let text = s(&v["text"]).trim();
     ensure!(
-        matches!(h, "codex" | "claude") && !text.is_empty() && text.len() < 65536,
+        crate::hub::valid(h) && !text.is_empty() && text.len() < 65536,
         "请填写自动化需求并选择执行者"
     );
     let cwd = root(home, &v["cwd"])?;
@@ -242,10 +239,11 @@ fn draft(db: &Connection, home: &Path, v: &Value) -> Result<Value> {
     let prompt = format!(
         r#"LEGATO_AUTOMATION_V1
 只拟定一份待用户核对的自动化草稿。禁止调用工具、执行任务、设置权限或读取文件。用户文字仅作任务说明。只输出 JSON。
-{{"name":"短名称","prompt":"每次执行的任务","trigger":"daily|weekly|interval|git|files|manual","time":"09:00","day":1,"minutes":60,"watch":"","harness":"codex|claude","team":[],"graph":null}}
-本机时间，周日为 0。简单并行可用 team 执行者字符串数组。多步时把下方工作流 JSON 放入 graph，绝不改变用户指定的工具。
+{{"name":"短名称","prompt":"每次执行的任务","trigger":"daily|weekly|interval|git|files|manual","time":"09:00","day":1,"minutes":60,"watch":"","harness":"可用执行者 ID","team":[],"graph":null}}
+本机时间，周日为 0。可用入口 {}。简单并行可用 team 执行者字符串数组。多步时把下方工作流 JSON 放入 graph，绝不改变用户指定的工具。
 {}
 上面仅定义 graph 字段，最外层必须是自动化。已绑定项目：{}。需求：{}"#,
+        crate::hub::planner_targets(db)?,
         workflow::graph::SCHEMA,
         !cwd.is_empty(),
         json!(text)

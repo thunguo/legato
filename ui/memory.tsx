@@ -108,13 +108,13 @@ function List(p:Props&{scope:Scope}){
  </View>;
 }
 function Policy(p:Props){
- const {c}=p,proposed=signal<"codex"|"claude"|null>(null);
+ const {c}=p,proposed=signal<string|null>(null);
  return <View style={{gap:9}}>
    <Text style={text(14,600)}>自动提取</Text>
    <CopyText small body="选择后，每轮普通对话完成时会额外调用一次所选 Harness，读取本轮用户正文和已有项目规则，可能消耗额度。项目记忆可自动保存，个人偏好须确认。"/>
    <View style={{...row,gap:4,flexWrap:"wrap"}}>
     <Link label="关闭" on={!c.library().policy} action={()=>{proposed.set(null);c.memory("policy",{harness:""})}}/>
-    <Each of={["codex","claude"] as const}>{h=>
+    <Each of={c.agents()}>{h=>
      <Link id={"policy-"+h()} label={nameOf(h())} on={c.library().policy===h()} action={()=>proposed.set(h())}/>
     }</Each>
     <If when={proposed()}>{h=><Button primary id="confirm-policy" label={"启用 "+nameOf(h())} disabled={!!c.unavailable(h())}
@@ -185,7 +185,9 @@ export function MemoryPage(p:Props){
        </If>
      </View>}>
      <View style={{gap:12}}>
-       <Text style={text(24,620)}>记忆</Text>
+       <View style={{...row,gap:8}}><Text style={{...text(24,620),flex:1}}>记忆</Text>
+         <Button id="open-hub" icon="layers" label="执行者与扩展" action={()=>c.go("hub")}/>
+       </View>
        <CopyText body="在不同项目间使用已确认的个人偏好。确认时只共享偏好内容，来源对话与文件留在原项目。"/>
      </View>
      <List c={c} scope="user"/>

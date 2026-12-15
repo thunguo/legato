@@ -158,7 +158,7 @@ fn plan(db: &Connection, f: &mut Value, v: &Value, project: bool) -> Result<()> 
     let prompt = format!(
         "{}\n工作区已绑定：{project}。可用入口：{}。\n会话材料：{}\n当前图：{}\n已有要求：{}\n本次要求：{}",
         graph::SCHEMA,
-        crate::client::tools(),
+        crate::hub::planner_targets(db)?,
         context,
         prior,
         f["requests"],
@@ -259,7 +259,7 @@ impl Store {
                 v["cwd"].is_string()
             };
             graph::validate(&v["graph"], project)?;
-            graph::available(&v["graph"])?;
+            graph::available(&self.db, &v["graph"])?;
             return Ok(json!({"valid":true}));
         }
         ensure!(
@@ -353,7 +353,7 @@ impl Store {
             "run" => {
                 revision(&f, v)?;
                 graph::validate(head(&f), project)?;
-                graph::available(head(&f))?;
+                graph::available(&db, head(&f))?;
                 start_run(&db, &mut f, None)?;
             }
             "restart" => {
@@ -366,7 +366,7 @@ impl Store {
                     ),
                     "请先结束原运行"
                 );
-                graph::available(&f["versions"][ix(&f["runs"][i]["version"])?])?;
+                graph::available(&db, &f["versions"][ix(&f["runs"][i]["version"])?])?;
                 start_run(&db, &mut f, Some((i, s(&v["node"]))))?;
             }
             _ => {
@@ -380,7 +380,7 @@ impl Store {
                     return Ok(response);
                 }
                 if op == "apply" {
-                    graph::available(head(&f))?;
+                    graph::available(&db, head(&f))?;
                 }
                 schedule::control(&db, &f, &mut r, v)?;
                 log(

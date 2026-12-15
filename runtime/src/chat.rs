@@ -121,7 +121,7 @@ fn wait(store: &mut Store, session: i64, id: i64) -> Result<bool> {
 }
 
 pub fn chat(store: &mut Store, session: i64, mut target: &str) -> Result<()> {
-    ensure!(matches!(target, "codex" | "claude"), "选择 codex 或 claude");
+    ensure!(legato_runtime::hub::valid(target), "请选择已注册的工具");
     let snap = store.show(session)?;
     println!(
         "Legato · {} · 会话 {session}",

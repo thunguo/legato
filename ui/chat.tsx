@@ -19,41 +19,47 @@ function Target(p:Props & {focus:()=>void}) {
   }
   return <View>
     <View role="button" testID="target" accessibilityLabel="切换 Harness" ref={v=>anchor=v}
-      onPress={()=>{open.update(v=>!v); if(open())void c.refresh(true);}}
+      onPress={()=>{open.update(v=>!v); if(open()){void c.refresh(true);void c.choicesForProject();}}}
       style={{...row,gap:7,borderRadius:9,paddingHorizontal:8,height:32}} hoverStyle={{backgroundColor:t().hover}}>
-      <Icon name={c.target()} size={19}/><Text style={text(13,500)}>{c.multi()?String.fromCharCode(65+c.index())+" · "+nameOf(c.target()):nameOf(c.target())}{c.choice().plan?" · 计划":""}</Text>
+      <Icon name={c.target()} size={19}/><Text style={text(13,500)}>{c.multi()?String.fromCharCode(65+c.index())+" · "+nameOf(c.target()):(c.profile()||nameOf(c.target()))}{c.choice().plan?" · 计划":""}</Text>
       <Icon name="chevron_down" size={12}/>
     </View>
     <If when={open()}>
       <Overlay anchor={anchor} align="start" placement="bottom" offset={6} margin={14} onCancel={()=>open.set(false)}
         onPressOutside={()=>open.set(false)}
-        style={{padding:5,borderRadius:16,width:262,borderColor:t().border,borderWidth:1,backgroundColor:t().raised,
+        style={{padding:5,borderRadius:16,width:282,borderColor:t().border,borderWidth:1,backgroundColor:t().raised,
           boxShadow:"0 6px 32px #0000001f, 0 2px 5px #0000000d"}}>
+        <Scroll style={{height:Math.min(435,276+Math.max(0,c.choices().length-3)*58+c.profiles().length*36+(c.target()==="codex"?44:0)+(c.target()!=="auto"?74:0))}}>
         <Text style={{...muted(11,550),marginTop:6,marginBottom:5,marginLeft:10}}>{c.multi()?"切换为单独发送":"下一条消息发给"}</Text>
-        <Each of={["codex","claude"] as const}>{h=>
+        <Each of={c.choices()}>{h=>
           <View role="button" testID={"pick-"+h()} accessibilityLabel={nameOf(h())} onPress={()=>choose(h())}
             hoverStyle={{backgroundColor:t().hover}} style={{...row,paddingHorizontal:10,paddingVertical:10,borderRadius:10,gap:10,
             backgroundColor:c.target()===h()?t().fill:"transparent"}}>
             <Icon name={h()} size={22}/>
             <View style={{flex:1,gap:3}}><Text style={text(13,550)}>{nameOf(h())}</Text>
-              <Text style={muted(11)}>{c.unavailable(h())||(c.cwd()?(h()==="codex"?"项目工具 · 支持计划模式":"项目工具 · 支持提问"):(h()==="codex"?"对话 · 支持计划模式":"对话 · 支持提问"))}</Text>
+              <Text style={muted(11)}>{c.unavailable(h())||(h()==="auto"?"按规则推荐，发送前可改选":h()==="pi"?"Pi RPC · 只读对话":!["codex","claude"].includes(h())?"ACP · 原文转交":c.cwd()?(h()==="codex"?"项目工具 · 支持计划模式":"项目工具 · 支持提问"):(h()==="codex"?"对话 · 支持计划模式":"对话 · 支持提问"))}</Text>
             </View>
-            <If when={c.target()===h()} else={<Text style={muted(11)}>{h()==="codex"?"⌘1":"⌘2"}</Text>}>
+            <If when={c.target()===h()} else={<Text style={muted(11)}>{h()==="codex"?"⌘1":h()==="claude"?"⌘2":""}</Text>}>
               <Icon name="check" size={16} color={t().blue}/>
             </If>
+          </View>
+        }</Each>
+        <Each of={c.profiles()}>{v=>
+          <View role="button" testID={"profile-"+v().name} onPress={()=>{c.useProfile(v());open.set(false);p.focus()}} hoverStyle={{backgroundColor:t().hover}} style={{...row,gap:9,padding:9,borderRadius:9}}>
+           <Icon name={v().target}/><Text style={{...text(13,500),flex:1}}>{v().name}</Text><Text style={muted(11)}>{nameOf(v().target)}</Text>
           </View>
         }</Each>
         <View role="button" testID="plan-workflow" onPress={()=>{open.set(false);c.planWith(0);p.focus()}}
           style={{...row,gap:10,borderRadius:10,padding:10}} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="git_branch" size={19}/><Text style={text(13,550)}>编排工作流</Text>
         </View>
-        <If when={c.team().length<4}>
+        <If when={c.team().length<4&&c.target()!=="auto"}>
           <View style={{height:1,backgroundColor:t().line,margin:5}}/>
           <Text style={{...muted(11,550),margin:8}}>添加实例 · 支持同款工具</Text>
-          <View style={{...row,paddingHorizontal:5,gap:5,paddingBottom:4}}>
-            <Each of={["codex","claude"] as const}>{h=>
+          <View style={{...row,flexWrap:"wrap",paddingHorizontal:5,gap:5,paddingBottom:4}}>
+            <Each of={c.agents()}>{h=>
               <View role="button" testID={"add-"+h()} disabled={!!c.unavailable(h())} onPress={()=>{c.add(h());open.set(false);p.focus()}}
-                hoverStyle={{backgroundColor:t().line}} style={{...row,borderRadius:8,backgroundColor:t().fill,gap:5,flex:1,paddingHorizontal:6,height:31,opacity:c.unavailable(h())?.length?0.45:1}}>
+                hoverStyle={{backgroundColor:t().line}} style={{...row,borderRadius:8,backgroundColor:t().fill,gap:5,minWidth:111,paddingHorizontal:6,height:31,opacity:c.unavailable(h())?.length?0.45:1}}>
                 <Icon name="plus" size={13}/><Text style={text(12,500)}>{nameOf(h())}</Text>
               </View>
             }</Each>
@@ -67,6 +73,10 @@ function Target(p:Props & {focus:()=>void}) {
             <If when={c.choice().plan}><Icon name="check" color={t().blue}/></If>
           </View>
         </If>
+        <View role="button" testID="target-settings" onPress={()=>{open.set(false);c.go("hub")}} hoverStyle={{backgroundColor:t().hover}} style={{...row,padding:9,gap:9,borderRadius:9}}>
+         <Icon name="settings_2"/><Text style={text(13)}>管理执行者与扩展…</Text>
+        </View>
+        </Scroll>
       </Overlay>
     </If>
   </View>;
@@ -74,7 +84,7 @@ function Target(p:Props & {focus:()=>void}) {
 
 function Shortcuts(p:Props){
   const {c}=p;
-  const prefix=computed(()=>c.draft().match(/(?:^|\s)([@#][^\s@#]*)$/)?.[1]??(c.draft().match(/^\/\w*$/)?.[0]||""));
+  const prefix=computed(()=>c.draft().match(/(?:^|\s)([@#$][^\s@#$]*)$/)?.[1]??(c.draft().match(/^\/\w*$/)?.[0]||""));
   function clear(){c.draft.set(c.draft().slice(0,-prefix().length));}
   function choose(h:Harness,plan=false){clear();c.select(h,plan);}
   function file(){
@@ -87,6 +97,12 @@ function Shortcuts(p:Props){
       <If when={prefix()[0]==="#"}>
         <If when={"#codex".startsWith(prefix().toLowerCase())}><Button label="#Codex" icon="codex" action={()=>choose("codex")}/></If>
         <If when={"#claude".startsWith(prefix().toLowerCase())}><Button label="#Claude Code" icon="claude" action={()=>choose("claude")}/></If>
+      </If>
+        <Each of={c.agents().filter(h=>!["codex","claude"].includes(h)&&("#"+nameOf(h)).toLowerCase().startsWith(prefix().toLowerCase()))}>{h=><Button label={"#"+nameOf(h())} action={()=>choose(h())}/>}</Each>
+        <Each of={c.profiles().filter(v=>("#"+v.name).startsWith(prefix()))}>{v=><Button label={"#"+v().name} action={()=>{clear();c.useProfile(v())}}/>}</Each>
+      <If when={prefix()[0]==="$"}>
+        <Each of={c.skills().filter(x=>("$"+x).startsWith(prefix()))}>{name=><Button label={"$"+name()} action={()=>{clear();c.draft.set(c.draft()+"请使用「"+name()+"」技能 ")}}/>}</Each>
+        <If when={!c.skills().length}><Button label="管理技能" action={()=>c.go("hub")}/></If>
       </If>
       <If when={prefix()[0]==="/"}>
         <If when={"/plan".startsWith(prefix())}><Button label="/plan  计划" action={()=>choose("codex",true)}/></If>
@@ -104,7 +120,15 @@ function Composer(p:Props) {
   let input:InputRef|undefined;
   const focused=signal(false),height=signal(48);
   const focus=()=>input?.focus();
-  const canSend=()=>c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
+  effect(()=>{
+    const id=c.target(),content=c.draft(),sid=c.sid(),path=c.cwd(),access=c.access();
+    if(id==="auto"&&content.trim()){
+      const timer=setTimeout(()=>void c.previewRoute(),240);
+      return ()=>clearTimeout(timer);
+    }
+  });
+  effect(()=>{c.target();c.cwd();c.sid();void c.choicesForProject();});
+  const canSend=()=>!c.classifying()&&c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
   const running=computed(()=>c.jobs().find(j=>!j.anchor&&(j.state==="running"||j.state==="waiting")));
   const stopping=()=>!!running()&&!c.draft().trim();
   effect(()=>{
@@ -142,6 +166,22 @@ function Composer(p:Props) {
         <Text style={{...muted(),flex:1}}>{c.willCompact()?"长记录可能压缩":"原文转交"} · 将向 {c.multi()?"各实例":nameOf(c.target())} 补入 {c.transfer()} 条记录{c.target()==="claude"?"，按来源标注为文本":""}</Text>
       </View>
     </If>
+    <If when={c.target()==="auto"&&c.draft().trim()}>
+      <View style={{gap:4,paddingHorizontal:8}}>
+        <If when={c.route()} else={<Text style={muted(12)}>正在匹配本机规则…</Text>}>{r=>
+         <View style={{gap:5}}>
+          <View style={{...row,gap:7,flexWrap:"wrap"}}>
+           <Icon name={r().id} size={15}/><Text style={text(12,550,t().blue)}>{nameOf(r().id)}</Text>
+           <Text style={{...muted(12),flex:1}}>{r().by?nameOf(r().by!)+" 推荐 · ":""}{r().reason}</Text>
+           <If when={r().classifier}><Button id="smart-route" label={c.classifying()?"分类中…":"请 "+nameOf(r().classifier!)+" 分类"} disabled={c.classifying()} action={()=>void c.classify()}/></If>
+           <Button label="固定本次选择" action={()=>c.select(r().id)}/>
+          </View>
+          <Text style={muted(11)}>{c.materials().length+" 份附件 · "+(c.cwd()?"项目":"独立会话")+" · 按当前上下文派发"}{r().fallback?" · 已授权备用 "+nameOf(r().fallback!):""}</Text>
+          <If when={r().classifier}><Text style={muted(11)}>分类仅发送本条正文和候选 ID，可能消耗额度。</Text></If>
+         </View>
+        }</If>
+      </View>
+    </If>
     <If when={c.autoIntent()&&!c.wf.open()&&!c.materials().length}>
       <View style={{...row,gap:8,paddingHorizontal:9}}>
        <Icon name="timer" color={t().blue}/><Text style={{...muted(12),flex:1}}>发送后核对自动化草稿，确认启用才会定期执行</Text>
@@ -175,7 +215,7 @@ function Composer(p:Props) {
         <View style={{...row,gap:5}}>
           <If when={c.cwd()}><IconButton icon="paperclip" label="引用项目文件" action={()=>c.show("files")}/></If>
           <If when={!c.sid()&&!c.cwd()}><IconButton icon="plus" size={20} label="选择项目目录" action={c.pick} color={t().copy}/></If>
-          <Target c={c} focus={focus}/><Models c={c}/>
+          <Target c={c} focus={focus}/><If when={c.target()!=="auto"}><Models c={c}/></If>
           <IconButton id="context" icon="layers" label="本轮上下文  ⌘⇧I" size={16} color={c.inspectVisible()||c.excluded().length?t().blue:t().muted} action={c.inspector}/>
           <View style={{flex:1}}/>
           <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
@@ -296,6 +336,9 @@ function Conversation(p:Props) {
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
                 <If when={turn().handoff?.mode==="verbatim"}><Text style={muted(11)}>原文转交 · {turn().handoff?.items??turn().handoff?.transferred.length} 条</Text></If>
                 <If when={turn().handoff?.mode==="compressed"}><Text style={muted(11)}>早期已压缩 · 原文已保留</Text></If>
+                <If when={turn().options.route}>{r=><Text style={{...muted(11),flexShrink:1,numberOfLines:1}}>{"自动 · "+r().reason}</Text>}</If>
+                <If when={turn().options.profile}><Text style={muted(11)}>{turn().options.profile}</Text></If>
+                <If when={turn().usage}><Text style={muted(11)}>{turn().usage+" tokens"}</Text></If>
                 <If when={turn().options.model}><Text style={{...muted(11),numberOfLines:1,flexShrink:1}}>{turn().options.model}</Text></If>
                 <If when={turn().state==="done"?turn().codex:undefined}>{info=><CodexTime info={info()}/>}</If>
               </View>

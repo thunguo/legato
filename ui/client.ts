@@ -3,13 +3,18 @@ import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import { Runtime } from "legato-native";
 
-export type Harness = "codex" | "claude";
+export type Harness = string;
+export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:{version?:string;reason?:string;models?:Model[];checked?:number}};
+export type Profile={name:string;target:string;access:Access;prompt:string;model:string;effort:string};
+export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
+const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
+export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
 export type Model={id:string;title:string;levels:string[]};
 export type Tab="diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
-type Page = "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
+type Page = "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
 export type Scope="user"|"project"|"session"|"instruction";
 export type MemoryEntry={id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{automation?:number;manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
 export type InputItem={key:string;rev:number;seq:number;role:string;harness:string;body:string;title?:string;flow?:number;run?:number;node?:string;id?:number};
@@ -18,7 +23,7 @@ export type Receipt={sent:InputItem[];compressed:boolean;resumed:boolean;turn:nu
 const blank:MemoryData={root:"",entries:[],materials:[],native:[],jobs:[],flows:[],bytes:0,compressed:false};
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
 export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
-export type Instance={harness:Harness;model:string;effort:string;access:Access};
+export type Instance={profile?:string;harness:Harness;model:string;effort:string;access:Access};
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
@@ -30,26 +35,26 @@ export type CodexStatus = {
 };
 export type Turn = Omit<Job, "session"> & {
   round?:Group;codex?:CodexStatus|null;
-  options:{access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  usage?:number; options:{profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "tool"; body: string };
 type Detail = Session & { activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
 export type Field = { kind?:"command"|"write";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
-type Snapshot = { opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
+type Snapshot = {hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
 export type Choice = { harness: Harness; plan: boolean };
 
-export const nameOf = (h: Harness) => h === "claude" ? "Claude Code" : "Codex";
+export const nameOf = (h: Harness) => Object.prototype.hasOwnProperty.call(labels,h)?labels[h]:h;
 export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
 };
-const initial: Snapshot = { automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
+const initial: Snapshot = {hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
 
 export async function request<T>(op: string, args: object = {}): Promise<T> {
@@ -83,7 +88,9 @@ export function client() {
   function compareFiles(g:Group,m:Member){compareId.set(g.anchor);compareMember.set(m.session);tab.set("diff");panel.set(true);}
   const target = computed(() => choice().harness);
   const tools = computed(() => data().tools);
-  const unavailable = (h: Harness) => !tools()[h] ? "未找到 CLI" :
+  const agents=computed(()=>data().hub.filter(h=>h.usable||h.id==="codex"||h.id==="claude").map(h=>h.id));
+  const choices=computed(()=>[...agents(),"auto"]);
+  const unavailable = (h: Harness) => !tools()[h] ? stateNames[data().hub.find(a=>a.id===h)?.state||""]||"执行者不可用" :
     h === "claude" && !tools().node ? "缺少 Node.js" :
     h === "claude" && !tools().sdk ? "缺少 Agent SDK" : "";
   const missing = computed(() => !ready() ? "" : team().map(x=>unavailable(x.harness)).find(Boolean)||unavailable(target()) ||
@@ -91,11 +98,11 @@ export function client() {
   const transfer = computed(() => {
     const detail = current();
     if(multi())return detail?.messages.length??0;
-    const cursor = detail?.bindings.find(b => b.harness === target())?.cursor ?? 0;
+    const cursor = !["codex","claude"].includes(target())?0:detail?.bindings.find(b => b.harness === target())?.cursor ?? 0;
     return detail?.messages.filter(m => m.seq > cursor).length ?? 0;
   });
   const willCompact=computed(()=>{
-    const detail=current(),cursor=multi()?0:detail?.bindings.find(b=>b.harness===target())?.cursor??0;
+    const detail=current(),cursor=multi()||!["codex","claude"].includes(target())?0:detail?.bindings.find(b=>b.harness===target())?.cursor??0;
     return (detail?.messages.filter(m=>m.seq>cursor).reduce((n,m)=>n+encodeURIComponent(m.body).replace(/%[0-9A-F]{2}/g,"_").length,0)??0)>192*1024;
   });
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
@@ -118,8 +125,10 @@ export function client() {
   const key=()=>[sid(),cwd(),target()].join(":");
   const projectPrefs=signal<Record<string,Access>>({});
   const overrides=signal<Record<string,Access>>({});
-  const access=computed<Access>(()=>!cwd()||choice().plan||(multi()&&mode()==="talk")?"read":instance()?.access??
+  const grants=()=>target()==="pi"?["read"]:["codex","claude","auto"].includes(target())?["read","ask","auto","full"]:["read","ask"];
+  const rawAccess=computed<Access>(()=>!cwd()||choice().plan||(multi()&&mode()==="talk")?"read":instance()?.access??
     overrides()[key()]??projectPrefs()[cwd()!]??data().sessions.find(s=>s.cwd===cwd())?.access??"read");
+  const access=computed<Access>(()=>grants().includes(rawAccess())?rawAccess():"read");
   const permission=(a:Access)=>multi()?tune({access:a}):overrides.set({...overrides(),[key()]:a});
   const remember=()=>{
     const path=cwd(); if(!path||access()==="full")return;
@@ -139,15 +148,15 @@ export function client() {
   }
   function add(h:Harness){
     if(pending()||team().length>=4)return;
-    const first:Instance={...config(),harness:target(),access:access()==="full"?"ask":access()};
+    const first:Instance={...config(),profile:profile(),harness:target(),access:access()==="full"?"ask":access()};
     if(access()==="full")permission("ask");
-    const next=[...(multi()?team():[first]),{harness:h,model:"",effort:"",access:first.access==="ask"?"ask" as const:"read" as const}];
+    const next=[...(multi()?team():[first]),{harness:h,model:"",effort:"",access:h!=="pi"&&first.access==="ask"?"ask" as const:"read" as const}];
     teams.set({...teams(),[sid()]:next});editInstance(next.length-1);
   }
   function remove(i:number){
     if(pending())return;
     const rest=team().filter((_,n)=>i!==n);
-    if(rest.length===1){select(rest[0].harness);configure(rest[0].model,rest[0].effort);permission(rest[0].access);return;}
+    if(rest.length===1){select(rest[0].harness);profile.set(rest[0].profile||"");configure(rest[0].model,rest[0].effort);permission(rest[0].access);return;}
     teams.set({...teams(),[sid()]:rest});editInstance(0);
   }
   function host(){
@@ -163,7 +172,7 @@ export function client() {
         const k=[g.session,data().sessions.find(s=>s.session===g.session)?.cwd??null,selected.harness].join(":");
         configs.set({...configs(),[k]:{model:selected.model||"",effort:selected.effort||""}});
         overrides.set({...overrides(),[k]:selected.access==="auto"?"ask":selected.access||"read"});
-        if(sid()===g.session){index.set(0);choice.set({harness:selected.harness,plan:false});compareId.set(0);}
+        if(sid()===g.session){profile.set(selected.profile||"");index.set(0);choice.set({harness:selected.harness,plan:false});compareId.set(0);}
       }
       done?.();
     });
@@ -211,6 +220,7 @@ export function client() {
       const snapshot=await request<Snapshot|null>("snapshot",{session,force});
       if (stopped || sid()!==session) return;
       if (snapshot) batch(() => {
+        for(const a of snapshot.hub)labels[a.id]=a.title;
         data.set(snapshot);
         if(snapshot.opened){
           const [place,num]=snapshot.opened.split(":");
@@ -252,6 +262,7 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
+    resetRoute();profile.set("");
     inspect.set(false);excluded.set([]);receipt.set(null);wf.stash();wf.fid.set(0);wf.open.set(false);modes.set(sid(),mode());drafts.set(sid(),draft());
     savedFiles.set(sid(),materials());
     if(access()==="full") permission("ask");
@@ -269,6 +280,7 @@ export function client() {
   }
   function select(harness:Harness,plan=false) {
     if (pending()) return;
+    resetRoute();profile.set("");
     if(access()==="full")permission("ask");
     teams.set({...teams(),[sid()]:[]});index.set(0);mode.set("compare");targets.set(sid(),{harness,plan});
     choice.set({harness,plan});
@@ -371,16 +383,59 @@ export function client() {
     else wf.add("["+title+"]\n"+body,title,target());
     wf.tab.set("map");
   }
+  const profile=signal(""),profiles=signal<Profile[]>([]),skills=signal<string[]>([]);
+  const rec=signal<Route|null>(null),routeKey=signal(""),classifying=signal(false);
+  const inputKey=()=>JSON.stringify([draft(),sid(),cwd(),access(),materials().map(f=>f.name)]);
+  const route=computed(()=>target()==="auto"&&routeKey()===inputKey()?rec():null);
+  let classification=0;
+  function resetRoute(){classification++;rec.set(null);routeKey.set("");classifying.set(false)}
+  async function choicesForProject(){
+    const path=cwd(),h=target();
+    try{
+      const v=await request<{profiles:Profile[];skills:string[]}>("hub",{action:"choices",cwd:path,harness:target()});
+      if(path===cwd()&&h===target()){profiles.set(v.profiles);skills.set(v.skills)}
+    }catch(e){error.set((e as Error).message)}
+  }
+  function useProfile(p:Profile){
+    select(p.target);profile.set(p.name);permission(p.access);configure(p.model,p.effort);
+  }
+  async function previewRoute(){
+    const key=inputKey();
+    if(target()!=="auto"||!draft().trim())return;
+    try{
+      const r=await request<Route>("hub",{action:"recommend",cwd:cwd(),access:access(),text:draft()});
+      if(key===inputKey()&&target()==="auto"&&!route()?.by){rec.set(r);routeKey.set(key);}
+    }catch(e){if(key===inputKey())error.set((e as Error).message)}
+  }
+  async function classify(){
+    const key=inputKey(),seq=++classification;
+    const previous=route();
+    if(!previous||classifying())return;
+    classifying.set(true);
+    try{
+      const v=await request<{turn:number}>("hub",{action:"classify",cwd:cwd(),access:access(),text:draft()});
+      while(!stopped&&seq===classification&&inputKey()===key){
+        const res=await request<{id:string;by:string;reason:string;state:string}>("hub",{action:"classified",turn:v.turn});
+        if(seq!==classification||key!==inputKey())return;
+        if(res.state==="done"){rec.set({...previous,id:res.id,reason:res.reason,by:res.by});return;}
+        if(!["queued","running","waiting"].includes(res.state))throw new Error("分类未完成，可手动指定执行者。");
+        await new Promise<void>(resolve=>setTimeout(resolve,480));
+      }
+    }catch(e){if(seq===classification)error.set((e as Error).message)}
+    finally{if(seq===classification)classifying.set(false)}
+  }
   function send(confirmed=false,immediate=false) {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
+    if(classifying())return;
+    if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
     if(planning()){
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
       if(wf.draft()&&wf.fid()===id){error.set("请先保存或放弃画布上的未保存修改");return;}
       const text=draft()+materials().map(f=>"\n\n[引用 · "+f.name+"]\n"+f.text).join("");
-      workflow("plan",{exclude:excluded(),flow:id,base:f?.versions.length||0,harness:target(),...config(),text});
+      workflow("plan",{exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
       return;
     }
     if (jobs().some(j=>j.state==="blocked")) {error.set("请先核对并恢复暂停的队列");return;}
@@ -398,7 +453,7 @@ export function client() {
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
     const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?p.access:"read"})):immediate?[{...prefs,harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{session,text,exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    void act("send",{session,text,profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
       drafts.delete(session);savedFiles.delete(session);materials.set([]);
       if(!session&&multi()){
@@ -428,7 +483,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+  return {choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};

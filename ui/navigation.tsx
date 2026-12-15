@@ -1,7 +1,7 @@
 import { Text, View, Scroll, effect, signal, computed, setColorScheme, platform } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { type Client, type Session, folderName, states } from "./client";
+import { type Client, type Session, nameOf, folderName, states } from "./client";
 import { theme as t, Icon, IconButton, text, muted, row, dark } from "./common";
 import type { IconName } from "./icons";
 
@@ -16,7 +16,8 @@ export function navigation(c:Client) {
     void Menu.popup([
       {label:s.worker?(s.draining?"正在停止服务":"Runtime 正在运行"):"首次发送时自动启动服务",disabled:true},
       {type:"separator"},
-      ...(["codex","claude"] as const).map(h=>({label:(h==="codex"?"Codex":"Claude Code")+" · "+(c.unavailable(h)||"已安装"),disabled:true})),
+      ...c.agents().map(h=>({label:nameOf(h)+" · "+(c.unavailable(h)||"已安装"),disabled:true})),
+      {label:"管理执行者…",onSelect:()=>c.go("hub")},
       {label:"重新检测",onSelect:()=>void c.refresh(true)},
       {type:"separator"},
       {label:s.worker?"完成当前任务后停止服务":"启动本地服务",disabled:s.draining,onSelect:()=>void c.act(s.worker?"stop":"start")}
@@ -179,7 +180,7 @@ export function Header(p:Props) {
     <If when={!c.visibleSide()}><IconButton icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" label="返回会话" action={()=>c.go("chat")}/>
-      <Text style={text(15,600)}>{c.page()==="automation"?"自动化":c.page()==="notifications"?"通知":c.page()==="personal"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
+      <Text style={text(15,600)}>{c.page()==="automation"?"自动化":c.page()==="notifications"?"通知":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
     </If>
     <If when={c.page()==="chat" && !c.sid()}>
       <View role="button" onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}

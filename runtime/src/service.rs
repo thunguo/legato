@@ -16,6 +16,77 @@ pub(crate) fn lock(home: &Path) -> Result<File> {
         .open(home.join("worker.lock"))?)
 }
 fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
+    let mut job = job.clone();
+    let auto = job.harness == "auto" || job.options["route"].is_object();
+    if auto {
+        let route = crate::hub::recommend(
+            &db.db,
+            &job.cwd,
+            &job.prompt,
+            job.options["access"].as_str().unwrap_or("read"),
+        );
+        let rec = match route {
+            Ok(v) => v,
+            Err(err) => return db.end(job.id, "failed", &err.to_string(), false),
+        };
+        let target = job.options["route"]["id"]
+            .as_str()
+            .unwrap_or(crate::hub::s(&rec["id"]))
+            .to_owned();
+        if !crate::hub::list(&rec["eligible"])
+            .iter()
+            .any(|x| x == &target)
+            || (!job.options["route"]["rev"].is_null() && job.options["route"]["rev"] != rec["rev"])
+        {
+            return db.end(job.id, "failed", "推荐已过期，请核对后重发", false);
+        }
+        job.harness = target;
+        let route = if job.options["route"].is_object() {
+            job.options["route"].clone()
+        } else {
+            rec
+        };
+        job.options["route"] = route.clone();
+        save_route(db, &job, &route)?;
+    }
+    if !crate::hub::s(&job.options["profile"]).is_empty() {
+        let config = crate::hub::effective(&db.db, &job.cwd)?;
+        let Some(p) = crate::hub::list(&config["doc"]["profiles"])
+            .iter()
+            .find(|p| p["name"] == job.options["profile"] && p["target"] == job.harness)
+        else {
+            return db.end(job.id, "failed", "执行者配置已变更，请重新选择", false);
+        };
+        for k in ["model", "effort"] {
+            if crate::hub::s(&job.options[k]).is_empty() {
+                job.options[k] = p[k].clone();
+            }
+        }
+        db.db.execute(
+            "UPDATE run_options SET settings=? WHERE turn=?",
+            rusqlite::params![job.options, job.id],
+        )?;
+    }
+    attempt(db, &job, sessions, auto)
+}
+fn save_route(db: &mut Store, job: &Job, route: &Value) -> Result<()> {
+    let tx = db.db.transaction()?;
+    tx.execute(
+        "UPDATE turns SET harness=? WHERE id=?",
+        rusqlite::params![job.harness, job.id],
+    )?;
+    tx.execute(
+        "UPDATE run_options SET settings=? WHERE turn=?",
+        rusqlite::params![job.options, job.id],
+    )?;
+    tx.execute(
+        "INSERT INTO events(turn,kind,data) VALUES(?,'routing',?)",
+        rusqlite::params![job.id, route],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result<()> {
     let mut ctx = ContextRun {
         sessions,
         job,
@@ -32,7 +103,18 @@ fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
             ctx.check()?;
             return ctx.db.commit(job, "local", "local-check", &output);
         }
-        let adapter = adapter::load(&job.harness)?;
+        let adapter: Box<dyn adapter::Adapter> = if crate::hub::native(&job.harness) {
+            adapter::load(&job.harness)?
+        } else {
+            let a = crate::hub::ready(&ctx.db.db, &job.harness)?;
+            ensure!(
+                job.options["access"]
+                    .as_str()
+                    .is_none_or(|p| p == "read" || p == "ask" && a["protocol"] == "acp"),
+                "该执行者不支持所选权限，请改用只读或逐次审批"
+            );
+            Box::new(crate::connectors::External(a))
+        };
         let source = adapter.source()?;
         let plan = ctx.db.plan(job, &source)?;
         let reply = adapter.run(&mut ctx, &plan)?;
@@ -42,6 +124,31 @@ fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
         ctx.db.commit(job, &source, &reply.native, &reply.text)
     })();
     if let Err(err) = result {
+        let quota = ctx.terminal_error && err.to_string().contains("额度受限");
+        if quota {
+            ctx.db.db.execute(
+                "INSERT OR REPLACE INTO quota_limits VALUES (?,unixepoch()+900)",
+                [&job.harness],
+            )?;
+        }
+        // Only a definite refusal with no observable effects is retryable.
+        // An interrupted prompt, any tool interaction, or a write-capable
+        // invocation never becomes a speculative second dispatch.
+        if auto && !ctx.cancelled && !job.plan_mode && job.options["access"].as_str().unwrap_or("read")=="read"
+            && (quota || !ctx.sent && crate::hub::ready(&ctx.db.db,&job.harness).is_err())
+            && !ctx.db.cancelled(job.id)?
+            && !ctx.db.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind IN ('action','tool','diff','delta') UNION ALL SELECT 1 FROM questions WHERE turn=?1)",[job.id],|r|r.get::<_,bool>(0))?{
+            let cfg=crate::hub::effective(&ctx.db.db,&job.cwd)?;
+            let backup=crate::hub::s(&cfg["doc"]["fallback"]);
+            if backup!=job.harness && !backup.is_empty() && job.options["route"]["fallback"]==backup && job.options["route"]["rev"]==cfg["rev"] && crate::hub::ready(&ctx.db.db,backup).is_ok_and(|a|a["limited"]!=true){
+                let mut alt=job.clone();
+                alt.harness=backup.into();
+                for k in ["model","effort","profile"]{alt.options[k]=Value::Null;}
+                alt.options["route"]=json!({"id":backup,"reason":format!("{} 不可用，按独立授权切换",job.harness),"from":job.harness});
+                save_route(ctx.db,&alt,&alt.options["route"])?;
+                return attempt(ctx.db,&alt,sessions,false);
+            }
+        }
         let state = if ctx.sent && !ctx.terminal_error {
             "unknown"
         } else if ctx.cancelled {

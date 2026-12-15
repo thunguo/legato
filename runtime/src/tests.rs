@@ -158,7 +158,7 @@ fn v1_migration_requires_idle_runtime_and_keeps_original() {
     let backup = std::fs::read_dir(tmp.path())
         .unwrap()
         .flatten()
-        .find(|p| p.file_name().to_string_lossy().starts_with("before-v06"))
+        .find(|p| p.file_name().to_string_lossy().starts_with("before-v07"))
         .unwrap();
     let old = rusqlite::Connection::open(backup.path()).unwrap();
     assert_eq!(
@@ -263,4 +263,122 @@ fn editor_cannot_follow_links_or_clobber_external_updates() {
     }
     fs::hard_link(root.join("src/demo.txt"), root.join("duplicate")).unwrap();
     assert!(read(&root, "duplicate").is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_mcp_uses_stdio_and_respects_disabling() {
+    let (root, mut db) = setup();
+    let server = root.path().join("mock.py");
+    std::fs::write(
+        &server,
+        r#"import json,sys
+for line in sys.stdin:
+    msg=json.loads(line)
+    if 'id' not in msg: continue
+    result={'protocolVersion':'2025-06-18','capabilities':{'tools':{}}}
+    if msg['method']=='tools/list': result={'tools':[{'name':'ping'}]}
+    if msg['method']=='tools/call': result={'content':[{'type':'text','text':'pong'}]}
+    print(json.dumps(dict(jsonrpc='2.0',id=msg['id'],result=result)),flush=True)
+"#,
+    )
+    .unwrap();
+    let update = |db: &mut Store, change: serde_json::Value| {
+        let preview = db
+            .hub(&json!({"action":"preview","change":change}))
+            .unwrap();
+        db.hub(&json!({"action":"apply","change":change,"preview":preview,"confirm":true}))
+            .unwrap();
+    };
+    update(
+        &mut db,
+        json!({"op":"mcp","name":"local-test","targets":["codex"],"path":"/usr/bin/python3","args":["-u",server]}),
+    );
+    let sid = db.create("MCP", Some(root.path())).unwrap()["session"]
+        .as_i64()
+        .unwrap();
+    db.dispatch(
+        sid,
+        "codex",
+        "check",
+        "one",
+        false,
+        false,
+        &json!({"access":"ask"}),
+    )
+    .unwrap();
+    let job = db.claim().unwrap().unwrap();
+    let mut ctx = crate::adapter::ContextRun {
+        job: &job,
+        sessions: &crate::codex::Sessions::default(),
+        db: &mut db,
+        sent: false,
+        cancelled: false,
+        terminal_error: false,
+    };
+    let list = json!({"server":"local-test","tool":"","input":"{}"});
+    let ping = json!({"server":"local-test","tool":"ping","input":"{}"});
+    assert!(
+        crate::resources::call(&mut ctx, &list)
+            .unwrap()
+            .contains("ping")
+    );
+    assert!(
+        crate::resources::call(&mut ctx, &ping)
+            .unwrap()
+            .contains("pong")
+    );
+    update(
+        ctx.db,
+        json!({"op":"mcp","name":"local-test","toggle":true}),
+    );
+    assert!(crate::resources::call(&mut ctx, &ping).is_err());
+}
+
+#[test]
+fn profile_limits_skill_injection_and_preserves_native_files() {
+    let (dir, mut db) = setup();
+    let root = dir.path();
+    let path = root.join(".codex/skills/demo/SKILL.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "original").unwrap();
+    let change = json!({"op":"skill","name":"demo","path":path,"targets":["codex","claude"]});
+    let preview = db
+        .hub(&json!({"action":"preview","change":change,"cwd":root}))
+        .unwrap();
+    assert!(!preview["conflicts"].as_array().unwrap().is_empty());
+    db.hub(&json!({"action":"apply","change":change,"preview":preview,"cwd":root,"confirm":true}))
+        .unwrap();
+    let profile =
+        json!({"op":"profile","name":"Review","target":"codex","prompt":"guard","only":[]});
+    let pv = db
+        .hub(&json!({"action":"preview","change":profile}))
+        .unwrap();
+    db.hub(&json!({"action":"apply","change":profile,"preview":pv}))
+        .unwrap();
+    let sid = db.create("test", Some(root)).unwrap()["session"]
+        .as_i64()
+        .unwrap();
+    db.dispatch(
+        sid,
+        "codex",
+        "prompt",
+        "id",
+        false,
+        false,
+        &json!({"profile":"Review"}),
+    )
+    .unwrap();
+    let j = db.claim().unwrap().unwrap();
+    let values = crate::resources::instructions(&db.db, &j).unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["body"], "guard");
+    std::fs::write(&path, "user-edited").unwrap();
+    let undo = json!({"op":"undo"});
+    let pv = db
+        .hub(&json!({"action":"preview","cwd":root,"change":undo}))
+        .unwrap();
+    db.hub(&json!({"action":"apply","change":undo,"preview":pv,"cwd":root}))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "user-edited");
 }

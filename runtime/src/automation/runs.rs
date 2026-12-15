@@ -93,7 +93,7 @@ fn start(db: &Connection, home: &Path, r: &Value, batch: &str, at: i64) -> Resul
             rounds::enqueue(
                 db,
                 sid,
-                &json!({"harness":spec["harness"],"access":access}),
+                &json!({"harness":spec["harness"],"profile":spec["profile"],"access":access}),
                 &goal,
             )?
         } else {

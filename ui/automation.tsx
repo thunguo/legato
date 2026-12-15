@@ -6,7 +6,7 @@ import {type Graph,kinds} from "./flow";
 import {Button,Icon,IconButton,row,theme as t,text,muted,Empty} from "./common";
 
 type Trigger="manual"|"daily"|"weekly"|"interval"|"git"|"files";
-type Spec={includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
+type Spec={profile?:string;includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
   policy:"merge"|"each"|"skip";memory:string;carry:boolean;parallel:boolean;syncMemory:boolean;
   team:Harness[];mode:"compare"|"talk";graph?:Graph|null;commands:string[];dirs:string[];access:"read"|"ask"|"scope"};
 type Rule={id:number;undoMemory?:number;rev:number;spec:Spec;enabled:number;active:number;count:number;last?:State;waiting:number;next?:number;problem?:string};
@@ -28,7 +28,7 @@ const format=(ts?:number)=>{
  return (d.getMonth()+1)+" 月 "+d.getDate()+" 日  "+z(d.getHours())+":"+z(d.getMinutes());
 };
 const timeline=(d:Spec)=>d.trigger==="daily"?"每天 "+d.time:d.trigger==="weekly"?"每周"+day[d.day]+" "+d.time:d.trigger==="interval"?"每 "+d.minutes+" 分钟":when[d.trigger];
-const target=(d:Spec)=>d.graph?"工作流 · "+d.graph.nodes.length+" 个节点":d.team?.length?d.team.map(nameOf).join(" / "):nameOf(d.harness);
+const target=(d:Spec)=>d.graph?"工作流 · "+d.graph.nodes.length+" 个节点":d.team?.length?d.team.map(nameOf).join(" / "):d.profile||nameOf(d.harness);
 const status=(r:Rule)=>r.problem?"监听异常":r.active?(r.last==="waiting"?"等待处理":r.active+" 次运行中"):!r.enabled?"已暂停":r.last?states[r.last]:"等待触发";
 const triggerText=(e:Cause)=>e.kind==="git"?"提交 "+e.commit?.slice(0,9):e.kind==="files"?"文件变化 · "+e.paths?.join("、"):e.kind==="manual"?"手动运行":(e.count||1)>1?"合并 "+e.count+" 个时点":"定时运行";
 const width=()=>({width:"100%",maxWidth:802,alignSelf:"center",gap:16} as const);
@@ -243,10 +243,10 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
    if(v.state==="queued"||v.state==="running"||v.state==="waiting"){timer=setTimeout(()=>void poll(turn),520);return;}
    if(v.state!=="done")throw new Error(v.error||"拟定未完成");
    const h=v.spec;
-   if(typeof h.name!=="string"||typeof h.prompt!=="string"||!Object.keys(when).includes(h.trigger||"")||!["codex","claude"].includes(h.harness||""))throw new Error("草稿字段不完整，请补充要求");
+   if(typeof h.name!=="string"||typeof h.prompt!=="string"||!Object.keys(when).includes(h.trigger||"")||!c.choices().includes(h.harness||""))throw new Error("草稿字段不完整，请补充要求");
    if(h.graph&&!Array.isArray(h.graph.nodes))throw new Error("执行图不完整");
    if(h.graph?.nodes.some(n=>!n||typeof n.prompt!=="string"||typeof n.title!=="string"||!Array.isArray(n.deps)))throw new Error("节点信息不完整");
-   const team=Array.isArray(h.team)?h.team.filter(x=>x==="codex"||x==="claude").slice(0,4):[];
+   const team=Array.isArray(h.team)?h.team.filter(x=>c.choices().includes(x)).slice(0,4):[];
    d.set({...base,name:h.name,prompt:h.prompt,harness:h.harness!,cwd:d().cwd,trigger:h.trigger!,time:typeof h.time==="string"?h.time:"09:00",day:Number(h.day??1),minutes:Number(h.minutes||60),watch:typeof h.watch==="string"?h.watch:"",policy:h.trigger==="git"?"each":"merge",graph:h.graph||null,team:team.length>=2?team:[]});
    dirText.set("");busy.set(false);tab.set("任务");
   }catch(e){if(!stopped){busy.set(false);c.error.set((e as Error).message)}}
@@ -281,10 +281,15 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       <Label title="任务描述"/>
       <Field id="auto-prompt" height={90} value={d().prompt} placeholder="每天九点用 Codex 审查代码变更，跟进昨天的问题…" change={v=>patch({prompt:v})}/>
       <View style={wrap}>
-       <Each of={["codex","claude"] as const}>{h=><Chip label={nameOf(h())} id={"auto-"+h()} on={h()===d().harness} action={()=>patch({harness:h()})}/>}</Each>
+       <Each of={c.choices()}>{h=><Chip label={nameOf(h())} id={"auto-"+h()} on={h()===d().harness} action={()=>patch({harness:h(),profile:""})}/>}</Each>
        <View style={flex}/>
        <Button id="rule-plan" label={busy()?"正在拟定…":"用 "+nameOf(d().harness)+" 拟定规则"} disabled={busy()||c.pending()||!d().prompt.trim()} action={plan}/>
       </View>
+      <If when={!d().team?.length&&!d().graph&&d().cwd===(c.cwd()||"")&&c.profiles().length}>
+       <View style={wrap}>
+        <Each of={c.profiles()}>{v=><Chip label={v().name} on={d().profile===v().name} action={()=>patch({profile:d().profile===v().name?"":v().name,harness:v().target})}/>}</Each>
+       </View>
+      </If>
       <Help value="拟定会调用所选执行者，可能消耗额度。新草稿默认只读，核对任务、触发条件和权限后再启用。"/>
       <Label title="名称"/>
       <Field id="auto-name" value={d().name} placeholder="每日代码审查" change={v=>patch({name:v})}/>
@@ -300,7 +305,7 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       <If when={!d().graph&&d().team.length}>
        <View style={wrap}>
         <Each of={d().team} key="index">{(member,i)=><Chip on label={nameOf(member())+" ×"} action={()=>patch({team:d().team.length<=2?[]:d().team.filter((_,k)=>k!==i())})}/>}</Each>
-        <If when={d().team.length<4}><Each of={["codex","claude"] as const}>{h=><Button label={"+ "+nameOf(h())} action={()=>patch({team:[...d().team,h()]})}/>}</Each></If>
+        <If when={d().team.length<4}><Each of={c.choices()}>{h=><Button label={"+ "+nameOf(h())} action={()=>patch({team:[...d().team,h()]})}/>}</Each></If>
        </View>
       </If>
       <If when={d().graph} else={<Help value="可从已有工作流的会话创建规则，或描述多个步骤让执行者拟图。"/>}>{g=>

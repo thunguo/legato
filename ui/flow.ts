@@ -1,7 +1,7 @@
 import {signal,computed,windowSize} from "nsh";
 import type {Group,Instance,Harness} from "./client";
 export type StepKind="read"|"write"|"check"|"gate"|"human"|"compare";
-export type Node={id:string;title:string;kind:StepKind;prompt:string;deps:string[];harness:string;model?:string;effort?:string;team?:Instance[];condition?:string;command?:string;strict?:boolean;x?:number;y?:number;input?:string};
+export type Node={id:string;title:string;kind:StepKind;prompt:string;deps:string[];harness:string;profile?:string;model?:string;effort?:string;team?:Instance[];condition?:string;command?:string;strict?:boolean;x?:number;y?:number;input?:string};
 export type Graph={title:string;nodes:Node[]};
 export type Step={state:string;progress?:{label?:string;text?:string};phase?:string;input?:string;output?:string;question?:string;questions?:{text:string;answer?:string}[];consult?:number;queue?:string;title:string;version:number;turn?:number;pass?:boolean;compact?:boolean;group?:Group;evidence?:{kind:string;body:string;ok:number;label:string}[]};
 export type Run={id:number;version:number;state:string;steps:Record<string,Step>;from?:number};
@@ -24,7 +24,7 @@ export const pair=():Instance[]=>[{harness:"codex",model:"",effort:"",access:"re
 export function cleanGraph(g:Graph):Graph{
   return {title:typeof g.title==="string"?g.title:"新工作流",nodes:(g.nodes||[]).map((n,i)=>({
     id:String(n.id||"n"+(i+1)),title:String(n.title||""),kind:n.kind||"read",prompt:String(n.prompt||""),
-    deps:Array.isArray(n.deps)?n.deps.map(String):[],harness:String(n.harness||""),model:String(n.model||""),effort:String(n.effort||""),
+    deps:Array.isArray(n.deps)?n.deps.map(String):[],harness:String(n.harness||""),profile:String(n.profile||""),model:String(n.model||""),effort:String(n.effort||""),
     command:n.command||"",condition:n.condition||"all",strict:!!n.strict,team:Array.isArray(n.team)?n.team.filter(m=>!!m&&typeof m==="object"):[],
     x:typeof n.x==="number"?n.x:undefined,y:typeof n.y==="number"?n.y:undefined,input:n.input||""
   }))};
@@ -35,7 +35,7 @@ export function diff(a:Graph,b:Graph){
    const l=a.nodes.find(n=>n.id===k),r=b.nodes.find(n=>n.id===k);
    if(!l)return "新增 · "+r?.title;
    if(!r)return "移除 · "+l.title;
-   const fields=["title","kind","harness","prompt","deps","condition","command","model","team","effort","strict","input","x","y"] as const;
+   const fields=["title","kind","harness","profile","prompt","deps","condition","command","model","team","effort","strict","input","x","y"] as const;
    const names=["名称","类型","执行者","指令","前序","条件","命令","模型","实例","强度","通过要求","引用","位置","位置"];
    const changed=fields.map((f,i)=>JSON.stringify(l[f])===JSON.stringify(r[f])?"":names[i]).filter(Boolean);
    return changed.length?r.title+" · "+[...new Set(changed)].join("、"):"";

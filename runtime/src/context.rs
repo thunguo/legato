@@ -115,7 +115,7 @@ pub(crate) fn publish(db: &Connection, f: &Value) -> Result<()> {
 }
 
 pub(crate) fn public(db: &Connection, sid: i64) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts))",[sid],|r|r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM classifiers UNION SELECT session FROM auto_drafts))",[sid],|r|r.get(0))?)
 }
 
 pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Value>> {
@@ -202,7 +202,14 @@ pub(crate) fn select(
     cursor: i64,
 ) -> Result<(Vec<Value>, bool, bool)> {
     let excludes = &j.options["exclude"];
-    let items = materials(db, j.sid, &j.cwd)?;
+    let mut items = if j.options["classify"] == true {
+        vec![]
+    } else {
+        materials(db, j.sid, &j.cwd)?
+    };
+    if j.options["classify"] != true && j.options["extract"] != true {
+        items.extend(crate::resources::instructions(db, j)?);
+    }
     let selected: BTreeSet<_> = items
         .iter()
         .filter(|m| !excluded(excludes, s(&m["key"])))

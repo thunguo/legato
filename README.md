@@ -58,12 +58,16 @@ For a coding task, you can describe the whole workflow in one message.
 
 ## Get started
 
-**Legato 0.6.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.7.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
 - **[Codex CLI](https://developers.openai.com/codex/cli/)** as a standalone tool or bundled with a supported version of ChatGPT for Mac.
 - **[Claude Code CLI](https://code.claude.com/docs/en/quickstart)** with Node.js.
+
+- **Antigravity, OpenCode, DeepSeek Harness, Kimi Code and Pi** via their command-line protocols. Choose **设置 → 执行者与扩展** to check a connection or register a local ACP executable. A desktop app may be visible without a callable entry point.
+
+Choose **自动** in the composer to see a local recommendation before sending. You can set a project preference, ask a specific agent to classify the draft, or pick another agent yourself. Configure shared skills and local MCP servers in Settings. Review the [agent compatibility and test results](docs/product/v0.7.md) before using a new tool.
 
 One agent is enough to start. You can even run two instances of the same agent side by side. Each request uses your existing account and may incur charges.
 
@@ -72,7 +76,7 @@ One agent is enough to start. You can even run two instances of the same agent s
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.6 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.7 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
 git clone https://github.com/thunguo/legato.git
@@ -85,7 +89,7 @@ open .nsh/out/Legato.app
 
 1. Open a project you trust with <kbd>⌘ O</kbd>. Choose an agent below the message box.
 2. Ask *“Where does this app start? Walk me through the first three calls.”*
-3. If you have both agents, switch with <kbd>⌘ 1</kbd> for Codex or <kbd>⌘ 2</kbd> for Claude Code. Ask *“Which of those calls would you test first?”*
+3. If you have Codex and Claude Code, switch with <kbd>⌘ 1</kbd> for Codex or <kbd>⌘ 2</kbd> for Claude Code. Ask *“Which of those calls would you test first?”*
 
 ## FAQ
 
@@ -138,6 +142,7 @@ Before merging a candidate, Legato checks the affected files against the version
 <p align="center">
   <a href="docs/macos.md">Mac guide</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.4.md">Workflow guide</a> &nbsp;·&nbsp;
+  <a href="docs/product/v0.7.md">Agents, extensions and routing</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.6.md">Local automation</a> &nbsp;·&nbsp;
   <a href="docs/product/v0.5.md">Memory and context</a> &nbsp;·&nbsp;
   <a href="runtime/README.md">CLI guide</a>
