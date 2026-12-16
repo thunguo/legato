@@ -1,3 +1,8 @@
+import {barHeight,controlsInset} from "./windowBar";
+import {FlowPanel} from "./workflow";
+import {Inspector} from "./memory";
+import {tools} from "./workbench";
+import {Overlay,type ViewRef} from "nsh";
 import { View, Text, Scroll, signal, computed, untracked, PanResponder, windowSize } from "nsh";
 import { ComparisonPanel } from "./team";
 import { Files } from "./editor";
@@ -7,7 +12,6 @@ import { type Client, type Activity, type Tab, request, nameOf, folderName } fro
 import { Button, Icon, IconButton, Empty, row, theme as t, text, muted } from "./common";
 
 type Props={c:Client};
-const tabs:Record<Tab,string>={diff:"变更",files:"文件",log:"执行",git:"Git"};
 const patchOf=(a:Activity)=>a.data.body.slice(a.data.body.indexOf("\n")+1);
 const stats=(s:string)=>{
   const lines=s.split("\n").slice(2);
@@ -89,20 +93,52 @@ function Log(props:Props){
 import {Git} from "./repository";
 function Contents(props:Props){
   const {c}=props;
-  return <View style={{flex:1,backgroundColor:t().paper}}>
-    <View style={{...row,height:c.floating()?44:58,paddingHorizontal:10,gap:2,borderBottomWidth:1,borderColor:t().line}}>
-      <Each of={Object.keys(tabs) as Tab[]}>{tab=>
-        <View testID={"tab-"+tab()} role="button" onPress={()=>c.tab.set(tab())} hoverStyle={{backgroundColor:t().hover}}
-          style={{paddingVertical:6,paddingHorizontal:10,borderRadius:8,backgroundColor:tab()===c.tab()?t().fill:"transparent"}}>
-          <Text style={text(12,tab()===c.tab()?600:450,tab()===c.tab()?t().ink:t().muted)}>{tabs[tab()]}</Text>
-        </View>
-      }</Each>
+  const menu=signal(false);
+  let anchor!:ViewRef;
+  const last=computed(()=>c.trail().at(-1)?.tab);
+  const active=()=>tools[c.tab()];
+  const previous=()=>last()==="flow"?"画布":tools[last()!]?.label||"";
+  return <View style={{flex:1,minWidth:0,backgroundColor:t().paper}}>
+    <View desktop={{windowDrag:true}} style={{...row,height:c.floating()?44:barHeight,
+      paddingLeft:!c.floating()&&!c.visibleSide()&&(c.compactPanel()||c.dockLeft())?controlsInset(88):10,paddingRight:9,gap:2,borderBottomWidth:1,borderColor:t().line}}>
+      <If when={last()}><View testID="tool-back" role="button" accessibilityLabel={"返回"+previous()} onPress={c.returnTool} style={{...row,padding:5,gap:4,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
+        <Icon name="chevron_left" size={15}/><Text style={muted(12,500)}>返回{previous()}</Text>
+      </View></If>
+      <View role="button" testID="tool-switch" ref={v=>anchor=v} onPress={()=>menu.set(!menu())} accessibilityLabel="切换工具" style={{...row,height:32,gap:6,paddingHorizontal:8,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
+        <Icon name={active().icon} color={t().ink}/><Text style={text(13,550)}>{active().label}</Text><Icon name="chevron_down" size={12}/>
+      </View>
+      <If when={menu()}>
+        <Overlay anchor={anchor} placement="bottom" align="start" offset={6} margin={10} onCancel={()=>menu.set(false)} onPressOutside={()=>menu.set(false)} style={{padding:6,width:228,borderRadius:15,backgroundColor:t().raised,borderWidth:1,borderColor:t().border,boxShadow:t().shadow}}>
+          <Each of={Object.keys(tools) as Tab[]}>{k=>
+            <View role="button" testID={"tab-"+k()} disabled={!c.cwd()&&["files","git"].includes(k())} onPress={()=>{menu.set(false);c.show(k())}} style={{...row,gap:10,padding:9,borderRadius:8,opacity:(!c.cwd()&&["files","git"].includes(k()))?.45:1,backgroundColor:k()===c.tab()?t().fill:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+              <Icon name={tools[k()].icon}/><Text style={{...text(13),flex:1}}>{tools[k()].label}</Text>
+              <If when={k()===c.tab()}><Icon name="check" color={t().blue}/></If>
+            </View>
+          }</Each>
+          <View style={{height:1,backgroundColor:t().line,margin:5}}/>
+          <If when={!c.floating()}><Button id="move-panel" label={c.dockLeft()?"停靠到右侧":"停靠到左侧"} action={()=>{menu.set(false);c.dockLeft.update(v=>!v)}}/></If>
+          <Button id="detach" icon="external_link" label={c.floating()?"放回主窗口":"移至独立窗口"} action={()=>{menu.set(false);c.maximized.set(false);c.floating.update(v=>!v)}}/>
+        </Overlay>
+      </If>
       <View style={{flex:1}}/>
-      <If when={!c.floating()}><IconButton id="move-panel" size={15} icon={c.dockLeft()?"panel_right":"panel_left"} label={c.dockLeft()?"停靠到右侧":"停靠到左侧"} action={()=>c.dockLeft.update(x=>!x)}/></If>
-      <IconButton icon={c.floating()?"panel_right":"external_link"} label={c.floating()?"放回主窗口":"在独立窗口打开"} action={()=>c.floating.update(v=>!v)} size={15}/>
-      <IconButton icon="x" label="关闭工作面板" action={()=>{c.floating.set(false);c.panel.set(false);}}/>
+      <If when={!c.floating()}><IconButton id="expand-panel" icon={c.maximized()?"shrink":"expand"} label={c.maximized()?"还原工作面板":"放大工作面板"} action={()=>c.maximized.update(v=>!v)}/></If>
+      <IconButton id="close-panel" icon="x" label="收起工作面板" action={c.closePanel}/>
     </View>
-    <If when={c.tab()==="diff"}><If when={c.compareGroup()} else={<Changes c={c}/>}>{g=><ComparisonPanel c={c} g={g()}/>}</If></If>
+    <If when={c.tab()==="flow"}><FlowPanel c={c}/></If>
+    <If when={c.tab()==="context"}><Inspector c={c}/></If>
+    <If when={c.tab()==="diff"}>
+      <If when={c.nodeChange()} else={<If when={c.compareGroup()} else={<Changes c={c}/>}>{g=><ComparisonPanel c={c} g={g()}/>}</If>}>
+        <If when={c.nodePatch()} else={<Empty title="无法读取这份差异" icon="file_diff" detail="请返回画布核对运行记录。"/>}>{change=>
+          <View style={{flex:1}}>
+            <View style={{...row,gap:9,padding:12}}>
+              <Text style={{...text(13,540),flex:1,numberOfLines:1}}>{change().title} · {change().path}</Text>
+              <If when={change().path&&change().root}><Button id="patch-file" label="打开文件" action={()=>c.locate(change().root!,change().path)}/></If>
+            </View>
+            <DiffView testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers fontFamily="Menlo" fontSize={12} lineHeight={21} softWrap style={{flex:1}}/>
+          </View>
+        }</If>
+      </If>
+    </If>
     <If when={c.tab()==="log"}><Log c={c}/></If>
     <If when={c.tab()==="files"}><Files c={c}/></If>
     <If when={c.tab()==="git"}><Git c={c}/></If>
@@ -111,19 +147,19 @@ function Contents(props:Props){
 export function Panel(props:Props){
   const {c}=props;
   const width=c.panelWidth;
-  const actual=computed(()=>Math.max(328,Math.min(width(),windowSize().width-(c.visibleSide()?244:0)-476)));
+  const actual=c.paneSize;
   let start=412;
   const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=actual()},
     onPanResponderMove:(_,s)=>width.set(Math.max(328,start+(c.dockLeft()?s.dx:-s.dx)))});
   return <View style={{display:c.visiblePanel()?"flex":"none",width:actual(),flexDirection:c.dockLeft()?"row-reverse":"row"}}>
     <If when={c.visiblePanel()}>
-      <View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center",backgroundColor:t().paper}} hoverStyle={{backgroundColor:t().faint}}>
+      <If when={!c.compactPanel()}><View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center",backgroundColor:t().paper}} hoverStyle={{backgroundColor:t().faint}}>
         <View style={{width:1,flex:1,backgroundColor:t().border}}/>
-      </View>
+      </View></If>
       <Contents c={c}/>
     </If>
     <If when={c.floating()}>
-      <Window id="workspace" title={"Legato · "+folderName(c.cwd()||"")} defaultSize={{width:700,height:690}} minSize={{width:358,height:380}}
+      <Window id="workspace" title={"Legato · "+folderName(c.cwd()||"")} defaultSize={{width:700,height:690}} minSize={{width:412,height:450}}
         onClosePress={()=>c.floating.set(false)}>{()=><Contents c={c}/>}</Window>
     </If>
   </View>;

@@ -57,6 +57,7 @@ export function flowState(work:()=>Work,session:()=>number){
  const step=computed(()=>stateOf(selection()));
  const tab=signal<"map"|"history"|"templates"|"impact"|"proposal"|"details"|"nodes">("map");
  const preview=signal<{preview:Preview;rev:number}|null>(null);
+ const viewports=new Map<string,{scale:number;offset:{x:number;y:number}}>();
  const savedDrafts=new Map<string,{graph:Graph;base:number}>();
  const key=()=>session()+"/"+fid();
  function stash(){
@@ -64,8 +65,9 @@ export function flowState(work:()=>Work,session:()=>number){
    else savedDrafts.delete(key());
    draft.set(null);selection.set("");intent.set(-1);source.set("");undoList.set([]);tab.set("map");preview.set(null);
  }
- function select(id:number,r=0,v=0){
-   stash();fid.set(id);version.set(v);runId.set(r);
+ function select(id:number,r=0,v=0,resuming=false){
+   if(!resuming)stash();
+   fid.set(id);version.set(v);runId.set(r);
    const last=savedDrafts.get(key());
    if(last){draft.set(last.graph);base.set(last.base);}
    open.set(true);
@@ -95,5 +97,5 @@ export function flowState(work:()=>Work,session:()=>number){
    const n=graph().nodes.find(n=>n.id===b);if(!n||a===b)return;
    update(b,{outputs:n.outputs?.filter(d=>d!==a),deps:n.deps.includes(a)?n.deps.filter(v=>v!==a):[...n.deps,a]});source.set("");
  }
- return {open,stateOf,intent,fid,version,runId,selection,panelWidth,width,items,current,draft,base,undoList,source,run,number,saved,graph,node,step,tab,preview,stash,select,change,undo,clear,update,add,remove,link};
+ return {viewports,open,stateOf,intent,fid,version,runId,selection,panelWidth,width,items,current,draft,base,undoList,source,run,number,saved,graph,node,step,tab,preview,stash,select,change,undo,clear,update,add,remove,link};
 }

@@ -136,7 +136,7 @@ function Policy(p:Props){
 }
 export function MemoryPage(p:Props){
  const {c}=p;
- const tab=signal("概览");
+ const tab=signal(c.projectTabs.get(c.projectRoot())||"概览");
  const personal=computed(()=>c.page()==="personal");
  const sessions=computed(()=>c.data().sessions.filter(s=>s.cwd===c.projectRoot()&&!s.archived));
  const open=signal("");
@@ -152,7 +152,7 @@ export function MemoryPage(p:Props){
        <CopyText small body={c.projectRoot()}/>
        <View style={{...row,gap:4,flexWrap:"wrap",borderBottomWidth:1,borderColor:t().line,paddingBottom:10}}>
         <Each of={["概览","会话","工作流","记忆","项目指令","持续审查"]}>{v=>
-          <Link id={"project-"+v()} label={v()} on={tab()===v()} action={()=>tab.set(v())}/>
+          <Link id={"project-"+v()} label={v()} on={tab()===v()} action={()=>{tab.set(v());c.projectTabs.set(c.projectRoot(),v())}}/>
         }</Each>
        </View>
        <If when={tab()==="概览"||tab()==="会话"}>
@@ -197,10 +197,15 @@ export function MemoryPage(p:Props){
        </If>
      </View>}>
      <View style={{gap:12}}>
-       <View style={{...row,gap:8}}><Text style={{...text(24,620),flex:1}}>记忆</Text>
+       <View style={{...row,gap:8}}><Text style={{...text(24,620),flex:1}}>设置</Text>
          <Button id="open-spaces" icon="folder" label="工作空间" action={()=>c.manage("空间")}/>
          <Button id="open-hub" icon="layers" label="执行者与扩展" action={()=>c.go("hub")}/>
        </View>
+       <View style={{...row,paddingVertical:10,borderBottomWidth:1,borderColor:t().line}}>
+         <Text style={{...text(14),flex:1}}>在输入框显示模型和推理强度</Text>
+         <Link id="toggle-model-label" label={c.showModel()?"已显示":"仅显示入口"} on={c.showModel()} action={()=>c.showModel.update(v=>!v)}/>
+       </View>
+       <Section label="记忆"/>
        <CopyText body="在不同项目间使用已确认的个人偏好。确认时只共享偏好内容，来源对话与文件留在原项目。"/>
      </View>
      <List c={c} scope="user"/>
@@ -291,11 +296,9 @@ function Inputs(p:Props){
 }
 export function Inspector(p:Props){
  const {c}=p;
- return <View style={{width:Math.min(377,windowSize().width-465),backgroundColor:t().paper,borderLeftWidth:1,borderColor:t().border}}>
-  <View style={{...row,height:58,paddingHorizontal:15,gap:8}}>
-    <Icon name="layers" color={t().blue}/>
-    <Text style={{...text(14,600),flex:1}}>{c.receipt()?"派发记录":"本轮上下文"}</Text>
-    <IconButton icon="x" id="close-context" label="关闭上下文" action={c.inspector}/>
+ return <View style={{flex:1,minHeight:0,backgroundColor:t().paper}}>
+  <View style={{...row,height:36,paddingHorizontal:20}}>
+    <Text style={muted(12,550)}>{c.receipt()?"当时发送的内容":"下次发送"}</Text>
   </View>
   <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:20,paddingBottom:32,gap:8}}>
     <If when={c.receipt()} else={<Inputs c={c}/>}>{r=>

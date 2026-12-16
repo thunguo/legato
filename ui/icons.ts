@@ -1,3 +1,14 @@
+import deepseek from "./icons/deepseek.svg";
+import opencode from "./icons/opencode.svg";
+import antigravity from "./icons/antigravity.svg";
+import kimi from "./icons/kimi.svg";
+import clock_3 from "./icons/clock-3.svg";
+import settings from "./icons/settings.svg";
+import sliders_horizontal from "./icons/sliders-horizontal.svg";
+import shrink from "./icons/shrink.svg";
+import expand from "./icons/expand.svg";
+import files from "./icons/files.svg";
+import workflow from "./icons/workflow.svg";
 import timer from "./icons/timer.svg";
 import bell from "./icons/bell.svg";
 import layers from "./icons/layers.svg";
@@ -38,7 +49,7 @@ import git_branch from "./icons/git-branch.svg";
 import shield_check from "./icons/shield-check.svg";
 import paperclip from "./icons/paperclip.svg";
 import rotate_ccw from "./icons/rotate-ccw.svg";
-export const icons = {
+export const icons = { deepseek, opencode, antigravity, kimi, clock_3, settings, sliders_horizontal, shrink, expand, files, workflow,
   panel_right,file_diff,archive,terminal,external_link,git_branch,shield_check,paperclip,rotate_ccw,
   bell,timer,layers, square_pen, search, panel_left, inbox, activity, folder, folder_open, plus, laptop, settings_2, sun, moon, ellipsis, check, chevron_down, chevron_right, chevron_left, x, arrow_up, arrow_down, copy, circle_alert, arrow_right, corner_down_right, circle_help, codex, claude
 };

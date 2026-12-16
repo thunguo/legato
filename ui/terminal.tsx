@@ -1,11 +1,11 @@
 import {View,Text,Scroll,signal,computed,cleanup,untracked,effect,PanResponder,windowSize} from "nsh";
 import {Terminal,type TerminalRef,Input} from "nsh/base";
-import {Menu} from "nsh/desktop";
+import {Menu,Window} from "nsh/desktop";
 import {IconButton,Button,text,muted,row,theme as t} from "./common";
 import {type Client,request,folderName,nameOf} from "./client";
 import {field} from "./deliveryControls";
 
-type Tab={id:string;n:number};
+type Tab={id:string;n:number;hold?:Hold|null};
 type Hold={sid:number;turn:number;agent:string};
 type Proc={pid:number;ready:boolean;private:boolean;dir:string};
 type Slice=Proc&{cursor:number;text:string;done:boolean;held:boolean};
@@ -13,7 +13,13 @@ const pools=new Map<string,{tabs:Tab[];index:number;split:boolean;count:number}>
 export function Dock(p:{c:Client}){
  const {c}=p;
  return <If when={c.page()==="chat"&&c.cwd()&&c.consoleOpen()}>
-  <Each of={[c.cwd()!]} key={r=>r}>{r=><ProjectConsole root={r()} c={c}/>}</Each>
+  <Each of={[c.cwd()!]} key={r=>r}>{r=>
+   <If when={c.terminalWindow()} else={<ProjectConsole root={r()} c={c}/>}>
+    <Window id="terminal" title={"Legato · 终端 · "+folderName(r())} defaultSize={{width:810,height:440}} minSize={{width:520,height:268}} onClosePress={()=>c.terminalWindow.set(false)}>
+     {()=><ProjectConsole root={r()} c={c}/>}
+    </Window>
+   </If>
+  }</Each>
  </If>
 }
 function ProjectConsole(p:{c:Client;root:string}){
@@ -44,7 +50,7 @@ function ProjectConsole(p:{c:Client;root:string}){
   }}])
  }
  const visible=computed(()=>tabs().filter((_,i)=>i===index()||split()&&i===(index()>0?index()-1:1)));
- return <View style={{height:Math.min(height(),windowSize().height-260),backgroundColor:t().paper}}>
+ return <View style={{height:c.terminalWindow()?"100%":Math.min(height(),windowSize().height-280),backgroundColor:t().paper}}>
   <View {...pan.panHandlers} style={{height:6,cursor:"row-resize",borderTopWidth:1,borderColor:t().line}} hoverStyle={{backgroundColor:t().faint}}/>
   <View style={{...row,gap:5,paddingHorizontal:12,height:36}}>
    <Text style={{...muted(12,550),maxWidth:110,numberOfLines:1}} tooltip={root}>{folderName(root)}</Text>
@@ -58,7 +64,8 @@ function ProjectConsole(p:{c:Client;root:string}){
    <IconButton id="pty-new" label="新建终端" icon="plus" action={()=>void add()}/>
    <IconButton id="pty-split" label={split()?"收起分屏":"分屏"} icon="panel_right" color={split()?t().blue:t().muted} action={()=>{if(tabs().length<2)void add(!!tabs().length);else{pool.split=!split();split.set(pool.split)}}}/>
    <If when={tabs().length}><IconButton label="关闭当前终端…" icon="x" action={close}/></If>
-   <Button label="收起" action={()=>c.consoleOpen.set(false)}/>
+   <IconButton id="detach-terminal" label={c.terminalWindow()?"重新停靠":"移至独立窗口"} icon={c.terminalWindow()?"panel_right":"external_link"} action={()=>c.terminalWindow.update(v=>!v)}/>
+   <Button label="收起" action={()=>{c.terminalWindow.set(false);c.consoleOpen.set(false)}}/>
   </View>
   <If when={!tabs().length}><View style={{alignItems:"center",justifyContent:"center",gap:9,flex:1}}>
    <Text style={muted(13)}>本地 zsh · 输出仅在手动选取后分享</Text>
@@ -72,9 +79,9 @@ function ProjectConsole(p:{c:Client;root:string}){
 function Console(p:{c:Client;root:string;item:Tab}){
  const {c,root,item}=p,space=c.desk().id,id=item.id;
  const cmd=<T,>(action:string,x:object={})=>request<T>("pty",{action,root,id,_space:space,...x});
- const proc=signal<Proc|null>(null),input=signal(""),ask=signal(""),problem=signal(""),lease=signal<Hold|null>(null);
+ const proc=signal<Proc|null>(null),input=signal(""),ask=signal(""),problem=signal(""),lease=signal<Hold|null>(item.hold||null);
  const ready=signal(false),done=signal(false),hidden=signal(false);
- const height=computed(()=>Math.max(68,Math.min(c.dockHeight(),windowSize().height-260)-(lease()?121:91)));
+ const height=computed(()=>Math.max(68,(c.terminalWindow()?windowSize().height:Math.min(c.dockHeight(),windowSize().height-280))-(lease()?121:91)));
  let term:TerminalRef|undefined,cursor=0,closed=false,timer=0,gen=0;
  function error(e:Error){if(!closed)problem.set(e.message)}
  function reclaim(){
@@ -92,7 +99,8 @@ function Console(p:{c:Client;root:string;item:Tab}){
   timer=setTimeout(()=>void poll(),90)
  }
  untracked(()=>{timer=setTimeout(()=>void poll(),90)});
- cleanup(()=>{closed=true;clearTimeout(timer);reclaim()});
+ effect(()=>{item.hold=lease()});
+ cleanup(()=>{closed=true;clearTimeout(timer);if(item.hold&&item.hold.sid!==c.sid()){item.hold=null;reclaim()}});
  effect(()=>{const l=lease();if(l&&(l.sid!==c.sid()||l.agent!==c.target()))untracked(reclaim)});
  const turn=computed(()=>c.stream().find(t=>t.turn===lease()?.turn));
  const proposal=computed(()=>{

@@ -467,7 +467,7 @@ impl Store {
             .context("会话不存在")?;
         data["turns"] = Value::Array(rows(
             &tx,
-            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
+            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'elapsed',max(0,ended-started),'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
         for turn in data["turns"].as_array_mut().unwrap() {

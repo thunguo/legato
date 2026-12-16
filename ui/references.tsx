@@ -1,8 +1,7 @@
-import {View,Text,Scroll,computed,signal,PanResponder} from "nsh";
-import {Menu} from "nsh/desktop";
+import {View,Text,Scroll,computed,signal,PanResponder,Overlay,windowSize,type ViewRef} from "nsh";
 import {DiffView} from "nsh/base";
 import {type Citation,type Client,type Material,request} from "./client";
-import {theme as t,Icon,IconButton,Button,text,muted,row} from "./common";
+import {theme as t,Icon,IconButton,Button,flyout,text,muted,row} from "./common";
 
 export function dragReference(c:Client,source:()=>Citation){
   return PanResponder.create({
@@ -21,7 +20,7 @@ export function Pin(p:{c:Client;source:Citation;label?:string;id?:string}){
     <Icon name="paperclip" size={14}/><If when={p.label}><Text style={muted(12,500)}>{p.label}</Text></If>
   </View>;
 }
-export function referenceMenu(c:Client,query="",clear?:()=>void){
+function references(c:Client,query:string){
   const items:{label:string;source:Citation}[]=[];
   const session=c.sid();
   for(const m of (c.current()?.messages||[]).filter(m=>m.role==="assistant").reverse())
@@ -30,12 +29,45 @@ export function referenceMenu(c:Client,query="",clear?:()=>void){
   for(const f of c.wf.items())for(const r of f.runs.slice().reverse())for(const [node,a] of Object.entries(r.steps))
     if(a.output)items.push({label:"节点 · "+a.title+" · "+f.title+" #"+r.id,source:{kind:"node",session,id:f.id,node,run:r.id}});
   for(const s of c.data().sessions)if(!s.archived)items.push({label:"会话 #"+s.session+" · "+s.title,source:{kind:"session",session:s.session}});
-  const visible=items.filter(m=>m.label.toLowerCase().includes(query.toLowerCase())).slice(0,60);
-  void Menu.popup([
-    ...(c.cwd()?[{label:"浏览项目文件…",onSelect:()=>{clear?.();c.show("files")}}]:[]),
-    ...visible.map(m=>({label:m.label,onSelect:()=>c.pin(m.source,clear)})),
-    ...(!visible.length?[{label:"暂无匹配的会话或结果",disabled:true}]:[])
-  ]);
+  return items.filter(m=>m.label.toLowerCase().includes(query.toLowerCase())).slice(0,60);
+}
+
+export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void}){
+  const {c}=p,open=signal(false);
+  let anchor!:ViewRef;
+  const items=computed(()=>open()?references(c,p.query||""):[]);
+  const close=()=>{open.set(false);p.focus?.()};
+  const toggle=()=>open.update(v=>!v);
+  const itemStyle=()=>({...row,height:35,paddingHorizontal:10,borderRadius:9,gap:8});
+  return <View ref={v=>anchor=v}>
+    <If when={p.clear} else={<IconButton id="references" icon="plus" size={19} label="引用文件、会话或结果" action={toggle}/>}>
+      <Button id="cite-picker" label="引用会话或结果…" action={toggle}/>
+    </If>
+    <If when={open()}>
+      <Overlay anchor={anchor} align="start" placement="top" offset={6} margin={12}
+        onCancel={close} onPressOutside={()=>open.set(false)} style={flyout(318)}>
+        <If when={c.cwd()}>
+          <View role="button" testID="browse-references" onPress={()=>{open.set(false);p.clear?.();c.show("files")}}
+            style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+            <Icon name="folder" size={16}/><Text style={text(13,500)}>浏览项目文件…</Text>
+          </View>
+          <View style={{height:1,backgroundColor:t().line,margin:5}}/>
+        </If>
+        <Text style={{...muted(11,530),margin:9}}>引用会话或结果</Text>
+        <If when={items().length} else={<Text style={{...muted(13),margin:10}}>暂无匹配的会话或结果</Text>}>
+          <Scroll style={{height:Math.min(items().length*35,280,windowSize().height/2-80)}}>
+            <Each of={items()}>{(m,i)=>
+              <View role="button" testID={"reference-"+i()} tooltip={m().label} accessibilityLabel={m().label}
+                onPress={()=>{const source=m().source;close();c.pin(source,p.clear)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+                <Icon name={m().source.kind==="node"?"workflow":m().source.kind==="diff"?"file_diff":m().source.kind==="session"?"clock_3":"corner_down_right"} size={15}/>
+                <Text style={{...text(13),flex:1,numberOfLines:1}}>{m().label}</Text>
+              </View>
+            }</Each>
+          </Scroll>
+        </If>
+      </Overlay>
+    </If>
+  </View>
 }
 const key=(m:Material)=>m.id?"pin-"+m.id:m.name;
 export function Attachments(p:{c:Client}){

@@ -58,7 +58,7 @@ For a coding task, you can describe the whole workflow in one message.
 
 ## Get started
 
-**Legato 0.10.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.11.4** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
@@ -69,19 +69,23 @@ Install and sign in to at least one supported agent on your Mac.
 
 Choose **自动** in the composer to see a local recommendation before sending. You can set a project preference, ask a specific agent to classify the draft, or pick another agent yourself. Configure shared skills and local MCP servers in Settings. Review the [agent compatibility and test results](docs/product/v0.7.md) before using a new tool.
 
+Open the agent picker and choose **多选** in the top-right corner. Pick up to four recipients. Use the copy icon on a selected row to add another instance, then choose **完成** to apply. Escape cancels the changes.
+
+Use **⌥M** or **模型** in the composer to pick a model and reasoning effort. With multiple agents, set each row independently or use **统一强度** for the models that support the chosen level. The panel labels the agents whose settings stayed unchanged.
+
 One agent is enough to start. You can even run two instances of the same agent side by side. Each request uses your existing account and may incur charges.
 
 ### Work across projects
 
 Use **设置 → 工作空间** to create a second workspace. Each local workspace has its own queue, defaults, and memories. You can share individual personal preferences. The workspace picker appears after you create the second space.
 
-Open the branch icon in a session to link folders or save a checkpoint. In the workflow inspector, choose a target project for each node. Select reference projects and upstream answers separately. The branch icon below a reply continues from that message in the current folders, an independent copy, or a matching historical checkpoint.
+Open the session menu to link folders or save a checkpoint. In the workflow inspector, choose a target project for each node. Select reference projects and upstream answers separately. The branch icon below a reply continues from that message in the current folders, an independent copy, or a matching historical checkpoint.
 
 Checkpoints cover eligible UTF-8 text up to 192 KiB per file. Preview the diff before restoring. Legato preserves unrecognized edits and lets you open a historical branch to compare them. See [coverage and local data handling](docs/product/v0.8.md).
 
 ### From references to a verified fix
 
-Press the paperclip or type `@` to bring in a session, file, or result. Each reference starts as a snapshot. Select **动态引用** to pick up changes at dispatch. The original input remains in the receipt.
+Press **+** in the composer or type `@` to bring in a session, file, or result. Each reference starts as a snapshot. Select **动态引用** to pick up changes at dispatch. The original input remains in the receipt.
 
 Under **项目 → 持续审查**, choose the reviewer, the agent that will fix issues, an optional check, and a limit. Review is off by default. Enabling it can incur additional usage. Fixes require approval unless you explicitly allow automatic edits to files the originating task already changed under automatic access.
 
@@ -98,7 +102,7 @@ Use **⌘K** to find commands, sessions and commits, or **⌘P** for files. The 
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.10 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. Version 0.11 uses the 0.10 database schema. Upgrading from an older schema creates a local backup before migration.
 
 ```sh
 git clone https://github.com/thunguo/legato.git

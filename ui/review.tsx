@@ -11,12 +11,12 @@ function pick(values:string[],selected:string,cb:(v:string)=>void){
 export function ReviewSettings(p:{c:Client}){
   const {c}=p;
   const root=c.projectRoot();
-  const policy=signal<ReviewPolicy|null>(null),saved=signal(false);
-  function patch(v:Partial<ReviewPolicy>){saved.set(false);policy.set({...policy()!,...v});}
+  const policy=signal<ReviewPolicy|null>(null),saved=signal(false),original=signal<ReviewPolicy|null>(null);
+  function patch(v:Partial<ReviewPolicy>){saved.set(false);policy.set({...policy()!,...v});c.reviewsDraft.set(root,policy()!);}
   function save(){
-    void c.act("review",{action:"save",root,policy:policy()},(result:ReviewPolicy)=>{policy.set(result);saved.set(true)});
+    void c.act("review",{action:"save",root,policy:policy()},(result:ReviewPolicy)=>{c.reviewsDraft.delete(root);original.set(result);policy.set(result);saved.set(true)});
   }
-  untracked(()=>void request<ReviewPolicy>("review",{action:"policy",root,_space:c.desk().id}).then(v=>policy.set(v)).catch(e=>c.error.set(e.message)));
+  untracked(()=>void request<ReviewPolicy>("review",{action:"policy",root,_space:c.desk().id}).then(v=>{original.set(v);policy.set(c.reviewsDraft.get(root)||v)}).catch(e=>c.error.set(e.message)));
   const choices=()=>c.agents().filter(h=>h!=="pi");
   return <If when={policy()}>{rule=>
     <View style={{gap:16}}>
@@ -25,7 +25,7 @@ export function ReviewSettings(p:{c:Client}){
           <Text style={text(17,600)}>持续自动审查</Text>
           <Text style={{...muted(13),lineHeight:20}}>会话完成修改或合入候选后，自动检查本项目的变更。</Text>
         </View>
-        <Button id="reviews-enable" label={rule().enabled?"已开启":"已关闭"} icon={rule().enabled?"check":undefined} primary={rule().enabled} action={()=>patch({enabled:!rule().enabled})}/>
+        <Button id="reviews-enable" label={rule().enabled===original()?.enabled?(rule().enabled?"已开启":"已关闭"):(rule().enabled?"当前关闭 · 待开启":"当前开启 · 待关闭")} icon={rule().enabled?"check":undefined} primary={rule().enabled} action={()=>patch({enabled:!rule().enabled})}/>
       </View>
       <View style={card()}>
         <Each of={["developer","reviewer"] as const}>{role=>
@@ -59,7 +59,7 @@ export function ReviewSettings(p:{c:Client}){
       <Text style={{...muted(12),lineHeight:20}}>审查和修复会把本轮要求、补丁与检查记录交给所选执行者，可能消耗额度。通过后发送通知。无法验证结果或达到上限时，交给收件箱处理。</Text>
       <View style={{...row,gap:12}}>
         <Text style={{...muted(12),flex:1}}>{saved()?"设置已保存":rule().rev?"更改设置会结束本项目未完成的审查。":"仅对保存后的新修改生效。"}</Text>
-        <Button id="reviews-save" primary label="保存设置" disabled={c.pending()||saved()} action={save}/>
+        <Button id="reviews-save" primary label={rule().enabled===original()?.enabled?"保存设置":rule().enabled?"保存并开启":"保存并关闭"} disabled={c.pending()||saved()} action={save}/>
       </View>
     </View>
   }</If>;
@@ -85,7 +85,7 @@ export function ReviewCard(p:{c:Client;r:Review;inbox?:boolean}){
         <Text style={{...muted(11),numberOfLines:1,flex:1}}>修复 {r().round} / {r().policy.limit}</Text>
         <Icon name={expand()?"chevron_down":"chevron_right"} size={13}/>
       </View>
-      <If when={!p.inbox&&(need()||r().waiting&&ongoing())}><Button label="去收件箱" action={()=>c.go("inbox")}/></If>
+      <If when={!p.inbox&&(need()||r().waiting&&ongoing())}><Button label="去收件箱" action={()=>c.openInbox(need()?{key:"review-"+r().id}:{session:r().owner})}/></If>
     </View>
     <If when={p.inbox}><Text style={muted()}>{folderName(r().root)} · {c.data().sessions.find(s=>s.session===r().owner)?.title} · #{r().origin}</Text></If>
     <If when={r().reason&&r().state!=="passed"}><Text style={{...text(13,500,tone()),lineHeight:20}}>{r().reason}</Text></If>

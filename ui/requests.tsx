@@ -1,19 +1,23 @@
+import {requestKey,flowKey} from "./workbench";
 import {ReviewCard} from "./review";
-import { View, Text, Scroll, signal } from "nsh";
+import { View, Text, Scroll, signal, effect,computed,windowSize } from "nsh";
 import { Input, DiffView } from "nsh/base";
 import { PendingMemory } from "./memory";
 import { Human } from "./workflow";
 import { RoundView } from './team';
-import { type Client, type Field, type Question, nameOf, states, letter } from "./client";
-import { Button, Empty, Icon, card, column, row, theme as t, muted, text } from "./common";
+import { type Client, type Field, type Question, folderName,nameOf, states, letter } from "./client";
+import { Button, Empty, Icon, IconButton, card, column, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client};
 type Answers=Record<string,string[]>;
 function Request(p:Props & {q:Question;space?:string}) {
   const {c}=p;
-  const consult=signal(""),ask=signal(false);
-  const feedback=signal(""),full=signal(false);
-  const picked=signal<Answers>({}),typed=signal<Record<string,string>>({});
+  const key=[p.space,p.q.id,p.q.turn].join("/"),old=c.answers.get(key);
+  const consult=signal(old?.consult||""),ask=signal(old?.ask||false);
+  const waiting=()=>!p.space&&c.asking(p.q.id);
+  const feedback=signal(old?.feedback||""),full=signal(false);
+  const picked=signal<Answers>(old?.picked||{}),typed=signal<Record<string,string>>(old?.typed||{});
+  effect(()=>{c.answers.set(key,{feedback:feedback(),consult:consult(),ask:ask(),typed:typed(),picked:picked()})});
   const selected=(f:Field,label:string)=>!!picked()[f.id]?.includes(label);
   function toggle(f:Field,label:string) {
     const prev=picked()[f.id]??[];
@@ -32,11 +36,12 @@ function Request(p:Props & {q:Question;space?:string}) {
   }
   const complete=()=>p.q.fields.every(f=>answers(f).length>0);
   function submit() {
-    if(!complete()||c.pending())return;
+    if(!complete()||c.pending()||waiting())return;
     const result=Object.fromEntries(p.q.fields.map(f=>[f.id,f.multi?answers(f):answers(f)[0]]));
     if(p.q.fields[0].kind&&feedback().trim())result.feedback=feedback();
-    if(p.space){c.deskAction("answerSpace",{source:p.space,id:p.q.id,turn:p.q.turn,answer:JSON.stringify(result)});return;}
-    void c.act("answer",{id:p.q.id,answer:JSON.stringify(result)});
+    const done=()=>{c.answers.delete(key);c.inboxResult.set(nameOf(p.q.harness)+" · "+(p.q.fields[0].kind?"已提交决定":"已提交回答")+" · "+p.q.title)};
+    if(p.space){c.deskAction("answerSpace",{source:p.space,id:p.q.id,turn:p.q.turn,answer:JSON.stringify(result)},done);return;}
+    void c.act("answer",{id:p.q.id,answer:JSON.stringify(result)},done);
   }
   return <View style={card()} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
@@ -90,40 +95,79 @@ function Request(p:Props & {q:Question;space?:string}) {
     <Each of={p.space?[]:c.desk().advice.filter(a=>a.question===p.q.id)}>{a=><View style={{gap:6}}>
       <Text style={muted(12)}>追问 · {a().ask}</Text><Text style={text(13)}>{a().text||states[a().state as keyof typeof states]}</Text>
     </View>}</Each>
+    <If when={waiting()}><Text style={muted(12)}>等待执行者回复 · 尚未提交决定</Text></If>
     <If when={ask()}><View style={{...row,gap:8}}>
-      <Input value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...text(),flex:1,height:34,backgroundColor:t().fill,borderRadius:9,paddingHorizontal:10}}/>
-      <Button label={"询问 "+nameOf(p.q.harness)} disabled={!consult().trim()} action={()=>c.deskAction("consult",{question:p.q.id,text:consult(),harness:p.q.harness},()=>consult.set(""))}/>
+      <Input testID={"ask-"+p.q.id} value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...text(),flex:1,height:34,backgroundColor:t().fill,borderRadius:9,paddingHorizontal:10}}/>
+      <Button label={"询问 "+nameOf(p.q.harness)} disabled={!consult().trim()||waiting()||c.pending()} action={()=>c.deskAction("consult",{question:p.q.id,text:consult(),harness:p.q.harness},()=>consult.set(""))}/>
     </View></If>
-    <View style={{...row,justifyContent:"flex-end",gap:8}}><If when={!p.space}><Button label={ask()?"收起":"追问"} action={()=>ask.set(!ask())}/></If><Button label={p.q.fields[0].kind?"确认决定":"提交回答"} id={"submit-"+p.q.id} primary disabled={!complete()||c.pending()} action={submit}/></View>
+    <View style={{...row,justifyContent:"flex-end",gap:8}}><If when={!p.space}><Button label={ask()?"收起":"追问"} action={()=>ask.set(!ask())}/></If><Button label={p.q.fields[0].kind?"确认决定":"提交回答"} id={"submit-"+p.q.id} primary disabled={!complete()||c.pending()||waiting()} action={submit}/></View>
   </View>;
 }
 
 export function Inbox(p:Props){
   const {c}=p;
-  return <If when={c.badge()>0} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
-    <Scroll style={{flex:1}} contentStyle={{padding:28}}>
-      <View style={{...column,gap:16}}>
-        <Each of={c.elsewhere()} key={p=>p.id}>{p=>
+  const items=computed(()=>{
+    const list=new Map<string,{key:string;title:string;source:string;count:number;waiting:boolean}>();
+    function append(key:string,title:string,source:string,waiting=false){
+      const old=list.get(key);
+      list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,waiting:waiting&&(old?.waiting??true)});
+    }
+    for(const q of c.data().inbox)append(requestKey(q),q.fields[0]?.question||q.title,nameOf(q.harness)+" · "+q.title,c.asking(q.id));
+    for(const q of c.data().work.inbox)append(flowKey(q),q.step.title,q.title,!!q.step.consult);
+    for(const m of c.data().pendingMemory)append("memory-"+m.id,m.body,"确认个人记忆");
+    for(const r of c.decisions())append("review-"+r.id,r.reason||"审查结果","持续审查 · "+folderName(r.root));
+    for(const g of c.data().decisions)append("team-"+g.anchor,g.title,g.mode==="talk"?"讨论已暂停 · "+g.members.length+" 位参与者":"选择候选 · "+g.members.length+" 份结果");
+    for(const place of c.elsewhere())append("space-"+place.id,place.name,"其他工作空间 · "+place.waiting+" 项待处理");
+    return [...list.values()].sort((a,b)=>Number(a.waiting)-Number(b.waiting));
+  });
+  const active=computed(()=>c.inboxKey()||items()[0]?.key);
+  effect(()=>{if(!c.inboxKey()&&active())c.inboxKey.set(active()!)});
+  const resolved=()=>!!active()&&!items().some(i=>i.key===active());
+  const wide=()=>windowSize().width-(c.visibleSide()?244:0)>=786;
+  return <View style={{flex:1,minHeight:0}}>
+    <If when={c.inboxResult()}><View style={{...row,paddingHorizontal:22,gap:9,marginBottom:6}}>
+      <Icon name="check" color={t().green}/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{c.inboxResult()}</Text>
+      <IconButton label="关闭处理结果" icon="x" action={()=>c.inboxResult.set("")}/>
+    </View></If>
+    <If when={items().length} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
+    <View style={{flex:1,flexDirection:wide()?"row":"column"}}>
+      <Scroll style={{width:wide()?254:"100%",maxHeight:wide()?"100%":123,borderRightWidth:wide()?1:0,borderBottomWidth:wide()?0:1,borderColor:t().line}} contentStyle={{paddingHorizontal:12,paddingVertical:10,gap:4}}>
+        <Each of={items()} key={i=>i.key}>{i=>
+          <View role="button" testID={"request-"+i().key} accessibilityState={{selected:active()===i().key}} onPress={()=>{c.inboxKey.set(i().key);c.inboxResult.set("")}}
+            style={{padding:12,gap:6,borderRadius:10,backgroundColor:active()===i().key?t().faint:"transparent"}} hoverStyle={{backgroundColor:active()===i().key?t().faint:t().hover}}>
+            <Text style={{...text(14,530),numberOfLines:wide()?2:1,lineHeight:20}}>{i().count>1?i().count+" 项相关请求":i().title}</Text>
+            <Text style={{...muted(12),numberOfLines:1}}>{i().waiting?"等待回复 · ":""}{i().source}</Text>
+          </View>
+        }</Each>
+      </Scroll>
+      <Each of={[active()]} key={key=>key}>{key=>
+      <Scroll style={{flex:1,minWidth:0}} contentStyle={{padding:wide()?24:14,paddingTop:12}}>
+      <View style={{...column,gap:14}}>
+        <If when={resolved()}>
+          <View style={{gap:8,padding:24}}>
+            <Text style={text(15,550)}>这组请求已结束</Text>
+            <Text style={muted(13)}>选择其他请求继续处理。</Text>
+          </View>
+        </If>
+        <Each of={c.elsewhere().filter(i=>key()==="space-"+i.id)} key={p=>p.id}>{p=>
          <View style={{gap:10}}><View style={{...row,gap:8}}><Icon name="layers"/><Text style={{...text(14,550),flex:1}}>{p().name} · {p().waiting} 项待处理</Text><Button label="进入空间" action={()=>void c.switchSpace(p().id,"inbox")}/></View>
           <Each of={p().questions||[]} key={q=>q.id}>{q=><Request c={c} q={q()} space={p().id}/>}</Each>
          </View>
         }</Each>
-        <If when={c.desk().places.length>1}><Text style={muted(13,550)}>{c.here()}</Text></If>
-        <Each of={[...new Set(c.data().inbox.map(q=>q.flow?"workflow-"+q.flow+"-"+q.run:String(q.anchor??-q.id)))]} key={k=>k}>{key=>
-          <View style={{gap:9}}>
-            <If when={!key().startsWith("-")}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
-            <Each of={c.data().inbox.filter(q=>(q.flow?"workflow-"+q.flow+"-"+q.run:String(q.anchor??-q.id))===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
-          </View>
-        }</Each>
-        <Each of={c.data().pendingMemory} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
-        <Each of={c.data().work.inbox} key={q=>[q.flow,q.run,q.node].join("-")}>{q=><Human c={c} q={q()}/>}</Each>
-        <Each of={c.decisions()} key={r=>r.id}>{r=><ReviewCard c={c} r={r()} inbox/>}</Each>
-        <Each of={c.data().decisions} key={g=>g.anchor}>{g=>
+        <If when={(items().find(i=>i.key===key())?.count||0)>1}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
+        <Each of={c.data().inbox.filter(q=>requestKey(q)===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
+        <Each of={c.data().pendingMemory.filter(m=>key()==="memory-"+m.id)} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
+        <Each of={c.data().work.inbox.filter(q=>key()===flowKey(q))} key={q=>q.node}>{q=><Human c={c} q={q()}/>}</Each>
+        <Each of={c.decisions().filter(r=>key()==="review-"+r.id)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()} inbox/>}</Each>
+        <Each of={c.data().decisions.filter(g=>key()==="team-"+g.anchor)} key={g=>g.anchor}>{g=>
           <View style={card()}><RoundView c={c} g={g()} inbox/></View>
         }</Each>
       </View>
-    </Scroll>
-  </If>;
+      </Scroll>
+      }</Each>
+    </View>
+    </If>
+  </View>;
 }
 export function Running(p:Props){
   const {c}=p;
@@ -144,7 +188,7 @@ export function Running(p:Props){
               <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().review?"持续审查 · ":j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
             </View>
             <If when={j().state==="waiting"} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
-              <Button label="去回答" primary action={()=>c.go("inbox")}/>
+              <Button label="去回答" primary action={()=>c.openInbox({turn:j().turn})}/>
             </If>
             <Button label={j().state==="queued"||j().state==="blocked"?"取消":"停止"} disabled={c.pending()} action={()=>void c.act("cancel",{id:j().turn})}/>
           </View>

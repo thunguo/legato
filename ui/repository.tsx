@@ -1,4 +1,4 @@
-import {View,Text,Scroll,signal,computed,untracked,effect} from "nsh";
+import {View,Text,Scroll,signal,computed,untracked,effect,type ScrollRef} from "nsh";
 import {Input,DiffView} from "nsh/base";
 import {Menu} from "nsh/desktop";
 import {type Client,request,folderName} from "./client";
@@ -8,7 +8,7 @@ import {Forge} from "./forge";
 type File={state:string;path:string};
 type Repo={head:string;branch:string;files:File[];log:string;trees:string;branches:string[];grants:Record<string,boolean>;links:{session:number;title:string;head:string}[]};
 type Patch={patch:string;chunks:string[];conflict:string[]};
-type Plan={stamp:string;title:string;detail:string;head:string;args:object};
+type Plan={stamp:string;title:string;detail:string;head:string;args:object;label:string;patch:string};
 import {Option,field,Note} from "./deliveryControls";
 export function Git(p:{c:Client}){
  const c=p.c,chosen=signal("");
@@ -24,6 +24,11 @@ function Repository(p:{c:Client;root:string}){
  const page=c.repoPage,data=signal<Repo|null>(null),problem=signal(""),note=signal(""),busy=signal(false);
  const active=signal<File|null>(null),staged=signal(false),patch=signal<Patch|null>(null),split=signal(false);
  const msg=signal(""),name=signal(""),plan=signal<Plan|null>(null),show=signal(""),selected=signal<string[]>([]);
+ let scroll:ScrollRef|undefined,offset=0,beforePlan=0;
+ function cancelPlan(){
+  plan.set(null);
+  requestAnimationFrame(()=>scroll?.scrollTo({y:beforePlan,animated:false}));
+ }
  const ask=<T,>(args:object)=>request<T>("git",{session:sid,root,cwd:root,_space:space,...args});
  async function go(run:()=>Promise<void>){
   if(busy())return;busy.set(true);problem.set("");note.set("");
@@ -41,13 +46,23 @@ function Repository(p:{c:Client;root:string}){
  });
  function preview(action:string,more:object={}){
   const args={action,branch:name().trim(),message:msg().trim(),...more};
-  void go(async()=>{const result=await ask<Plan>(args);plan.set({...result,args})});
+  void go(async()=>{
+   const result=await ask<Pick<Plan,"stamp"|"title"|"detail"|"head">>(args);
+   const stage=action==="stage"||action==="unstage";
+   const start=stage?result.detail.indexOf("diff --git "):-1;
+   const path=active()?.path||"";
+   const label=stage?(action==="stage"?"暂存 ":"取消暂存 ")+path:action==="commit"?"提交所选变更":action==="push"?"确认推送":"确认执行";
+   beforePlan=offset;
+   plan.set({...result,args,label,patch:start<0?"":result.detail.slice(start)});
+   requestAnimationFrame(()=>scroll?.scrollTo({y:0,animated:false}));
+  });
  }
  function confirm(){
   const prev=plan();if(!prev)return;
   void go(async()=>{
+   plan.set(null);
    const result=await ask<{message:string}>({...prev.args,stamp:prev.stamp});
-   plan.set(null);note.set(result.message);msg.set("");name.set("");await load()
+   note.set(result.message);msg.set("");name.set("");await load()
   })
  }
  function open(f:File,index:boolean){
@@ -69,7 +84,7 @@ function Repository(p:{c:Client;root:string}){
   </Scroll>
   <IconButton label="刷新仓库" icon="rotate_ccw" action={()=>{plan.set(null);void go(load)}}/>
  </View>
- <Scroll style={{flex:1}} contentStyle={{gap:12,paddingHorizontal:17,paddingBottom:22,paddingTop:8}}>
+ <Scroll ref={v=>scroll=v} onScroll={e=>{offset=e.offset.y}} style={{flex:1}} contentStyle={{gap:12,paddingHorizontal:17,paddingBottom:22,paddingTop:8}}>
  <If when={busy()}><Text style={muted(12)}>正在核对仓库…</Text></If>
  <If when={problem()&&page()!=="协作"}><Text style={text(13,500,t().orange)}>{problem()}</Text></If>
  <If when={note()}><Note body={note()}/></If>
@@ -83,8 +98,10 @@ function Repository(p:{c:Client;root:string}){
  <If when={plan()}>{v=>
   <View style={{gap:10}}>
    <Text style={text(14,600)}>{v().title}</Text><Text style={muted(12)}>{root}</Text>
-   <Note body={v().detail} mono/>
-   <View style={{...row,gap:8,justifyContent:"flex-end"}}><Button label="取消" action={()=>plan.set(null)}/><Button id="git-confirm" label="确认执行" disabled={busy()} primary action={confirm}/></View>
+   <If when={v().patch} else={<Note body={v().detail} mono/>}>
+    <DiffView testID="stage-preview" patch={v().patch} layout={split()?"split":"unified"} fontFamily="Menlo" fontSize={11} lineHeight={19} lineNumbers softWrap style={{height:Math.min(320,Math.max(130,v().patch.split("\n").length*20))}}/>
+   </If>
+   <View style={{...row,gap:8,justifyContent:"flex-end",flexWrap:"wrap"}}><Button id="git-cancel" label="取消" disabled={busy()} action={cancelPlan}/><Button id="git-confirm" label={v().label} disabled={busy()} primary action={confirm}/></View>
   </View>
  }</If>
  <If when={!plan()&&page()==="变更"}>

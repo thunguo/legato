@@ -1,4 +1,6 @@
 import { Text, View, Scroll, effect, signal, computed, setColorScheme, platform } from "nsh";
+import {barHeight,controlsInset} from "./windowBar";
+import {menuTrigger, NavigationMenu, type MenuRow} from "./navigationMenu";
 import {dragReference} from "./references";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -7,23 +9,13 @@ import { theme as t, Icon, IconButton, text, muted, row, dark } from "./common";
 import type { IconName } from "./icons";
 
 export function navigation(c:Client) {
-  function search() { if(!c.visibleSide())c.panel.set(false);c.side.set(true);c.searching.set(true); }
+  function search() {c.launcher.set("search")}
   function newChat(cwd:string|null=null) {c.switchTo(0,cwd);}
-  function toggle() {if(c.flowVisible()&&!c.visibleSide()){c.wf.open.set(false);c.side.set(true);return;}if(c.side()&&!c.visibleSide()){c.panel.set(false);}else c.side.update(s=>!s);}
+  function toggle() {
+    const on=!c.visibleSide();c.side.set(on);c.forceSide.set(on);if(on)c.maximized.set(false);
+  }
   function toggleTheme() {setColorScheme(dark()?"light":"dark");}
   function project() {if(c.sid())newChat();c.pick();}
-  function device() {
-    const s=c.data();
-    void Menu.popup([
-      {label:s.worker?(s.draining?"正在停止服务":"Runtime 正在运行"):"首次发送时自动启动服务",disabled:true},
-      {type:"separator"},
-      ...c.agents().map(h=>({label:nameOf(h)+" · "+(c.unavailable(h)||"已安装"),disabled:true})),
-      {label:"管理执行者…",onSelect:()=>c.go("hub")},
-      {label:"重新检测",onSelect:()=>void c.refresh(true)},
-      {type:"separator"},
-      {label:s.worker?"完成当前任务后停止服务":"启动本地服务",disabled:s.draining,onSelect:()=>void c.act(s.worker?"stop":"start")}
-    ]);
-  }
   if(platform.os==="macos") {
     const sep={type:"separator"} as const;
     const menus:MenuItem[]=[
@@ -39,6 +31,7 @@ export function navigation(c:Client) {
         {label:"本轮上下文",shortcut:"mod+shift+i",onSelect:c.inspector},
         {label:"工作流画布",shortcut:"mod+shift+w",onSelect:c.toggleFlow},
         {label:"新建工作流",onSelect:()=>c.planWith(0)},
+        {label:"模型与推理强度",shortcut:"alt+m",onSelect:()=>c.openModels()},
         {label:"切换到 Codex",shortcut:"mod+1",onSelect:()=>c.select("codex")},
         {label:"切换到 Claude Code",shortcut:"mod+2",onSelect:()=>c.select("claude")},
         {label:"Codex 计划模式",onSelect:()=>c.select("codex",true)}]},
@@ -52,12 +45,13 @@ export function navigation(c:Client) {
     ];
     Menu.setApplicationMenu(menus);
   }
-  return {newChat,search,toggle,toggleTheme,device,project};
+  return {newChat,search,toggle,toggleTheme,project};
 }
 type Props={c:Client;nav:ReturnType<typeof navigation>};
 
 export function Sidebar(p:Props) {
   const {c,nav}=p;
+  const spaces=menuTrigger(),device=menuTrigger();
   const closed=signal<string[]>([]);
   const collapsed=(path:string)=>closed().includes(path)===c.data().sessions.some(s=>s.cwd===path);
   const recent=computed(()=>c.sessions().filter(s=>!s.cwd));
@@ -68,12 +62,13 @@ export function Sidebar(p:Props) {
     borderColor:active?t().line:"transparent",borderWidth:1,
     boxShadow:active?"0 1px 2px #00000008":"none",
   });
-  function NavItem(q:{label:string;icon:IconName;action:()=>void;active:boolean;count?:number;keyHint?:string}) {
-    return <View role="button" onPress={()=>q.action()} accessibilityLabel={q.label} accessibilityState={{selected:q.active}}
+  function NavItem(q:{id?:string;label:string;icon:IconName;action:()=>void;active:boolean;count?:number;keyHint?:string}) {
+    return <View role="button" testID={q.id} onPress={()=>q.action()} accessibilityLabel={q.label} accessibilityState={{selected:q.active}}
       style={{...row,...selected(q.active),borderRadius:10,height:37,paddingHorizontal:11,gap:11}}
       hoverStyle={{backgroundColor:q.active?t().selected:t().hover}}>
       <Icon name={q.icon} size={17} color={q.active?t().blue:t().copy}/>
       <Text style={{...text(14,q.active?600:500),flex:1}}>{q.label}</Text>
+      <If when={q.icon==="activity"&&c.data().automation.notes.some(n=>!n.seen)}><View accessibilityLabel="有未读通知" style={{width:6,height:6,borderRadius:3,backgroundColor:t().blue}}/></If>
       <If when={q.keyHint}><Text style={muted(11)}>{q.keyHint}</Text></If>
       <If when={q.count}><View style={{paddingHorizontal:5,borderRadius:10,backgroundColor:q.icon==="inbox"?"#345ddd":"transparent",minWidth:18,height:18,justifyContent:"center"}}>
         <Text style={{...text(11,600,q.icon==="inbox"?"#ffffff":t().muted),textAlign:"center"}}>{q.count}</Text>
@@ -103,29 +98,32 @@ export function Sidebar(p:Props) {
   }
   return <View macos={{backdrop:{material:"sidebar",blending:"behindWindow"}}}
     style={{width:244,backgroundColor:t().side,borderRightWidth:1,borderColor:t().line,paddingHorizontal:11}}>
-    <View desktop={{windowDrag:true}} style={{...row,height:58,justifyContent:"flex-end",gap:5,paddingRight:2}}>
-      <IconButton id="search" icon="search" label="搜索会话  ⇧⌘F" action={nav.search}/>
-      <IconButton icon="panel_left" label="收起侧栏  ⌘B" action={nav.toggle}/>
+    <View desktop={{windowDrag:true}} style={{...row,height:barHeight,justifyContent:"flex-end",gap:5,paddingRight:2}}>
+      <IconButton id="hide-sidebar" icon="panel_left" label="收起侧栏  ⌘B" action={nav.toggle}/>
     </View>
     <If when={c.desk().places.length>1}>
-      <View testID="switch-space" role="button" onPress={()=>void Menu.popup([...c.desk().places.map(p=>({label:p.name+(p.waiting?" · "+p.waiting:""),checked:p.id===c.desk().id,onSelect:()=>{if(p.id!==c.desk().id)void c.switchSpace(p.id);}})),{type:"separator"},{label:"管理工作空间…",onSelect:()=>c.manage("空间")}])} style={{...row,height:34,paddingHorizontal:12,borderRadius:9,gap:9}} hoverStyle={{backgroundColor:t().hover}}>
-        <Icon name="layers"/><Text style={{...text(14,580),flex:1,numberOfLines:1}}>{c.here()}</Text><Icon name="chevron_down" size={12}/>
+      <View testID="switch-space" role="button" accessibilityLabel={"切换工作空间 · "+c.here()}
+        ref={spaces.ref} onPress={spaces.toggle} accessibilityState={{expanded:spaces.open()}}
+        style={{...row,height:35,paddingHorizontal:12,borderRadius:9,gap:10,backgroundColor:spaces.open()?t().hover:"transparent"}}
+        hoverStyle={{backgroundColor:t().hover}}>
+        <Icon name="layers" size={16}/><Text style={{...text(14,560),flex:1,numberOfLines:1}}>{c.here()}</Text>
+        <Icon name="chevron_down" size={12}/>
       </View>
-    </If>
-    <If when={c.searching()}>
-      <View style={{...row,marginBottom:8,backgroundColor:t().raised,borderRadius:9,paddingLeft:9,borderColor:t().border,borderWidth:1}}>
-        <Icon name="search" size={14}/>
-        <Input testID="query" autoFocus value={c.query()} placeholder="搜索会话或项目" onChange={e=>c.query.set(e.value)}
-          style={{...text(),flex:1,backgroundColor:"transparent",height:32,paddingHorizontal:6,placeholderColor:t().muted}}/>
-        <IconButton icon="x" label="结束搜索" action={()=>{c.query.set("");c.searching.set(false);}}/>
-      </View>
+      <If when={spaces.open()}>
+        <NavigationMenu trigger={spaces} width={221} title="工作空间"
+          items={c.desk().places.map(space=>({
+            id:"space-option-"+space.id,label:space.name,icon:"layers",tooltip:space.name,
+            selected:space.id===c.desk().id,hint:space.waiting?space.waiting+" 项待处理":undefined,
+            action:()=>{if(space.id!==c.desk().id)void c.switchSpace(space.id)}
+          }))}
+          footer={{id:"manage-spaces",label:"管理工作空间",icon:"settings_2",action:()=>c.manage("空间")}}/>
+      </If>
     </If>
     <View style={{marginTop:4}}>
       <NavItem label="新会话" icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint="⌘ N" action={()=>nav.newChat()}/>
+      <NavItem id="search" label="搜索" icon="search" active={false} keyHint="⇧⌘ F" action={nav.search}/>
       <NavItem label="收件箱" icon="inbox" active={c.page()==="inbox"} count={c.badge()} action={()=>c.go("inbox")}/>
-      <NavItem label="运行中" icon="activity" active={c.page()==="running"} count={c.runningCount()} action={()=>c.go("running")}/>
-      <NavItem label="自动化" icon="timer" active={c.page()==="automation"} action={()=>c.go("automation")}/>
-      <NavItem label="通知" icon="bell" active={c.page()==="notifications"} count={c.data().automation.notes.filter(n=>!n.seen).length} action={()=>c.go("notifications")}/>
+      <NavItem label="活动" icon="activity" active={c.page()==="running"||c.page()==="notifications"} action={()=>c.go(c.activity())}/>
     </View>
     <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
       <View style={group}><Text style={muted(12,550)}>项目</Text>
@@ -140,12 +138,12 @@ export function Sidebar(p:Props) {
             </View>
             <IconButton icon={collapsed(folder())?"chevron_right":"chevron_down"} size={13} label="展开或折叠项目" action={()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()])}/>
           </View>
-          <If when={!collapsed(folder())||c.query()}>
+          <If when={!collapsed(folder())}>
             <History link={folder()} items={c.sessions().filter(s=>s.cwd===folder()||c.desk().links.some(l=>l.session===s.session&&l.path===folder()))} inset/>
           </If>
         </View>
       }</Each>
-      <If when={!c.projects().length&&!c.query()}>
+      <If when={!c.projects().length}>
         <View style={{...row,gap:10,paddingLeft:12,height:34,borderRadius:9}} role="button" onPress={nav.project} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="folder"/><Text style={muted(13)}>打开文件夹</Text>
         </View>
@@ -154,17 +152,32 @@ export function Sidebar(p:Props) {
         <IconButton label={c.archives()?"返回最近会话":"显示已归档会话"} icon={c.archives()?"chevron_left":"archive"} size={14} action={()=>c.archives.update(v=>!v)}/>
       </View>
       <History items={recent()}/>
-      <If when={!recent().length&&(!c.query()||!c.sessions().length)}>
-        <Text style={{...muted(12),marginLeft:12,marginTop:7}}>{c.query()?"没有匹配的会话":"暂无会话"}</Text>
+      <If when={!recent().length}>
+        <Text style={{...muted(12),marginLeft:12,marginTop:7}}>暂无会话</Text>
       </If>
     </Scroll>
+    <View role="button" testID="automation" accessibilityLabel="自动化" onPress={()=>c.go("automation")} style={{...row,gap:11,paddingHorizontal:11,height:35,borderRadius:9,backgroundColor:c.page()==="automation"?t().selected:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+      <Icon name="clock_3"/><Text style={muted(13,500)}>自动化</Text>
+    </View>
+    <View style={{height:1,marginVertical:6,backgroundColor:t().line}}/>
     <View style={{...row,marginBottom:12,height:36,gap:6}}>
-      <View role="button" testID="device" onPress={nav.device} hoverStyle={{backgroundColor:t().hover}} style={{...row,flex:1,gap:9,paddingHorizontal:11,height:34,borderRadius:9}}>
+      <View role="button" testID="device" ref={device.ref} onPress={device.toggle} accessibilityState={{expanded:device.open()}} hoverStyle={{backgroundColor:t().hover}} style={{...row,flex:1,gap:9,paddingHorizontal:11,height:34,borderRadius:9}}>
         <View><Icon name="laptop" size={17} color={t().ink}/><View style={{position:"absolute",bottom:-1,right:-2,width:8,height:8,borderRadius:5,
           backgroundColor:c.data().worker?t().green:t().muted,borderColor:t().paper,borderWidth:1}}/></View>
         <Text style={text(13,500)}>本机</Text><Text style={muted(12)}>{status()}</Text><Icon name="chevron_down" size={12}/>
       </View>
-      <IconButton id="settings" icon="settings_2" action={()=>c.go("personal")} label="设置与个人记忆  ⌘,"/>
+      <If when={device.open()}>
+        <NavigationMenu trigger={device} width={254} placement="top"
+          title={c.data().worker?(c.data().draining?"正在停止服务":"本地服务正在运行"):"首次发送时自动启动服务"}
+          items={[
+            ...c.agents().map(h=>({id:"local-agent-"+h,icon:h,label:nameOf(h),hint:c.unavailable(h)||"已安装",tooltip:c.unavailable(h)||nameOf(h)})),
+            {id:"manage-agents",label:"管理执行者",divider:true,icon:"settings_2",action:()=>c.go("hub")},
+            {id:"detect-agents",label:"重新检测",icon:"rotate_ccw",action:()=>void c.refresh(true)}
+          ]}
+          footer={{id:"local-service",icon:"laptop",label:c.data().worker?"完成当前任务后停止服务":"启动本地服务",
+            disabled:c.data().draining,action:()=>void c.act(c.data().worker?"stop":"start")}}/>
+      </If>
+      <IconButton id="settings" icon="settings" action={()=>c.go("personal")} label="设置与个人记忆  ⌘,"/>
     </View>
   </View>;
 }
@@ -177,44 +190,66 @@ export function Header(p:Props) {
     if(!title().trim())return;
     void c.act("rename",{session:c.sid(),title:title()},()=>naming.set(false));
   }
-  function more(){
-    void Menu.popup([
-      {label:"新会话",shortcut:"mod+n",onSelect:()=>nav.newChat()},
-      ...(c.sid()&&c.page()==="chat"?[
-        {label:"重命名…",onSelect:()=>{title.set(c.selected()?.title??"");naming.set(true);}},
-        {label:c.selected()?.archived?"取消归档":"归档会话",disabled:c.busy(),onSelect:()=>void c.act("archive",{session:c.sid(),archive:!c.selected()?.archived})},
-      ]:[]),
-      {label:"关联项目…",onSelect:()=>c.manage()},
-      {label:"分支与检查点…",onSelect:()=>c.manage("检查点")},
-      {label:"搜索消息…",onSelect:()=>c.manage("搜索")},
-      {label:"根据当前输入创建自动化…",onSelect:()=>c.createRule()},
-      {label:"跟随系统外观",onSelect:()=>setColorScheme("system")},
-      {label:"刷新本机工具",onSelect:()=>void c.refresh(true)},
-      ...(c.sid() && c.selected()?.cwd?[{label:"在同一项目中新建会话",onSelect:()=>nav.newChat(c.selected()?.cwd)}]:[]),
-    ]);
+  const more=menuTrigger(),projects=menuTrigger();
+  function commands():MenuRow[]{
+    const chat=c.page()==="chat"&&!!c.sid(),root=c.selected()?.cwd;
+    const list:MenuRow[]=[
+      {id:"more-new",label:"新会话",icon:"square_pen",hint:"⌘N",action:()=>nav.newChat()},
+      {id:"more-commands",label:"命令面板",icon:"search",hint:"⌘K",action:()=>c.launcher.set("all")},
+      {id:"more-flow",label:"工作流画布",icon:"workflow",hint:"⇧⌘W",action:c.toggleFlow},
+      {id:"more-context",label:"本轮上下文",icon:"layers",hint:"⇧⌘I",action:c.inspector}
+    ];
+    if(chat)list.push(
+      {id:"more-rename",label:"重命名…",icon:"square_pen",divider:true,action:()=>{title.set(c.selected()?.title??"");naming.set(true)}},
+      {id:"more-archive",label:c.selected()?.archived?"取消归档":"归档会话",icon:"archive",disabled:c.busy(),
+        action:()=>void c.act("archive",{session:c.sid(),archive:!c.selected()?.archived})});
+    if(c.sid()&&root)list.push({id:"more-in-project",label:"在同一项目中新建会话",icon:"folder",action:()=>nav.newChat(root)});
+    list.push(
+      {id:"more-link",label:"关联项目…",icon:"folder_open",divider:true,action:()=>c.manage()},
+      {id:"more-checkpoint",label:"分支与检查点…",icon:"git_branch",action:()=>c.manage("检查点")},
+      {id:"more-search",label:"搜索消息…",icon:"search",action:()=>c.manage("搜索")},
+      {id:"more-automation",label:"根据当前输入创建自动化…",icon:"clock_3",action:()=>c.createRule()},
+      {id:"more-theme",label:dark()?"浅色外观":"深色外观",icon:dark()?"sun":"moon",divider:true,action:nav.toggleTheme},
+      {id:"more-system",label:"跟随系统外观",icon:"laptop",action:()=>setColorScheme("system")},
+      {id:"more-refresh",label:"刷新本机工具",icon:"rotate_ccw",action:()=>void c.refresh(true)});
+    return list;
   }
-  function chooseProject() {
-    if (!c.projects().length && !c.project()) return c.pick();
-    void Menu.popup([{label:"独立会话",checked:!c.project(),onSelect:()=>c.chooseProject(null)},
-      ...c.projects().map(path=>({label:path,checked:path===c.project(),onSelect:()=>c.chooseProject(path)})),
-      {type:"separator"},{label:"打开文件夹…",onSelect:c.pick}]);
+  function chooseProject(){
+    if(!c.projects().length&&!c.project())return c.pick();
+    projects.toggle();
   }
-  return <View desktop={{windowDrag:true}} style={{...row,height:58,paddingLeft:c.visibleSide()?22:90,paddingRight:20,gap:9}}>
-    <If when={!c.visibleSide()}><IconButton icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
+  function projectItems():MenuRow[]{
+    const paths=[...new Set([...c.projects(),...(c.project()?[c.project()!]:[])])];
+    return [
+      {id:"project-independent",label:"独立会话",icon:"square_pen",selected:!c.project(),action:()=>c.chooseProject(null)},
+      ...paths.map((path,i)=>({
+        id:"project-option-"+i,label:folderName(path),tooltip:path,icon:"folder",
+        hint:paths.some(v=>v!==path&&folderName(v)===folderName(path))?folderName(path.slice(0,-folderName(path).length-1)):undefined,
+        selected:path===c.project(),action:()=>c.chooseProject(path)
+      }))
+    ];
+  }
+  return <View desktop={{windowDrag:true}} style={{...row,height:barHeight,paddingLeft:c.visibleSide()||(c.visiblePanel()&&c.dockLeft())?22:controlsInset(90),paddingRight:20,gap:9}}>
+    <If when={!c.visibleSide()}><IconButton id="show-sidebar" icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
-      <IconButton icon="chevron_left" label="返回会话" action={()=>c.go("chat")}/>
-      <Text style={text(15,600)}>{c.page()==="desk"?"工作空间":c.page()==="automation"?"自动化":c.page()==="notifications"?"通知":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"运行中"}</Text>
+      <IconButton icon="chevron_left" id="back" label={c.pages().at(-1)&&c.pages().at(-1)!=="chat"?"返回上一页":"返回会话"} action={c.back}/>
+      <Text style={text(15,600)}>{c.page()==="desk"?"工作空间":c.page()==="automation"?"自动化":c.page()==="notifications"?"活动":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"活动"}</Text>
+      <If when={c.page()==="running"||c.page()==="notifications"}><View style={{...row,gap:2,backgroundColor:t().fill,borderRadius:9,padding:2}}><Each of={["running","notifications"] as const}>{key=><View role="button" testID={"activity-"+key()} onPress={()=>{c.page.set(key());c.activity.set(key())}} style={{backgroundColor:c.page()===key()?t().raised:"transparent",paddingHorizontal:12,paddingVertical:5,borderRadius:7}}><Text style={text(13,500,c.page()===key()?t().ink:t().muted)}>{key()==="running"?"运行中"+(c.runningCount()?" · "+c.runningCount():""):"通知"+(c.data().automation.notes.some(n=>!n.seen)?" · "+c.data().automation.notes.filter(n=>!n.seen).length:"")}</Text></View>}</Each></View></If>
     </If>
     <If when={c.page()==="chat" && !c.sid()}>
-      <View role="button" onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}
+      <View role="button" testID="select-project" ref={projects.ref} accessibilityState={{expanded:projects.open()}} onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}
         style={{...row,borderRadius:8,paddingHorizontal:8,height:30,gap:7,flexShrink:1}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name="folder"/><Text style={{...muted(13,500),numberOfLines:1,flexShrink:1}}>{c.project()?folderName(c.project()!):"选择项目"}</Text>
         <Icon name="chevron_down" size={12}/>
       </View>
+      <If when={projects.open()}>
+        <NavigationMenu trigger={projects} width={260} title="选择项目" items={projectItems()}
+          footer={{id:"open-folder",icon:"folder_open",label:"打开文件夹…",action:c.pick}}/>
+      </If>
     </If>
     <If when={c.page()==="chat"&&c.sid()}>
       <View style={{...row,gap:9,flexShrink:1}}>
-        <If when={c.selected()?.cwd}>{cwd=><View role="button" onPress={()=>c.openProject(cwd())} style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
+        <If when={c.chatWidth()>670?c.selected()?.cwd:null}>{cwd=><View role="button" onPress={()=>c.openProject(cwd())} style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
           <Icon name="chevron_right" size={12}/></View>}</If>
         <If when={c.desk().projects.length>1}><View role="button" onPress={()=>c.manage()}><Text style={text(12,550,t().blue)}>+{c.desk().projects.length-1}</Text></View></If>
         <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
@@ -224,20 +259,21 @@ export function Header(p:Props) {
       </View>
     </If>
     <View style={{flex:1}}/>
-    <IconButton id="commands" icon="search" label="命令面板  ⌘K" action={()=>c.launcher.set("all")}/>
-    <If when={c.page()==="chat"&&!!c.sid()}><IconButton id="desk" icon="git_branch" label="关联项目、分支与检查点" action={()=>c.manage()}/></If>
-    <If when={!c.visibleSide()}><IconButton icon="square_pen" label="新会话" action={()=>nav.newChat()}/></If>
+    <If when={c.page()!=="chat"&&c.pages().length&&c.pages().at(-1)!=="chat"}>
+      <View role="button" accessibilityLabel="返回会话" onPress={()=>c.go("chat")} style={{padding:6,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}><Text style={muted(12,500)}>返回会话</Text></View>
+    </If>
+    <If when={c.page()==="chat"&&c.pages().length>0}><IconButton id="previous-page" icon="chevron_left" label="返回上一页" action={c.back}/></If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
     <View style={{...row,borderRadius:18,borderColor:t().line,borderWidth:1,backgroundColor:t().raised,padding:1,boxShadow:"0 1px 4px #00000008"}}>
-      <If when={c.page()==="chat"}>
-        <IconButton id="flow-panel" icon="git_branch" label="工作流画布" color={c.flowVisible()?t().blue:t().muted} action={c.toggleFlow}/>
+      <If when={c.page()==="chat"&&(c.sid()||c.panel()||c.cwd())}>
+        <If when={!c.flowVisible()}><View role="button" testID="flow-panel" accessibilityLabel="工作流画布" tooltip="工作流画布  ⌘⇧W" onPress={c.toggleFlow} style={{...row,borderRadius:15,gap:6,height:30,paddingHorizontal:8}} hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="workflow"/><If when={c.chatWidth()>554}><Text style={muted(13,500)}>工作流</Text></If>
+        </View></If>
+        <If when={c.cwd()}><IconButton id="dock" icon="terminal" label="终端  ⌃`" color={c.consoleOpen()?t().blue:t().muted} action={()=>c.consoleOpen.update(x=>!x)}/></If>
+        <IconButton id="work" icon="panel_right" label={c.panel()?"收起工作面板":"打开工作面板"} color={c.panel()?t().blue:t().muted} action={c.togglePanel}/>
       </If>
-      <If when={c.cwd()&&c.page()==="chat"}>
-        <IconButton id="dock" icon="terminal" label="终端  ⌃`" color={c.consoleOpen()?t().blue:t().muted} action={()=>c.consoleOpen.update(x=>!x)}/>
-        <IconButton id="work" icon="panel_right" label="工作面板" color={c.panel()?t().blue:t().muted} action={()=>{if(c.floating())c.floating.set(false);else if(c.panel())c.panel.set(false);else c.show(c.tab());}}/>
-      </If>
-      <IconButton id="theme" icon={dark()?"sun":"moon"} label={dark()?"切换到浅色":"切换到深色"} action={nav.toggleTheme}/>
-      <IconButton icon="ellipsis" label="更多选项" action={more}/>
+      <View ref={more.ref}><IconButton id="more-options" icon="ellipsis" label="更多选项" action={more.toggle}/></View>
+      <If when={more.open()}><NavigationMenu trigger={more} width={258} align="end" items={commands()}/></If>
     </View>
   </View>;
 }

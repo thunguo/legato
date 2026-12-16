@@ -1,3 +1,4 @@
+import {requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
 import { windowSize, effect, batch, cleanup, computed, signal, untracked } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
@@ -15,8 +16,8 @@ export type Route={id:string;reason:string;by?:string;eligible:string[];classifi
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
-export type Model={id:string;title:string;levels:string[]};
-export type Tab="diff"|"files"|"log"|"git";
+export type Model={id:string;title:string;levels:string[];isDefault?:boolean};
+export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
 type Page = "desk" | "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
@@ -40,7 +41,7 @@ export type CodexStatus = {
 };
 export type Turn = Omit<Job, "session"> & {
   round?:Group;codex?:CodexStatus|null;
-  usage?:number; options:{refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  elapsed?:number; usage?:number; options:{refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "tool"; body: string };
@@ -81,7 +82,7 @@ export function client() {
   const elsewhere=computed(()=>desk().places.filter(p=>p.id!==desk().id&&p.waiting>0));
   function manage(tab="项目",seq=0,id=0){deskTab.set(tab);cut.set(seq);point.set(id);go("desk");}
   const page = signal<Page>(landing), sid = signal(0), project = signal<string|null>(null);
-  const side = signal(true), searching = signal(false), query = signal("");
+  const side = signal(true);
   const choice = signal<Choice>({harness:"codex", plan:false});
   const teams=signal<Record<number,Instance[]>>({}),mode=signal<"compare"|"talk">("compare"),index=signal(0);
   const team=computed(()=>teams()[sid()]??[]),multi=computed(()=>team().length>1);
@@ -89,7 +90,23 @@ export function client() {
   const modes=new Map<number,"compare"|"talk">();
   const wf=flowState(()=>data().work,()=>sid());
   const decisions=computed(()=>data().reviews.filter(r=>r.state==="decision"));
-  const badge=computed(()=>decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+data().inbox.length+data().decisions.length+data().work.inbox.length);
+  function asking(id:number){return desk().advice.some(a=>a.question===id&&activeAdvice(a.state))}
+  const badge=computed(()=>decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+
+    data().decisions.length+new Set([...data().inbox.filter(q=>!asking(q.id)).map(requestKey),
+    ...data().work.inbox.filter(q=>!q.step.consult).map(flowKey)]).size);
+  const hasRequests=computed(()=>badge()>0||data().inbox.length>0||data().work.inbox.length>0);
+  const scrollOffsets=new Map<number,{y:number;turn:number;inset:number}>(),expanded=signal<Record<number,boolean>>({});
+  const projectTabs=new Map<string,string>(),reviewsDraft=new Map<string,ReviewPolicy>();
+  const humanDrafts=new Map<string,string>(),inboxKey=signal(""),inboxResult=signal("");
+  const answers=new Map<string,{feedback:string;typed:Record<string,string>;picked:Record<string,string[]>;consult:string;ask:boolean}>();
+  const activity=signal<"running"|"notifications">("running"),modelOpen=signal(false),showModel=signal(true);
+  const pages=signal<Page[]>([]);
+  function back(){const stack=pages();go(stack.at(-1)||"chat",true)}
+  const selectedAnswers=signal<Record<number,number>>({});
+  function selectAnswer(g:Group,id:number){
+    selectedAnswers.update(v=>({...v,[g.anchor]:id}));
+    if(compareId()===g.anchor)compareMember.set(id);
+  }
   const runningCount=computed(()=>data().active.filter(j=>!j.flow).length+data().work.running.length);
   const compareId=signal(0),compareMember=signal(0);
   const draft = signal(""), queue = signal(false);
@@ -100,7 +117,7 @@ export function client() {
   const busy = computed(() => jobs().length > 0 || !!current()?.turns.some(t=>t.round && ["queued","running"].includes(t.round.state)));
   const latest=computed(()=>current()?.turns.at(-1)?.round);
   const compareGroup=computed(()=>current()?.turns.find(t=>t.turn===compareId())?.round);
-  function compareFiles(g:Group,m:Member){compareId.set(g.anchor);compareMember.set(m.session);tab.set("diff");panel.set(true);}
+  function compareFiles(g:Group,m:Member){if(g.session!==sid())switchTo(g.session);show("diff");nodeChange.set(undefined);compareId.set(g.anchor);selectAnswer(g,m.session);}
   const target = computed(() => choice().harness);
   const tools = computed(() => data().tools);
   const agents=computed(()=>data().hub.filter(h=>h.usable||h.id==="codex"||h.id==="claude").map(h=>h.id));
@@ -121,6 +138,7 @@ export function client() {
     return (detail?.messages.filter(m=>m.seq>cursor).reduce((n,m)=>n+encodeURIComponent(m.body).replace(/%[0-9A-F]{2}/g,"_").length,0)??0)>192*1024;
   });
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
+  const editorPositions=new Map<string,{line:number;column:number}>();
   const editors=signal<Record<string,SourceFile>>({});
   const editKey=signal(""),jump=signal<{root:string;path:string;line:number;version?:number;issue?:string}|null>(null);
   function locate(root:string,path:string,line=1,version?:number,issue?:string){
@@ -130,18 +148,20 @@ export function client() {
   const focusEvent=signal(0);
   const panel=signal(false), floating=signal(false), tab=signal<Tab>("files"), archives=signal(false);
   const library=signal(blank),projectRoot=signal(""),inspect=signal(false),excluded=signal<string[]>([]),receipt=signal<Receipt|null>(null);
-  const inspectVisible=computed(()=>inspect()&&page()==="chat"&&!panel());
-  const flowVisible=computed(()=>!inspectVisible()&&wf.open()&&page()==="chat"&&!panel());
+  const inspectVisible=computed(()=>panel()&&tab()==="context"&&page()==="chat");
+  const flowVisible=computed(()=>panel()&&tab()==="flow"&&page()==="chat");
   const planning=computed(()=>wf.intent()>=0||(wf.intent()===-1&&!multi()&&!choice().plan&&plannerText(draft())));
-  const visiblePanel=computed(()=>panel()&&!!cwd()&&page()==="chat"&&!floating());
-  const visibleSide=computed(()=>side()&&(!inspectVisible()||windowSize().width>=1150)&&(flowVisible()?windowSize().width>=wf.width()+704:(!visiblePanel()||windowSize().width>=1090)));
+  const maximized=signal(false),terminalWindow=signal(false),forceSide=signal(false);
+  const visiblePanel=computed(()=>panel()&&page()==="chat"&&!floating());
+  const visibleSide=computed(()=>side()&&(!visiblePanel()||forceSide()||windowSize().width>=1192)&&!(visiblePanel()&&maximized()));
+  const compactPanel=computed(()=>visiblePanel()&&(maximized()||windowSize().width-(visibleSide()?244:0)<794));
   const changes=computed(()=>current()?.activity.filter(a=>a.kind==="diff")??[]);
   const events=computed(()=>{
     const a=current()?.activity||[];
     const done=new Set(a.filter(v=>v.kind!=="action").map(v=>v.turn+":"+v.data.key));
     return a.filter(v=>v.kind!=="action"||!done.has(v.turn+":"+v.data.key));
   });
-  const repoPage=signal("变更"),consoleOpen=signal(false),launcher=signal(""),panelWidth=signal(412);
+  const repoPage=signal("变更"),consoleOpen=signal(false),launcher=signal(""),panelWidth=signal(0);
   const dockLeft=signal(false),dockHeight=signal(248),commitJump=signal("");
   const layouts=signal<Record<string,{left:boolean;width:number;height:number;tab:Tab;repo:string}>>({});
   const layout=()=>({left:dockLeft(),width:panelWidth(),height:dockHeight(),tab:tab(),repo:repoPage()});
@@ -150,10 +170,77 @@ export function client() {
   }
   function applyLayout(root?:string|null){
     const next=root?layouts()[root]:undefined;
-    dockLeft.set(next?.left||false);panelWidth.set(next?.width||412);dockHeight.set(next?.height||248);
+    dockLeft.set(next?.left||false);panelWidth.set(next?.width||0);dockHeight.set(next?.height||248);
     tab.set(next?.tab||"files");repoPage.set(next?.repo||"变更");commitJump.set("");
   }
-  const show=(next:Tab)=>{compareId.set(0);tab.set(next);panel.set(true)};
+  const availableWidth=()=>windowSize().width-(visibleSide()?244:0);
+  const paneSize=computed(()=>compactPanel()?availableWidth():Math.max(374,Math.min(panelWidth()||Math.round(availableWidth()*.51),availableWidth()-403)));
+  const chatWidth=computed(()=>availableWidth()-(visiblePanel()?paneSize():0));
+  const trail=signal<Place[]>([]);
+  const nodeChange=signal<ChangeRef|undefined>(undefined);
+  const nodePatch=computed(()=>{
+    const ref=nodeChange();
+    if(!ref)return;
+    const step=wf.items().find(f=>f.id===ref.flow)?.runs.find(r=>r.id===ref.run)?.steps[ref.node];
+    const e=step?.evidence?.[ref.index];
+    if(!step||e?.kind!=="diff"||!e.body)return;
+    const patch=e.body.slice(Math.max(0,e.body.indexOf("--- ")));
+    const path=patch.match(/^\+\+\+ b\/(.+)$/m)?.[1]||"";
+    return {title:step.title,path,root:step.project||cwd(),patch};
+  });
+  function openPatch(index:number){
+    const change={flow:wf.fid(),run:wf.run()?.id||0,node:wf.selection(),index};
+    show("diff");compareId.set(0);nodeChange.set(change);
+  }
+  const position=():Place=>({change:nodeChange(),tab:tab(),event:focusEvent(),group:compareId(),member:compareMember(),file:editKey(),repo:repoPage()});
+  function visit(next:Tab){
+    tab.set(next);inspect.set(next==="context");wf.open.set(next==="flow");panel.set(true);
+    if(next==="context")void readLibrary();
+  }
+  function restorePlace(p:Place){
+    nodeChange.set(p.change);focusEvent.set(p.event);compareId.set(p.group);compareMember.set(p.member);
+    if(p.tab==="files")editKey.set(p.file);
+    if(p.tab==="git")repoPage.set(p.repo);
+    visit(p.tab);
+  }
+  function show(next:Tab,event=0){
+    if(page()!=="chat")go("chat");
+    if(["files","git"].includes(next)&&!cwd()){error.set("选择项目后可打开文件和 Git。");return}
+    const prev=panel()||tab()===next?trail():[],prior=prev.find(p=>p.tab===next);
+    trail.set(panel()?pushTrail(prev,position(),next):prev);
+    if(prior&&!event)restorePlace(prior);else visit(next);
+    if(next==="diff"&&(!prior||event)){nodeChange.set(undefined);compareId.set(0)}
+    if(event){focusEvent.set(event);compareId.set(0)}
+  }
+  function returnTool(){
+    const last=trail().at(-1);
+    if(!last){closePanel();return}
+    trail.set(trail().slice(0,-1));restorePlace(last);
+  }
+  function closePanel(){
+    maximized.set(false);floating.set(false);forceSide.set(false);panel.set(false);wf.open.set(false);inspect.set(false);
+  }
+  function togglePanel(){
+    if(floating()){floating.set(false);return}
+    if(panel()){closePanel();return}
+    visit(!cwd()&&["git","files"].includes(tab())?"flow":tab())
+  }
+  const view=()=>({place:position(),stack:trail(),open:panel(),file:editKey(),layout:layout(),expanded:maximized(),dock:consoleOpen(),
+    flow:wf.fid(),version:wf.version(),run:wf.runId(),node:wf.selection(),sub:wf.tab(),intent:wf.intent(),excluded:excluded(),receipt:receipt(),profile:profile(),index:index()});
+  const views=new Map<number,ReturnType<typeof view>>();
+  function resumeView(id:number){
+    const old=views.get(id);
+    closePanel();terminalWindow.set(false);modelOpen.set(false);consoleOpen.set(!!old?.dock);trail.set(old?.stack||[]);
+    nodeChange.set(old?.place.change);editKey.set(old?.file||"");wf.version.set(0);wf.runId.set(0);
+    if(!old){tab.set(cwd()?"files":"flow");return}
+    wf.select(old.flow,old.run,old.version,true);wf.selection.set(old.node);wf.intent.set(old.intent);
+    wf.tab.set(old.sub==="impact"?"map":old.sub);wf.open.set(false);
+    excluded.set(old.excluded);receipt.set(old.receipt);profile.set(old.profile);
+    panelWidth.set(old.layout.width);dockLeft.set(old.layout.left);dockHeight.set(old.layout.height);repoPage.set(old.layout.repo);
+    tab.set(old.place.tab);compareId.set(old.place.group);compareMember.set(old.place.member);focusEvent.set(old.place.event);
+    if(old.open){restorePlace(old.place);maximized.set(old.expanded)}
+  }
+
   const key=()=>[sid(),cwd(),target()].join(":");
   const projectPrefs=signal<Record<string,Access>>({});
   const overrides=signal<Record<string,Access>>({});
@@ -178,18 +265,39 @@ export function client() {
     const p=team()[i];if(!p||pending())return;
     index.set(i);choice.set({harness:p.harness,plan:false});queue.set(false);
   }
-  function add(h:Harness){
-    if(pending()||team().length>=4)return;
-    const first:Instance={...config(),profile:profile(),harness:target(),access:access()==="full"?"ask":access()};
-    if(access()==="full")permission("ask");
-    const next=[...(multi()?team():[first]),{harness:h,model:"",effort:"",access:h!=="pi"&&first.access==="ask"?"ask" as const:"read" as const}];
-    teams.set({...teams(),[sid()]:next});editInstance(next.length-1);
+  // The picker edits a private list. Nothing here changes the active recipients until Done.
+  function recipients():Instance[]{
+    if(multi())return team().slice();
+    if(target()==="auto")return [];
+    return [{...config(),profile:profile(),harness:target(),access:access()}];
   }
-  function remove(i:number){
+  function newRecipient(h:Harness):Instance{
+    return {harness:h,model:"",effort:"",access:cwd()&&h!=="pi"&&access()==="ask"?"ask":"read"};
+  }
+  function applyRecipients(next:Instance[]){
+    if(pending()||!next.length||next.length>4||next.some(m=>m.harness==="auto"))return;
+    const first=next[0],keep=Math.max(0,next.indexOf(instance()));
+    if(next.length===1){
+      select(first.harness);
+      profile.set(first.profile||"");configure(first.model,first.effort);
+      permission(first.access==="full"?"ask":first.access);
+      return;
+    }
+    if(access()==="full")permission("ask");
+    resetRoute();modelOpen.set(false);profile.set("");error.set("");
+    teams.set({...teams(),[sid()]:next.map(m=>({...m,access:!cwd()?"read":m.access==="full"?"ask":m.access}))});
+    editInstance(keep);
+  }
+  function configureAt(i:number,model:string,effort=""){
     if(pending())return;
-    const rest=team().filter((_,n)=>i!==n);
-    if(rest.length===1){select(rest[0].harness);profile.set(rest[0].profile||"");configure(rest[0].model,rest[0].effort);permission(rest[0].access);return;}
-    teams.set({...teams(),[sid()]:rest});editInstance(0);
+    if(!multi()){configure(model,effort);return}
+    teams.set({...teams(),[sid()]:team().map((p,j)=>i===j?{...p,model,effort}:p)});
+  }
+  function allEfforts(level:string){
+    if(pending()||!multi())return "";
+    const {members,skipped}=groupTune(team(),level,catalog());
+    teams.set({...teams(),[sid()]:members});
+    return skipped.length?skipped.join("、")+" 保持不变":"";
   }
   function host(){
     const next=[instance(),...team().filter((_,i)=>i!==index())];
@@ -210,13 +318,21 @@ export function client() {
     });
   }
   const catalog=signal<Partial<Record<Harness,Model[]>>>({}),loading=signal(false);
-  async function loadModels(){
-    if(loading())return;
-    const h=target();loading.set(true);
+  const catalogErrors=signal<Record<string,string>>({});
+  const loadingIds=new Set<string>();
+  async function loadModels(h=target(),force=false){
+    if(h==="auto"||loadingIds.has(h)||(!force&&catalog()[h]))return;
+    loadingIds.add(h);loading.set(true);catalogErrors.set({...catalogErrors(),[h]:""});
     try{
-      const rows=await request<Model[]>("models",{harness:h});
-      catalog.set({...catalog(),[h]:rows.filter(x=>x.id&&x.title)});
-    }catch(e){error.set((e as Error).message)}finally{loading.set(false)}
+      const rows=await request<Model[]>("models",{harness:h,_space:desk().id});
+      if(!stopped)catalog.set({...catalog(),[h]:(rows||[]).filter(x=>x.id&&x.title).map(m=>({...m,levels:m.levels||[]}))});
+    }catch(e){catalogErrors.set({...catalogErrors(),[h]:(e as Error).message})}
+    finally{loadingIds.delete(h);loading.set(loadingIds.size>0)}
+  }
+  function openModels(force=false){
+    if(page()!=="chat"||target()==="auto"||pending())return;
+    modelOpen.set(true);
+    for(const h of new Set(multi()?team().map(v=>v.harness):[target()]))void loadModels(h,force);
   }
   const materials=signal<Material[]>([]);
   const savedFiles=new Map<number,Material[]>();
@@ -266,8 +382,7 @@ export function client() {
     select(h);permission("read");draft.set(action);materials.set([{name,text:body}]);floating.set(false);
   }
   const sessions = computed(() => {
-    const q = query().trim().toLowerCase();
-    return data().sessions.filter(s => !s.hidden && !!s.archived===archives() && (!q || (s.title+" "+(s.cwd||"")).toLowerCase().includes(q)));
+    return data().sessions.filter(s => !s.hidden && !!s.archived===archives());
   });
   const projects = computed(() => {
     const shown=sessions();
@@ -316,7 +431,7 @@ export function client() {
             }
             choice.set({harness:last.harness,plan:!!last.plan_mode});
             targets.set(session,choice());
-            if(last.options.model)configure(last.options.model,last.options.effort||"");
+            if(!multi()&&(last.options.model||last.options.effort))configure(last.options.model||"",last.options.effort||"");
           }
         }
         if (!busy()) queue.set(false);
@@ -339,7 +454,7 @@ export function client() {
   function state(){
     const texts=Object.fromEntries(drafts);texts[sid()]=draft();
     const attachments=Object.fromEntries(savedFiles);attachments[sid()]=materials();
-    return {layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+    return {showModel:showModel(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
   async function restore(){
@@ -352,8 +467,8 @@ export function client() {
         editors.set(tabs);editKey.set(saved.editKey||Object.keys(tabs)[0]||"");
         for(const [k,a] of Object.entries(saved.attachments||{}))savedFiles.set(Number(k),a);
         materials.set(savedFiles.get(saved.session)||[]);lineDraft.set(saved.line||null);
-        layouts.set(saved.layouts||{});dockLeft.set(saved.dockLeft||false);dockHeight.set(saved.dockHeight||248);
-        panelWidth.set(saved.panelWidth||412);repoPage.set(saved.repoPage||"变更");side.set(saved.side);tab.set(saved.tab);panel.set(saved.panel);wf.fid.set(saved.flow);wf.open.set(saved.open);wf.draft.set(saved.graph);wf.base.set(saved.base);
+        showModel.set(saved.showModel!==false);trail.set(saved.path||[]);layouts.set(saved.layouts||{});dockLeft.set(saved.dockLeft||false);dockHeight.set(saved.dockHeight||248);
+        panelWidth.set(saved.panelWidth||0);repoPage.set(saved.repoPage||"变更");side.set(saved.side);tab.set(saved.open?"flow":saved.tab||"files");panel.set(!!(saved.panel||saved.open));wf.fid.set(saved.flow);wf.open.set(saved.open);wf.draft.set(saved.graph);wf.base.set(saved.base);
       }
     }catch(e){error.set((e as Error).message)}
     void refresh(true);
@@ -387,6 +502,12 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
+    const from=page();
+    if(from!=="chat")pages.set([...pages().filter(p=>p!=="chat"&&p!==from),from]);
+    else pages.set([]);
+    if(id===sid()&&(id||cwd===undefined||project()===cwd)){page.set("chat");return}
+    if(id===0&&cwd!==undefined&&project()!==cwd)views.delete(0);
+    if(sid()!==id)views.set(sid(),view());
     rememberLayout();restoreLine();jump.set(null);resetRoute();profile.set("");
     inspect.set(false);excluded.set([]);receipt.set(null);wf.stash();wf.fid.set(0);wf.open.set(false);modes.set(sid(),mode());drafts.set(sid(),draft());
     savedFiles.set(sid(),materials());
@@ -396,17 +517,18 @@ export function client() {
       panel.set(false);floating.set(false);focusEvent.set(0);
       materials.set(savedFiles.get(id)??[]);
       sid.set(id);index.set(0);mode.set(modes.get(id)??"compare");compareId.set(0); page.set("chat"); queue.set(false);
-      error.set(""); query.set(""); searching.set(false);
+      error.set("");
       if (id===0 && cwd!==undefined) {if(project()!==cwd){materials.set([]);savedFiles.delete(0);}project.set(cwd);}
       applyLayout(id?data().sessions.find(s=>s.session===id)?.cwd:project());
       choice.set(targets.get(id) ?? {harness:target(),plan:false});
-      if(team().length)editInstance(0);draft.set(drafts.get(id)??"");
+      resumeView(id);
+      if(team().length)editInstance(Math.min(views.get(id)?.index||0,team().length-1));draft.set(drafts.get(id)??"");
     });
     void refresh(true);
   }
   function select(harness:Harness,plan=false) {
     if (pending()) return;
-    resetRoute();profile.set("");
+    modelOpen.set(false);resetRoute();profile.set("");
     if(access()==="full")permission("ask");
     teams.set({...teams(),[sid()]:[]});index.set(0);mode.set("compare");targets.set(sid(),{harness,plan});
     choice.set({harness,plan});
@@ -434,9 +556,8 @@ export function client() {
   }
   function inspector(){
     if(pending())return;
-    if(inspectVisible()){inspect.set(false);return;}
-    library.set(blank);page.set("chat");panel.set(false);floating.set(false);receipt.set(null);inspect.set(true);
-    void readLibrary();
+    if(inspectVisible()){closePanel();return;}
+    library.set(blank);receipt.set(null);show("context");
   }
   async function inspectTurn(turn:number){
     const session=sid();
@@ -450,18 +571,32 @@ export function client() {
     excluded.update(a=>a.includes(k)?a.filter(x=>x!==k):[...a,k]);
     void readLibrary();
   }
+  const keepAutomation=signal(false),ruleEditing=signal(false);
   const autoSeed=signal<string|null>(null);
   const autoBypass=signal("");
   const autoIntent=computed(()=>draft()!==autoBypass()&&(/^\s*(\/auto(?:mation)?\b|创建自动化|新建自动化)/i.test(draft())||(/^\s*(每天|每周|每次提交|每隔)/.test(draft())&&!materials().length)));
   function createRule(){
     if(pending())return;
+    if(ruleEditing()){error.set("请先保存或退出已有的规则草稿。");go("automation");return}
     autoSeed.set(draft().replace(/^\s*(\/auto(?:mation)?\b|创建自动化|新建自动化)\s*/i,""));
     go("automation");
   }
-  function go(next:Page) {
-    if(next!=="automation")autoSeed.set(null);
-    if(pending()) return;
-    inspect.set(false);library.set(blank);floating.set(false);page.set(next); queue.set(false); error.set("");
+  function openInbox(ref:{turn?:number;session?:number;key?:string}){
+    const q=data().inbox.find(q=>ref.turn?q.turn===ref.turn:ref.session&&q.session===ref.session);
+    inboxKey.set(q?requestKey(q):ref.key||"");
+    go("inbox");
+  }
+  function go(next:Page,returning=false) {
+    if(pending())return;
+    const prev=pages();
+    if(returning)pages.set(prev.slice(0,-1));
+    else if(next==="chat")pages.set([]);
+    else if(next!==page())pages.set(prev.includes(next)?prev.slice(0,prev.indexOf(next)):[...prev,page()]);
+    if(next==="running"||next==="notifications")activity.set(next);
+    if(next==="automation")keepAutomation.set(true);
+    if(page()==="inbox"&&next!=="inbox"&&!hasRequests()){inboxKey.set("");inboxResult.set("")}
+    if(next!=="chat"){floating.set(false);terminalWindow.set(false);modelOpen.set(false)}
+    page.set(next);queue.set(false);error.set("");
     void refresh(true);
   }
   async function act(op:string,args:object={},done?:(v:any)=>void) {
@@ -478,16 +613,18 @@ export function client() {
     }
   }
   function openFlow(id?:number,run=0,v=0){
-    panel.set(false);floating.set(false);page.set("chat");
-    inspect.set(false);wf.select(id??(wf.fid()||wf.items()[0]?.id||0),run,v);
+    show("flow");
+    const key=id??(wf.fid()||wf.items()[0]?.id||0);
+    if(key!==wf.fid()||run||v)wf.select(key,run,v);
   }
   function toggleFlow(){
-    if(flowVisible()){wf.open.set(false);wf.intent.set(-1);}
+    if(flowVisible()){closePanel();wf.intent.set(-1);}
     else openFlow();
   }
   function planWith(id:number){
-    if(multi())select(target());
+    if(multi()){const host=team()[0];select(host.harness);configure(host.model,host.effort);profile.set(host.profile||"")}
     if(!flowVisible()||wf.fid()!==id)openFlow(id);
+    maximized.set(false);forceSide.set(false);
     wf.intent.set(id);queue.set(false);
   }
   function workflow(action:string,args:Record<string,unknown>={},done?:(r:any)=>void){
@@ -550,10 +687,22 @@ export function client() {
     }catch(e){if(seq===classification)error.set((e as Error).message)}
     finally{if(seq===classification)classifying.set(false)}
   }
+  const inDiscussion=computed(()=>multi()&&mode()==="talk"&&latest()?.mode==="talk"&&["running","paused"].includes(latest()?.state||""));
+  const speakers=signal<Record<number,number>>({});
+  const speaker=(g:Group)=>g.members.find(m=>m.session===speakers()[g.anchor])??g.members[0];
+  function chooseSpeaker(g:Group,session:number){speakers.update(v=>({...v,[g.anchor]:session}))}
+  const nextSpeaker=computed(()=>inDiscussion()?speaker(latest()!):undefined);
   function send(confirmed=false,immediate=false) {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
     if(classifying())return;
+    if(inDiscussion()){
+      if(materials().length){error.set("讨论插话只支持文字，请先移除附件");return}
+      const g=latest()!;
+      decide(g,{action:"intervene",text:draft(),member:speaker(g)?.session||0},()=>{
+        chooseSpeaker(g,0);draft.set("");
+      });return
+    }
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
     if(autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
@@ -611,8 +760,9 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
-    materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
+  return {editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
+    pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+    materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};
 }

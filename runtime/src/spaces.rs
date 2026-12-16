@@ -155,6 +155,62 @@ pub fn extras(db: &Connection, sid: i64, root: &str) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+// Match the inbox grouping in ui/workbench.ts. A request waiting for a
+// consultation stays visible, but is not a pending human decision.
+fn decision_count(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "WITH requests(key) AS (
+           SELECT CASE WHEN j.flow IS NOT NULL THEN 'workflow-'||j.flow||'-'||j.run
+                       WHEN b.anchor IS NOT NULL THEN 'round-'||b.anchor ELSE 'ask-'||q.id END
+           FROM questions q JOIN turns t ON q.turn=t.id
+           LEFT JOIN members b ON b.session=t.session
+           LEFT JOIN rounds g ON g.anchor=b.anchor
+           LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session)
+           WHERE q.state='pending' AND t.state='waiting' AND t.cancel=0
+             AND NOT EXISTS (SELECT 1 FROM consultations c JOIN turns a ON a.id=c.turn
+                             WHERE c.question=q.id AND a.state IN ('running','waiting','queued','blocked'))
+           UNION
+           SELECT 'workflow-'||w.id||'-'||json_extract(r.value,'$.id')
+           FROM workflows w,json_each(w.doc,'$.runs') r,json_each(r.value,'$.steps') st
+           WHERE w.active AND json_extract(r.value,'$.state') IN ('running','paused')
+             AND json_extract(st.value,'$.state')='human'
+             AND NOT coalesce(json_extract(st.value,'$.consult'),0)
+         )
+         SELECT (SELECT count(*) FROM requests)
+              + (SELECT count(*) FROM memories WHERE state='pending')
+              + (SELECT count(*) FROM rounds WHERE state IN ('choice','paused'))
+              + (SELECT count(*) FROM reviews WHERE state='decision')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+#[test]
+fn count_decisions_per_run_and_exclude_pending_consultations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(tmp.path()).unwrap().db;
+    db.execute_batch(
+        "INSERT INTO sessions(id,title,cwd) VALUES(1,'parent','.'),(2,'job','.'),(3,'job','.'),(4,'ask','.');
+         INSERT INTO workflows VALUES(1,1,'{\"runs\":[{\"id\":1,\"state\":\"running\",\"steps\":{}}]}',1);
+         INSERT INTO flow_jobs VALUES(2,1,1,'a',1),(3,1,1,'b',1);
+         INSERT INTO turns(id,session,client_key,harness,prompt,state) VALUES
+          (1,2,'a','codex','a','waiting'),(2,3,'b','codex','b','waiting'),(3,4,'c','codex','c','queued');
+         INSERT INTO questions(id,turn,native_key,fields,state) VALUES
+          (1,1,'a','[]','pending'),(2,2,'b','[]','pending');",
+    )
+    .unwrap();
+    assert_eq!(decision_count(&db).unwrap(), 1);
+    db.execute("UPDATE questions SET state='submitted' WHERE id=1", [])
+        .unwrap();
+    assert_eq!(decision_count(&db).unwrap(), 1);
+    db.execute("INSERT INTO consultations VALUES(4,2,3,'why')", [])
+        .unwrap();
+    assert_eq!(decision_count(&db).unwrap(), 0);
+    db.execute("UPDATE turns SET state='done' WHERE id=3", [])
+        .unwrap();
+    assert_eq!(decision_count(&db).unwrap(), 1);
+}
+
 pub(crate) fn info(store: &Store, sid: i64) -> Result<Value> {
     let (top, id) = base(&store.home);
     let db = &store.db;
@@ -162,20 +218,14 @@ pub(crate) fn info(store: &Store, sid: i64) -> Result<Value> {
     for place in &mut places {
         let dir = folder(top, s(&place["id"]))?;
         if let Ok(conn) = read(&dir) {
-            place["waiting"]=json!(conn.query_row("SELECT (SELECT count(*) FROM questions WHERE state='pending')+(SELECT count(*) FROM memories WHERE state='pending')+(SELECT count(*) FROM rounds WHERE state IN ('choice','paused'))+(SELECT count(*) FROM workflows w,json_each(w.doc,'$.runs') r,json_each(r.value,'$.steps') st WHERE w.active AND json_extract(st.value,'$.state')='human')",[],|r|r.get::<_,i64>(0)).unwrap_or_default());
-            let count = conn
-                .query_row(
-                    "SELECT count(*) FROM reviews WHERE state='decision'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or_default();
-            place["waiting"] = json!(place["waiting"].as_i64().unwrap_or_default() + count);
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            place["waiting"] = json!(if version >= 9 {
+                decision_count(&conn)?
+            } else {
+                conn.query_row("SELECT (SELECT count(*) FROM questions WHERE state='pending')+(SELECT count(*) FROM memories WHERE state='pending')+(SELECT count(*) FROM rounds WHERE state IN ('choice','paused'))+(SELECT count(*) FROM workflows w,json_each(w.doc,'$.runs') r,json_each(r.value,'$.steps') st WHERE w.active AND json_extract(st.value,'$.state')='human')",[],|r|r.get::<_,i64>(0)).unwrap_or_default()
+            });
             // An inactive space may still use the previous schema until selected.
-            if place["id"] != id
-                && place["waiting"] != 0
-                && conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 9
-            {
+            if place["id"] != id && place["waiting"] != 0 && version >= 9 {
                 place["questions"] = Store {
                     db: conn,
                     home: dir,

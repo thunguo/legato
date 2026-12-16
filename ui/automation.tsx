@@ -181,7 +181,7 @@ function RunHistory(p:Props&{r:Rule}){
        <View style={{...wrap,paddingLeft:18}}>
         <Chip id={"continue-"+v().session} label="打开会话" action={()=>c.switchTo(v().session)}/>
         <If when={v().flow}><Chip label="打开工作流" action={()=>{c.switchTo(v().session);c.openFlow(v().flow!)}}/></If>
-        <If when={v().state==="waiting"}><Chip label="前往收件箱" on action={()=>c.go("inbox")}/></If>
+        <If when={v().state==="waiting"}><Chip label="前往收件箱" on action={()=>c.openInbox({session:v().session})}/></If>
        </View>
       </View>
     }</Each>
@@ -376,7 +376,8 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
  </Scroll>;
 }
 export function Automation(p:Props){
- const {c}=p,selected=signal(0),editing=signal(c.autoSeed()!==null);
+ const {c}=p,selected=signal(0),editing=c.ruleEditing;
+ effect(()=>{if(c.autoSeed()!==null){selected.set(0);editing.set(true)}});
  const current=computed(()=>c.data().automation.rules.find(r=>r.id===selected()));
  return <If when={editing()} else={
   <If when={current()} else={<RuleList c={c} add={()=>editing.set(true)} show={id=>selected.set(id)}/>}>{v=>

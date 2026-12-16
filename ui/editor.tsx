@@ -72,7 +72,7 @@ export function Files(p:Props){
   function put(f:SourceFile){c.editors.update(all=>({...all,[keyOf(f)]:f}));}
   function close(f:SourceFile){
     const k=keyOf(f),all={...c.editors()};
-    delete all[k];c.editors.set(all);
+    c.editorPositions.delete(k);delete all[k];c.editors.set(all);
     if(c.editKey()===k)c.editKey.set(tabs().length?keyOf(tabs()[0]):"");
   }
   function open(root:string,path:string,line?:number,version?:number,issue?:string){
@@ -80,6 +80,7 @@ export function Files(p:Props){
     if(line&&old&&dirty(old)){c.error.set("本地有未保存的修改，已保留草稿。请先核对版本再定位。");c.editKey.set(k);return;}
     if(old&&!line){c.editKey.set(k);return;}
     void c.act("read",{...args(root),path,version},(value:string)=>{
+      if(line)c.editorPositions.delete(k);
       put({root,path,original:value,value,line,issue});c.editKey.set(k);
     });
   }
@@ -140,9 +141,16 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
     editor?.setSelections([{anchor:pos,head:pos}]);editor?.revealPosition(pos,true);
     selection.set({anchor:pos,head:pos});
   }
+  const key=keyOf(f());
+  const initialLine=computed(()=>f().line);
   effect(()=>{
-    const line=f().line;
-    if(line){const id=requestAnimationFrame(()=>goto(line));return ()=>cancelAnimationFrame(id);}
+    const line=initialLine(),saved=c.editorPositions.get(key);
+    const id=requestAnimationFrame(()=>{
+      if(saved&&c.editorPositions.has(key)){
+        editor?.setSelections([{anchor:saved,head:saved}]);editor?.revealPosition(saved,true);
+      }else if(line)goto(line);
+    });
+    return ()=>cancelAnimationFrame(id);
   });
   async function verify(){
     if(closed||reading||c.pending())return;
@@ -227,7 +235,7 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
       onSearchChange={e=>count.set(e.result.count)} onFindWithSelection={e=>{query.set(e.query);finding.set(true)}}
       onLineNumberPress={e=>goto(e.line+1)}
       onCompletionRequest={e=>editor?.presentCompletions(e.id,suggestions(f(),e.query))}
-      onSelectionChange={e=>{if(e.selections[0])selection.set(e.selections[0])}}
+      onSelectionChange={e=>{if(e.selections[0]){selection.set(e.selections[0]);c.editorPositions.set(key,e.selections[0].head)}}}
       style={{flex:1}} onFocus={()=>void verify()} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,issue:undefined,line:undefined})}}/>
     <If when={report().length}><View role="button" onPress={()=>choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>goto(report()[i].range.start.line+1))} style={{...row,padding:9,gap:6}}>
       <Icon name="circle_alert" color={t().orange} size={13}/><Text style={{...muted(12),flex:1,numberOfLines:1}}>{report().length} 项 · {report()[0]?.message}</Text>

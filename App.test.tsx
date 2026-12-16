@@ -29,8 +29,128 @@ test("blank messages stay disabled and navigation restores the composer",async()
   await app.press("id:search");
   await app.type("id:query","查询");
   await app.press("结束搜索");
+  await app.press("活动");
+  await app.press("通知");
   await app.press("运行中");
   await app.press("新会话");
   expect(app.shows("id:composer")).toBe(true);
 },15000);
 
+test("a narrow split keeps the model control and composer inside the conversation",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
+  await app.waitFor("id:composer");
+  await app.press("新会话");
+  if(app.shows("id:close-panel"))await app.press("id:close-panel");
+  await app.clear("id:composer");
+  await app.type("id:composer","未发送的分工草稿");
+  await app.press("id:target");
+  await app.press("id:pick-codex");
+  await app.press("id:compose-workflow");
+  await app.waitFor("id:flow-board");
+  expect(app.shows("id:tool-back")).toBe(false);
+  for(const width of [1220,1090,1089,930,820]){
+    await app.setViewport(width,width===820?540:790);
+    await app.wait(90);
+    const input=app.layout("id:composer")!,send=app.layout("id:send")!,model=app.layout("id:models")!,panel=app.layout("id:flow-board")!;
+    expect(input.width>280).toBe(true);
+    expect(send.x+send.width<=panel.x).toBe(true);
+    expect(model.width>=40&&!model.clipped).toBe(true);
+  }
+  const left=app.layout("id:show-sidebar")!.x;
+  expect(left>=92).toBe(true);
+  await app.press("id:tool-switch");
+  await app.press("id:move-panel");
+  expect(app.layout("id:tool-switch")!.x).toBe(left);
+  await app.press("id:tool-switch");
+  await app.press("id:move-panel");
+  await app.press("id:tool-switch");
+  await app.press("id:tab-context");
+  await app.press("id:expand-panel");
+  expect(app.layout("id:tool-back")!.x).toBe(left);
+  await app.press("id:expand-panel");
+  await app.press("id:tool-back");
+  expect(app.shows("id:flow-board")).toBe(true);
+  await app.press("id:close-panel");
+  expect(app.shows("id:tool-switch")).toBe(false);
+  expect(app.value("id:composer")).toBe("未发送的分工草稿");
+},20000);
+
+test("recipient changes are staged, copies are independent and Escape cancels",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
+  await app.waitFor("id:composer");await app.press("新会话");
+  const id=(name:string)=>app.press("id:"+name);
+  const has=(name:string)=>app.shows("id:"+name);
+  await app.clear("id:composer");await app.type("id:composer","保留这个草稿");
+  await id("target");await id("pick-codex");await id("target");
+  expect(has("add-codex")).toBe(false);
+  await id("toggle-multi");
+  expect(has("pick-auto")).toBe(false);
+  await id("recipient-0");expect(app.enabled("id:apply-team")).toBe(false);
+  await app.keyboard.press("escape");expect(has("toggle-multi")).toBe(false);
+  await id("target");await id("toggle-multi");await id("duplicate-0");
+  expect(has("recipient-1")).toBe(true);expect(has("team-mode")).toBe(false);
+  await id("apply-team");expect(has("team-mode")).toBe(true);
+  await id("target");await id("duplicate-1");await id("duplicate-0");
+  expect(has("recipient-3")).toBe(true);expect(has("duplicate-0")).toBe(false);
+  await app.keyboard.press("escape");await id("target");
+  expect(has("recipient-1")).toBe(true);expect(has("recipient-2")).toBe(false);
+  await id("recipient-0");await id("apply-team");
+  expect(has("team-mode")).toBe(false);
+  expect(app.value("id:composer")).toBe("保留这个草稿");
+},20000);
+
+test("composer popovers keep the team and draft when dismissed or changed",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos",colorScheme:"dark"});
+  const id=(name:string)=>app.press("id:"+name);
+  const has=(name:string)=>app.shows("id:"+name);
+  await app.waitFor("id:composer");await app.press("新会话");
+  await app.clear("id:composer");await app.type("id:composer","对比方案");
+  await id("target");await id("pick-codex");await id("target");await id("toggle-multi");
+  await id("duplicate-0");await id("apply-team");
+  await id("team-mode");expect(has("mode-compare")).toBe(true);
+  await app.keyboard.press("escape");expect(has("mode-talk")).toBe(false);
+  await id("team-mode");await id("mode-talk");
+  expect(app.texts()).toContain("讨论");
+  await id("team-mode");await id("mode-compare");
+  expect(app.texts()).toContain("并行");
+  await id("target");expect(has("recipient-1")).toBe(true);
+  await app.keyboard.press("escape");
+  await id("references");expect(app.texts()).toContain("引用会话或结果");
+  await app.keyboard.press("escape");
+  expect(app.value("id:composer")).toBe("对比方案");
+},20000);
+
+test("search stays outside the sidebar and restores the conversation",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
+  await app.waitFor("id:composer");
+  await app.clear("id:composer");await app.type("id:composer","尚未发送");
+  const top=app.layout("id:search")!.y;
+  await app.press("id:search");
+  expect(app.layout("id:search")!.y).toBe(top);
+  await app.type("id:query","不存在的会话_0902");
+  expect(app.shows("id:clear-search")).toBe(true);
+  await app.press("id:clear-search");
+  expect(app.value("id:query")).toBe("");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:query")).toBe(false);
+  expect(app.value("id:composer")).toBe("尚未发送");
+},15000);
+
+test("navigation menus stay anchored, dismiss cleanly and keep the draft",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos",colorScheme:"dark"});
+  const id=(name:string)=>app.press("id:"+name);
+  await app.waitFor("id:device");
+  await app.press("新会话");await app.clear("id:composer");await app.type("id:composer","保留这份草稿");
+  await id("device");
+  const trigger=app.layout("id:device")!,footer=app.layout("id:local-service")!;
+  expect(footer.y+footer.height<=trigger.y).toBe(true);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:local-service")).toBe(false);
+  await id("more-options");
+  expect(app.shows("id:more-commands")).toBe(true);
+  await app.keyboard.press("down");await app.keyboard.press("down");await app.keyboard.press("enter");
+  expect(app.shows("id:palette-query")).toBe(true);
+  expect(app.shows("id:more-commands")).toBe(false);
+  await app.keyboard.press("escape");
+  expect(app.value("id:composer")).toBe("保留这份草稿");
+},20000);

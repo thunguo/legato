@@ -1,4 +1,4 @@
-import {Canvas,View,Text,signal,computed,PanResponder,effect} from "nsh";
+import {Canvas,View,Text,signal,computed,PanResponder,effect,untracked} from "nsh";
 import {type Client,type Harness,nameOf} from "./client";
 import {type Graph,type Node,kinds,phase,conditions} from "./flow";
 import {Button,Icon,IconButton,row,muted,text,theme as t,center} from "./common";
@@ -65,7 +65,11 @@ export function GraphCanvas(p:Props){
  });
  const zoom=computed(()=>scale()||Math.max(.36,Math.min(1,(width()-42)/bounds().w,(height()-74)/bounds().h)));
  function fit(){scale.set(0);offset.set({x:0,y:0});}
- effect(()=>{w.fid();w.version();fit()});
+ const key=()=>[c.sid(),w.fid(),w.version(),w.runId()].join("/");
+ effect(()=>{
+   const saved=w.viewports.get(key());scale.set(saved?.scale||0);offset.set(saved?.offset||{x:0,y:0});
+ });
+ effect(()=>{w.viewports.set(key(),{scale:scale(),offset:offset()})});
  const positions=computed(()=>layout().map(n=>({
    id:n.id,x:width()/2+offset().x+(n.x+(drag().id===n.id?drag().x:0)-bounds().x-bounds().w/2)*zoom(),
    y:(height()-44)/2+offset().y+(n.y+(drag().id===n.id?drag().y:0)-bounds().y-bounds().h/2)*zoom()

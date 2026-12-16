@@ -27,7 +27,7 @@ export function Source(p:Props&{label:string;value:string}){
  const {c}=p,dragging=signal(false);
  const add=()=>c.addMaterial(p.label,p.value);
  const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)>5,onPanResponderGrant:()=>dragging.set(true),
-   onPanResponderRelease:e=>{dragging.set(false);if(c.flowVisible()&&e.pageX>=windowSize().width-c.wf.width())add();},
+   onPanResponderRelease:e=>{dragging.set(false);if(c.flowVisible()&&e.pageX>=windowSize().width-c.paneSize())add();},
    onPanResponderTerminate:()=>dragging.set(false)});
  return <View {...pan.panHandlers} role="button" accessibilityLabel="引用到工作流" tooltip="点击或拖到画布 · 引用到选中节点或创建新步骤" onPress={add}
   style={{...row,padding:6,borderRadius:7,gap:4}} hoverStyle={{backgroundColor:t().hover}}>
@@ -76,8 +76,8 @@ export function FlowCards(p:Props&{after:number}){
 }
 
 export function Human(p:Props&{q:Decision}){
- const {c}=p,note=signal(""),expanded=signal(false);
- const respond=(action:string,pass?:boolean)=>c.workflow(action,{flow:p.q.flow,run:p.q.run,session:p.q.session,rev:p.q.rev,node:p.q.node,pass,text:note(),harness:c.target()},()=>note.set(""));
+ const {c}=p,key=[p.q.flow,p.q.run,p.q.node].join("/"),note=signal(c.humanDrafts.get(key)||""),expanded=signal(false);
+ const respond=(action:string,pass?:boolean)=>c.workflow(action,{flow:p.q.flow,run:p.q.run,session:p.q.session,rev:p.q.rev,node:p.q.node,pass,text:note(),harness:c.target()},()=>{note.set("");c.humanDrafts.delete(key);c.inboxResult.set(p.q.step.title+" · "+(action==="consult"?"已发送追问":pass?"已通过":"已拒绝"))});
  return <View style={card()} testID={"human-"+p.q.node}>
    <View style={{...row,gap:7}}><Icon name="inbox" color={t().blue}/><Text style={{...text(14,600),flex:1}}>{p.q.title} · {p.q.step.title}</Text>
      <Tool label="查看画布" action={()=>{c.switchTo(p.q.session);c.openFlow(p.q.flow,p.q.run,p.q.version)}}/>
@@ -86,12 +86,12 @@ export function Human(p:Props&{q:Decision}){
    <Body value={p.q.step.input||""} lines={expanded()?undefined:5}/>
    <Tool label={expanded()?"收起":"完整上下文"} action={()=>expanded.set(!expanded())}/>
    <Each of={p.q.step.questions||[]} key="index">{q=><View style={{gap:5}}><Body value={q().text}/><Body value={q().answer||"正在追问…"}/></View>}</Each>
-   <Field id="human-note" hint="补充决定，或先追问…" value={note()} set={s=>note.set(s)} multi/>
+   <Field id="human-note" hint="补充决定，或先追问…" value={note()} set={s=>{note.set(s);c.humanDrafts.set(key,s)}} multi/>
    <View style={{...row,gap:7,flexWrap:"wrap"}}>
-     <Button label={"追问 "+nameOf(c.target())} disabled={!note().trim()||!!p.q.step.consult} action={()=>respond("consult")}/>
+     <Button label={"追问 "+nameOf(c.target())} disabled={c.pending()||!note().trim()||!!p.q.step.consult} action={()=>respond("consult")}/>
      <View style={{flex:1}}/>
-     <Button label="拒绝" disabled={!!p.q.step.consult} action={()=>respond("reply",false)}/>
-     <Button id="human-yes" label="通过" primary disabled={!!p.q.step.consult} action={()=>respond("reply",true)}/>
+     <Button label="拒绝" disabled={c.pending()||!!p.q.step.consult} action={()=>respond("reply",false)}/>
+     <Button id="human-yes" label="通过" primary disabled={c.pending()||!!p.q.step.consult} action={()=>respond("reply",true)}/>
    </View>
  </View>;
 }
@@ -224,17 +224,19 @@ function Evidence(p:Props&{st:Step}){
      <If when={p.st.output}><Pin c={c} label="引用结果" source={{kind:"node",session:c.sid(),id:w.fid(),run:w.run()?.id,node:w.selection()}}/></If>
      <If when={p.st.state==="failed"||p.st.pass===false}><Button label="重试这一步" action={()=>c.workflow("retry")}/></If>
      <If when={!live(w.run())}><Button label="从这里新开运行" action={()=>c.workflow("restart")}/></If>
-     <If when={p.st.state==="human"||["choice","waiting"].includes(p.st.phase||"")}><Button id="flow-inbox" label="去收件箱" action={()=>c.go("inbox")}/></If>
+     <If when={p.st.state==="human"||["choice","waiting"].includes(p.st.phase||"")}><Button id="flow-inbox" label="去收件箱" action={()=>c.openInbox({key:p.st.phase==="choice"&&p.st.group?"team-"+p.st.group.anchor:"workflow-"+w.fid()+"-"+w.run()?.id})}/></If>
    </View>
    <If when={full()}><Body value={p.st.input||""}/></If>
    <If when={p.st.queue}><Body value={"正在等候写入 · "+p.st.queue}/></If>
    <If when={p.st.progress?.label}><Text style={muted(12)}>{p.st.progress?.label}</Text></If>
    <If when={p.st.progress?.text}><Body value={p.st.progress?.text||""} lines={8}/></If>
    <If when={p.st.output}><Body value={p.st.output||""}/></If>
-   <Each of={p.st.evidence||[]} key="index">{e=>
+   <Each of={p.st.evidence||[]} key="index">{(e,i)=>
      <View style={{padding:9,gap:6,borderRadius:8,backgroundColor:t().fill}}>
        <View style={{...row}}><Text style={{...muted(12,550),flex:1}}>{e().label}</Text><Tool label="引用" action={()=>c.attach(e().label,e().body)}/></View>
-       <Body value={e().body}/>
+       <If when={e().kind==="diff"} else={<Body value={e().body}/>}>
+         <Button id={"node-diff-"+i()} label="查看差异" icon="file_diff" action={()=>c.openPatch(i())}/>
+       </If>
      </View>
    }</Each>
    <If when={p.st.group}>{g=><RoundView c={c} g={g()} inbox/>}</If>
@@ -375,26 +377,21 @@ function Controls(p:Props){
 }
 
 export function FlowPanel(p:Props){
- const {c}=p,w=c.wf;
- let start=0;
- const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=w.width()},onPanResponderMove:(_,e)=>w.panelWidth.set(start-e.dx)});
+ const {c}=p,w=c.wf,editing=signal("");
+ const nodeKey=()=>[w.fid(),w.number(),w.selection()].join("/");
  function pick(){
    const list=w.items();
    choose([...list.map(f=>f.title+" · "+f.id),"新工作流"],(_,i)=>c.openFlow(list[i]?.id||0));
  }
- return <View style={{width:w.width(),flexDirection:"row",backgroundColor:t().paper}} testID="flow-board">
-   <View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center"}} hoverStyle={{backgroundColor:t().faint}}>
-     <View style={{width:1,flex:1,backgroundColor:t().border}}/>
-   </View>
+ return <View style={{flex:1,minHeight:0,flexDirection:"row",backgroundColor:t().paper}} testID="flow-board">
    <View style={{flex:1,minWidth:0}}>
-     <View style={{...row,height:56,gap:6,paddingHorizontal:13}} desktop={{windowDrag:true}}>
-       <Icon name="git_branch" color={t().blue}/>
+     <View style={{...row,height:40,gap:6,paddingHorizontal:15}}>
        <View role="button" onPress={pick} style={{...row,gap:4,flex:1}}>
          <Text style={{...text(14,600),flexShrink:1,numberOfLines:1}}>{w.current()?.title||"工作流"}</Text>
          <Icon name="chevron_down" size={13}/>
        </View>
        <IconButton id="new-flow" label="新工作流" icon="plus" action={()=>c.planWith(0)}/>
-       <IconButton id="close-flow" label="收起画布" icon="x" action={c.toggleFlow}/>
+
      </View>
      <Controls c={c}/>
      <If when={w.tab()==="map"}>
@@ -414,11 +411,14 @@ export function FlowPanel(p:Props){
          <View style={{maxHeight:"48%",borderTopWidth:1,borderColor:t().border}}>
            <View style={{...row,gap:6,paddingHorizontal:14,paddingVertical:5}}>
              <Text style={{...text(13,600),flex:1,numberOfLines:1}}>{n().id} · {n().title}</Text>
+             <If when={!w.draft()}><Tool id="edit-node" label={editing()===nodeKey()?"完成":"编辑下一版"} action={()=>editing.set(editing()===nodeKey()?"":nodeKey())}/></If>
              <IconButton label="收起详情" icon="x" id="close-step" action={()=>w.selection.set("")}/>
            </View>
            <Scroll style={{flexShrink:1}} contentStyle={{paddingHorizontal:16,paddingBottom:22,gap:11}}>
              <If when={w.step()}>{st=><Evidence c={c} st={st()}/>}</If>
-             <Inspector c={c} n={n()}/>
+             <If when={w.draft()||editing()===nodeKey()} else={<Body value={n().prompt} lines={4}/>}>
+               <Inspector c={c} n={n()}/>
+             </If>
            </Scroll>
          </View>
        }</If>

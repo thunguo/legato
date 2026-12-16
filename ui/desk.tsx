@@ -193,7 +193,7 @@ function History(p:Props){const c=p.c;
  </View>;
 }
 function Search(p:Props){const c=p.c;
- const query=signal(c.query()),hits=signal<{title:string;session:number;text:string}[]>([]),searched=signal(false);
+ const query=signal(""),hits=signal<{title:string;session:number;text:string}[]>([]),searched=signal(false);
  function find(){c.deskAction("search",{query:query()},r=>{hits.set(r);searched.set(true)})}
  return <View style={{gap:12}}>
   <Text style={text(22,620)}>搜索「{c.here()}」</Text>
