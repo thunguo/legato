@@ -1,0 +1,59 @@
+name: Agent connection or handoff
+description: An agent is missing, won't connect, receives the wrong task, or loses context.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a made-up example if possible. Never paste credentials, private conversations, or unedited logs.
+        You can report what you already observed without running another paid request.
+
+  - type: input
+    id: agents
+    attributes:
+      label: Which agents were involved?
+      description: Include versions and how you installed each agent if known. For a switch, list the agents in order.
+      placeholder: Claude Code CLI → Codex bundled with ChatGPT → Claude Code CLI
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where did the problem first appear?
+      options:
+        - Finding an installed agent
+        - Signing in or checking the connection
+        - Choosing an agent or routing a task
+        - Sending a message or receiving a response
+        - Switching agents or resuming a conversation
+        - Running a tool or handling an approval
+        - Other or unsure
+    validations:
+      required: true
+
+  - type: textarea
+    id: sequence
+    attributes:
+      label: What did you do, and what happened instead?
+      description: Include what you expected and whether this happened in a conversation, workflow, or automation.
+      placeholder: |
+        In a new conversation, I asked agent A to remember the word "orchid".
+        I switched to agent B and asked for the word. I expected "orchid",
+        but agent B said it had no earlier messages.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Legato version and operating system
+      placeholder: Legato 0.10.0 on macOS 15.6, Apple M3
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Connection or context details
+      description: If available, share a redacted error, the connection status, or whether the context inspector showed the missing material.

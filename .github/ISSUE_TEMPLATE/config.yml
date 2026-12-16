@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setup and common questions
+    url: https://github.com/thunguo/legato/blob/main/README.md#get-started
+    about: Check supported agents, build instructions, and how Legato handles your data.

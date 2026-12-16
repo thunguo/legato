@@ -1,0 +1,32 @@
+name: Suggest a feature
+description: Describe a task that could be easier in Legato.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A real example helps us understand the request. Please replace any private details before posting.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Tell us where you get stuck or which steps you keep repeating.
+      placeholder: I review several projects every morning and open each run separately to find the ones that need attention.
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Describe what you would like to do in Legato. A short before-and-after example is enough.
+      placeholder: I could see all failed overnight reviews in one place and open each one at the failed step.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or examples
+      description: Share what you do today, a sketch, or a link to a related request.

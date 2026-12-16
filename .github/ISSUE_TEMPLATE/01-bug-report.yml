@@ -1,0 +1,53 @@
+name: Report a bug
+description: Something went wrong in the app, editor, or a background task.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If an agent won't connect or loses context, use the **Agent connection or handoff** form.
+        This report is public. Remove secrets, private code, and personal details from examples and screenshots.
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Tell us what you were trying to do and what went wrong.
+      placeholder: After I switched projects, the editor showed the first project's unsaved draft.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: If it only happened once, describe the last few actions you remember.
+      placeholder: |
+        1. Open two projects that both contain a README.
+        2. Edit the first README without saving.
+        3. Switch projects and open the other README.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      placeholder: Each project should keep its own draft.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Legato version and operating system
+      description: For a source build, include the commit if you know it.
+      placeholder: Legato 0.10.0 on macOS 15.6, Apple M3
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Supporting details
+      description: A cropped screenshot, short error message, or the last version that worked can help. Please leave out full logs and local databases.
