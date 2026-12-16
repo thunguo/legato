@@ -1,0 +1,180 @@
+import {View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type InputRef, type JSX} from "nsh";
+import {Input, Switch} from "nsh/base";
+import {type Client, nameOf} from "./client";
+import {Icon, IconButton, text, muted, row, theme as t, dark} from "./common";
+import {NavigationMenu, menuTrigger} from "./navigationMenu";
+import {HubSection} from "./hub";
+import {Spaces} from "./desk";
+
+const sections=[
+ {name:"通用",icon:"sliders_horizontal",id:"settings-general",keywords:"外观 主题 浅色 深色 跟随系统 对话 输入框 模型 推理强度 effort 通知 登录启动 后台服务"},
+ {name:"执行者",icon:"layers",id:"open-hub",keywords:"本机连接 检测 工具 Harness ACP 登录"},
+ {name:"执行者配置",icon:"settings_2",id:"hub-执行者配置",keywords:"模型 权限 项目 配置 指令"},
+ {name:"Skills 与 MCP",icon:"terminal",id:"hub-Skills 与 MCP",keywords:"技能 扩展 插件 服务"},
+ {name:"自动路由",icon:"git_branch",id:"hub-自动路由",keywords:"默认执行者 首选 备用 分类 规则 关键词"},
+ {name:"记忆",icon:"archive",id:"settings-memory",keywords:"上下文 个人偏好 工作空间记忆 共享"},
+ {name:"工作空间",icon:"folder",id:"open-spaces",keywords:"创建 切换 重命名 workspace"},
+ {name:"快捷键",icon:"square_pen",id:"settings-shortcuts",keywords:"键盘 命令 快捷方式"},
+ {name:"关于 Legato",icon:"circle_help",id:"settings-about",keywords:"版本 构建号 客户端 build"}
+] as const;
+type Category=typeof sections[number]["name"];
+type Props={c:Client};
+
+function Option(p:{id:string;label:string;hint:string;on:boolean;disabled?:boolean;change:(on:boolean)=>void}){
+ return <View style={{...row,gap:18,paddingVertical:15,borderTopWidth:1,borderColor:t().line}}>
+  <View style={{flex:1,gap:5}}>
+   <Text style={{...text(14,500),lineHeight:20}}>{p.label}</Text>
+   <Text style={{...muted(12),lineHeight:18}}>{p.hint}</Text>
+  </View>
+  <Switch testID={p.id} checked={p.on} disabled={p.disabled} accessibilityLabel={p.label} accessibilityHint={p.hint}
+   hitSlop={5} onChange={e=>p.change(e.checked)} style={{opacity:p.disabled?0.55:1}}
+   trackStyle={{width:34,height:21,padding:2,borderRadius:11,alignItems:p.on?"flex-end":"flex-start",
+    backgroundColor:p.on?"#3c6fe8":dark()?"#51535d":"#c4c7ce"}}
+   thumbStyle={{width:17,height:17,borderRadius:9,backgroundColor:"#fff",boxShadow:"0 1px 2px #00000030"}}/>
+ </View>;
+}
+
+function Appearance(){
+ const menu=menuTrigger();
+ // The host reports the effective theme, including changes made from the View menu.
+ return <View style={{...row,paddingVertical:14,gap:8}}>
+  <Text style={{...text(14,500),flex:1}}>外观</Text>
+  <View ref={menu.ref} role="button" testID="settings-theme" accessibilityLabel="选择外观"
+   accessibilityState={{expanded:menu.open()}} onPress={menu.toggle}
+   style={{...row,gap:8,paddingHorizontal:10,height:30,backgroundColor:t().fill,borderRadius:8}}
+   hoverStyle={{backgroundColor:t().line}}>
+   <Icon name={dark()?"moon":"sun"} size={14}/>
+   <Text style={text(13,500)}>{dark()?"深色":"浅色"}</Text>
+   <Icon name="chevron_down" size={12}/>
+  </View>
+  <If when={menu.open()}>
+   <NavigationMenu trigger={menu} align="end" width={158} items={[
+    {id:"appearance-light",label:"浅色",icon:"sun",selected:!dark(),action:()=>setColorScheme("light")},
+    {id:"appearance-dark",label:"深色",icon:"moon",selected:dark(),action:()=>setColorScheme("dark")},
+    {id:"appearance-system",label:"跟随系统",icon:"laptop",action:()=>setColorScheme("system")}
+   ]}/>
+  </If>
+ </View>;
+}
+
+function General(p:Props){
+ const {c}=p;
+ const automation=()=>c.data().automation;
+ const change=(action:"notify"|"login",on:boolean)=>void c.act("auto",{action,on});
+ return <View>
+  <Text style={{...text(20,620),marginBottom:10}}>通用</Text>
+  <Appearance/>
+  <Option id="toggle-model-label" label="显示模型名称与推理强度" hint="单选时在输入框显示。关闭后仍可点「模型」调整。"
+   on={c.showModel()} change={on=>c.showModel.set(on)}/>
+  <Text style={{...muted(12,550),marginTop:24,marginBottom:9}}>通知与后台运行</Text>
+  <Option id="settings-notify" label="系统通知" hint="有任务结果或需要你处理时提醒。"
+   on={!!automation().notify} disabled={!c.ready()||c.pending()} change={on=>change("notify",on)}/>
+  <Option id="settings-login" label="登录时启动本地服务" hint="下次登录 Mac 时自动启动。关闭窗口后，任务仍可继续。"
+   on={automation().login} disabled={!c.ready()||c.pending()} change={on=>change("login",on)}/>
+ </View>;
+}
+
+const shortcuts=[
+ ["新会话","⌘ N"],["搜索会话","⇧ ⌘ F"],["命令面板","⌘ K"],["模型与推理强度","⌥ M"],
+ ["切换到 Codex","⌘ 1"],["切换到 Claude Code","⌘ 2"],["收件箱","⌘ I"],["自动化","⇧ ⌘ A"],
+ ["本轮上下文","⇧ ⌘ I"],["工作流画布","⇧ ⌘ W"],["快速打开文件","⌘ P"],["Git 工作台","⇧ ⌘ G"],
+ ["终端","⌃ `"],["切换侧栏","⌘ B"],["设置","⌘ ,"]
+];
+function Shortcuts(){
+ return <View>
+  <Text style={{...text(20,620),marginBottom:13}}>快捷键</Text>
+  <Each of={shortcuts}>{item=>
+   <View style={{...row,paddingVertical:10,gap:12,borderBottomWidth:1,borderColor:t().line}}>
+    <Text style={{...text(13),flex:1}}>{item()[0]}</Text>
+    <Text style={text(13,500,t().muted)}>{item()[1]}</Text>
+   </View>
+  }</Each>
+ </View>;
+}
+
+function About(){
+ const app=appInfo();
+ return <View style={{gap:14}}>
+  <Text style={text(20,620)}>关于 Legato</Text>
+  <View selectable style={{gap:6}}>
+   <Text style={text(14,500)}>Legato {app.version||""}{app.build!=null?" ("+app.build+")":""}</Text>
+   <Text style={muted(13)}>{app.id}</Text>
+  </View>
+ </View>;
+}
+
+export function Settings(p:Props&{children:JSX.Element}){
+ const {c}=p;
+ const pending=()=>c.data().pendingMemory.filter(m=>m.scope==="user").length;
+ const from=c.pages().at(-1);
+ const selected=signal<Category>(from==="hub"||from==="desk"||pending()?"记忆":"通用");
+ // Preserve unfinished memory and workspace edits while browsing preferences.
+ const kept=signal<Category[]>([]);
+ const panes=computed(()=>[...new Set([...kept(),selected()])]);
+ let search:InputRef|undefined;
+ const query=signal(""),focus=signal(false),composing=signal(false);
+ const narrow=computed(()=>windowSize().width-(c.visibleSide()?244:0)<720);
+ const matches=computed(()=>{
+  const words=query().toLowerCase().trim().split(/\s+/);
+  return sections.filter(s=>{
+   const extra=s.name==="执行者"?c.data().hub.map(a=>nameOf(a.id)).join(" "):s.name==="快捷键"?shortcuts.flat().join(" "):"";
+   const index=[s.name,s.keywords,extra].join(" ").toLowerCase();
+   return words.every(word=>index.includes(word));
+  });
+ });
+ function choose(name:Category){
+  const old=selected();
+  if((old==="记忆"||old==="工作空间")&&!kept().includes(old))kept.set([...kept(),old]);
+  if(focus())search?.blur();
+  selected.set(name);query.set("");
+ }
+ effect(()=>{
+  if(focus()&&query()&&!composing()&&!c.launcher())return keymap.bind({escape:()=>query.set("")},{when:"always",forFocus:true});
+ });
+
+ return <View style={{flex:1,width:"100%",maxWidth:958,alignSelf:"center",flexDirection:"row",
+    paddingTop:narrow()?14:25,paddingHorizontal:narrow()?16:36,gap:narrow()?18:42}}>
+  <View style={{width:narrow()?145:181,gap:14}}>
+   <View style={{...row,gap:7,height:33,paddingLeft:10,paddingRight:4,borderRadius:9,borderWidth:1,
+     backgroundColor:t().fill,borderColor:focus()?t().blue:"transparent"}}>
+    <Icon name="search" size={15}/>
+    <Input testID="settings-search" ref={v=>search=v} accessibilityLabel="搜索设置" value={query()} placeholder="搜索设置" autoCorrect={false}
+     onChange={e=>query.set(e.value)} onCompositionChange={e=>composing.set(e.composing)}
+     onFocus={()=>focus.set(true)} onBlur={()=>focus.set(false)}
+     onSubmit={()=>{if(!composing()&&matches()[0])choose(matches()[0].name)}}
+     style={{...text(13),height:30,flex:1,minWidth:0,padding:0,borderWidth:0,backgroundColor:"transparent",placeholderColor:t().muted,caretColor:t().blue}}/>
+    <If when={query()}><IconButton id="settings-clear" label="清除搜索" icon="x" size={13} action={()=>query.set("")}/></If>
+   </View>
+   <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{gap:2,paddingBottom:24}}>
+    <If when={!matches().length}><Text style={{...muted(13),padding:9}}>没有匹配的设置</Text></If>
+    <Each of={matches()} key={x=>x.id}>{s=>
+     <View role="button" testID={s().id} accessibilityLabel={s().name} accessibilityState={{selected:selected()===s().name}}
+      onPress={()=>choose(s().name)}
+      style={{...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,borderRadius:9,
+       marginTop:!query()&&s().name==="快捷键"?15:0,backgroundColor:selected()===s().name?t().faint:"transparent"}}
+      hoverStyle={{backgroundColor:selected()===s().name?t().faint:t().hover}}>
+      <Icon name={s().icon} size={15} color={selected()===s().name?t().blue:t().muted}/>
+      <Text style={{...text(13,selected()===s().name?580:460,selected()===s().name?t().blue:t().copy),numberOfLines:1,flex:1}}>{s().name}</Text>
+      <If when={s().name==="记忆"&&pending()}><Text style={text(12,550,t().blue)}>{pending()}</Text></If>
+     </View>
+    }</Each>
+   </Scroll>
+  </View>
+  <View style={{flex:1,minWidth:0}}>
+   <Each of={panes()} key={name=>name}>{name=>
+    <View style={{position:"absolute",left:0,right:0,top:0,bottom:0,display:selected()===name()?"flex":"none"}}>
+    <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{paddingTop:3,paddingBottom:40,paddingRight:6}}>
+     <If when={name()==="通用"}><General c={c}/></If>
+     <If when={name()==="记忆"}>{p.children}</If>
+     <If when={name()==="工作空间"}><Spaces c={c} embedded/></If>
+     <If when={name()==="快捷键"}><Shortcuts/></If>
+     <If when={name()==="关于 Legato"}><About/></If>
+     <If when={["执行者","执行者配置","Skills 与 MCP","自动路由"].includes(name())}>
+      <HubSection c={c} tab={name()}/>
+     </If>
+    </Scroll>
+    </View>
+   }</Each>
+  </View>
+ </View>;
+}

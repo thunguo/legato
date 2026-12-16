@@ -14,7 +14,7 @@ function Field(p:{id:string;hint:string;value:string;set:(x:string)=>void;submit
  return <Input testID={p.id} value={p.value} placeholder={p.hint} onChange={e=>p.set(e.value)} onSubmit={()=>p.submit()}
   style={{...text(14),flex:1,height:34,paddingHorizontal:11,borderRadius:9,borderWidth:1,borderColor:t().border,backgroundColor:t().raised,placeholderColor:t().muted}}/>;
 }
-function Spaces(p:Props){const c=p.c;
+export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
  const name=signal(""),renaming=signal(false);
  function save(){if(!name().trim())return;c.deskAction(renaming()?"renameSpace":"createSpace",{name:name()},()=>{name.set("");renaming.set(false)})}
  return <View style={{gap:9}}>
@@ -37,7 +37,9 @@ function Spaces(p:Props){const c=p.c;
     <If when={renaming()}><Button label="取消" action={()=>{name.set("");renaming.set(false)}}/></If>
     <Button primary id="space-create" label={renaming()?"保存名称":"新建工作空间"} action={save} disabled={!name().trim()}/>
   </View>
-  <View style={{...wrap,marginTop:12}}><Button label="个人与空间记忆" action={()=>c.go("personal")}/><Button label="执行者与扩展" action={()=>c.go("hub")}/></View>
+  <If when={!p.embedded}>
+    <View style={{...wrap,marginTop:12}}><Button label="个人与空间记忆" action={()=>c.go("personal")}/><Button label="执行者与扩展" action={()=>c.go("hub")}/></View>
+  </If>
  </View>;
 }
 function Projects(p:Props){const c=p.c;

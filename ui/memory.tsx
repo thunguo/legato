@@ -1,3 +1,4 @@
+import {Settings} from "./settings";
 import {ReviewSettings} from "./review";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
@@ -29,7 +30,7 @@ function Editor(p:Props&{scope:Scope;entry?:MemoryEntry;done:()=>void;seed?:stri
      style={{...text(14),height:p.scope==="instruction"?148:86,borderRadius:10,borderColor:t().border,borderWidth:1,backgroundColor:t().paper,padding:10,placeholderColor:t().muted}}
      focusStyle={{borderColor:t().blue}} onChange={e=>value.set(e.value)}/>
    <View style={{...row,gap:6,flexWrap:"wrap"}}>
-     <Text style={{...muted(12),flex:1}}>{p.scope==="user"?p.entry?.state==="pending"?"保存后仍待确认":"适用于所有项目":p.scope==="session"?"仅用于此会话":"仅用于此项目"}</Text>
+     <Text style={{...muted(12),flex:1}}>{p.scope==="user"?p.entry?.state==="pending"?"保存后仍待确认":"适用于所有项目":p.scope==="session"?"仅用于此会话":p.scope==="workspace"?"仅用于当前工作空间":"仅用于此项目"}</Text>
      <Link label="取消" action={p.done}/>
      <Button primary id="memory-save" label="保存" action={save} disabled={!value().trim()||p.c.pending()}/>
    </View>
@@ -137,12 +138,21 @@ function Policy(p:Props){
 export function MemoryPage(p:Props){
  const {c}=p;
  const tab=signal(c.projectTabs.get(c.projectRoot())||"概览");
- const personal=computed(()=>c.page()==="personal");
+ // App keys the two views separately, so the project page keeps its own tabs.
+ if(c.page()==="personal")return <Settings c={c}>
+  <View style={{gap:18}}>
+   <Text style={text(20,620)}>记忆</Text>
+   <List c={c} scope="user"/>
+   <Text style={{...muted(12),lineHeight:18}}>跨项目共享偏好时，来源对话和文件仍留在原项目。</Text>
+   <View style={{height:1,backgroundColor:t().line}}/>
+   <List c={c} scope="workspace"/>
+   <Text style={{...muted(12),lineHeight:18}}>仅在「{c.here()}」内使用，包括无项目会话。</Text>
+  </View>
+ </Settings>;
  const sessions=computed(()=>c.data().sessions.filter(s=>s.cwd===c.projectRoot()&&!s.archived));
  const open=signal("");
  return <Scroll style={{flex:1}} contentStyle={{padding:32,paddingTop:20}}>
   <View style={{width:"100%",maxWidth:700,alignSelf:"center",gap:20}}>
-   <If when={personal()} else={
      <View style={{gap:19}}>
        <View style={{...row,gap:10}}>
          <Icon name="folder_open" size={23} color={t().copy}/>
@@ -195,23 +205,7 @@ export function MemoryPage(p:Props){
            }</Each>
          </View>
        </If>
-     </View>}>
-     <View style={{gap:12}}>
-       <View style={{...row,gap:8}}><Text style={{...text(24,620),flex:1}}>设置</Text>
-         <Button id="open-spaces" icon="folder" label="工作空间" action={()=>c.manage("空间")}/>
-         <Button id="open-hub" icon="layers" label="执行者与扩展" action={()=>c.go("hub")}/>
-       </View>
-       <View style={{...row,paddingVertical:10,borderBottomWidth:1,borderColor:t().line}}>
-         <Text style={{...text(14),flex:1}}>在输入框显示模型和推理强度</Text>
-         <Link id="toggle-model-label" label={c.showModel()?"已显示":"仅显示入口"} on={c.showModel()} action={()=>c.showModel.update(v=>!v)}/>
-       </View>
-       <Section label="记忆"/>
-       <CopyText body="在不同项目间使用已确认的个人偏好。确认时只共享偏好内容，来源对话与文件留在原项目。"/>
      </View>
-     <List c={c} scope="user"/>
-     <Text style={muted(13)}>仅在「{c.here()}」内使用，包含无项目会话。</Text>
-     <List c={c} scope="workspace"/>
-   </If>
   </View>
  </Scroll>;
 }
