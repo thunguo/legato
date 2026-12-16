@@ -207,6 +207,25 @@ pub(crate) fn merge(db: &Connection, sid: i64, root: &Path) -> Result<()> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    apply(db, sid, root, edits)
+}
+pub(crate) fn mixed(
+    db: &Connection,
+    sid: i64,
+    root: &Path,
+    files: &[serde_json::Value],
+) -> Result<()> {
+    let edits = files
+        .iter()
+        .map(|v| Change {
+            path: crate::hub::s(&v["path"]).into(),
+            old: v["old"].as_str().map(String::from),
+            new: crate::hub::s(&v["new"]).into(),
+        })
+        .collect();
+    apply(db, sid, root, edits)
+}
+fn apply(db: &Connection, sid: i64, root: &Path, edits: Vec<Change>) -> Result<()> {
     for c in &edits {
         ensure!(
             files::read(root, &c.path)? == c.old,

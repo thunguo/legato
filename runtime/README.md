@@ -1,4 +1,4 @@
-# Legato Runtime 0.9.0
+# Legato Runtime 0.10.0
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
 
@@ -138,6 +138,14 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 使用 `models codex` 或 `models claude` 查看可选模型。`send` 支持 `--model ID`、`--effort 档位` 和 `--access read|ask|auto|full`。省略权限按只读处理。`chat` 也保持只读。`--plan` 不能同时请求修改权限。`auto` 会直接编辑，`full` 允许本轮直接使用全部已支持的命令，详情见[权限范围](../docs/macos.md)。
 
 `send 1 claude "修复空值处理" --access ask` 在已绑定项目的第 1 个会话中请求修复。运行 `serve` 时可从另一个终端使用 `inbox`，确认路径与预览后执行 `answer 5 批准` 或 `answer 5 '{"decision":"拒绝","feedback":"请保留旧接口"}'`。将示例编号替换为实际请求编号。`show` 的 `activity` 保留操作与结果。已经发生的工具效果在轮次失败时也会作为带来源的历史材料保留，避免切换后重复改动。
+
+## 代码交付
+
+主项目会话向兼容的 Harness 注册 `legato_git` 工具。`status`、`diff`、`log` 可以直接读取。操作参数 `paths` 是换行分隔的相对路径。`commit` 仅提交指定路径。`stage`、`commit`、`branch` 与 `worktree` 在窗口的「Git → 权限」里按项目预授权。`push`、`force`、`delete` 和 `amend` 均需单项批准。`full` 不会取消这些 Git 审批。计划、自动化和隔离候选不会获得此写入工具。
+
+数据库 v10 保存各工作空间内的项目授权、提交关联、远端元数据及发送指纹。令牌存于桌面进程的内存。内嵌 PTY 生命周期跟随应用，退出后不会重放命令。详见 [0.10 使用范围](../docs/product/v0.10.md)。
+
+本地验证在项目根目录运行 `cargo test --locked --manifest-path runtime/Cargo.toml`。macOS 构建后可运行 `python3 runtime/tests/local_cli.py runtime/legato-runtime --delivery` 和 `python3 runtime/tests/delivery_ui.py runtime/legato-runtime`。前者使用本机 Codex 与 Claude Code，测试沙箱只允许连接本机模拟接口。后者在临时仓库检查原生窗口操作与 Git 暂存内容。
 
 ## 遇到登录或额度问题
 

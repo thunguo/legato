@@ -117,7 +117,9 @@ function Discussion(p:GroupProps){
   </View>;
 }
 
+import {Mixed} from "./mixed";
 function Compare(p:GroupProps){
+  const mixing=signal(false);
   const {c}=p;
   const focus=signal(0),accept=signal(0),picked=signal<number[]>([]),detail=signal(0);
   const tool=signal<"fuse"|"review"|"follow"|null>(null),note=signal(""),handler=signal(0);
@@ -230,13 +232,16 @@ function Compare(p:GroupProps){
         </View>
       }</Each>
     </View>
+    <If when={p.g.meta.mix?.length}><Text style={muted(12)}>已组合 · {p.g.meta.mix?.join(" / ")}</Text></If>
     <If when={p.g.state==="choice"}>
       <View style={{...row,gap:5,flexWrap:"wrap"}}>
+        <If when={!p.g.meta.strict&&ready().some(m=>m.patches.length>0)}><Button label="组合变更" id="mix-open" action={()=>{mixing.update(v=>!v);accept.set(0);tool.set(null)}}/></If>
         <If when={ready().length>=2}><Button label="融合方案" id="fusion" action={()=>action("fuse")}/></If>
         <Button label="交叉审查" id="cross-review" action={()=>action("review")}/>
         <View style={{flex:1}}/>
         <Link label="暂不采纳" action={()=>c.decide(p.g,{action:"dismiss"})}/>
       </View>
+      <If when={mixing()&&!confirm()&&!tool()}><Mixed c={c} g={p.g} close={()=>mixing.set(false)}/></If>
       <If when={confirm()}>{m=>
         <View style={{...card(),gap:10}}>
           <Text style={text(14,550)}>合入 {letter(m().slot)} 的 {m().patches.length} 个文件</Text>

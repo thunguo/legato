@@ -58,7 +58,7 @@ For a coding task, you can describe the whole workflow in one message.
 
 ## Get started
 
-**Legato 0.9.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
+**Legato 0.10.0** targets Macs with Apple silicon and macOS 14 or later. The interface is currently in Simplified Chinese. You can write prompts in English.
 
 Install and sign in to at least one supported agent on your Mac.
 
@@ -87,12 +87,18 @@ Under **项目 → 持续审查**, choose the reviewer, the agent that will fix 
 
 Open a finding to view the exact file and line. In the editor, use tabs, folding, find and replace, and selection-based questions. Legato keeps unsaved edits separate from the version on disk. See the [0.9 guide](docs/product/v0.9.md) for scope and limitations.
 
+### Deliver changes
+
+Open **Git** with ⇧⌘G to inspect the working tree, stage a patch, review history or set project grants. The **协作** tab connects a GitHub or GitLab repository over HTTPS. Access tokens stay in memory until you disconnect or quit. Check the target account, branch and commit before publishing.
+
+Use **⌘K** to find commands, sessions and commits, or **⌘P** for files. The terminal opens from the title bar. Paste only the output you want to share. An agent may propose a single supported check for your approval. [Delivery guide and verification limits](docs/product/v0.10.md)
+
 ### Build the Mac app
 
 Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
 
 > [!NOTE]
-> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.9 backs up your database before upgrading it. Older builds cannot open the upgraded database.
+> **Upgrading from an earlier version?** Finish pending work, stop the local service from the bottom-left menu, and quit the old app. On first launch, 0.10 backs up your database before upgrading it. Older builds cannot open the upgraded database.
 
 ```sh
 git clone https://github.com/thunguo/legato.git

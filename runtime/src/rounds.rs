@@ -492,6 +492,13 @@ impl Store {
         let target = team.iter().find(|m| id(&m["session"]) == selected);
         let mut result = json!({"session":sid,"anchor":anchor});
         ensure!(!matches!(status, "done" | "dismissed"), "该请求已处理");
+        if op == "mixPreview" {
+            ensure!(
+                status == "choice" && !pending(&tx, anchor)?,
+                "请等待候选完成"
+            );
+            return crate::mix::preview(&tx, &g, &team, v);
+        }
         if matches!(op, "dismiss" | "end") {
             let ending = op == "end";
             ensure!(!ending || g["mode"] == "talk", "只有讨论可以提前收尾");
@@ -557,7 +564,32 @@ impl Store {
                     let m = target
                         .filter(|m| m["state"] == "done")
                         .context("请选择已完成的候选")?;
-                    let files = m["patches"].as_array().unwrap();
+                    let mixed = v["mix"].is_array();
+                    let composite = if mixed {
+                        let doc = crate::mix::preview(&tx, &g, &team, v)?;
+                        ensure!(
+                            !crate::hub::list(&doc["files"]).is_empty()
+                                && doc["files"] == v["preview"],
+                            "组合或工作目录已更新，请重新预览"
+                        );
+                        ensure!(
+                            crate::hub::list(&doc["blocks"])
+                                .iter()
+                                .any(|p| p["member"] == selected
+                                    && crate::hub::list(&v["mix"]).contains(&p["id"])),
+                            "请选取实际来源"
+                        );
+                        doc
+                    } else {
+                        Value::Null
+                    };
+                    let files = if mixed {
+                        &composite["files"]
+                    } else {
+                        &m["patches"]
+                    }
+                    .as_array()
+                    .unwrap();
                     crate::workflow::check_selection(&tx, anchor, m, &g, files)?;
                     ensure!(
                         files.is_empty() || v["merge"] == true,
@@ -588,22 +620,46 @@ impl Store {
                         "SELECT json_object('role',m.role,'body',m.body) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? ORDER BY m.seq",
                         [selected],
                     )?;
-                    for (i, r) in messages.iter().enumerate() {
-                        if i == 0 && r["role"] == "user" {
-                            // The dispatch prompt for a derived answer contains private
-                            // inputs from other branches. Publish only the user's request.
-                            if matches!(text(&m["kind"]), "fuse" | "review") {
-                                tx.execute(
-                                    "INSERT INTO messages(turn,role,body) VALUES(?,'user',?)",
-                                    params![anchor, text(&m["prefs"]["request"])],
-                                )?;
-                            }
-                            continue;
-                        }
+                    if mixed {
+                        let note = format!(
+                            "用户按变更块采纳以下内容，原候选的检查结果不代表组合结果。\n{}\n{}",
+                            crate::hub::list(&composite["sources"])
+                                .iter()
+                                .map(text)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            files
+                                .iter()
+                                .map(|f| text(&f["patch"]))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        );
                         tx.execute(
-                            "INSERT INTO messages(turn,role,body) VALUES(?,?,?)",
-                            params![anchor, text(&r["role"]), text(&r["body"])],
+                            "INSERT INTO messages(turn,role,body) VALUES(?,'assistant',?)",
+                            params![anchor, note],
                         )?;
+                        tx.execute(
+                            "UPDATE rounds SET meta=json_set(meta,'$.mix',json(?)) WHERE anchor=?",
+                            params![composite["sources"], anchor],
+                        )?;
+                    } else {
+                        for (i, r) in messages.iter().enumerate() {
+                            if i == 0 && r["role"] == "user" {
+                                // The dispatch prompt for a derived answer contains private
+                                // inputs from other branches. Publish only the user's request.
+                                if matches!(text(&m["kind"]), "fuse" | "review") {
+                                    tx.execute(
+                                        "INSERT INTO messages(turn,role,body) VALUES(?,'user',?)",
+                                        params![anchor, text(&m["prefs"]["request"])],
+                                    )?;
+                                }
+                                continue;
+                            }
+                            tx.execute(
+                                "INSERT INTO messages(turn,role,body) VALUES(?,?,?)",
+                                params![anchor, text(&r["role"]), text(&r["body"])],
+                            )?;
+                        }
                     }
                     for patch in files {
                         let name = text(&patch["path"]);
@@ -613,7 +669,13 @@ impl Store {
                         "UPDATE rounds SET state='done',picked=?,problem=NULL WHERE anchor=?",
                         params![selected, anchor],
                     )?;
-                    if let Err(e) = copies::merge(&tx, selected, Path::new(text(&g["cwd"]))) {
+                    let root = Path::new(text(&g["cwd"]));
+                    let merged = if mixed {
+                        copies::mixed(&tx, selected, root, files)
+                    } else {
+                        copies::merge(&tx, selected, root)
+                    };
+                    if let Err(e) = merged {
                         tx.rollback()?;
                         let mark = self
                             .db

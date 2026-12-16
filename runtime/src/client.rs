@@ -218,6 +218,9 @@ impl Client {
                 "工作空间已切换，请重新打开操作"
             );
         }
+        if op == "pty" {
+            return crate::terminal::handle(&self.store, v);
+        }
         if op == "snapshot" {
             return self.snapshot(number(v, "session")?, v["force"] == true);
         }
@@ -356,7 +359,8 @@ impl Client {
                     Ok(crate::hub::ready(&db.db, h)?["cap"]["models"].clone())
                 }
             }
-            "ide" | "defaults" | "files" | "read" | "save" | "status" | "terminal" => {
+            "git" | "forge" | "ide" | "defaults" | "files" | "read" | "save" | "status"
+            | "terminal" => {
                 let sid = number(v, "session")?;
                 let root = if let Some(requested) = v["root"].as_str() {
                     ensure!(
@@ -400,6 +404,8 @@ impl Client {
                         }
                         Ok(json!(db.db.query_row("SELECT coalesce((SELECT access FROM project_defaults WHERE cwd=?),'read')",[root.to_str()],|r|r.get::<_,String>(0))?))
                     }
+                    "git" => crate::delivery::handle(db, &root, sid, v),
+                    "forge" => crate::forge::handle(db, &root, sid, v),
                     "ide" => crate::editor::open(&root, v),
                     "read" if v["version"].is_number() => {
                         let body = crate::workspace::read(&root, string(v, "path")?)?;
@@ -479,7 +485,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 let sent = db.dispatch(
                     sid,
                     h,

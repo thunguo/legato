@@ -86,21 +86,7 @@ function Log(props:Props){
     </Scroll>
   </View>;
 }
-function Git(props:Props){
-  const {c}=props;
-  const status=signal("正在读取…");
-  async function load(){
-    try{status.set(await request<string>("status",{session:c.sid(),cwd:c.cwd()})||"工作区干净");}
-    catch(e){status.set((e as Error).message);}
-  }
-  untracked(()=>void load());
-  return <View style={{flex:1,padding:16,gap:14}}>
-    <View style={{...row,gap:7}}><Icon name="git_branch"/><Text style={{...text(13,550),flex:1}}>工作区状态</Text>
-      <IconButton icon="rotate_ccw" label="刷新 Git 状态" size={14} action={()=>void load()}/></View>
-    <Scroll style={{flex:1}}><View selectable><Text style={{...text(12),fontFamily:"Menlo",lineHeight:21}}>{status()}</Text></View></Scroll>
-  </View>;
-}
-
+import {Git} from "./repository";
 function Contents(props:Props){
   const {c}=props;
   return <View style={{flex:1,backgroundColor:t().paper}}>
@@ -112,6 +98,7 @@ function Contents(props:Props){
         </View>
       }</Each>
       <View style={{flex:1}}/>
+      <If when={!c.floating()}><IconButton id="move-panel" size={15} icon={c.dockLeft()?"panel_right":"panel_left"} label={c.dockLeft()?"停靠到右侧":"停靠到左侧"} action={()=>c.dockLeft.update(x=>!x)}/></If>
       <IconButton icon={c.floating()?"panel_right":"external_link"} label={c.floating()?"放回主窗口":"在独立窗口打开"} action={()=>c.floating.update(v=>!v)} size={15}/>
       <IconButton icon="x" label="关闭工作面板" action={()=>{c.floating.set(false);c.panel.set(false);}}/>
     </View>
@@ -123,12 +110,12 @@ function Contents(props:Props){
 }
 export function Panel(props:Props){
   const {c}=props;
-  const width=signal(412);
+  const width=c.panelWidth;
   const actual=computed(()=>Math.max(328,Math.min(width(),windowSize().width-(c.visibleSide()?244:0)-476)));
   let start=412;
   const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=actual()},
-    onPanResponderMove:(_,s)=>width.set(Math.max(328,start-s.dx))});
-  return <View style={{display:c.visiblePanel()?"flex":"none",width:actual(),flexDirection:"row"}}>
+    onPanResponderMove:(_,s)=>width.set(Math.max(328,start+(c.dockLeft()?s.dx:-s.dx)))});
+  return <View style={{display:c.visiblePanel()?"flex":"none",width:actual(),flexDirection:c.dockLeft()?"row-reverse":"row"}}>
     <If when={c.visiblePanel()}>
       <View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center",backgroundColor:t().paper}} hoverStyle={{backgroundColor:t().faint}}>
         <View style={{width:1,flex:1,backgroundColor:t().border}}/>

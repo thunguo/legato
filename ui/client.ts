@@ -30,7 +30,7 @@ export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "f
 export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
 export type Instance={profile?:string;harness:Harness;model:string;effort:string;access:Access};
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
-export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
+export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
 export type Job = {review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
 export type CodexStatus = {
@@ -45,7 +45,7 @@ export type Turn = Omit<Job, "session"> & {
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "tool"; body: string };
 type Detail = Session & { activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
-export type Field = { kind?:"command"|"write";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
+export type Field = { kind?:"command"|"write"|"git";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
 type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
@@ -128,7 +128,7 @@ export function client() {
     jump.set({root,path,line,version,issue});show("files");
   }
   const focusEvent=signal(0);
-  const panel=signal(false), floating=signal(false), tab=signal<Tab>("diff"), archives=signal(false);
+  const panel=signal(false), floating=signal(false), tab=signal<Tab>("files"), archives=signal(false);
   const library=signal(blank),projectRoot=signal(""),inspect=signal(false),excluded=signal<string[]>([]),receipt=signal<Receipt|null>(null);
   const inspectVisible=computed(()=>inspect()&&page()==="chat"&&!panel());
   const flowVisible=computed(()=>!inspectVisible()&&wf.open()&&page()==="chat"&&!panel());
@@ -141,6 +141,18 @@ export function client() {
     const done=new Set(a.filter(v=>v.kind!=="action").map(v=>v.turn+":"+v.data.key));
     return a.filter(v=>v.kind!=="action"||!done.has(v.turn+":"+v.data.key));
   });
+  const repoPage=signal("变更"),consoleOpen=signal(false),launcher=signal(""),panelWidth=signal(412);
+  const dockLeft=signal(false),dockHeight=signal(248),commitJump=signal("");
+  const layouts=signal<Record<string,{left:boolean;width:number;height:number;tab:Tab;repo:string}>>({});
+  const layout=()=>({left:dockLeft(),width:panelWidth(),height:dockHeight(),tab:tab(),repo:repoPage()});
+  function rememberLayout(){
+    const old=cwd();if(old)layouts.set({...layouts(),[old]:layout()});
+  }
+  function applyLayout(root?:string|null){
+    const next=root?layouts()[root]:undefined;
+    dockLeft.set(next?.left||false);panelWidth.set(next?.width||412);dockHeight.set(next?.height||248);
+    tab.set(next?.tab||"files");repoPage.set(next?.repo||"变更");commitJump.set("");
+  }
   const show=(next:Tab)=>{compareId.set(0);tab.set(next);panel.set(true)};
   const key=()=>[sid(),cwd(),target()].join(":");
   const projectPrefs=signal<Record<string,Access>>({});
@@ -327,7 +339,7 @@ export function client() {
   function state(){
     const texts=Object.fromEntries(drafts);texts[sid()]=draft();
     const attachments=Object.fromEntries(savedFiles);attachments[sid()]=materials();
-    return {texts,attachments,line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+    return {layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
   async function restore(){
@@ -340,7 +352,8 @@ export function client() {
         editors.set(tabs);editKey.set(saved.editKey||Object.keys(tabs)[0]||"");
         for(const [k,a] of Object.entries(saved.attachments||{}))savedFiles.set(Number(k),a);
         materials.set(savedFiles.get(saved.session)||[]);lineDraft.set(saved.line||null);
-        side.set(saved.side);tab.set(saved.tab);panel.set(saved.panel);wf.fid.set(saved.flow);wf.open.set(saved.open);wf.draft.set(saved.graph);wf.base.set(saved.base);
+        layouts.set(saved.layouts||{});dockLeft.set(saved.dockLeft||false);dockHeight.set(saved.dockHeight||248);
+        panelWidth.set(saved.panelWidth||412);repoPage.set(saved.repoPage||"变更");side.set(saved.side);tab.set(saved.tab);panel.set(saved.panel);wf.fid.set(saved.flow);wf.open.set(saved.open);wf.draft.set(saved.graph);wf.base.set(saved.base);
       }
     }catch(e){error.set((e as Error).message)}
     void refresh(true);
@@ -374,7 +387,7 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
-    restoreLine();jump.set(null);resetRoute();profile.set("");
+    rememberLayout();restoreLine();jump.set(null);resetRoute();profile.set("");
     inspect.set(false);excluded.set([]);receipt.set(null);wf.stash();wf.fid.set(0);wf.open.set(false);modes.set(sid(),mode());drafts.set(sid(),draft());
     savedFiles.set(sid(),materials());
     if(access()==="full") permission("ask");
@@ -385,6 +398,7 @@ export function client() {
       sid.set(id);index.set(0);mode.set(modes.get(id)??"compare");compareId.set(0); page.set("chat"); queue.set(false);
       error.set(""); query.set(""); searching.set(false);
       if (id===0 && cwd!==undefined) {if(project()!==cwd){materials.set([]);savedFiles.delete(0);}project.set(cwd);}
+      applyLayout(id?data().sessions.find(s=>s.session===id)?.cwd:project());
       choice.set(targets.get(id) ?? {harness:target(),plan:false});
       if(team().length)editInstance(0);draft.set(drafts.get(id)??"");
     });
@@ -589,7 +603,7 @@ export function client() {
     });
   }
   function chooseProject(path:string|null){
-    if(cwd()!==path){restoreLine();jump.set(null);excluded.set([]);inspect.set(false);teams.set({...teams(),0:[]});materials.set([]);panel.set(false);floating.set(false);}
+    if(cwd()!==path){rememberLayout();applyLayout(path);restoreLine();jump.set(null);excluded.set([]);inspect.set(false);teams.set({...teams(),0:[]});materials.set([]);panel.set(false);floating.set(false);}
     project.set(path);page.set("chat");
     if(path)void request<Access>("defaults",{session:0,cwd:path}).then(value=>projectPrefs.set({...projectPrefs(),[path]:value})).catch(()=>{});
   }
@@ -597,7 +611,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+  return {dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,add,remove,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visiblePanel,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,searching,query,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     refresh, switchTo,select,go,act,send,pick};

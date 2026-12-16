@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 9, "此数据目录需要更高版本的 Runtime");
-        if version < 9 {
+        ensure!(version <= 10, "此数据目录需要更高版本的 Runtime");
+        if version < 10 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,7 +94,7 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v09-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!("before-v010-{}.sqlite3", Uuid::new_v4()));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
@@ -128,7 +128,15 @@ impl Store {
             if version < 8 {
                 db.execute_batch(include_str!("v8.sql"))?;
             }
-            db.execute_batch(include_str!("v9.sql"))?;
+            if version < 9 {
+                db.execute_batch(include_str!("v9.sql"))?;
+            }
+            db.execute_batch(include_str!("v10.sql"))?;
+            if version >= 2 {
+                // Resumed Codex threads cannot register new dynamic tools. Keep the
+                // transcript and re-open project threads with the Git tool enabled.
+                db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
+            }
             ensure!(
                 !db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
@@ -138,6 +146,8 @@ impl Store {
                 "升级校验失败"
             );
             db.execute_batch("COMMIT; PRAGMA foreign_keys=ON;")?;
+            // A concurrent fork can briefly inherit the open file description.
+            lease.unlock()?;
         }
         Ok(Self { db, home })
     }

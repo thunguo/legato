@@ -4,6 +4,8 @@ import { Desk } from './ui/desk';
 import { client,epoch } from "./ui/client";
 import { Sidebar, Header, navigation } from "./ui/navigation";
 import { FlowPanel } from "./ui/workflow";
+import {Launcher} from "./ui/launcher";
+import {Dock} from "./ui/terminal";
 import { Panel } from "./ui/panel";
 import { Hub } from "./ui/hub";
 import { Chat } from "./ui/chat";
@@ -17,6 +19,7 @@ function App(){
   const nav=navigation(c);
   return <View style={{flex:1,flexDirection:"row"}}>
     <If when={c.visibleSide()}><Sidebar c={c} nav={nav}/></If>
+    <If when={c.dockLeft()}><Panel c={c}/></If>
     <View style={{flex:1,minWidth:0,backgroundColor:theme().paper}}>
       <Header c={c} nav={nav}/>
       <If when={c.error()}>
@@ -33,6 +36,7 @@ function App(){
         </View>
       </If>
       <If when={c.page()==="chat"}><Chat c={c}/></If>
+      <Dock c={c}/>
       <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
       <If when={c.page()==="desk"}><Desk c={c}/></If>
       <If when={c.page()==="hub"}><Hub c={c}/></If>
@@ -43,7 +47,8 @@ function App(){
     </View>
     <If when={c.inspectVisible()}><Inspector c={c}/></If>
     <If when={c.flowVisible()}><FlowPanel c={c}/></If>
-    <Panel c={c}/>
+    <If when={!c.dockLeft()}><Panel c={c}/></If>
+    <If when={c.launcher()}><Launcher c={c}/></If>
   </View>;
 }
 

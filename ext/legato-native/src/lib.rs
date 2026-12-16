@@ -56,7 +56,10 @@ mod local {
                 };
                 let _ = reply.send(answer);
             });
-        } else if input.starts_with(r#"{"op":"models","#) {
+        } else if ["models", "forge", "git"]
+            .iter()
+            .any(|op| input.starts_with(&format!(r#"{{"op":"{op}","#)))
+        {
             std::thread::spawn(move || {
                 let value = Client::open()
                     .map(|mut c| c.request(&input))

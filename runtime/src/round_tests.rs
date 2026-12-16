@@ -285,3 +285,44 @@ fn candidate_check_can_write_only_inside_copy() {
     assert!(!r.status.success());
     assert!(!peer.with_file_name("outside").exists());
 }
+
+#[test]
+fn mixed_acceptance_keeps_private_candidates_and_latest_disk_changes() {
+    let (tmp, mut db) = setup();
+    let path = tmp.path().join("project/note.txt");
+    let original = "one\ntwo\nthree\n";
+    fs::write(&path, original).unwrap();
+    let (a, b) = two(&mut db);
+    for (j, modified) in [(&a, "A\ntwo\nthree\n"), (&b, "one\ntwo\nB\n")] {
+        copies::save(
+            &mut db,
+            j.sid,
+            Path::new(&j.cwd),
+            "note.txt",
+            Some(original),
+            modified,
+        )
+        .unwrap();
+        complete(&mut db, j, "candidate secrets");
+    }
+    db.advance().unwrap();
+    let blocks = db.round_action(1, &json!({"action":"mixPreview"})).unwrap()["blocks"].clone();
+    let picks = json!([blocks[0]["id"], blocks[1]["id"]]);
+    let prev = db
+        .round_action(1, &json!({"action":"mixPreview","mix":picks}))
+        .unwrap();
+    let mut req = json!({"action":"adopt","turn":a.id,"member":a.sid,"merge":true,"mix":picks,"preview":prev["files"]});
+    fs::write(&path, "one\nmanual\nthree\n").unwrap();
+    assert!(db.round_action(1, &req).is_err());
+    req["preview"] = db
+        .round_action(1, &json!({"action":"mixPreview","mix":picks}))
+        .unwrap()["files"]
+        .clone();
+    db.round_action(1, &req).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "A\nmanual\nB\n");
+    assert!(
+        !db.show(1).unwrap()["messages"]
+            .to_string()
+            .contains("candidate secrets")
+    );
+}

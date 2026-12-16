@@ -336,6 +336,50 @@ def questions():
             os.killpg(worker.pid,signal.SIGTERM)
             worker.wait(timeout=4)
 
+def delivery():
+    """Real app-server and SDK, isolated in the loopback-only sandbox above."""
+    repo=home/'workspace'
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git',*args],cwd=repo,env=env,text=True)
+    git('init','-q','-b','main')
+    git('config','user.name','QA')
+    git('config','user.email','qa@example.invalid')
+    git('init','--bare','-q',str(home/'remote.git'))
+    git('remote','add','origin',str(home/'remote.git'))
+    path=repo/'demo.md'
+    path.write_text('first')
+    git('add',path.name)
+    git('commit','-qm','base')
+    path.write_text('second')
+    for h,op,access,answer in [('codex','status','read',None),('claude','stage','ask','批准'),
+                               ('codex','commit','ask','批准'),('claude','push','full','拒绝'),
+                               ('codex','push','ask','批准'),('codex','force','full','拒绝'),
+                               ('claude','amend','auto','拒绝'),('codex','delete','full','拒绝')]:
+        sid=cli('new',op,repo)['session']
+        args=dict(action=op,paths=path.name if op in ('stage','commit') else '',message='demo',branch='main')
+        srv.tool=(('mcp__legato__' if h=='claude' else '')+'legato_git',args)
+        srv.tool_result=None
+        turn=cli('send',sid,h,'Git test','--access',access)['turn']
+        process=subprocess.Popen(base+['once'],**options)
+        try:
+            if answer:
+                req=wait_for(lambda:cli('inbox') or process.poll()!=None)
+                assert isinstance(req,list),(op,cli('events',turn))
+                assert req[0]['fields'][0]['kind']=='git'
+                cli('answer',req[0]['id'],encode({'decision':answer}))
+            out,err=process.communicate(timeout=32)
+            assert not process.returncode,err
+            doc=json.loads(out)
+            log=doc['activity'][-1]['data']
+            assert doc['turns'][-1]['state']=='done',doc['turns']
+            assert log['ok']==(answer!='拒绝'),(op,log)
+            if op=='stage': assert git('show',':demo.md')=='second'
+            if op=='commit': assert git('show','HEAD:demo.md')=='second'
+            if op=='push': assert bool(git('ls-remote','origin','refs/heads/main'))==(answer=='批准')
+            print(op,h,answer,'OK',flush=True)
+        finally:
+            if process.poll() is None:process.kill();process.wait()
+
 def permissions():
     for h in ['claude','codex']:
         models=cli('models',h)
@@ -718,7 +762,9 @@ def workflow():
                 worker.wait(timeout=5)
 
 try:
-    if '--review' in sys.argv[2:]:
+    if '--delivery' in sys.argv[2:]:
+        delivery()
+    elif '--review' in sys.argv[2:]:
         continuous()
     elif '--continuity' in sys.argv[2:]:
         continuity()

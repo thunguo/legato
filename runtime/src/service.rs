@@ -233,7 +233,10 @@ pub fn serve(store: &mut Store) -> Result<()> {
 pub fn status(store: &Store, stop: bool) -> Result<Value> {
     let lease = lock(&store.home)?;
     let online = match lease.try_lock() {
-        Ok(()) => false,
+        Ok(()) => {
+            lease.unlock()?;
+            false
+        }
         Err(std::fs::TryLockError::WouldBlock) => true,
         Err(e) => return Err(e.into()),
     };

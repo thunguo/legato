@@ -53,6 +53,9 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
             &["command"],
         ),
     ];
+    if crate::delivery::eligible(ctx) {
+        tools.push(add("legato_git","Managed Git. action: status, diff, log, stage, unstage, commit, branch, worktree, push, force, delete, amend. paths: newline-separated exact relative file names. commit requires files and message. branch/worktree/delete/push/force require branch. Use empty strings for unused keys. Use commit directly for tracked changes, stage new files first. Never repeat a rejected action.",&["action","paths","message","branch"]));
+    }
     if let Ok(paths) = crate::spaces::references(&ctx.db.db, ctx.job.sid)
         && !paths.is_empty()
     {
@@ -343,7 +346,7 @@ pub(crate) fn patch(rel: &str, old: Option<&str>, new: &str) -> Result<String> {
     ))
 }
 
-fn approve(
+pub(crate) fn approve(
     ctx: &mut ContextRun<'_>,
     p: &mut Process,
     key: &str,
@@ -356,7 +359,8 @@ fn approve(
         !ctx.job.plan_mode && matches!(perm, "ask" | "auto" | "full"),
         "只读权限，无法执行，请由用户调整权限后重试"
     );
-    if (perm == "full" || (perm == "auto" && kind == "write"))
+    if kind != "git"
+        && (perm == "full" || (perm == "auto" && kind == "write"))
         && !ctx.db.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM auto_turns WHERE turn=?)",
             [ctx.job.id],
@@ -555,6 +559,7 @@ pub fn execute(
         "legato_read" => format!("读取 {path}"),
         "legato_search" => format!("搜索 {}", field("query")?),
         "legato_edit" => format!("写入 {path}"),
+        "legato_git" => format!("Git · {}", field("action")?),
         "legato_run" => format!("运行 {}", field("command")?),
         _ => bail!("工具未注册"),
     };
@@ -663,6 +668,7 @@ pub fn execute(
                 }
                 Ok((true, patch))
             }
+            "legato_git" => crate::delivery::tool(ctx, p, key, args),
             "legato_run" => {
                 let line = field("command")?;
                 let cmd = program(line)?;

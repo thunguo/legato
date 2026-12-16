@@ -31,7 +31,9 @@ export function navigation(c:Client) {
       {label:"文件",submenu:[{label:"新会话",shortcut:"mod+n",onSelect:()=>newChat()},
         {label:"选择项目…",shortcut:"mod+o",onSelect:project},sep,{role:"close"}]},
       {label:"编辑",submenu:[{role:"undo"},{role:"redo"},sep,{role:"cut"},{role:"copy"},{role:"paste"},{role:"selectAll"},sep,
-        {label:"搜索会话",shortcut:"mod+k",onSelect:search}]},
+        {label:"搜索会话",shortcut:"mod+shift+f",onSelect:search},
+        {label:"命令面板",shortcut:"mod+k",onSelect:()=>c.launcher.set("all")},
+        {label:"快速打开文件",shortcut:"mod+p",onSelect:()=>c.launcher.set("files")}]},
       {label:"会话",submenu:[{label:"收件箱",shortcut:"mod+i",onSelect:()=>c.go("inbox")},
         {label:"运行中",onSelect:()=>c.go("running")},{label:"自动化",shortcut:"mod+shift+a",onSelect:()=>c.go("automation")},{label:"通知",onSelect:()=>c.go("notifications")},sep,
         {label:"本轮上下文",shortcut:"mod+shift+i",onSelect:c.inspector},
@@ -40,7 +42,10 @@ export function navigation(c:Client) {
         {label:"切换到 Codex",shortcut:"mod+1",onSelect:()=>c.select("codex")},
         {label:"切换到 Claude Code",shortcut:"mod+2",onSelect:()=>c.select("claude")},
         {label:"Codex 计划模式",onSelect:()=>c.select("codex",true)}]},
-      {label:"视图",submenu:[{label:"切换侧栏",shortcut:"mod+b",onSelect:toggle},sep,
+      {label:"视图",submenu:[
+        {label:"Git 工作台",shortcut:"mod+shift+g",onSelect:()=>{if(c.cwd()){c.go("chat");c.show("git")}else c.pick()}},
+        {label:"终端",shortcut:"ctrl+`",onSelect:()=>{if(c.cwd()){c.go("chat");c.consoleOpen.update(v=>!v)}else c.pick()}},
+        {label:"切换侧栏",shortcut:"mod+b",onSelect:toggle},sep,
         {label:"跟随系统",onSelect:()=>setColorScheme("system")},
         {label:"浅色",onSelect:()=>setColorScheme("light")},{label:"深色",onSelect:()=>setColorScheme("dark")},sep,{role:"toggleFullScreen"}]},
       {label:"窗口",submenu:[{role:"minimize"},{role:"zoom"}]},
@@ -99,7 +104,7 @@ export function Sidebar(p:Props) {
   return <View macos={{backdrop:{material:"sidebar",blending:"behindWindow"}}}
     style={{width:244,backgroundColor:t().side,borderRightWidth:1,borderColor:t().line,paddingHorizontal:11}}>
     <View desktop={{windowDrag:true}} style={{...row,height:58,justifyContent:"flex-end",gap:5,paddingRight:2}}>
-      <IconButton id="search" icon="search" label="搜索会话  ⌘K" action={nav.search}/>
+      <IconButton id="search" icon="search" label="搜索会话  ⇧⌘F" action={nav.search}/>
       <IconButton icon="panel_left" label="收起侧栏  ⌘B" action={nav.toggle}/>
     </View>
     <If when={c.desk().places.length>1}>
@@ -219,6 +224,7 @@ export function Header(p:Props) {
       </View>
     </If>
     <View style={{flex:1}}/>
+    <IconButton id="commands" icon="search" label="命令面板  ⌘K" action={()=>c.launcher.set("all")}/>
     <If when={c.page()==="chat"&&!!c.sid()}><IconButton id="desk" icon="git_branch" label="关联项目、分支与检查点" action={()=>c.manage()}/></If>
     <If when={!c.visibleSide()}><IconButton icon="square_pen" label="新会话" action={()=>nav.newChat()}/></If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
@@ -227,7 +233,8 @@ export function Header(p:Props) {
         <IconButton id="flow-panel" icon="git_branch" label="工作流画布" color={c.flowVisible()?t().blue:t().muted} action={c.toggleFlow}/>
       </If>
       <If when={c.cwd()&&c.page()==="chat"}>
-        <IconButton id="work" icon="panel_right" label="工作面板" color={c.panel()?t().blue:t().muted} action={()=>{if(c.floating())c.floating.set(false);else if(c.panel())c.panel.set(false);else c.show(c.changes().length?"diff":"files");}}/>
+        <IconButton id="dock" icon="terminal" label="终端  ⌃`" color={c.consoleOpen()?t().blue:t().muted} action={()=>c.consoleOpen.update(x=>!x)}/>
+        <IconButton id="work" icon="panel_right" label="工作面板" color={c.panel()?t().blue:t().muted} action={()=>{if(c.floating())c.floating.set(false);else if(c.panel())c.panel.set(false);else c.show(c.tab());}}/>
       </If>
       <IconButton id="theme" icon={dark()?"sun":"moon"} label={dark()?"切换到浅色":"切换到深色"} action={nav.toggleTheme}/>
       <IconButton icon="ellipsis" label="更多选项" action={more}/>
