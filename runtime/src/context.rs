@@ -80,7 +80,7 @@ pub(crate) fn publish(db: &Connection, f: &Value) -> Result<()> {
                 }
                 for q in rows(
                     db,
-                    "SELECT json_object('question',json_extract(fields,'$[0].question'),'answer',json(answer)) FROM questions WHERE turn=? AND state='closed' AND answer IS NOT NULL ORDER BY id",
+                    "SELECT json_object('question',json_extract(fields,'$[0].question'),'answer',json(answer)) FROM questions WHERE turn=? AND state='closed' AND answer IS NOT NULL AND json_extract(fields,'$[0].kind') IS NULL AND coalesce(json_extract(fields,'$[0].interaction'),'input')='input' ORDER BY id",
                     [evidence_turn],
                 )? {
                     parts.push(format!("用户决定 · {} {}", s(&q["question"]), q["answer"]));

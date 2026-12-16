@@ -17,6 +17,7 @@ mod forge;
 mod guidance;
 pub mod hub;
 mod inbox;
+mod interaction;
 mod media;
 mod memory;
 mod mix;

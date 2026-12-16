@@ -268,6 +268,90 @@ fn editor_cannot_follow_links_or_clobber_external_updates() {
     assert!(read(&root, "duplicate").is_err());
 }
 
+#[test]
+fn submitted_external_answers_expire_without_replay_on_recovery() {
+    let (dir, mut db) = setup();
+    let id = enqueue(&mut db, 1, "codex", "probe", "p");
+    db.claim().unwrap().unwrap();
+    let field = json!({"interaction":"form","version":1,"id":"count","question":"How many?","type":"integer","required":true,"blocking":true});
+    let q = db.ask(id, "mcp:n:3", &[field]).unwrap();
+    db.answer(q, r#"{"action":"accept","content":{"count":0}}"#)
+        .unwrap();
+    drop(db);
+    let mut db = Store::open(dir.path()).unwrap();
+    db.recover().unwrap();
+    assert_eq!(db.inbox().unwrap(), json!([]));
+    assert!(
+        db.answer(q, r#"{"action":"accept","content":{"count":0}}"#)
+            .is_err()
+    );
+    assert!(
+        db.db
+            .query_row(
+                "SELECT state='expired' AND answer IS NULL FROM questions WHERE id=?",
+                [q],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+    assert_eq!(db.show(1).unwrap()["turns"][0]["state"], "unknown");
+    assert!(db.claim().unwrap().is_none());
+}
+
+#[test]
+fn recovery_distinguishes_a_codex_stop_request_from_its_receipt() {
+    for (started, receipt, expected) in [
+        (false, false, "cancelled"),
+        (true, false, "unknown"),
+        (true, true, "cancelled"),
+    ] {
+        let (dir, mut db) = setup();
+        let id = enqueue(&mut db, 1, "codex", "probe", "p");
+        db.claim().unwrap().unwrap();
+        if started {
+            db.event(id, "native", &json!("thread")).unwrap();
+            let field = json!({"id":"approve","interaction":"confirmation","version":1,"question":"Allow?","blocking":true});
+            db.ask(id, "mcp:n:3", &[field]).unwrap();
+        }
+        db.cancel(id).unwrap();
+        if receipt {
+            db.event(id, "interrupted", &json!("turn")).unwrap();
+        }
+        drop(db);
+        let mut db = Store::open(dir.path()).unwrap();
+        db.recover().unwrap();
+        assert_eq!(db.show(1).unwrap()["turns"][0]["state"], expected);
+        assert_eq!(db.inbox().unwrap(), json!([]));
+        assert!(db.claim().unwrap().is_none());
+    }
+}
+
+#[test]
+fn external_answers_are_not_copied_to_history_or_handoff() {
+    let (_dir, mut db) = setup();
+    let turn = enqueue(&mut db, 1, "codex", "probe", "p");
+    let job = db.claim().unwrap().unwrap();
+    let f =
+        json!({"version":1,"interaction":"form","question":"Details","id":"name","type":"string"});
+    let q = db.ask(turn, "mcp:s:4", &[f]).unwrap();
+    db.answer(
+        q,
+        r#"{"action":"accept","content":{"name":"SYNTHETIC-RESPONSE"}}"#,
+    )
+    .unwrap();
+    db.forwarded(turn, q).unwrap();
+    db.commit(&job, "native", "origin", "done").unwrap();
+    let text: String = db
+        .db
+        .query_row("SELECT answer FROM questions WHERE id=?", [q], |r| r.get(0))
+        .unwrap();
+    assert_eq!(text, r#"{"action":"accept"}"#);
+    assert_eq!(db.show(1).unwrap()["messages"].as_array().unwrap().len(), 2);
+    enqueue(&mut db, 1, "claude", "handoff", "h");
+    let next = db.claim().unwrap().unwrap();
+    assert_eq!(db.plan(&next, "test").unwrap().history.len(), 2);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn managed_mcp_uses_stdio_and_respects_disabling() {

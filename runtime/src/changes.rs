@@ -21,6 +21,26 @@ pub fn organize(
     rel: &str,
     to: Option<&str>,
 ) -> Result<(bool, String)> {
+    let (op, approval) = prepare_organize(ctx, rel, to)?;
+    if let Some(field) = approval {
+        workspace::approved(&workspace::decide(ctx, p, key, field)?)?;
+    }
+    op.finish(ctx)
+}
+
+pub(crate) struct Organize {
+    rel: String,
+    to: Option<String>,
+    prior: Option<String>,
+    target: std::path::PathBuf,
+    label: String,
+}
+
+pub(crate) fn prepare_organize(
+    ctx: &ContextRun<'_>,
+    rel: &str,
+    to: Option<&str>,
+) -> Result<(Organize, Option<Value>)> {
     let root = Path::new(&ctx.job.cwd);
     let target = workspace::validate(root, to.unwrap_or(rel))?;
     ensure!(
@@ -33,34 +53,61 @@ pub fn organize(
     } else {
         format!("新建目录 {rel}")
     };
-    workspace::approve(ctx, p, key, "write", &format!("允许{label}吗？"), &label)?;
-    crate::workflow::exclusive(ctx, "*", |ctx| {
-        let point = timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
-        let parent = target.parent().unwrap();
-        ensure!(
-            parent.canonicalize()? == parent && !target.try_exists()?,
-            "目标已变化"
-        );
-        if let (Some(dest), Some(text)) = (to, prior) {
-            let mode = fs::metadata(root.join(rel))?.permissions();
-            files::save(root, dest, None, &text)?;
-            if let Err(e) = fs::set_permissions(&target, mode)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| files::remove(root, rel, &text))
-            {
-                files::remove(root, dest, &text)?;
-                return Err(e);
+    let field = workspace::approval(ctx, "write", &format!("允许{label}吗？"), &label)?;
+    Ok((
+        Organize {
+            rel: rel.to_owned(),
+            to: to.map(str::to_owned),
+            prior,
+            target,
+            label,
+        },
+        field,
+    ))
+}
+
+impl Organize {
+    pub(crate) fn finish(self, ctx: &mut ContextRun<'_>) -> Result<(bool, String)> {
+        ctx.check()?;
+        let root = Path::new(&ctx.job.cwd);
+        let Self {
+            rel,
+            to,
+            prior,
+            target,
+            label,
+        } = self;
+        let (rel, to) = (rel.as_str(), to.as_deref());
+        crate::workflow::exclusive(ctx, "*", |ctx| {
+            let point = timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+            let parent = target.parent().unwrap();
+            ensure!(
+                parent.canonicalize()? == parent && !target.try_exists()?,
+                "目标已变化"
+            );
+            if let (Some(dest), Some(text)) = (to, prior) {
+                let mode = fs::metadata(root.join(rel))?.permissions();
+                files::save(root, dest, None, &text)?;
+                if let Err(e) = fs::set_permissions(&target, mode)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| files::remove(root, rel, &text))
+                {
+                    files::remove(root, dest, &text)?;
+                    return Err(e);
+                }
+                timeline::journal(&ctx.db.db, point, root, rel, Some(&text), None)?;
+                timeline::journal(&ctx.db.db, point, root, dest, None, Some(&text))?;
+                for (path, old, new) in
+                    [(rel, Some(text.as_str()), ""), (dest, None, text.as_str())]
+                {
+                    emit(ctx, path, old, new)?;
+                }
+            } else {
+                fs::create_dir(&target)?;
             }
-            timeline::journal(&ctx.db.db, point, root, rel, Some(&text), None)?;
-            timeline::journal(&ctx.db.db, point, root, dest, None, Some(&text))?;
-            for (path, old, new) in [(rel, Some(text.as_str()), ""), (dest, None, text.as_str())] {
-                emit(ctx, path, old, new)?;
-            }
-        } else {
-            fs::create_dir(&target)?;
-        }
-        Ok((true, label))
-    })
+            Ok((true, label))
+        })
+    }
 }
 fn emit(ctx: &ContextRun<'_>, path: &str, old: Option<&str>, new: &str) -> Result<()> {
     let body =

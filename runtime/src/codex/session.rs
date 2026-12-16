@@ -25,11 +25,13 @@ pub(super) struct Key {
     cwd: String,
     cli: PathBuf,
     plan: bool,
+    external: bool,
+    full: bool,
     options: Value,
     config_versions: Vec<Option<SystemTime>>,
 }
 impl Key {
-    pub(super) fn new(job: &Job, cli: &Path) -> Self {
+    pub(super) fn new(job: &Job, cli: &Path, external: bool, full: bool) -> Self {
         let local = env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")));
@@ -46,6 +48,8 @@ impl Key {
             cwd: job.cwd.clone(),
             cli: cli.to_path_buf(),
             plan: job.plan_mode,
+            external,
+            full,
             options: job.options.clone(),
             config_versions: configs
                 .map(|p| p.metadata().and_then(|m| m.modified()).ok())
@@ -60,6 +64,8 @@ pub(super) struct Live {
     pub model: Value,
     pub transport: &'static str,
     key: Key,
+    pub external: bool,
+    pub reusable: bool,
     since: Instant,
 }
 #[derive(Default)]
@@ -102,6 +108,10 @@ impl Sessions {
 }
 
 impl Live {
+    pub(super) fn full(&self) -> bool {
+        self.key.full
+    }
+
     fn healthy(&mut self) -> Result<bool> {
         if !self.process.alive()? {
             return Ok(false);
@@ -166,12 +176,39 @@ fn http_config(config: &Value, agent: &str) -> Value {
     info
 }
 
+// Project access and external approval are independent. A read-only workflow
+// step (unlike a regular chat with a read-only project) may not operate apps.
+fn interactive(ctx: &ContextRun<'_>) -> Result<bool> {
+    let job = ctx.job;
+    if job.plan_mode || job.options["extract"] == true || job.options["classify"] == true {
+        return Ok(false);
+    }
+    Ok(!ctx.db.db.query_row("SELECT EXISTS(SELECT 1 FROM auto_turns WHERE turn=?1)
+        OR EXISTS(SELECT 1 FROM memory_jobs WHERE session=?2)
+        OR EXISTS(SELECT 1 FROM auto_drafts WHERE session=?2)
+        OR EXISTS(SELECT 1 FROM review_jobs WHERE session=?2)
+        OR EXISTS(SELECT 1 FROM classifiers WHERE session=?2)
+        OR EXISTS(SELECT 1 FROM consultations WHERE session=?2)
+        OR (?3 AND EXISTS(SELECT 1 FROM flow_jobs j WHERE j.session=coalesce(
+             (SELECT g.parent FROM members m JOIN rounds g ON g.anchor=m.anchor WHERE m.session=?2),?2)))",
+        rusqlite::params![job.id,job.sid,job.options["access"].as_str().unwrap_or("read")=="read"],|r|r.get::<_,bool>(0))?)
+}
+fn policy(external: bool) -> Value {
+    if external {
+        json!({"granular":{"mcp_elicitations":true,"sandbox_approval":false,"request_permissions":false,"skill_approval":false,"rules":false}})
+    } else {
+        json!("never")
+    }
+}
+
 pub(super) fn acquire(
     cli: &Path,
     ctx: &mut ContextRun<'_>,
     plan: &Plan,
 ) -> Result<(Live, bool, bool)> {
-    let key = Key::new(ctx.job, cli);
+    let external = interactive(ctx)?;
+    let full = external && crate::changes::full(ctx);
+    let key = Key::new(ctx.job, cli, external, full);
     if let Some(s) = ctx.sessions.take(&key, plan.native.as_deref()) {
         return Ok((s, true, false));
     }
@@ -199,12 +236,10 @@ pub(super) fn acquire(
     let config = &settings["config"];
     let native_mode = env::var("LEGATO_CODEX_TRANSPORT").as_deref() == Ok("native");
     let http = prefer_http(config, native_mode);
-    let mut params =
-        json!({"cwd":ctx.job.cwd,"sandbox":"read-only","approvalPolicy":"never","config":{}});
+    let mut params = json!({"cwd":ctx.job.cwd,"sandbox":"read-only","approvalPolicy":policy(external),"config":{}});
     let (specs, instructions) = crate::workspace::specs(ctx);
     if !specs.is_empty() {
         params["developerInstructions"] = json!(instructions);
-        let full = crate::changes::full(ctx);
         params["config"] = json!({"features.shell_tool":full});
         if full {
             // Offer native workspace tools only for this turn. Leave approvals
@@ -268,7 +303,18 @@ pub(super) fn acquire(
     } else {
         "thread/start"
     };
-    let opened = super::request(ctx, &mut process, 2, method, params)?;
+    let expected_policy = params["approvalPolicy"].clone();
+    let opened = super::request(ctx, &mut process, 2, method, params).map_err(|e| {
+        if external && ctx.terminal_error {
+            e.context("请核对 Codex 版本、配置与外部授权支持")
+        } else {
+            e
+        }
+    })?;
+    ensure!(
+        opened["approvalPolicy"] == expected_policy,
+        "当前 Codex 配置不支持此授权，未发送任务"
+    );
     let native = opened["thread"]["id"]
         .as_str()
         .context("Codex 未返回线程 ID")?
@@ -288,6 +334,8 @@ pub(super) fn acquire(
         Live {
             process,
             native,
+            external,
+            reusable: false,
             model: opened["model"].clone(),
             transport,
             key,

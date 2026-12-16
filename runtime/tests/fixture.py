@@ -113,6 +113,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 results=[x for x in msg['input'] if x.get('type')=='function_call_output']
                 if not results:
                     item={'type':'function_call','id':'fc_fixture','call_id':'call_qa','name':tool[0],'arguments':encode(tool[1]),'status':'completed'}
+                    if len(tool)>2:item["namespace"]=tool[2]
                 else:self.server.tool_result=results
             events=[('response.created',{'response':{'id':'resp_L2','status':'in_progress','output':[]}}),
                     ('response.output_item.added',{'output_index':0,'item':dict(item,status='in_progress',content=[])}),

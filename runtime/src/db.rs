@@ -446,7 +446,10 @@ impl Store {
             [j.id],
         )?;
         for item in answered {
-            if item["q"][0]["kind"].is_string() {
+            if item["q"][0]["kind"].is_string()
+                || (!item["q"][0]["interaction"].is_null()
+                    && item["q"][0]["interaction"] != "input")
+            {
                 continue;
             }
             tx.execute(
@@ -454,6 +457,7 @@ impl Store {
                 params![j.id, item["q"], j.id, item["a"]],
             )?;
         }
+        crate::interaction::expire(&tx, j.id, None)?;
         record_tools(&tx, j.id)?;
         tx.execute(
             "INSERT INTO messages(turn,role,body) VALUES(?,'assistant',?)",
@@ -483,6 +487,10 @@ impl Store {
                 // An unconfirmed native turn may have changed the provider's history.
                 tx.execute("DELETE FROM bindings WHERE (session,harness)=(SELECT session,harness FROM turns WHERE id=?)",[id])?;
             }
+            crate::interaction::expire(&tx,id,None)?;
+            if state=="unknown" && tx.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE turn=? AND native_key LIKE 'mcp:%')",[id],|r|r.get::<_,bool>(0))?{
+                crate::interaction::activity(&tx,id,None,"unknown","原生连接中断，送达未确认，未重发")?;
+            }
             tx.execute("UPDATE questions SET state='expired' WHERE turn=? AND state NOT IN ('closed','expired')",[id])?;
 
         }
@@ -493,7 +501,7 @@ impl Store {
         self.db.execute("DELETE FROM writers WHERE turn IN (SELECT id FROM turns WHERE state IN ('cancelled','unknown','failed','done'))",[])?;
         let ids = rows(
             &self.db,
-            "SELECT json_object('id',id) FROM turns WHERE state IN ('running','waiting')",
+            "SELECT json_object('id',id,'harness',harness) FROM turns WHERE state IN ('running','waiting')",
             [],
         )?;
         for r in ids {
@@ -501,13 +509,19 @@ impl Store {
             if crate::continuity::finish_pending(self, id)? {
                 continue;
             }
+            // A worker can exit between a local stop and Codex's interruption
+            // receipt. Keep that native turn unconfirmed across a restart.
+            let stopped = self.cancelled(id)?
+                && (r["harness"] != "codex"
+                    || self.db.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind='native')
+                             OR EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind='interrupted')",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )?);
             self.end(
-                r["id"].as_i64().unwrap(),
-                if self.cancelled(id)? {
-                    "cancelled"
-                } else {
-                    "unknown"
-                },
+                id,
+                if stopped { "cancelled" } else { "unknown" },
                 "执行进程断开，请核对原生记录。未自动重发",
                 true,
             )?;
@@ -571,7 +585,7 @@ impl Store {
         crate::continuity::decorate(&tx, sid, &mut data)?;
         data["activity"] = Value::Array(rows(
             &tx,
-            "SELECT json_object('id',e.id,'turn',e.turn,'kind',e.kind,'data',json(e.data)) FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind IN ('action','tool','diff') ORDER BY e.id",
+            "SELECT json_object('id',e.id,'turn',e.turn,'kind',e.kind,'data',json(e.data)) FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind IN ('action','tool','diff','interaction') ORDER BY e.id",
             [sid],
         )?);
         data["bindings"] = Value::Array(rows(

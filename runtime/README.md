@@ -186,6 +186,19 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 
 `send 1 claude "修复空值处理" --access ask` 在已绑定项目的第 1 个会话中请求修复。运行 `serve` 时可从另一个终端使用 `inbox`，确认路径与预览后执行 `answer 5 批准` 或 `answer 5 '{"decision":"拒绝","feedback":"请保留旧接口"}'`。将示例编号替换为实际请求编号。`show` 的 `activity` 保留操作与结果。已经发生的工具效果在轮次失败时也会作为带来源的历史材料保留，避免切换后重复改动。
 
+## 外部工具授权
+
+交互式 Codex 会话可以处理 MCP 确认及扁平表单。项目权限和外部授权分开判断。执行 `inbox` 后核对服务来源、请求说明、字段和本地编号。以编号 5 为例，以下操作只选一项。
+
+| 操作 | 命令 |
+|---|---|
+| 拒绝 | `answer 5 '{"action":"decline","content":null}'` |
+| 取消该项请求 | `answer 5 '{"action":"cancel","content":null}'` |
+| 允许空对象确认 | `answer 5 '{"action":"accept","content":{}}'` |
+| 提交表单 | `answer 5 '{"action":"accept","content":{"count":0,"enabled":false}}'` |
+
+表单字段以当前请求为准。多个入口只接受首次有效提交。非阻塞提问可在另一终端用 `answer` 回答。用 `events` 或 `show` 查看 `interaction` 事件，分别核实决定、原生回执和实际工具结果。授权不会成为普通问答历史。非敏感表单内容在回传前暂存于本机明文库，切勿输入凭证。停止或断线后旧请求不能重发。
+
 ## 代码交付
 
 主项目会话向兼容的 Harness 注册 `legato_git` 工具。`status`、`diff`、`log` 可以直接读取。操作参数 `paths` 是换行分隔的相对路径。`commit` 仅提交指定路径。`stage`、`commit`、`branch` 与 `worktree` 在窗口的「Git → 权限」里按项目预授权。`push`、`force`、`delete` 和 `amend` 均需单项批准。`full` 不会取消这些 Git 审批。计划、自动化和隔离候选不会获得此写入工具。
@@ -237,7 +250,7 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 
 服务通过文件锁选定一个执行进程。开始运行后写入原生线程标识相关事件。只有成功完成的任务才会把用户原文、提问与回答、最终回复及该工具的位置放在同一个事务中提交。切换时只补齐缺失的消息，按 `handoff.transferred` 可查。Claude 以带来源的用户文本接收，Codex 尽量保留原有角色。这里的交接位置表示 Runtime 已派发并完成的范围，工具内部压缩及隐藏状态无法据此还原。
 
-服务异常退出时，重启将遗留的 running、waiting 标成 unknown，撤回待答请求、丢弃该工具可能已变化的绑定，并将同会话后续排队的任务标成 blocked。异常输入仍可从 turns 查看。不会自动重复原生操作。Claude 执行中取消未取到原生回执时同样保留 unknown。操作前先核对原生记录。空闲 300 秒的通信超时不含等待用户答题的时间。
+服务异常退出时，重启将遗留的 running、waiting 标成 unknown，撤回待答请求、丢弃该工具可能已变化的绑定，并将同会话后续排队的任务标成 blocked。异常输入仍可从 turns 查看。不会自动重复原生操作。Claude 执行中取消未取到原生回执时同样保留 unknown。操作前先核对原生记录。等待阻塞请求的时间不计入 300 秒通信空闲超时，非阻塞提问继续计时。
 
 ## 从源码构建
 
@@ -256,6 +269,8 @@ npm ci --prefix bridge --ignore-scripts --omit=optional --no-audit --no-fund
 ```sh
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+python3 tests/interaction_cli.py ./target/release/legato-runtime
+python3 tests/mcp_cli.py ./target/release/legato-runtime --ui
 python3 tests/local_cli.py ./target/release/legato-runtime
 python3 tests/local_cli.py ./target/release/legato-runtime --projects
 python3 tests/local_cli.py ./target/release/legato-runtime --permissions
@@ -267,6 +282,8 @@ python3 tests/local_cli.py ./target/release/legato-runtime --workflow
 python3 tests/local_cli.py ./target/release/legato-runtime --desktop --flow-ui
 ```
 
-集成测试要求 macOS、sandbox-exec、Python 3、已安装的 Codex、Claude Code 和 Node.js，以及上面的 npm 依赖。使用空 HOME、临时数据库、独立空工作区和只允许回环的网络策略。真实 CLI 连接模拟服务，检查原始请求的标记、会话恢复、重复投递、收件箱回传、活动轮中断与登录和额度错误的区分。测试不会验证商业账号或线上推理效果。
+本地协议测试 `interaction_cli.py` 使用模拟 App Server。`mcp_cli.py` 使用真实 Codex CLI 和本地模拟 MCP 服务，加 `--ui` 需要 nsh。`local_cli.py` 集成测试要求 macOS、sandbox-exec、Python 3、已安装的 Codex、Claude Code 和 Node.js，以及上面的 npm 依赖。使用空 HOME、临时数据库、独立空工作区和只允许回环的网络策略。真实 CLI 连接模拟服务，检查原始请求的标记、会话恢复、重复投递、收件箱回传、活动轮中断与登录和额度错误的区分。测试不会验证商业账号或线上推理效果。
+
+需要人工验收时，执行 `python3 tests/computer_use.py /绝对路径/Legato.app`。它使用临时资料库、本地模拟模型和当前 macOS 用户的真实 Computer Use 插件，默认仅请求获取 QQ 音乐窗口。可用 `--name` 和 `--bundle` 指定其他已安装应用。按提示分别在两个新会话中拒绝和允许。若服务复用了已有权限，没有出现新卡片，该次无法验证授权流程。
 
 早期验证环境为 macOS 27.0.1 arm64、Rust 1.100.0、Node.js 26.11.1、Claude Code 2.1.328、Agent SDK 0.3.273。Codex 已测独立 CLI 0.172.0 和 ChatGPT 内置 CLI 0.177.4。存储测试和本地往返测试通过。v0.2 验收使用独立 Codex CLI 和 Claude Code。新增的项目工具、文本附件与压缩策略详见[客户端手册](../docs/macos.md)。

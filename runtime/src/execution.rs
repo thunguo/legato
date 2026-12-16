@@ -256,6 +256,31 @@ pub fn run(
     line: &str,
     rel: &str,
 ) -> Result<(bool, String)> {
+    let (command, field) = prepare(ctx, line, rel)?;
+    let answer = field
+        .map(|f| workspace::decide(ctx, p, key, f))
+        .transpose()?;
+    command.finish(ctx, p, key, answer.as_ref())
+}
+
+// Preserve the command and digest that were shown to the user. The owning
+// connection supplies the answer without a nested wait on the Codex stream.
+pub(crate) struct CommandTask {
+    line: String,
+    dir: PathBuf,
+    args: Vec<String>,
+    encoded: String,
+    cmd: Command,
+    stamp: Option<String>,
+    saved: Option<i64>,
+    remember: bool,
+}
+
+pub(crate) fn prepare(
+    ctx: &ContextRun<'_>,
+    line: &str,
+    rel: &str,
+) -> Result<(CommandTask, Option<Value>)> {
     let access = s(&ctx.job.options["access"]);
     ensure!(
         matches!(access, "ask" | "full" | "auto") && !ctx.job.plan_mode,
@@ -318,8 +343,7 @@ pub fn run(
     } else {
         None
     };
-    let mut keep = None;
-    if access != "full" && saved.is_none() {
+    let field = if access != "full" && saved.is_none() {
         let options = if remember {
             vec!["仅允许本次", "本次会话允许", "此项目始终允许", "拒绝"]
         } else {
@@ -337,88 +361,134 @@ pub fn run(
             "options":options.iter().map(|label|json!({"label":label})).collect::<Vec<_>>(),
             "free":false, "multi":false
         });
-        let answer = workspace::decide(ctx, p, key, f)?;
-        match s(&answer["decision"][0]) {
-            "仅允许本次" => {}
-            "本次会话允许" if remember => keep = Some(sid),
-            "此项目始终允许" if remember => keep = Some(0),
-            _ => bail!("用户拒绝了本次操作。{}", s(&answer["feedback"])),
-        }
-    }
-    crate::workflow::exclusive(ctx, "*", |ctx| {
-        let point = crate::timeline::before(&ctx.db.db, sid, Some(ctx.job.id))?;
-        let now = program(line, &args)?;
-        ensure!(
-            now.get_program() == cmd.get_program()
-                && stamp == digest(Path::new(root), &dir, &now).ok(),
-            "命令或脚本已经变化，请重新申请"
-        );
-        if let Some(id) = saved {
-            ensure!(
-                grant(
-                    &ctx.db.db,
-                    root,
-                    cwd,
-                    sid,
-                    &encoded,
-                    stamp.as_ref().unwrap()
-                )? == Some(id),
-                "命令授权已撤销，请重新申请"
-            );
-        }
-        if let Some(scope) = keep {
-            ctx.db.db.execute("INSERT OR REPLACE INTO command_grants(root,cwd,scope,argv,label,digest) VALUES(?,?,?,?,?,?)",params![root,cwd,scope,encoded,line,stamp])?;
-        }
+        Some(f)
+    } else {
+        None
+    };
+    Ok((
+        CommandTask {
+            line: line.to_owned(),
+            dir,
+            args,
+            encoded,
+            cmd,
+            stamp,
+            saved,
+            remember,
+        },
+        field,
+    ))
+}
+
+impl CommandTask {
+    pub(crate) fn finish(
+        self,
+        ctx: &mut ContextRun<'_>,
+        p: &mut Process,
+        key: &str,
+        answer: Option<&Value>,
+    ) -> Result<(bool, String)> {
         ctx.check()?;
-        let source = if access == "full" {
-            "仅本轮完全访问"
-        } else if saved.is_some() {
-            "复用命令授权"
-        } else if keep == Some(0) {
-            "项目授权"
-        } else if keep.is_some() {
-            "会话授权"
-        } else {
-            "单次批准"
-        };
-        let start = Instant::now();
-        let mut previous = (0, 0);
-        let mut tracked = false;
-        let result = workspace::stream(&dir, now, |file, pid| {
-            if !tracked {
-                ctx.event(
-                    "process",
-                    &json!({"pid":pid,"command":line,"key":key,"ended":false}),
-                )?;
-                tracked = true;
+        let Self {
+            line,
+            dir,
+            args,
+            encoded,
+            cmd,
+            stamp,
+            saved,
+            remember,
+        } = self;
+        let line = line.as_str();
+        let root = &ctx.job.cwd;
+        let sid = ctx.job.sid;
+        let access = s(&ctx.job.options["access"]);
+        let cwd = dir.to_str().context("目录编码无效")?;
+        let mut keep = None;
+        if access != "full" && saved.is_none() {
+            let answer = answer.context("缺少命令授权")?;
+            match s(&answer["decision"][0]) {
+                "仅允许本次" => {}
+                "本次会话允许" if remember => keep = Some(sid),
+                "此项目始终允许" if remember => keep = Some(0),
+                _ => bail!("用户拒绝了本次操作。{}", s(&answer["feedback"])),
+            }
+        }
+        crate::workflow::exclusive(ctx, "*", |ctx| {
+            let point = crate::timeline::before(&ctx.db.db, sid, Some(ctx.job.id))?;
+            let now = program(line, &args)?;
+            ensure!(
+                now.get_program() == cmd.get_program()
+                    && stamp == digest(Path::new(root), &dir, &now).ok(),
+                "命令或脚本已经变化，请重新申请"
+            );
+            if let Some(id) = saved {
+                ensure!(
+                    grant(
+                        &ctx.db.db,
+                        root,
+                        cwd,
+                        sid,
+                        &encoded,
+                        stamp.as_ref().unwrap()
+                    )? == Some(id),
+                    "命令授权已撤销，请重新申请"
+                );
+            }
+            if let Some(scope) = keep {
+                ctx.db.db.execute("INSERT OR REPLACE INTO command_grants(root,cwd,scope,argv,label,digest) VALUES(?,?,?,?,?,?)",params![root,cwd,scope,encoded,line,stamp])?;
             }
             ctx.check()?;
-            ensure!(p.alive()?, "执行者已断开，已停止命令");
-            let len = file.metadata()?.len();
-            let elapsed = start.elapsed().as_millis();
-            if len != previous.0 && (previous.0 == 0 || elapsed - previous.1 >= 350) {
-                previous = (len, elapsed);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileExt;
-                    let mut buf = vec![0; len.min(4096) as usize];
-                    file.read_exact_at(&mut buf, len.saturating_sub(4096))?;
-                    ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.tail',?1) WHERE id=(SELECT max(id) FROM events WHERE turn=?2 AND kind='action' AND json_extract(data,'$.key')=?3)",params![String::from_utf8_lossy(&buf),ctx.job.id,key])?;
+            let source = if access == "full" {
+                "仅本轮完全访问"
+            } else if saved.is_some() {
+                "复用命令授权"
+            } else if keep == Some(0) {
+                "项目授权"
+            } else if keep.is_some() {
+                "会话授权"
+            } else {
+                "单次批准"
+            };
+            let start = Instant::now();
+            let mut previous = (0, 0);
+            let mut tracked = false;
+            let result = workspace::stream(&dir, now, |file, pid| {
+                if !tracked {
+                    ctx.event(
+                        "process",
+                        &json!({"pid":pid,"command":line,"key":key,"ended":false}),
+                    )?;
+                    tracked = true;
                 }
+                ctx.check()?;
+                ensure!(p.alive()?, "执行者已断开，已停止命令");
+                let len = file.metadata()?.len();
+                let elapsed = start.elapsed().as_millis();
+                if len != previous.0 && (previous.0 == 0 || elapsed - previous.1 >= 350) {
+                    previous = (len, elapsed);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileExt;
+                        let mut buf = vec![0; len.min(4096) as usize];
+                        file.read_exact_at(&mut buf, len.saturating_sub(4096))?;
+                        ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.tail',?1) WHERE id=(SELECT max(id) FROM events WHERE turn=?2 AND kind='action' AND json_extract(data,'$.key')=?3)",params![String::from_utf8_lossy(&buf),ctx.job.id,key])?;
+                    }
+                }
+                Ok(())
+            });
+            if tracked {
+                ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.ended',json('true'),'$.ok',json(?)) WHERE turn=? AND kind='process' AND json_extract(data,'$.key')=?",params![json!(result.as_ref().ok().map(|r|r.0)),ctx.job.id,key])?;
             }
-            Ok(())
-        });
-        if tracked {
-            ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.ended',json('true'),'$.ok',json(?)) WHERE turn=? AND kind='process' AND json_extract(data,'$.key')=?",params![json!(result.as_ref().ok().map(|r|r.0)),ctx.job.id,key])?;
-        }
-        crate::changes::observed(
-            ctx,
-            point,
-            &format!("{line} · {cwd}"),
-            result.as_ref().is_ok_and(|r| r.0),
-        )?;
-        result.map(|(ok, output)| (ok, format!("Legato 托管 · {source} · {cwd}\n{output}")))
-    })
+            crate::changes::observed(
+                ctx,
+                point,
+                &format!("{line} · {cwd}"),
+                result.as_ref().is_ok_and(|r| r.0),
+            )?;
+            result.map(|(ok, output)| (ok, format!("Legato 托管 · {source} · {cwd}\n{output}")))
+        })
+    }
 }
 
 #[cfg(test)]

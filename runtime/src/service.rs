@@ -149,7 +149,7 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
         if (legacy || explicit.is_some()) && job.options["route"]["from"].is_null() && !ctx.cancelled && !job.plan_mode && job.options["access"].as_str().unwrap_or("read")=="read"
             && (quota || !ctx.sent && crate::hub::ready(&ctx.db.db,&job.harness).is_err())
             && !ctx.db.cancelled(job.id)?
-            && !ctx.db.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind IN ('action','tool','diff','delta','plan','process') UNION ALL SELECT 1 FROM questions WHERE turn=?1 UNION ALL SELECT 1 FROM guidance WHERE turn=?1)",[job.id],|r|r.get::<_,bool>(0))?{
+            && !ctx.db.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind IN ('action','tool','diff','delta','plan','process','interaction') UNION ALL SELECT 1 FROM questions WHERE turn=?1 UNION ALL SELECT 1 FROM guidance WHERE turn=?1)",[job.id],|r|r.get::<_,bool>(0))?{
             let cfg=crate::hub::effective(&ctx.db.db,&job.cwd)?;
             let backup=explicit.as_deref().unwrap_or_else(||crate::hub::s(&cfg["doc"]["fallback"]));
             if backup!=job.harness && !backup.is_empty() && (explicit.is_some()||job.options["route"]["fallback"]==backup && job.options["route"]["rev"]==cfg["rev"]) && crate::hub::ready(&ctx.db.db,backup).is_ok_and(|a|a["limited"]!=true){
@@ -161,7 +161,10 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
                 return attempt(ctx.db,&alt,sessions,false);
             }
         }
-        let state = if ctx.sent && !ctx.terminal_error && !ctx.cancelled {
+        // A local stop suppresses failover, but it does not prove that a
+        // dispatched Codex turn stopped. Only its interrupt receipt does.
+        let state = if ctx.sent && !ctx.terminal_error && (!ctx.cancelled || job.harness == "codex")
+        {
             "unknown"
         } else if ctx.cancelled {
             "cancelled"

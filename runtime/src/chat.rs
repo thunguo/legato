@@ -35,6 +35,7 @@ fn print_history(view: &Value) {
 fn wait(store: &mut Store, session: i64, id: i64) -> Result<bool> {
     let mut after = 0;
     let mut printed = false;
+    let mut announced = std::collections::HashSet::new();
     loop {
         let status = store
             .db
@@ -46,6 +47,9 @@ fn wait(store: &mut Store, session: i64, id: i64) -> Result<bool> {
             let page = events.as_array().unwrap();
             for event in page {
                 after = event["id"].as_i64().unwrap();
+                if event["kind"] == "interaction" {
+                    println!("\n· {}", event["data"]["label"].as_str().unwrap_or(""));
+                }
                 if event["kind"] == "delta" {
                     print!("{}", event["data"].as_str().unwrap_or(""));
                     io::stdout().flush()?;
@@ -54,6 +58,23 @@ fn wait(store: &mut Store, session: i64, id: i64) -> Result<bool> {
             }
             if page.len() < 200 {
                 break;
+            }
+        }
+        if matches!(status.0.as_str(), "running" | "waiting") {
+            for q in store
+                .inbox()?
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|q| q["turn"] == id && q["fields"][0]["blocking"] == false)
+            {
+                let request = q["id"].as_i64().unwrap();
+                if announced.insert(request) {
+                    println!(
+                        "\n可稍后回答 · {} · 在另一终端使用 answer {request} 提交",
+                        q["fields"][0]["question"].as_str().unwrap_or("")
+                    );
+                }
             }
         }
         match status.0.as_str() {
@@ -75,9 +96,49 @@ fn wait(store: &mut Store, session: i64, id: i64) -> Result<bool> {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .find(|q| q["turn"] == id)
+                    .find(|q| q["turn"] == id && q["fields"][0]["blocking"] != false)
                 {
                     let request = q["id"].as_i64().unwrap();
+                    let f = &q["fields"][0];
+                    if matches!(f["interaction"].as_str(), Some("confirmation" | "form")) {
+                        println!(
+                            "\n外部工具 · {}\n服务说明 · {}\n授权后可能读取界面并操作外部应用。",
+                            f["source"].as_str().unwrap_or(""),
+                            f["message"].as_str().unwrap_or("")
+                        );
+                        let Some(action) = line(
+                            "允许本次请求、拒绝、取消请求（accept / decline / cancel，/exit 保留待办）› ",
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        if action == "/exit" {
+                            return Ok(false);
+                        }
+                        let content = if action != "accept" {
+                            Value::Null
+                        } else if f["interaction"] == "confirmation" {
+                            serde_json::json!({})
+                        } else {
+                            println!("填写非敏感字段 · {}", q["fields"]);
+                            let Some(raw) = line("JSON 对象 › ")? else {
+                                return Ok(false);
+                            };
+                            if raw == "/exit" {
+                                return Ok(false);
+                            }
+                            let Ok(v) = serde_json::from_str(&raw) else {
+                                eprintln!("内容必须是 JSON 对象");
+                                continue;
+                            };
+                            v
+                        };
+                        let result = serde_json::json!({"action":action,"content":content});
+                        if let Err(e) = store.answer(request, &result.to_string()) {
+                            eprintln!("{e}")
+                        }
+                        continue;
+                    }
                     let mut answer = serde_json::json!({});
                     for f in q["fields"].as_array().unwrap() {
                         println!("\n{}", f["question"].as_str().unwrap_or(""));

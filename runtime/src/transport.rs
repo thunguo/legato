@@ -8,6 +8,7 @@ use std::{
 };
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub(crate) const CHANNEL_CAPACITY: usize = 32;
 pub struct Process {
     child: Child,
     rx: Receiver<Result<Value>>,
@@ -40,7 +41,7 @@ impl Process {
             .spawn()
             .context("无法启动工具进程")?;
         let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let (tx, rx) = sync_channel(32);
+        let (tx, rx) = sync_channel(CHANNEL_CAPACITY);
         std::thread::spawn(move || {
             loop {
                 match frame(&mut reader) {

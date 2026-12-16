@@ -425,14 +425,12 @@ pub(crate) fn patch(rel: &str, old: Option<&str>, new: &str) -> Result<String> {
     ))
 }
 
-pub(crate) fn approve(
-    ctx: &mut ContextRun<'_>,
-    p: &mut Process,
-    key: &str,
+pub(crate) fn approval(
+    ctx: &ContextRun<'_>,
     kind: &str,
     question: &str,
     preview: &str,
-) -> Result<()> {
+) -> Result<Option<Value>> {
     let perm = ctx.job.options["access"].as_str().unwrap_or("read");
     ensure!(
         !ctx.job.plan_mode && matches!(perm, "ask" | "auto" | "full"),
@@ -446,11 +444,14 @@ pub(crate) fn approve(
             |r| r.get::<_, bool>(0),
         )?
     {
-        return Ok(());
+        return Ok(None);
     }
     let field = json!({"kind":kind,"id":"decision","question":question,"cwd":ctx.job.cwd,"patch":preview,
       "options":[{"label":"批准"},{"label":"拒绝"}],"free":false,"multi":false});
-    let answer = decide(ctx, p, key, field)?;
+    Ok(Some(field))
+}
+
+pub(crate) fn approved(answer: &Value) -> Result<()> {
     ensure!(
         answer["decision"][0] == "批准",
         "用户拒绝了本次操作。{}",
@@ -636,43 +637,41 @@ pub fn git_status(root: &Path) -> Result<String> {
     Ok(s.lines().skip(1).collect::<Vec<_>>().join("\n"))
 }
 
-pub fn execute(
+// Prepare before requesting approval. The owned snapshot lives only on the connection,
+// so resuming an approved edit cannot silently regenerate a different diff.
+enum Operation {
+    Ready(Result<(bool, String)>),
+    Mcp(Value),
+    Git(crate::delivery::GitTask),
+    Organize(crate::changes::Organize),
+    Command(Box<crate::execution::CommandTask>),
+    Edit {
+        before: Option<String>,
+        after: String,
+        patch: String,
+        pre: bool,
+    },
+    Check {
+        cmd: Command,
+        line: String,
+        pre: bool,
+    },
+}
+pub(crate) struct Task {
+    key: String,
+    name: String,
+    label: String,
+    path: String,
+    operation: Operation,
+    pub approval: Option<Value>,
+}
+pub(crate) fn prepare(
     ctx: &mut ContextRun<'_>,
-    p: &mut Process,
     key: &str,
     name: &str,
     args: &Value,
-) -> Result<Value> {
+) -> Result<Task> {
     ctx.check()?;
-    if name == "legato_tasks" {
-        ensure!(
-            crate::context::public(&ctx.db.db, ctx.job.sid)?
-                && ctx.job.options["extract"] != true
-                && ctx.job.options["classify"] != true,
-            "仅主会话可报告清单进度"
-        );
-        let input = args["steps"].as_str().unwrap_or_default();
-        if input.len() > 128 * 1024 {
-            return Ok(json!({"ok":false,"text":"清单过长"}));
-        }
-        let steps = serde_json::from_str::<Value>(input).unwrap_or(Value::Null);
-        let list = crate::hub::list(&steps);
-        if list.is_empty()
-            || list.len() > 200
-            || list.iter().any(|x| {
-                crate::hub::s(&x["step"]).trim().is_empty()
-                    || crate::hub::s(&x["step"]).chars().count() > 500
-                    || !matches!(
-                        crate::hub::s(&x["status"]),
-                        "pending" | "inProgress" | "completed"
-                    )
-            })
-        {
-            return Ok(json!({"ok":false,"text":"需要 step 和 status 的 JSON 数组"}));
-        }
-        ctx.event("plan", &steps)?;
-        return Ok(json!({"ok":true,"text":"进度已记录。与用户编辑冲突的状态由用户确认。"}));
-    }
     let root = PathBuf::from(&ctx.job.cwd);
     ensure!(
         !root.starts_with(ctx.db.home.join("scratch")),
@@ -698,25 +697,21 @@ pub fn execute(
         _ => bail!("工具未注册"),
     };
     ctx.event("action", &json!({"label":label,"key":key}))?;
-    let operation = (|| -> Result<(bool, String)> {
-        match name {
+    let mut request = None;
+    let operation = (|| -> Result<Operation> {
+        Ok(match name {
             "legato_mcp" => {
                 ensure!(
                     ctx.job.options["access"] == "ask" && !ctx.job.plan_mode,
                     "MCP 需逐次审批"
                 );
-                approve(
+                request = approval(
                     ctx,
-                    p,
-                    key,
                     "command",
                     &format!("允许调用 {label} 吗？"),
                     field("input")?,
                 )?;
-                if !crate::copies::is_member(ctx.db, ctx.job.sid)? {
-                    crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
-                }
-                Ok((true, crate::resources::call(ctx, args)?))
+                Operation::Mcp(args.clone())
             }
             "legato_reference" => {
                 let project = field("project")?;
@@ -732,11 +727,11 @@ pub fn execute(
                 } else {
                     read(dir, path)?
                 };
-                Ok((true, body))
+                Operation::Ready(Ok((true, body)))
             }
-            "legato_list" => Ok((true, json!(list(&root, path)?).to_string())),
-            "legato_read" => Ok((true, read(&root, path)?)),
-            "legato_search" => Ok((true, search(&root, field("query")?)?)),
+            "legato_list" => Operation::Ready(Ok((true, json!(list(&root, path)?).to_string()))),
+            "legato_read" => Operation::Ready(Ok((true, read(&root, path)?))),
+            "legato_search" => Operation::Ready(Ok((true, search(&root, field("query")?)?))),
             "legato_edit" => {
                 let old = field("old")?;
                 let new = field("new")?;
@@ -758,125 +753,206 @@ pub fn execute(
                 let patch = patch(path, before.as_deref(), &after)?;
                 let pre =
                     crate::automation::grants::granted(&ctx.db.db, ctx.job.id, "write", path)?;
+
                 if !pre {
-                    approve(
-                        ctx,
-                        p,
-                        key,
-                        "write",
-                        &format!("允许修改 {path} 吗？"),
-                        &patch,
-                    )?;
+                    request = approval(ctx, "write", &format!("允许修改 {path} 吗？"), &patch)?;
                 }
-                ctx.check()?;
-                if crate::copies::is_member(ctx.db, ctx.job.sid)? {
-                    if pre {
-                        crate::automation::grants::validate(ctx, "write", path)?;
-                    }
-                    crate::copies::save(
-                        ctx.db,
-                        ctx.job.sid,
-                        &root,
-                        path,
-                        before.as_deref(),
-                        &after,
-                    )?;
-                } else {
-                    crate::workflow::exclusive(ctx, path, |ctx| {
-                        if pre {
-                            crate::automation::grants::validate(ctx, "write", path)?;
-                        }
-                        let point =
-                            crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
-                        files::save(&root, path, before.as_deref(), &after)?;
-                        crate::timeline::journal(
-                            &ctx.db.db,
-                            point,
-                            &root,
-                            path,
-                            before.as_deref(),
-                            Some(&after),
-                        )?;
-                        crate::automation::grants::record(ctx, path)
-                    })?;
+                Operation::Edit {
+                    before,
+                    after,
+                    patch,
+                    pre,
                 }
-                Ok((true, patch))
             }
-            "legato_git" => crate::delivery::tool(ctx, p, key, args),
+            "legato_git" => {
+                let (task, field) = crate::delivery::prepare_tool(ctx, args)?;
+                request = field;
+                Operation::Git(task)
+            }
             "legato_mkdir" | "legato_move" if crate::delivery::eligible(ctx) => {
-                crate::changes::organize(
-                    ctx,
-                    p,
-                    key,
-                    path,
-                    if name == "legato_move" {
-                        Some(field("target")?)
-                    } else {
-                        None
-                    },
-                )
+                let to = if name == "legato_move" {
+                    Some(field("target")?)
+                } else {
+                    None
+                };
+                let (task, field) = crate::changes::prepare_organize(ctx, path, to)?;
+                request = field;
+                Operation::Organize(task)
             }
             "legato_exec" | "legato_run" if crate::delivery::eligible(ctx) => {
-                crate::execution::run(ctx, p, key, field("command")?, path)
+                let (task, field) = crate::execution::prepare(ctx, field("command")?, path)?;
+                request = field;
+                Operation::Command(Box::new(task))
             }
             "legato_exec" | "legato_mkdir" | "legato_move" => bail!("仅限项目主会话"),
             "legato_run" => {
                 let line = field("command")?;
-                let cmd = program(line)?;
-                if ctx.job.options["access"] != "read"
+                let mut cmd = program(line)?;
+                let pre = ctx.job.options["access"] != "read"
                     && !ctx.job.plan_mode
-                    && crate::automation::grants::granted(&ctx.db.db, ctx.job.id, "command", line)?
-                {
-                    return crate::workflow::exclusive(ctx, "*", |ctx| {
-                        crate::automation::grants::command(ctx, line, cmd)
-                    });
-                }
-                let candidate = crate::copies::is_member(ctx.db, ctx.job.sid)?;
-                let cmd = if candidate {
-                    candidate_command(&root, cmd)?
-                } else {
-                    cmd
-                };
-                approve(
-                    ctx,
-                    p,
-                    key,
-                    "command",
-                    &format!("允许运行 {line} 吗？"),
+                    && crate::automation::grants::granted(&ctx.db.db, ctx.job.id, "command", line)?;
+                if !pre {
+                    let candidate = crate::copies::is_member(ctx.db, ctx.job.sid)?;
                     if candidate {
-                        "在副本内运行项目脚本，限制联网及副本外写入。仅批准可信项目的命令。"
-                    } else {
-                        "命令将以当前用户身份执行，可能触发项目脚本、修改文件或访问网络。"
-                    },
-                )?;
-                ctx.check()?;
-                crate::workflow::exclusive(ctx, "*", |ctx| {
-                    if !candidate {
-                        crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+                        cmd = candidate_command(&root, cmd)?;
                     }
-                    run(&root, cmd, || ctx.check())
-                })
+                    request = approval(
+                        ctx,
+                        "command",
+                        &format!("允许运行 {line} 吗？"),
+                        if candidate {
+                            "在副本内运行项目脚本，限制联网及副本外写入。仅批准可信项目的命令。"
+                        } else {
+                            "命令将以当前用户身份执行，可能触发项目脚本、修改文件或访问网络。"
+                        },
+                    )?;
+                }
+                Operation::Check {
+                    cmd,
+                    line: line.to_owned(),
+                    pre,
+                }
             }
             _ => unreachable!(),
-        }
-    })();
-    let (ok, text) = operation.unwrap_or_else(|e| (false, e.to_string()));
-    let diff = ok && name == "legato_edit";
-    let via = if name == "legato_git" {
-        "Git"
-    } else {
-        "Legato 托管"
-    };
-    let body = format!(
-        "{} · {}\n{}",
+        })
+    })()
+    .unwrap_or_else(|e| Operation::Ready(Err(e)));
+    Ok(Task {
+        key: key.to_owned(),
+        name: name.to_owned(),
         label,
-        if ok { "完成" } else { "未完成" },
-        text
-    );
-    ctx.event(
+        path: path.to_owned(),
+        operation,
+        approval: request,
+    })
+}
+
+impl Task {
+    pub(crate) fn changes_files(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "legato_edit" | "legato_move" | "legato_run" | "legato_exec"
+        )
+    }
+
+    pub fn finish(
+        self,
+        ctx: &mut ContextRun<'_>,
+        p: &mut Process,
+        answer: Option<&Value>,
+    ) -> Result<Value> {
+        ctx.check()?;
+        let root = PathBuf::from(&ctx.job.cwd);
+        let path = self.path.as_str();
+        let operation = (|| -> Result<(bool, String)> {
+            if self.approval.is_some() && !matches!(&self.operation, Operation::Command(_)) {
+                approved(answer.context("缺少项目授权")?)?;
+            }
+            match self.operation {
+                Operation::Mcp(args) => {
+                    if !crate::copies::is_member(ctx.db, ctx.job.sid)? {
+                        crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+                    }
+                    Ok((true, crate::resources::call(ctx, &args)?))
+                }
+                Operation::Git(op) => op.finish(ctx),
+                Operation::Organize(op) => op.finish(ctx),
+                Operation::Command(op) => op.finish(ctx, p, &self.key, answer),
+                Operation::Ready(result) => result,
+                Operation::Edit {
+                    before,
+                    after,
+                    patch,
+                    pre,
+                } => {
+                    if crate::copies::is_member(ctx.db, ctx.job.sid)? {
+                        if pre {
+                            crate::automation::grants::validate(ctx, "write", path)?;
+                        }
+                        crate::copies::save(
+                            ctx.db,
+                            ctx.job.sid,
+                            &root,
+                            path,
+                            before.as_deref(),
+                            &after,
+                        )?;
+                    } else {
+                        crate::workflow::exclusive(ctx, path, |ctx| {
+                            if pre {
+                                crate::automation::grants::validate(ctx, "write", path)?;
+                            }
+                            let point =
+                                crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+                            files::save(&root, path, before.as_deref(), &after)?;
+                            crate::timeline::journal(
+                                &ctx.db.db,
+                                point,
+                                &root,
+                                path,
+                                before.as_deref(),
+                                Some(&after),
+                            )?;
+                            crate::automation::grants::record(ctx, path)
+                        })?;
+                    }
+                    Ok((true, patch))
+                }
+
+                Operation::Check { cmd, line, pre } => {
+                    crate::workflow::exclusive(ctx, "*", |ctx| {
+                        if pre {
+                            crate::automation::grants::command(ctx, &line, cmd)
+                        } else {
+                            if !crate::copies::is_member(ctx.db, ctx.job.sid)? {
+                                crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(ctx.job.id))?;
+                            }
+                            run(&root, cmd, || ctx.check())
+                        }
+                    })
+                }
+            }
+        })();
+        let (key, name, label) = (self.key, self.name, self.label);
+        let (ok, text) = operation.unwrap_or_else(|e| (false, e.to_string()));
+        let diff = ok && name == "legato_edit";
+        let via = if name == "legato_git" {
+            "Git"
+        } else {
+            "Legato 托管"
+        };
+        let body = format!(
+            "{} · {}\n{}",
+            label,
+            if ok { "完成" } else { "未完成" },
+            text
+        );
+        ctx.event(
         if diff { "diff" } else { "tool" },
         &json!({"via":via,"label":label,"path":path,"root":ctx.job.cwd,"key":key,"ok":ok,"body":body}),
     )?;
-    ctx.check()?;
-    Ok(json!({"ok":ok,"text":text}))
+        ctx.check()?;
+        Ok(json!({"ok":ok,"text":text}))
+    }
+}
+
+// Claude's bridge still issues synchronous calls.
+pub fn execute(
+    ctx: &mut ContextRun<'_>,
+    p: &mut Process,
+    key: &str,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    if name == "legato_tasks" {
+        ctx.check()?;
+        return crate::tasks::report(ctx, args);
+    }
+    let task = prepare(ctx, key, name, args)?;
+    let decision = task
+        .approval
+        .clone()
+        .map(|field| decide(ctx, p, key, field))
+        .transpose()?;
+    task.finish(ctx, p, decision.as_ref())
 }

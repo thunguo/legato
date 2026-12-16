@@ -1,5 +1,5 @@
 //! The UI previews one action; an agent must obtain a distinct grant for that action.
-use crate::{adapter::ContextRun, db::Store, hub::s, transport::Process, workspace};
+use crate::{adapter::ContextRun, db::Store, hub::s, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -624,19 +624,28 @@ pub fn eligible(ctx: &ContextRun<'_>) -> bool {
             )
             .unwrap_or(false)
 }
-pub fn tool(
-    ctx: &mut ContextRun<'_>,
-    p: &mut Process,
-    key: &str,
-    args: &Value,
-) -> Result<(bool, String)> {
+pub(crate) enum GitTask {
+    Read(String),
+    Change {
+        request: Value,
+        stamp: String,
+        auto: bool,
+    },
+}
+
+pub(crate) fn prepare_tool(ctx: &ContextRun<'_>, args: &Value) -> Result<(GitTask, Option<Value>)> {
     ensure!(eligible(ctx), "此任务无法执行 Git 操作");
     let root = std::path::PathBuf::from(&ctx.job.cwd);
     let op = s(&args["action"]);
     match op {
-        "status" => return Ok((true, git(&root, &["status", "--short", "--branch"])?)),
-        "diff" => return Ok((true, diff(&root, false, "")?)),
-        "log" => return Ok((true, log(&root)?)),
+        "status" => {
+            return Ok((
+                GitTask::Read(git(&root, &["status", "--short", "--branch"])?),
+                None,
+            ));
+        }
+        "diff" => return Ok((GitTask::Read(diff(&root, false, "")?), None)),
+        "log" => return Ok((GitTask::Read(log(&root)?), None)),
         _ => {}
     }
     ensure!(
@@ -661,21 +670,43 @@ pub fn tool(
     let v = json!({"action":op,"paths":s(&args["paths"]),"message":s(&args["message"]),"branch":s(&args["branch"]),"owner":ctx.job.sid});
     let check = summary(&root, &v)?;
     let auto = granted(ctx.db, &root, &v)?;
-    if !auto {
-        workspace::approve(
+    let field = if auto {
+        None
+    } else {
+        workspace::approval(
             ctx,
-            p,
-            key,
             "git",
             &format!("允许 {} 吗？", s(&check["title"])),
             s(&check["detail"]),
-        )?;
+        )?
+    };
+    Ok((
+        GitTask::Change {
+            request: v,
+            stamp: s(&check["stamp"]).to_owned(),
+            auto,
+        },
+        field,
+    ))
+}
+
+impl GitTask {
+    pub(crate) fn finish(self, ctx: &mut ContextRun<'_>) -> Result<(bool, String)> {
+        let (v, stamp, auto) = match self {
+            Self::Read(text) => return Ok((true, text)),
+            Self::Change {
+                request,
+                stamp,
+                auto,
+            } => (request, stamp, auto),
+        };
+        let root = std::path::PathBuf::from(&ctx.job.cwd);
+        crate::workflow::exclusive(ctx, "*", |ctx| {
+            ensure!(!auto || granted(ctx.db, &root, &v)?, "授权已撤销");
+            let res = execute(ctx.db, &root, ctx.job.sid, &v, &stamp)?;
+            Ok((true, res.to_string()))
+        })
     }
-    crate::workflow::exclusive(ctx, "*", |ctx| {
-        ensure!(!auto || granted(ctx.db, &root, &v)?, "授权已撤销");
-        let res = execute(ctx.db, &root, ctx.job.sid, &v, s(&check["stamp"]))?;
-        Ok((true, res.to_string()))
-    })
 }
 
 #[cfg(test)]

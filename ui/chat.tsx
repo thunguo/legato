@@ -1,3 +1,4 @@
+import { Request, pendingLabel } from "./interaction";
 import {Organizer,Recovery} from "./continuity";
 import {receiveFiles} from "./attachments";
 import {TurnActions} from "./turnActions";
@@ -16,7 +17,7 @@ import { RoundView } from "./team";
 import { Permission, Models, TeamMode } from "./options";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { Input, TextView } from "nsh/base";
-import { type Client, type Harness, type Turn, type CodexStatus, nameOf, states,folderName } from "./client";
+import { type Client, type InteractionActivity, type Harness, type Turn, type CodexStatus, nameOf, states,folderName } from "./client";
 import { Button, Icon, IconButton, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
 import Dark from "../docs/design/reference/Legato-Dark.svg";
@@ -215,6 +216,7 @@ function InProgress(p:{c:Client;turn:Turn}){
 
   function status(){
     if(p.turn.cancel_requested&&!ended())return "正在停止";
+    if(p.turn.state==="waiting")return pendingLabel(c.data().inbox,p.turn.turn).state;
     const info=p.turn.codex;
     if(p.turn.state!=="running"||!info)return states[p.turn.state];
     const suffix=info.phase==="retrying"?" · 第 "+info.retries+" 次":"";
@@ -232,7 +234,7 @@ function InProgress(p:{c:Client;turn:Turn}){
     <View style={{...row,gap:8}}>
       <Icon name={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"} color={ended()?t().orange:t().blue} size={15}/>
       <Text style={{...muted(13),flex:1}}>{status()}{p.turn.error?" · "+p.turn.error:""}</Text>
-      <If when={p.turn.state==="waiting"}><Button primary label={c.data().inbox.find(q=>q.turn===p.turn.turn)?.fields[0].kind?"去审批":"去回答"} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
+      <If when={p.turn.state==="waiting"}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
       <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
       <If when={p.turn.state==="queued"||p.turn.state==="blocked"}><Button label="取消任务" action={()=>void c.act("cancel",{id:p.turn.turn})}/></If>
       <If when={ended()&&!c.draft()}><Button label="放回输入框" action={()=>void c.reuse(p.turn,true)}/></If>
@@ -291,7 +293,12 @@ function Conversation(p:Props) {
     }</If>
     <List ref={v=>scroll=v} style={{flex:1}} testID="history" each={c.stream()} keyExtractor={turn=>String(turn.turn)}
       estimatedItemSize={288} initialScrollAtEnd={!saved&&!hit()} maintainVisibleContentPosition={{autoscrollToBottomThreshold:0.08,animated:false}}
-      header={()=><View style={{...column,paddingHorizontal:22}}><FlowCards c={c} after={0}/></View>}
+      header={()=><View style={{...column,paddingHorizontal:22,gap:10}}>
+        <FlowCards c={c} after={0}/>
+        <Each of={c.data().inbox.filter(q=>q.session===c.sid()&&!c.stream().some(item=>item.turn===q.turn||item.turn===q.anchor))} key={q=>q.id}>{q=>
+          <Request c={c} q={q()} inline/>
+        }</Each>
+      </View>}
       contentStyle={{paddingHorizontal:c.visiblePanel()?16:36,paddingTop:20,paddingBottom:22}}
       onScroll={e=>{
         if(c.sid()!==session||!c.current()||!e.size.height||restoring)return;
@@ -355,6 +362,12 @@ function Conversation(p:Props) {
                   <Text style={{...text(12,500,e().kind==="action"?t().copy:t().orange),flex:1}}>{e().data.label} · {e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未收到结果"):"未执行成功"}</Text>
                 </View>
               }</Each>
+              <Each of={c.current()?.activity.filter((e):e is InteractionActivity=>e.kind==="interaction"&&e.turn===turn().turn)} key={e=>e.id}>{e=>
+                <View style={{...row,gap:7}}>
+                  <Icon name={e().data.phase==="started"?"activity":["allowed","resolved","window"].includes(e().data.phase)?"check":"circle_help"} size={14}/>
+                  <Text style={{...muted(12,500),flex:1,color:["failed","unsupported","unknown","denied"].includes(e().data.phase)?t().orange:e().data.phase==="window"?t().green:t().muted}}>{e().data.label}</Text>
+                </View>
+              }</Each>
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
                 <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
                   <Body value={m().body}/>
@@ -413,6 +426,9 @@ function Conversation(p:Props) {
               <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>
             </View>
             </If>
+            <Each of={c.data().inbox.filter(q=>q.turn===turn().turn||q.anchor===turn().turn)} key={q=>q.id}>{q=>
+              <Request c={c} q={q()} inline/>
+            }</Each>
             <Each of={c.data().reviews.filter(r=>r.owner===c.sid()&&r.origin===turn().turn)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()}/>}</Each>
             <FlowCards c={c} after={turn().turn}/>
           </View>

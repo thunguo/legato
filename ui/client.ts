@@ -57,8 +57,14 @@ export type Turn = Omit<Job, "session"> & {
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
 export type Variant={original:number;turn:number;session:number};
 export type Guidance={id:number;turn:number;body:string;state:"queued"|"sent"|"accepted"|"unknown"|"expired"|"rejected"};
-type Detail = Session & {queue:{token:string;entries:QueueItem[]};tasks:{rev:number;items:Todo[]};policy:{mode:string;target:string;rev:number};versions:Variant[];guidance:Guidance[];kept:number[];capacities:{model:string;harness:string;usage:{used?:number;window?:number;model?:string}}[]; activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
-export type Field = { kind?:"command"|"write"|"git";cwd?:string;project?:string;argv?:string[];patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
+export type InteractionActivity={id:number;turn:number;kind:"interaction";data:{phase:string;request:number|null;label:string}};
+type Detail = Session & {queue:{token:string;entries:QueueItem[]};tasks:{rev:number;items:Todo[]};policy:{mode:string;target:string;rev:number};versions:Variant[];guidance:Guidance[];kept:number[];capacities:{model:string;harness:string;usage:{used?:number;window?:number;model?:string}}[]; activity:(Activity|InteractionActivity)[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
+export type Field = {
+  interaction?:"confirmation"|"form"|"input"|"project";blocking?:boolean;
+  message?:string;source?:string;target?:string;computerUse?:boolean;
+  type?:"boolean"|"string"|"integer"|"number";required?:boolean;description?:string;
+  minimum?:number;maximum?:number;minLength?:number;maxLength?:number;
+  kind?:"command"|"write"|"git";cwd?:string;project?:string;argv?:string[];patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
 type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
@@ -174,9 +180,9 @@ export function client() {
   const visiblePanel=computed(()=>panel()&&page()==="chat"&&!floating());
   const visibleSide=computed(()=>side()&&(!visiblePanel()||forceSide()||windowSize().width>=1192)&&!(visiblePanel()&&maximized()));
   const compactPanel=computed(()=>visiblePanel()&&(maximized()||windowSize().width-(visibleSide()?244:0)<794));
-  const changes=computed(()=>current()?.activity.filter(a=>a.kind==="diff")??[]);
+  const changes=computed(()=>current()?.activity.filter((a):a is Activity=>a.kind==="diff")??[]);
   const events=computed(()=>{
-    const a=current()?.activity||[];
+    const a=current()?.activity.filter((v):v is Activity=>v.kind!=="interaction")||[];
     const done=new Set(a.filter(v=>v.kind!=="action").map(v=>v.turn+":"+v.data.key));
     return a.filter(v=>v.kind!=="action"||!done.has(v.turn+":"+v.data.key));
   });

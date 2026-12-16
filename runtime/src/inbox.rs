@@ -1,11 +1,14 @@
-use crate::db::Store;
+use crate::{
+    db::Store,
+    interaction::{self, InteractionResponse},
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{TransactionBehavior, params};
 use serde_json::{Value, json};
 
 impl Store {
     pub fn inbox(&self) -> Result<Value> {
-        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),'title',coalesce(ps.title,s.title),'flow',w.id,'run',j.run,'node',j.node,'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session LEFT JOIN sessions ps ON ps.id=coalesce(rj.owner,w.owner,g.parent) WHERE q.state='pending' AND t.state='waiting' AND t.cancel=0 ORDER BY q.id")?;
+        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),'title',coalesce(ps.title,s.title),'flow',w.id,'run',j.run,'node',j.node,'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session LEFT JOIN sessions ps ON ps.id=coalesce(rj.owner,w.owner,g.parent) WHERE q.state='pending' AND t.state IN ('running','waiting') AND t.cancel=0 ORDER BY q.id")?;
         let list = st
             .query_map([], |row| row.get::<_, Value>(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -24,18 +27,13 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            tx.execute(
-                "UPDATE turns SET state='waiting' WHERE id=? AND state='running' AND cancel=0",
-                [turn]
-            )? == 1,
-            "任务已过期"
-        );
-        tx.execute(
-            "INSERT INTO questions(turn,native_key,fields,state) VALUES(?,?,?,'pending')",
-            params![turn, key, json!(fields)],
-        )?;
+        ensure!(tx.execute(
+            "INSERT INTO questions(turn,native_key,fields,state)
+             SELECT id,?,?,'pending' FROM turns WHERE id=? AND state IN ('running','waiting') AND cancel=0",
+            params![key, json!(fields),turn],
+        )?==1,"任务已过期");
         let id = tx.last_insert_rowid();
+        interaction::recalculate(&tx, turn)?;
         tx.commit()?;
         Ok(id)
     }
@@ -43,8 +41,27 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let fields:Value=tx.query_row("SELECT fields FROM questions q JOIN turns t ON q.turn=t.id WHERE q.id=? AND q.state='pending' AND t.state='waiting' AND t.cancel=0",[id],|r|r.get(0)).context("请求已处理或已失效")?;
+        let fields:Value=tx.query_row("SELECT fields FROM questions q JOIN turns t ON q.turn=t.id WHERE q.id=? AND q.state='pending' AND t.state IN ('running','waiting') AND t.cancel=0",[id],|r|r.get(0)).context("请求已处理或已失效")?;
         let fields = fields.as_array().context("问题格式无效")?;
+        if matches!(
+            fields[0]["interaction"].as_str(),
+            Some("confirmation" | "form")
+        ) {
+            let value: Value = serde_json::from_str(raw).context("授权需要结构化操作")?;
+            let validated = InteractionResponse::validate(fields, &value)?.value();
+            tx.execute(
+                "UPDATE questions SET answer=?,state='submitted' WHERE id=?",
+                params![validated, id],
+            )?;
+            tx.commit()?;
+            return Ok(json!({"id":id,"state":"submitted"}));
+        }
+        ensure!(
+            fields[0]["version"].is_null()
+                || (fields[0]["version"] == 1
+                    && matches!(fields[0]["interaction"].as_str(), Some("input" | "project"))),
+            "无法处理该版本的请求"
+        );
         let mut supplied: Value = if fields.len() == 1 && !raw.trim_start().starts_with('{') {
             json!({(fields[0]["id"].as_str().unwrap()):raw})
         } else {
@@ -120,13 +137,10 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(tx.execute("UPDATE questions SET state='forwarded' WHERE id=? AND turn=? AND state='submitted'",params![id,turn])?==1,"找不到待回复请求");
-        ensure!(
-            tx.execute(
-                "UPDATE turns SET state='running' WHERE id=? AND state='waiting'",
-                [turn]
-            )? == 1,
-            "会话已结束"
-        );
+        interaction::recalculate(&tx, turn)?;
+        tx.execute("UPDATE questions SET answer=json_object('action',json_extract(answer,'$.action')),
+            fields=json_array(json_object('version',1,'interaction',json_extract(fields,'$[0].interaction')))
+            WHERE id=? AND json_extract(fields,'$[0].interaction') IN ('confirmation','form')",[id])?;
         tx.commit()?;
         Ok(())
     }

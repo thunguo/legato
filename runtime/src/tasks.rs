@@ -8,6 +8,35 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+// Checklist updates are session events, including in scratch sessions. Keep
+// them separate from project operations and their approval / history records.
+pub(crate) fn report(ctx: &crate::adapter::ContextRun<'_>, args: &Value) -> Result<Value> {
+    ensure!(
+        crate::context::public(&ctx.db.db, ctx.job.sid)?
+            && ctx.job.options["extract"] != true
+            && ctx.job.options["classify"] != true,
+        "仅主会话可报告清单进度"
+    );
+    let input = args["steps"].as_str().unwrap_or_default();
+    if input.len() > 128 * 1024 {
+        return Ok(json!({"ok":false,"text":"清单过长"}));
+    }
+    let steps = serde_json::from_str::<Value>(input).unwrap_or(Value::Null);
+    let list = list(&steps);
+    if list.is_empty()
+        || list.len() > 200
+        || list.iter().any(|x| {
+            s(&x["step"]).trim().is_empty()
+                || s(&x["step"]).chars().count() > 500
+                || !matches!(s(&x["status"]), "pending" | "inProgress" | "completed")
+        })
+    {
+        return Ok(json!({"ok":false,"text":"需要 step 和 status 的 JSON 数组"}));
+    }
+    ctx.event("plan", &steps)?;
+    Ok(json!({"ok":true,"text":"进度已记录。与用户编辑冲突的状态由用户确认。"}))
+}
+
 pub fn current(db: &Connection, sid: i64) -> Result<Value> {
     Ok(db
         .query_row(

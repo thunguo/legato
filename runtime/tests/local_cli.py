@@ -96,6 +96,13 @@ def continuous():
                 os.killpg(worker.pid,signal.SIGTERM)
                 worker.wait(timeout=5)
 
+def command_fixture(project):
+    # Count real test executions. Newer unittest versions reject empty suites.
+    (project/'test_task.py').write_text(
+        'import unittest\nfrom pathlib import Path\nclass Check(unittest.TestCase):\n'
+        '    def test_run(self):\n        with Path("runs.txt").open("a") as f: f.write("X")\n')
+
+
 def desktop():
     """Exercise the real macOS window against an isolated, loopback-only worker."""
     from uuid import uuid4
@@ -179,6 +186,7 @@ def desktop():
             srv.guard_prompt='让空数组'
             srv.tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (items.length === 0) return undefined;\n  return items[0];'})
         if command:
+            command_fixture(file.parent)
             srv.fix=False
             srv.guard_prompt='运行项目测试'
             srv.tool=('legato_run',dict(command='python3 -m unittest'))
@@ -643,6 +651,10 @@ def permissions():
         assert models and all(m['id'] and m['title'] and isinstance(m['levels'],list) for m in models),models
         print(h,len(models),'models, native listing OK',flush=True)
     assert not srv.requests
+    # Newer unittest runners exit with status 5 on empty discovery.
+    (home/'workspace/test_check.py').write_text(
+        'import unittest\nfrom pathlib import Path\nclass Check(unittest.TestCase):\n'
+        '    def test_workspace(self):\n        self.assertEqual(Path("notes.md").read_text(), "before")\n')
     path=home/'workspace/notes.md'
     for case,h in [('deny','claude'),('stale','codex'),('read','claude'),('reject-command','codex'),('approve-command','claude'),('auto','codex')]:
         path.write_text('before')
@@ -683,7 +695,7 @@ def engineering():
     """Real SDK / CLI, loopback model only. Verify actual command receipts."""
     project=home/'workspace'
     (project/'demo.txt').write_text('before\n')
-    (project/'test_task.py').write_text('from pathlib import Path\nwith Path("runs.txt").open("a") as f: f.write("X")\n')
+    command_fixture(project)
     sid=cli('new','Engineering',project)['session']
     def dispatch(h,task,tool,args,access,approval=None,before_reply=None):
         srv.tool=(tool,args)

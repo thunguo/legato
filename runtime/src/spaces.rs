@@ -166,7 +166,7 @@ fn decision_count(db: &Connection) -> rusqlite::Result<i64> {
            LEFT JOIN members b ON b.session=t.session
            LEFT JOIN rounds g ON g.anchor=b.anchor
            LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session)
-           WHERE q.state='pending' AND t.state='waiting' AND t.cancel=0
+           WHERE q.state='pending' AND t.state IN ('running','waiting') AND t.cancel=0
              AND NOT EXISTS (SELECT 1 FROM consultations c JOIN turns a ON a.id=c.turn
                              WHERE c.question=q.id AND a.state IN ('running','waiting','queued','blocked'))
            UNION
@@ -431,7 +431,7 @@ impl Store {
                     .join(uuid::Uuid::new_v4().to_string());
                 crate::db::private_dir(&dir)?;
                 let tx = self.db.transaction()?;
-                let prompt:String=tx.query_row("SELECT '审批仍在等待。只分析，不调用工具，不代表用户作决定。原任务：'||t.prompt||' 原申请：'||q.fields FROM questions q JOIN turns t ON t.id=q.turn WHERE q.id=? AND q.state='pending'",[q],|r|r.get(0)).context("请求已失效")?;
+                let prompt:String=tx.query_row("SELECT '审批仍在等待。只分析，不调用工具，不代表用户作决定。原任务：'||t.prompt||' 原申请：'||q.fields FROM questions q JOIN turns t ON t.id=q.turn WHERE q.id=? AND q.state='pending' AND coalesce(json_extract(q.fields,'$[0].interaction'),'input') NOT IN ('confirmation','form')",[q],|r|r.get(0)).context("请求已失效")?;
                 tx.execute(
                     "INSERT INTO sessions(title,cwd) VALUES('审批追问',?)",
                     [dir.to_str()],

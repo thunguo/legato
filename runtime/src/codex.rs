@@ -3,9 +3,11 @@ use crate::{
     db::Plan,
     transport::Process,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
+mod elicitation;
+mod interaction;
 mod session;
 pub(crate) use session::Sessions;
 
@@ -44,6 +46,9 @@ fn deny(p: &mut Process, msg: &Value) -> Result<()> {
     let result=match msg["method"].as_str(){
         Some("item/commandExecution/requestApproval"|"item/fileChange/requestApproval")=>json!({"decision":"decline"}),
         Some("item/permissions/requestApproval")=>json!({"permissions":{},"scope":"turn"}),
+        Some("mcpServer/elicitation/request")=>json!({"action":"decline","content":null}),
+        Some("item/tool/requestUserInput")=>return p.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"当前不支持此提问或敏感输入"}})),
+        Some("item/tool/call")=>json!({"success":false,"contentItems":[]}),
         _=>return p.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Operation is unavailable"}})),
     };
     p.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -93,20 +98,6 @@ fn native_read(cwd: &str, a: &Value) -> bool {
         && crate::workspace::read(root, file).is_ok()
 }
 
-fn input(ctx: &mut ContextRun<'_>, p: &mut Process, msg: &Value) -> Result<()> {
-    let id = &msg["id"];
-    let fields:Vec<_>=msg["params"]["questions"].as_array().context("Codex 问题格式无效")?.iter()
-        .map(|q|json!({"id":q["id"],"question":q["question"],"options":q["options"],"multi":false,"free":q["isOther"]==true})).collect();
-    ctx.respond(p, &id.to_string(), &fields, |answer| {
-        let mut answers = json!({});
-        for f in &fields {
-            let key = f["id"].as_str().unwrap();
-            answers[key] = json!({"answers":answer[key]});
-        }
-        json!({"jsonrpc":"2.0","id":id,"result":{"answers":answers}})
-    })
-}
-
 fn interrupt(ctx: &mut ContextRun<'_>, p: &mut Process, native: &str, turn: &str) -> Result<()> {
     use std::time::{Duration, Instant};
     p.send(json!({"jsonrpc":"2.0","id":5,"method":"turn/interrupt","params":{"threadId":native,"turnId":turn}}))?;
@@ -114,6 +105,7 @@ fn interrupt(ctx: &mut ContextRun<'_>, p: &mut Process, native: &str, turn: &str
     while Instant::now() < deadline {
         if let Some(m) = p.poll(Duration::from_millis(100))?
             && m["method"] == "turn/completed"
+            && m["params"]["threadId"] == native
             && m["params"]["turn"]["id"] == turn
             && m["params"]["turn"]["status"] == "interrupted"
         {
@@ -140,7 +132,9 @@ impl Adapter for Codex {
         let result = run_turn(ctx, plan, &mut live, &mut timing);
         if result.is_ok() {
             timing.phase(ctx, "done")?;
-            ctx.sessions.put(live);
+            if live.reusable {
+                ctx.sessions.put(live);
+            }
         }
         result
     }
@@ -193,6 +187,7 @@ fn run_turn(
     timing: &mut Timing,
 ) -> Result<Reply> {
     let native = live.native.clone();
+    let full = live.full();
     let p = &mut live.process;
     ctx.event("native", &json!(native))?;
     if !plan.history.is_empty() {
@@ -236,7 +231,7 @@ fn run_turn(
         start["collaborationMode"] = json!({"mode":"plan","settings":{"model":model,"reasoning_effort":start["effort"],"developer_instructions":null}});
     }
     timing.phase(ctx, "waiting")?;
-    let mut patch_base = if crate::changes::full(ctx) {
+    let patch_base = if full {
         Some(crate::timeline::before(
             &ctx.db.db,
             ctx.job.sid,
@@ -245,36 +240,27 @@ fn run_turn(
     } else {
         None
     };
-    let started = request(ctx, p, 4, "turn/start", start)?;
-    let turn = started["turn"]["id"]
-        .as_str()
-        .context("缺少 Codex 轮次 ID")?;
+    let mut dispatch = interaction::Dispatch::new(&native, live.external, patch_base);
+    dispatch.start(ctx, p, start)?;
+    let turn = dispatch.turn.clone();
     ctx.event("steer_ready", &json!(true))?;
     let mut replies = Vec::new();
     let mut deltas = String::new();
     loop {
-        let msg = match ctx.receive_turn(p, Some((&native, turn))) {
+        let msg = match dispatch.next(ctx, p, timing) {
             Ok(msg) => msg,
             Err(e) => {
                 if ctx.cancelled {
-                    interrupt(ctx, p, &native, turn)?;
+                    interrupt(ctx, p, &native, &turn)?;
                 }
                 return Err(e);
             }
         };
-        if crate::guidance::acknowledge(&ctx.db.db, ctx.job.id, turn, &msg)? {
+        if crate::guidance::acknowledge(&ctx.db.db, ctx.job.id, &turn, &msg)? {
             continue;
         }
         let m = msg["method"].as_str().unwrap_or("");
         let a = &msg["params"];
-        if a["threadId"].as_str().is_some_and(|t| t != native)
-            || a["turnId"].as_str().is_some_and(|t| t != turn)
-        {
-            if msg.get("id").is_some() {
-                deny(p, &msg)?;
-            }
-            continue;
-        }
         match m {
             "error" if a["willRetry"] == true => {
                 // App Server may coalesce the first notification. Only keep the
@@ -305,11 +291,11 @@ fn run_turn(
             }
             "item/completed" if a["item"]["type"] == "fileChange" => {
                 let success = a["item"]["status"] == "completed";
-                if let Some(before) = patch_base
+                if let Some(before) = dispatch.patch_base
                     && success
                 {
                     crate::changes::codex_patch(ctx, before, &a["item"])?;
-                    patch_base = Some(crate::timeline::capture(
+                    dispatch.patch_base = Some(crate::timeline::capture(
                         &ctx.db.db,
                         ctx.job.sid,
                         "native",
@@ -337,42 +323,10 @@ fn run_turn(
                     },
                 )?;
             }
-            "item/tool/call" if msg.get("id").is_some() => {
-                ensure!(
-                    a["threadId"] == native && a["turnId"] == turn,
-                    "工具调用不属于当前任务"
-                );
-                timing.phase(ctx, "tool")?;
-                let result = crate::workspace::execute(
-                    ctx,
-                    p,
-                    &msg["id"].to_string(),
-                    a["tool"].as_str().unwrap_or(""),
-                    &a["arguments"],
-                );
-                // A cancellation can arrive during a managed command or its
-                // approval, while the App Server is waiting for our tool reply.
-                if ctx.cancelled {
-                    interrupt(ctx, p, &native, turn)?;
-                }
-                let result = result?;
-                if patch_base.is_some()
-                    && result["ok"] == true
-                    && matches!(
-                        a["tool"].as_str(),
-                        Some("legato_edit" | "legato_move" | "legato_run" | "legato_exec")
-                    )
-                {
-                    patch_base = Some(crate::timeline::capture(
-                        &ctx.db.db,
-                        ctx.job.sid,
-                        "native",
-                        "托管写入后",
-                        Some(ctx.job.id),
-                    )?);
-                }
-                timing.phase(ctx, "waiting")?;
-                p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"success":result["ok"],"contentItems":[{"type":"inputText","text":result["text"]}]}}))?;
+            "item/started" | "item/completed" if a["item"]["type"] == "mcpToolCall" => {
+                let started = m == "item/started";
+                timing.phase(ctx, if started { "tool" } else { "waiting" })?;
+                interaction::tool_activity(ctx, &a["item"], started)?;
             }
             "item/completed" if a["item"]["type"] == "commandExecution" => {
                 let command = a["item"]["command"].as_str().unwrap_or_default();
@@ -382,27 +336,9 @@ fn run_turn(
                 let body = output.chars().take(65536).collect::<String>();
                 ctx.event("tool",&json!({"label":command,"via":"Codex 原生","key":a["item"]["id"],"ok":ok,"body":format!("{}\n{}",command,body)}))?;
             }
-            "item/commandExecution/requestApproval"
-                if msg.get("id").is_some()
-                    && patch_base.is_some()
-                    && a["threadId"] == native
-                    && a["turnId"] == turn
-                    && native_read(&ctx.job.cwd, a) =>
-            {
-                ctx.check()?;
-                p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"decision":"accept"}}))?;
-            }
             "item/commandExecution/outputDelta" if a["itemId"].is_string() => {
                 if let Some(delta) = a["delta"].as_str() {
                     ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.tail',substr(coalesce(json_extract(data,'$.tail'),'')||?1,-4096)) WHERE id=(SELECT max(id) FROM events WHERE turn=?2 AND kind='action' AND json_extract(data,'$.key')=?3)",rusqlite::params![delta,ctx.job.id,a["itemId"].as_str()])?;
-                }
-            }
-            "item/tool/requestUserInput" if msg.get("id").is_some() => {
-                if let Err(e) = input(ctx, p, &msg) {
-                    if ctx.cancelled {
-                        interrupt(ctx, p, &native, turn)?;
-                    }
-                    return Err(e);
                 }
             }
             "item/agentMessage/delta" => {
@@ -429,6 +365,8 @@ fn run_turn(
             }
             "thread/compacted" => ctx.event("native_compaction", &json!(true))?,
             "turn/completed" if a["turn"]["id"] == turn => {
+                dispatch.finish(ctx)?;
+                live.reusable = dispatch.clean();
                 if a["turn"]["status"] != "completed" {
                     ctx.terminal_error = true;
                     bail!("Codex 未完成本轮，请检查原生登录和模型可用性")
@@ -440,7 +378,7 @@ fn run_turn(
                 };
                 return Ok(Reply { native, text });
             }
-            _ if msg.get("id").is_some() => deny(p, &msg)?,
+
             _ => (),
         }
     }
