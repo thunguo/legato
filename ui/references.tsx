@@ -50,6 +50,16 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
         <View role="button" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="paperclip" size={16}/><Text style={text(13,500)}>添加图片或文件…</Text>
         </View>
+        <If when={!p.clear&&!c.planning()&&!c.multi()&&!c.lineDraft()}>
+         <View testID="stage-message" role="button" onPress={()=>{close();c.staging.set(true);c.queue.set(false)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="clock_3"/><Text style={text(13,500)}>安排消息…</Text>
+         </View>
+        </If>
+        <If when={!p.clear&&c.sid()>0}>
+         <View testID="session-tasks" role="button" onPress={()=>{close();c.organizer.set("tasks")}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="check"/><Text style={text(13,500)}>任务清单与接管策略…</Text>
+         </View>
+        </If>
         <If when={c.cwd()}>
           <View role="button" testID="browse-references" onPress={()=>{open.set(false);p.clear?.();c.show("files")}}
             style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>

@@ -148,12 +148,22 @@ impl Store {
             .db
             .query_row("SELECT cancel FROM turns WHERE id=?", [id], |r| r.get(0))?)
     }
-    pub fn release(&self, sid: i64) -> Result<Value> {
-        let n = self.db.execute(
-            "UPDATE turns SET state='queued' WHERE state='blocked' AND session=?",
-            [sid],
+    pub fn release(&mut self, sid: i64) -> Result<Value> {
+        // The pre-0.14 shortcut cannot serve as consent to send a staged draft.
+        let q = crate::continuity::queue(&self.db, sid)?;
+        let pending: Vec<_> = crate::hub::list(&q["entries"])
+            .iter()
+            .filter(|x| x["state"] == "blocked")
+            .collect();
+        let first = pending.first().context("没有待恢复队列")?;
+        ensure!(
+            pending.iter().all(|x| x["options"]["staged"] != true),
+            "队列含预排消息，请核对后用 continuity 确认"
+        );
+        crate::continuity::control(
+            self,
+            &json!({"action":"all","session":sid,"turn":first["turn"],"token":q["token"]}),
         )?;
-        ensure!(n > 0, "没有待恢复队列");
-        Ok(json!({"session":sid,"released":n}))
+        Ok(json!({"session":sid,"released":pending.len()}))
     }
 }

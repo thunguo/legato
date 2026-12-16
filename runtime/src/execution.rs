@@ -383,7 +383,15 @@ pub fn run(
         };
         let start = Instant::now();
         let mut previous = (0, 0);
-        let result = workspace::stream(&dir, now, |file| {
+        let mut tracked = false;
+        let result = workspace::stream(&dir, now, |file, pid| {
+            if !tracked {
+                ctx.event(
+                    "process",
+                    &json!({"pid":pid,"command":line,"key":key,"ended":false}),
+                )?;
+                tracked = true;
+            }
             ctx.check()?;
             ensure!(p.alive()?, "执行者已断开，已停止命令");
             let len = file.metadata()?.len();
@@ -400,6 +408,9 @@ pub fn run(
             }
             Ok(())
         });
+        if tracked {
+            ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.ended',json('true'),'$.ok',json(?)) WHERE turn=? AND kind='process' AND json_extract(data,'$.key')=?",params![json!(result.as_ref().ok().map(|r|r.0)),ctx.job.id,key])?;
+        }
         crate::changes::observed(
             ctx,
             point,

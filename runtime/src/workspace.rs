@@ -13,9 +13,7 @@ use std::{
 pub(crate) const LIMIT: usize = 1024 * 1024;
 
 pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
-    if ctx.job.options["extract"] == true
-        || Path::new(&ctx.job.cwd).starts_with(ctx.db.home.join("scratch"))
-    {
+    if ctx.job.options["extract"] == true || ctx.job.options["classify"] == true {
         return (vec![], String::new());
     }
     let add = |name: &str, desc: &str, keys: &[&str]| {
@@ -26,6 +24,21 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
         json!({"type":"function","name":name,"description":desc,"deferLoading":false,
           "inputSchema":{"type":"object","properties":props,"required":keys,"additionalProperties":false}})
     };
+    let checklist = add(
+        "legato_tasks",
+        "If native plan updates are unavailable, report task progress here. Pass steps as a JSON string array of objects with step (exact checklist title) and status (pending, inProgress or completed). Only report confirmed progress. Does not execute work.",
+        &["steps"],
+    );
+    let public = crate::context::public(&ctx.db.db, ctx.job.sid).unwrap_or(false);
+    if Path::new(&ctx.job.cwd).starts_with(ctx.db.home.join("scratch")) {
+        if public && crate::tasks::current(&ctx.db.db, ctx.job.sid).is_ok_and(|x| x["rev"] != 0) {
+            return (
+                vec![checklist],
+                "Use legato_tasks to report requested plan updates.".into(),
+            );
+        }
+        return (vec![], String::new());
+    }
     let mut tools = vec![
         add(
             "legato_list",
@@ -77,6 +90,9 @@ pub fn specs(ctx: &ContextRun<'_>) -> (Vec<Value>, String) {
     }
     if crate::resources::servers(ctx).is_ok_and(|s| !s.is_empty()) {
         tools.push(add("legato_mcp","Use an enabled server. Set tool to empty for tools/list. input is a JSON object encoded as a string.",&["server","tool","input"]));
+    }
+    if public {
+        tools.push(checklist);
     }
     let perm = ctx.job.options["access"].as_str().unwrap_or("read");
     let mode = if crate::changes::full(ctx) {
@@ -552,12 +568,12 @@ pub(crate) fn run(
     cmd: Command,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<(bool, String)> {
-    stream(root, cmd, |_| check())
+    stream(root, cmd, |_, _| check())
 }
 pub(crate) fn stream(
     root: &Path,
     mut cmd: Command,
-    mut check: impl FnMut(&fs::File) -> Result<()>,
+    mut check: impl FnMut(&fs::File, u32) -> Result<()>,
 ) -> Result<(bool, String)> {
     ensure!(root.canonicalize()? == root, "工作目录已改变");
     #[cfg(unix)]
@@ -575,7 +591,7 @@ pub(crate) fn stream(
     let now = Instant::now();
     let result = (|| -> Result<_> {
         loop {
-            check(&file)?;
+            check(&file, child.id())?;
             ensure!(
                 now.elapsed() < Duration::from_secs(1800)
                     && file.metadata()?.len() < 8 * 1024 * 1024,
@@ -628,6 +644,35 @@ pub fn execute(
     args: &Value,
 ) -> Result<Value> {
     ctx.check()?;
+    if name == "legato_tasks" {
+        ensure!(
+            crate::context::public(&ctx.db.db, ctx.job.sid)?
+                && ctx.job.options["extract"] != true
+                && ctx.job.options["classify"] != true,
+            "仅主会话可报告清单进度"
+        );
+        let input = args["steps"].as_str().unwrap_or_default();
+        if input.len() > 128 * 1024 {
+            return Ok(json!({"ok":false,"text":"清单过长"}));
+        }
+        let steps = serde_json::from_str::<Value>(input).unwrap_or(Value::Null);
+        let list = crate::hub::list(&steps);
+        if list.is_empty()
+            || list.len() > 200
+            || list.iter().any(|x| {
+                crate::hub::s(&x["step"]).trim().is_empty()
+                    || crate::hub::s(&x["step"]).chars().count() > 500
+                    || !matches!(
+                        crate::hub::s(&x["status"]),
+                        "pending" | "inProgress" | "completed"
+                    )
+            })
+        {
+            return Ok(json!({"ok":false,"text":"需要 step 和 status 的 JSON 数组"}));
+        }
+        ctx.event("plan", &steps)?;
+        return Ok(json!({"ok":true,"text":"进度已记录。与用户编辑冲突的状态由用户确认。"}));
+    }
     let root = PathBuf::from(&ctx.job.cwd);
     ensure!(
         !root.starts_with(ctx.db.home.join("scratch")),

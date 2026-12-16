@@ -168,8 +168,11 @@ impl Client {
         let mut sessions = db.list()?;
         let scratch = db.home.join("scratch");
         let mut active = Vec::new();
-        let mut stmt=db.db.prepare("SELECT t.id,coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner,rj.review FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.id")?;
-        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"review":r.get::<_,Option<i64>>(9)?,"extract":r.get::<_,Option<i64>>(8)?.is_some()})))?{
+        let mut stmt=db.db.prepare("SELECT t.id,coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner,rj.review,
+            CASE WHEN t.state IN ('queued','blocked') THEN substr(t.prompt,1,88) END,
+            EXISTS(SELECT 1 FROM run_options o WHERE o.turn=t.id AND json_extract(o.settings,'$.staged')=1)
+            FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.state IN ('running','waiting') DESC,coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"review":r.get::<_,Option<i64>>(9)?,"extract":r.get::<_,Option<i64>>(8)?.is_some(),"preview":r.get::<_,Option<String>>(10)?,"staged":r.get::<_,bool>(11)?})))?{
             active.push(row?);
         }
         for session in sessions.as_array_mut().unwrap() {
@@ -208,7 +211,7 @@ impl Client {
             }
             sessions.as_array_mut().unwrap().push(v);
         }
-        let data = json!({"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"rescues":crate::continuity::pending(&db.db)?,"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":crate::hub::tools(&db.db)?,"hub":crate::hub::registry(&db.db)?});
         self.previous = Some(stamp);
         Ok(data)
@@ -309,6 +312,31 @@ impl Client {
             v
         };
         match op {
+            "storage" => crate::storage::inspect(db, v["clean"] == true),
+            "continuity" => {
+                let action = string(v, "action")?;
+                let launch = matches!(action, "one" | "all" | "side" | "resume");
+                if launch {
+                    let status = service::status(db, false)?;
+                    ensure!(status["draining"] != true, "服务正在停止，请稍后再试");
+                    if status["worker"] != true {
+                        let sid = number(v, "session")?;
+                        let unrelated:bool=db.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM turns WHERE state='queued' AND (session<>? OR ?))",
+                            rusqlite::params![sid,action=="side"], |r|r.get(0))?;
+                        ensure!(!unrelated, "另有待执行任务，请先在本机菜单核对并启动服务");
+                        binary()?;
+                    }
+                }
+                // Validate the queue/evidence token before waking a stopped worker.
+                let result = crate::continuity::control(db, v)?;
+                if launch {
+                    start(db).context(
+                        "已保存到队列，本机服务未能启动。请从本机菜单启动，无需重复提交",
+                    )?;
+                }
+                Ok(result)
+            }
             "media" => crate::media::load(&db.db, v),
             "meter" => crate::context::meter(db, v),
             "keep" => {
@@ -523,7 +551,7 @@ impl Client {
                 if !v["team"].is_array() {
                     crate::media::validate(&db.db, h, &v["images"])?;
                 }
-                if service::status(db, false)?["worker"] != true {
+                if v["stage"] != true && service::status(db, false)?["worker"] != true {
                     let queued: bool = db.db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM turns WHERE state='queued')",
                         [],
@@ -531,7 +559,14 @@ impl Client {
                     )?;
                     ensure!(!queued, "已有待执行任务，请先在本机菜单中启动服务");
                 }
-                start(db)?;
+                if v["stage"] != true {
+                    start(db)?;
+                } else {
+                    ensure!(
+                        !v["team"].is_array() && !v["edit"].is_object(),
+                        "仅可安排单条普通消息"
+                    );
+                }
                 if sid == 0 {
                     let title = text
                         .split_whitespace()
@@ -547,7 +582,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"staged":v["stage"]==true,"window":v["window"],"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 if v["edit"].is_object() {
                     return crate::timeline::edit(db, v, sid, &settings);
                 }
@@ -556,7 +591,7 @@ impl Client {
                     h,
                     text,
                     &Uuid::new_v4().to_string(),
-                    v["queue"] == true,
+                    v["queue"] == true || v["stage"] == true,
                     plan,
                     &settings,
                 )?;
@@ -637,6 +672,38 @@ mod tests {
         assert_eq!(done["current"]["messages"][3]["body"], "继续兼容");
         assert_eq!(done["active"], json!([]));
         assert!(done["current"]["turns"][0].get("partial").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queue_confirmation_does_not_wake_unrelated_jobs() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut ui = Client {
+            store: Store::open(tmp.path())?,
+            previous: None,
+            probes: Default::default(),
+        };
+        ui.store.create("local", None)?;
+        ui.store.create("other", None)?;
+        ui.store.dispatch(
+            1,
+            "codex",
+            "planned",
+            "a",
+            true,
+            false,
+            &json!({"staged":true}),
+        )?;
+        let mut call =
+            json!({"op":"continuity","session":1,"action":"all","turn":1,"token":"outdated"});
+        assert!(ui.handle(&call).is_err());
+        assert_eq!(service::status(&ui.store, false)?["worker"], false);
+        call["token"] = ui.store.show(1)?["queue"]["token"].clone();
+        ui.store.enqueue(2, "claude", "other", "b", false, false)?;
+        assert!(ui.handle(&call).is_err());
+        assert_eq!(service::status(&ui.store, false)?["worker"], false);
+        assert_eq!(ui.store.show(1)?["turns"][0]["state"], "blocked");
+        assert_eq!(ui.store.show(2)?["turns"][0]["state"], "queued");
         Ok(())
     }
 

@@ -37,7 +37,7 @@ function App(){
           <IconButton icon="x" label="关闭提示" action={()=>c.error.set("")}/>
         </View>
       </If>
-      <If when={c.ready()&&!c.data().worker&&c.data().active.length}>
+      <If when={c.ready()&&!c.data().worker&&c.data().active.some(j=>j.state!=="blocked")}>
         <View style={{...row,paddingHorizontal:22,paddingVertical:5,gap:8}}>
           <Text style={{...text(13,400,theme().orange),flex:1}}>本地服务已停止，任务状态需要核对。</Text>
           <Button label="启动服务" action={()=>void c.act("start")}/>

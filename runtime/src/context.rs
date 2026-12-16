@@ -127,6 +127,9 @@ pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Val
         "SELECT json_object('key','m:'||id,'rev',rev,'seq',0,'role',scope,'harness','Legato','body',body,'id',id,'title',CASE scope WHEN 'workspace' THEN '工作空间记忆' WHEN 'user' THEN '个人偏好' WHEN 'project' THEN '项目记忆' WHEN 'instruction' THEN '项目指令' ELSE '会话记忆' END) FROM memories WHERE state='active' AND (scope IN ('user','workspace') OR (scope IN ('project','instruction') AND root=? AND root<>'') OR (scope='session' AND owner=? AND owner>0)) ORDER BY CASE scope WHEN 'instruction' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,id",
         params![root, sid],
     )?;
+    if let Some(m) = crate::tasks::material(db, sid)? {
+        items.push(m)
+    }
     items.extend(crate::spaces::extras(db, sid, root)?);
     items.extend(rows(db,"SELECT json_object('key','a:'||session,'seq',0,'rev',rev,'role','automation','title','自动化 · 规则记忆与上次结果','harness','Legato','body',context) FROM auto_runs WHERE session=? AND context<>''",[sid])?);
     items.extend(rows(db,"SELECT json_object('key','w:'||id,'rev',version,'seq',0,'role','workflow','harness',origin,'body',body,'title',title,'flow',flow,'run',run,'node',node,'after',after_seq) FROM flow_context WHERE owner=? ORDER BY id",[sid])?);
@@ -233,6 +236,14 @@ fn build(
         selected.insert(s(&pin["pin"]).to_owned());
     }
     let (old, limited) = previous(db, cursor)?;
+    // Codex registers dynamic tools only on thread/start. An older binding
+    // or a plain scratch chat may not have the checklist tool yet.
+    let checklist = j.harness == "codex" && items.iter().any(|m| m["key"] == "tasks");
+    const TASK_TOOL: &str = "tool:legato_tasks";
+    let needs_registration = checklist && !old.iter().any(|k| k == TASK_TOOL);
+    if checklist {
+        selected.insert(TASK_TOOL.into());
+    }
     let newly_pinned = pins
         .iter()
         .any(|p| !old.iter().any(|key| key == s(&p["pin"])));
@@ -249,6 +260,7 @@ fn build(
         .is_some_and(|a| a != access && (j.harness == "claude" || a == "full" || access == "full"));
     let rebuild = cursor > 0
         && (changed
+            || needs_registration
             || limited
             || newly_pinned
             || !list(excludes).is_empty()
@@ -276,7 +288,48 @@ fn build(
     if public(db, j.sid)? && j.options["classify"] != true && j.options["extract"] != true {
         input.extend(crate::changes::handoff(db, j, excludes, write)?);
     }
-    let (sent, compressed) = crate::db::compact(input);
+    if let Some(details) = db
+        .query_row(
+            "SELECT data FROM events WHERE turn=? AND kind='released'",
+            [j.id],
+            |r| r.get::<_, Value>(0),
+        )
+        .optional()?
+    {
+        input.push(json!({"role":"tool","harness":"Legato","seq":0,"key":"queue-release","kept":true,"body":format!("队列由用户选择继续。前序工作未确认成功，缺少的测试结论不得视为通过。记录 {details}")}));
+    }
+    let model = s(&j.options["model"]);
+    let reported:Option<usize>=db.query_row("SELECT json_extract(data,'$.window') FROM events e JOIN turns t ON e.turn=t.id LEFT JOIN run_options o ON o.turn=t.id WHERE t.session=? AND t.harness=? AND coalesce(json_extract(o.settings,'$.model'),'')=? AND e.kind='usage' AND json_extract(data,'$.window')>0 ORDER BY e.id DESC LIMIT 1",params![j.sid,j.harness,model],|r|r.get(0)).optional()?;
+    let window = j.options["window"]
+        .as_u64()
+        .map(|n| n as usize)
+        .or(reported)
+        .filter(|n| (1024..=16_000_000).contains(n));
+    let existing: usize = if prior > 0 {
+        db.query_row("SELECT coalesce(json_extract(e.data,'$.used'),0) FROM messages m JOIN events e ON e.turn=m.turn WHERE m.seq=? AND e.kind='usage' ORDER BY e.id DESC LIMIT 1",[prior],|r|r.get(0)).optional()?.unwrap_or(0)
+    } else {
+        0
+    };
+    let budget = window.map(|w| {
+        w.saturating_sub(
+            existing
+                + estimate(&j.prompt)
+                + w / 12
+                + 1024 * media_count(&input)
+                + 1024 * list(&j.options["images"]).len(),
+        )
+    });
+    let (sent, compressed) = crate::db::compact_for(input, budget);
+    if write && let Some(room) = budget {
+        ensure!(
+            sent.iter()
+                .map(|m| estimate(s(&m["body"])) + 8)
+                .sum::<usize>()
+                <= room
+                && room > 0,
+            "预计超出模型上下文容量，请换用更大模型或在检查器调整材料。固定原文未省略"
+        );
+    }
     if !write {
         return Ok((sent, rebuild, compressed));
     }
@@ -340,9 +393,9 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
             sid,
             cwd: cwd.clone(),
             plan_mode: false,
-            prompt: String::new(),
+            prompt: s(&v["prompt"]).into(),
             harness: h.into(),
-            options: json!({"exclude":v["exclude"],"profile":p["profile"]}),
+            options: json!({"exclude":v["exclude"],"profile":p["profile"],"access":p["access"],"window":p["window"],"images":v["images"],"model":p["model"]}),
         };
         let (items, rebuild, compressed) = build(db, &j, cursor, false)?;
         let resume = cursor > 0 && !rebuild;
@@ -398,7 +451,7 @@ fn media_count(items: &[Value]) -> usize {
     items.iter().map(|v| list(&v["images"]).len()).sum()
 }
 // Deliberately labelled estimates, never used as an authorization or quota.
-fn estimate(s: &str) -> usize {
+pub(crate) fn estimate(s: &str) -> usize {
     let non = s.chars().filter(|c| !c.is_ascii()).count();
     non + s.bytes().filter(u8::is_ascii).count().div_ceil(4)
 }

@@ -250,6 +250,7 @@ impl Adapter for Claude {
                         |answer| json!({"type":"answer","v":1,"id":id,"key":key,"answer":answer}),
                     )?;
                 }
+                Some("plan") => ctx.event("plan", &msg["steps"])?,
                 Some("delta") => ctx.event("delta", &msg["text"])?,
                 Some("accepted") => ctx.event("native", &json!(id))?,
                 Some("done") => {

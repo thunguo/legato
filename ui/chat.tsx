@@ -1,3 +1,4 @@
+import {Organizer,Recovery} from "./continuity";
 import {receiveFiles} from "./attachments";
 import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
@@ -49,6 +50,7 @@ function Composer(p:Props) {
   });
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
+    <Organizer c={c}/>
     <Choices/>
     <If when={c.desk().projects.length>1}><View role="button" testID="composer-projects" onPress={()=>c.manage()} style={{...row,gap:6,paddingHorizontal:10}}>
      <Icon name="folder" size={14} color={t().blue}/><Text style={text(12,550,t().blue)}>执行于 {folderName(c.desk().projects[0]||"")}</Text>
@@ -94,7 +96,7 @@ function Composer(p:Props) {
         }</If>
       </View>
     </If>
-    <If when={c.autoIntent()&&!c.wf.open()&&!c.materials().length}>
+    <If when={!c.staging()&&c.autoIntent()&&!c.wf.open()&&!c.materials().length}>
       <View style={{...row,gap:8,paddingHorizontal:9}}>
        <Icon name="timer" color={t().blue}/><Text style={{...muted(12),flex:1}}>发送后核对自动化草稿，确认启用才会定期执行</Text>
        <Button label="普通对话" action={()=>c.autoBypass.set(c.draft())}/>
@@ -113,6 +115,7 @@ function Composer(p:Props) {
         <If when={c.steerable()}><Button id="steer" label="立即引导" action={c.steer}/></If>
         <If when={!c.choice().plan}><Button label="立即并行" id="run-now" action={()=>c.send(true,true)}/></If>
         <Button label="取消" action={()=>c.queue.set(false)}/>
+        <If when={!c.multi()}><Button id="stage-in-flight" label="安排多条" action={()=>{c.queue.set(false);c.staging.set(true)}}/></If>
         <Button label="排队等结果" primary action={()=>c.send(true)}/>
       </View>
     </If>
@@ -144,11 +147,11 @@ function Composer(p:Props) {
             </View>
           </If>
           <If when={c.sid()||c.draft()||c.materials().length||c.planning()}><ContextButton c={c}/></If>
-          <View testID={stopping()?"stop":"send"} role="button" accessibilityLabel={stopping()?"停止任务":"发送"}
-            tooltip={stopping()?"停止任务":"回车发送，Shift + 回车换行"} disabled={stopping()?c.pending():!canSend()}
+          <View testID={stopping()?"stop":"send"} role="button" accessibilityLabel={stopping()?"停止任务":c.staging()?"加入队列":"发送"}
+            tooltip={stopping()?"停止任务":c.staging()?"加入队列，确认后执行":"回车发送，Shift + 回车换行"} disabled={stopping()?c.pending():!canSend()}
             onPress={()=>{const job=running(); if(stopping()&&job) void c.act("cancel",{id:job.turn}); else c.send();}}
             style={{...center,marginLeft:c.chatWidth()<520?1:6,width:32,height:32,borderRadius:17,backgroundColor:stopping()?t().ink:canSend()?t().ink:t().line}}>
-            <If when={stopping()} else={<Icon name="arrow_up" size={20} color={canSend()?t().paper:t().muted}/>}>
+            <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={20} color={canSend()?t().paper:t().muted}/>}>
               <View style={{width:11,height:11,backgroundColor:t().paper,borderRadius:2}}/>
             </If>
           </View>
@@ -209,7 +212,7 @@ function CodexTime(p:{info:CodexStatus}){
 function InProgress(p:{c:Client;turn:Turn}){
   const {c}=p;
   const ended=()=>["failed","cancelled","unknown"].includes(p.turn.state);
-  const confirmRelease=signal(false);
+
   function status(){
     if(p.turn.cancel_requested&&!ended())return "正在停止";
     const info=p.turn.codex;
@@ -218,13 +221,10 @@ function InProgress(p:{c:Client;turn:Turn}){
     return (stages[info.phase]??states.running)+suffix;
   }
   return <View style={{gap:9}}>
-    <If when={confirmRelease()&&p.turn.state==="blocked"}>
-      <View style={{gap:6}}>
-       <Text style={text(13,500,t().orange)}>继续后续队列，上一条结果仍未知，不会重发。请先核对文件和原生记录。</Text>
-       <Text style={muted(12)}>即将继续 · {c.current()?.turns.find(x=>x.state==="blocked")?.prompt.slice(0,90)}</Text>
-       <View style={row}><Button label="取消" action={()=>confirmRelease.set(false)}/><Button label="恢复队列" primary action={()=>void c.act("release",{session:c.sid()})}/></View>
-      </View>
+    <If when={p.turn.recovery && !p.turn.recovery.resolved}>
+      <Recovery c={c} session={c.sid()} turn={p.turn.turn} harness={p.turn.harness} target={p.turn.recovery?.target||""} access={p.turn.options.access}/>
     </If>
+    <If when={p.turn.recovery?.successor}><Text style={muted(12)}>已从此处继续 · 第 {p.turn.recovery?.successor} 轮</Text></If>
     <If when={p.turn.state==="unknown"}>
       <Text style={{...muted(12),lineHeight:18}}>未收到最终回执。请先检查执行详情与文件变更，避免重复执行。放回输入框不会自动发送。</Text>
     </If>
@@ -233,7 +233,7 @@ function InProgress(p:{c:Client;turn:Turn}){
       <Icon name={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"} color={ended()?t().orange:t().blue} size={15}/>
       <Text style={{...muted(13),flex:1}}>{status()}{p.turn.error?" · "+p.turn.error:""}</Text>
       <If when={p.turn.state==="waiting"}><Button primary label={c.data().inbox.find(q=>q.turn===p.turn.turn)?.fields[0].kind?"去审批":"去回答"} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
-      <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>confirmRelease.set(true)}/></If>
+      <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
       <If when={p.turn.state==="queued"||p.turn.state==="blocked"}><Button label="取消任务" action={()=>void c.act("cancel",{id:p.turn.turn})}/></If>
       <If when={ended()&&!c.draft()}><Button label="放回输入框" action={()=>void c.reuse(p.turn,true)}/></If>
     </View>

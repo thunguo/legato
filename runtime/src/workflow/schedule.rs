@@ -147,6 +147,9 @@ fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> 
         .unwrap_or("");
     let mut inputs = String::new();
     let mut prompt = String::new();
+    if r["unverified"] == true {
+        prompt.push_str("转图时正在执行的前序任务未确认成功，文件和检查结果未核实。先核对证据，不要重复执行结果不明的操作。\n");
+    }
     let mut compact = false;
     if scoped && n["kind"] != "human" {
         ensure!(
@@ -256,6 +259,18 @@ fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> 
             _ => "",
         };
         let t = rounds::enqueue(db, sid, &cfg, &format!("{prompt}{extra}"))?;
+        if let Some(entries) = db
+            .query_row(
+                "SELECT entries FROM queue_flows WHERE flow=?",
+                [id(&f["id"])],
+                |r| r.get::<_, Value>(0),
+            )
+            .optional()?
+            && !arr(&entries[k]["images"]).is_empty()
+        {
+            crate::media::validate(db, s(&n["harness"]), &entries[k]["images"])?;
+            db.execute("UPDATE run_options SET settings=json_set(settings,'$.images',json(?)) WHERE turn=?",params![entries[k]["images"],t])?;
+        }
         if n["kind"] == "check" {
             db.execute(
                 "UPDATE run_options SET settings=json_set(settings,'$.check',?) WHERE turn=?",

@@ -1,7 +1,7 @@
 import {View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type InputRef, type JSX} from "nsh";
 import {Input, Switch} from "nsh/base";
-import {type Client, nameOf} from "./client";
-import {Icon, IconButton, text, muted, row, theme as t, dark} from "./common";
+import {type Client, nameOf,request} from "./client";
+import {Button,Icon, IconButton, text, muted, row, theme as t, dark} from "./common";
 import {NavigationMenu, menuTrigger} from "./navigationMenu";
 import {HubSection} from "./hub";
 import {Spaces} from "./desk";
@@ -14,6 +14,7 @@ const sections=[
  {name:"自动路由",icon:"git_branch",id:"hub-自动路由",keywords:"默认执行者 首选 备用 分类 规则 关键词"},
  {name:"记忆",icon:"archive",id:"settings-memory",keywords:"上下文 个人偏好 工作空间记忆 共享"},
  {name:"工作空间",icon:"folder",id:"open-spaces",keywords:"创建 切换 重命名 workspace"},
+ {name:"本机存储",icon:"archive",id:"settings-storage",keywords:"附件 图片 空间 缓存 检查点 占用 清理"},
  {name:"快捷键",icon:"square_pen",id:"settings-shortcuts",keywords:"键盘 命令 快捷方式"},
  {name:"关于 Legato",icon:"circle_help",id:"settings-about",keywords:"版本 构建号 客户端 build"}
 ] as const;
@@ -93,6 +94,36 @@ function Shortcuts(){
  </View>;
 }
 
+type Disk={physical:number;images:number;versions:number;messages:number;points:number;candidates:number;cleaned:number};
+function StoragePanel(p:Props){
+ const {c}=p,usage=signal<Disk|null>(null),confirm=signal(false),note=signal(""),working=signal(false);
+ const bytes=(n:number)=>n>1048576?(n/1048576).toFixed(1)+" MB":n>1024?(n/1024).toFixed(1)+" KB":n+" B";
+ async function load(clean=false){
+   working.set(true);
+   try{
+     const res=await request<Disk>("storage",{_space:c.desk().id,clean});
+     usage.set(res);confirm.set(false);
+     note.set(clean?"已回收 "+bytes(res.cleaned)+"，释放的数据库空间可供后续写入。":"");
+   }catch(e){note.set((e as Error).message)}finally{working.set(false)}
+ }
+ void load();
+ return <View style={{gap:14}}>
+  <Text style={muted(13)}>当前工作空间 · {c.here()}</Text>
+  <If when={usage()}>{d=><View style={{gap:12}}>
+   <Text style={text(17,550)}>数据库与日志　{bytes(d().physical)}</Text>
+   <Each of={[["消息正文",d().messages],["图片附件",d().images],["检查点版本 · "+d().points+" 个检查点",d().versions],["项目候选副本 · 数据库外",d().candidates]] as [string,number][]}>{item=>
+     <View style={{...row,paddingVertical:7,borderBottomWidth:1,borderColor:t().line}}><Text style={{...text(13),flex:1}}>{item()[0]}</Text><Text style={muted(13)}>{bytes(item()[1])}</Text></View>
+   }</Each>
+   <Text style={{...muted(12),lineHeight:18}}>分项按内容大小估算。保留所有对话、检查点和副本。清理仅回收超过一小时且没有草稿、任务或历史记录引用的图片，不影响原文件。</Text>
+   <View style={{...row,gap:8}}>
+    <Button id="refresh-disk" disabled={working()} label={confirm()?"取消":"刷新"} action={()=>confirm()?confirm.set(false):void load()}/>
+    <Button id="clean-disk" disabled={working()} label={confirm()?"确认回收":"清理未引用的附件…"} action={()=>confirm()?void load(true):confirm.set(true)}/>
+   </View>
+  </View>}</If>
+  <Text style={muted(12)}>{working()?"正在核对本机存储…":note()}</Text>
+ </View>
+}
+
 function About(){
  const app=appInfo();
  return <View style={{gap:14}}>
@@ -168,6 +199,7 @@ export function Settings(p:Props&{children:JSX.Element}){
      <If when={name()==="通用"}><General c={c}/></If>
      <If when={name()==="记忆"}>{p.children}</If>
      <If when={name()==="工作空间"}><Spaces c={c} embedded/></If>
+     <If when={name()==="本机存储"}><StoragePanel c={c}/></If>
      <If when={name()==="快捷键"}><Shortcuts/></If>
      <If when={name()==="关于 Legato"}><About/></If>
      <If when={["执行者","执行者配置","Skills 与 MCP","自动路由"].includes(name())}>

@@ -84,6 +84,26 @@ fn set_graph(f: &mut Value, g: Value) {
 }
 fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Result<()> {
     let next = arr(&f["runs"]).len() + 1;
+    let predecessor: Option<String> = db
+        .query_row(
+            // Conversion can happen either before or after the predecessor
+            // loses its receipt. In the latter case the graph has only an anchor.
+            "SELECT t.state FROM queue_flows q JOIN turns t ON t.id=coalesce(q.wait_for,?1)
+             WHERE q.flow=?2 AND t.session=?3 AND NOT EXISTS(
+                SELECT 1 FROM run_options o WHERE o.turn=t.id AND
+                  (json_extract(o.settings,'$.moved')=1 OR
+                   (t.started IS NULL AND t.state='cancelled' AND json_extract(o.settings,'$.staged')=1)))",
+            params![id(&f["after"]),id(&f["id"]),id(&f["session"])],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(state) = predecessor.as_deref() {
+        ensure!(
+            !matches!(state, "running" | "waiting"),
+            "请等待原会话正在执行的步骤结束"
+        );
+        crate::continuity::verify_wait(db, id(&f["session"]))?;
+    }
     let (version, seed, mut steps) = if let Some((i, key)) = from {
         let old = &f["runs"][i];
         let g = &f["versions"][ix(&old["version"])?];
@@ -115,7 +135,7 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
     for x in steps.as_object_mut().unwrap().values_mut() {
         x["reused"] = json!(true);
     }
-    let r = json!({"id":next,"version":version,"seed":seed,"excluded":f["initialExclude"],"steps":steps,"state":"running","from":from.map(|(i,_)|i+1)});
+    let r = json!({"id":next,"version":version,"unverified":predecessor.is_some_and(|state|state!="done"),"seed":seed,"excluded":f["initialExclude"],"steps":steps,"state":"running","from":from.map(|(i,_)|i+1)});
     log(
         db,
         id(&f["id"]),
@@ -128,6 +148,14 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
     Ok(())
 }
 
+pub(crate) fn from_queue(db: &Connection, sid: i64, g: Value) -> Result<i64> {
+    db.execute("INSERT INTO workflows(owner,doc) VALUES(?,'{}')", [sid])?;
+    let fid = db.last_insert_rowid();
+    let after = crate::continuity::last_attempt(db, sid)?.map_or(0, |a| id(&a["turn"]));
+    let mut f = json!({"id":fid,"session":sid,"after":after,"title":g["title"],"versions":[g],"runs":[],"requests":[],"rev":0});
+    save(db, &mut f)?;
+    Ok(fid)
+}
 pub(crate) fn automatic(db: &Connection, sid: i64, g: &Value, goal: &str) -> Result<i64> {
     db.execute("INSERT INTO workflows(owner,doc) VALUES(?,'{}')", [sid])?;
     let fid = db.last_insert_rowid();
@@ -312,11 +340,7 @@ impl Store {
         let mut f = if fid == 0 && matches!(op, "plan" | "save") {
             db.execute("INSERT INTO workflows(owner,doc) VALUES(?,'{}')", [sid])?;
             fid = db.last_insert_rowid();
-            let after: i64 = db.query_row(
-                "SELECT coalesce(max(id),0) FROM turns WHERE session=?",
-                [sid],
-                |r| r.get(0),
-            )?;
+            let after = crate::continuity::last_attempt(&db, sid)?.map_or(0, |a| id(&a["turn"]));
             json!({"id":fid,"session":sid,"after":after,"title":"新工作流","versions":[],"runs":[],"requests":[],"rev":0})
         } else {
             current(&db, fid)?

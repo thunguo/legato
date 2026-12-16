@@ -9,7 +9,9 @@ test("navigate a virtualized session and restore reading position",async()=>{
    console.log("READ",id,turn.y,viewport.y,viewport.height);
    expect(turn.y+turn.height>viewport.y&&turn.y<viewport.y+viewport.height).toBe(true);
  };
- await app.waitFor("MARKER");await press("session-1");await visible(100);
+ await app.waitFor("MARKER");let at=Date.now();
+ await press("session-1");await wait("history");await visible(100);
+ console.log("OPEN including 420ms settle",Date.now()-at);
  await press("session-2");await press("search");
  await app.type("id:query","SYLVAN-74");await press("palette-0");
  await wait("match-close");await visible(97);
@@ -17,7 +19,8 @@ test("navigate a virtualized session and restore reading position",async()=>{
  await press("match-next");await visible(2);
  await press("match-close");await app.wait(560);
  await press("session-2");await app.wait(560);
- await press("session-1");await visible(2);
+ at=Date.now();await press("session-1");await visible(2);
+ console.log("RETURN including 420ms settle",Date.now()-at);
  await press("outline");await wait("outline-query");await app.wait(300);await app.type("id:outline-query","73");await app.wait(350);expect(app.value("id:outline-query")).toBe("73");if(String(SHOTS).length)await app.screenshot(SHOTS+"/OUTLINE.png");
  await press("outline-turn-73");await visible(73);
  await app.type("id:composer","/pl");await wait("suggest-0");

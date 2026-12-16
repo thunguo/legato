@@ -392,71 +392,74 @@ fn pending(db: &Connection, a: i64) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN members b ON b.session=t.session WHERE b.anchor=? AND t.state IN ('queued','running','waiting','blocked'))",[a],|r|r.get(0))?)
 }
 
-impl Store {
-    pub fn launch_round(&mut self, sid: i64, v: &Value) -> Result<Value> {
-        let mode = text(&v["mode"]);
-        let ask = text(&v["text"]);
-        let immediately = v["immediate"] == true;
-        ensure!(
-            matches!(mode, "side" | "compare" | "talk") && !ask.trim().is_empty(),
-            "请选择模式并输入任务"
-        );
-        let mut team = v["team"].as_array().context("请选择实例")?.clone();
-        ensure!(
-            if mode == "side" {
-                team.len() == 1 && immediately
-            } else {
-                (2..=4).contains(&team.len())
-            },
-            "请选择 2 到 4 个实例"
-        );
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let root: String = tx.query_row(
+pub(crate) fn launch_tx(tx: &Connection, home: &Path, sid: i64, v: &Value) -> Result<Value> {
+    let mode = text(&v["mode"]);
+    let ask = text(&v["text"]);
+    let immediately = v["immediate"] == true;
+    ensure!(
+        matches!(mode, "side" | "compare" | "talk") && !ask.trim().is_empty(),
+        "请选择模式并输入任务"
+    );
+    let mut team = v["team"].as_array().context("请选择实例")?.clone();
+    ensure!(
+        if mode == "side" {
+            team.len() == 1 && immediately
+        } else {
+            (2..=4).contains(&team.len())
+        },
+        "请选择 2 到 4 个实例"
+    );
+    let root: String = tx.query_row(
             "SELECT cwd FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM memory_jobs UNION SELECT session FROM flow_jobs UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts)",
             [sid],
             |r| r.get(0),
         )?;
-        for p in &mut team {
-            ensure!(p.is_object(), "实例配置无效");
-            crate::media::validate(&tx, text(&p["harness"]), &v["images"])?;
-            strip_images(p);
-            if mode == "talk" {
-                p["access"] = json!("read");
-            }
-            validate(p, !Path::new(&root).starts_with(self.home.join("scratch")))?;
+    for p in &mut team {
+        ensure!(p.is_object(), "实例配置无效");
+        crate::media::validate(tx, text(&p["harness"]), &v["images"])?;
+        strip_images(p);
+        if mode == "talk" {
+            p["access"] = json!("read");
         }
-        let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=?1 AND state IN ('queued','running','waiting','blocked') UNION ALL SELECT 1 FROM rounds WHERE parent=?1 AND state IN ('queued','running','paused'))",[sid],|r|r.get(0))?;
-        ensure!(
-            !busy || immediately || v["queue"] == true,
-            "会话仍有任务，请选择排队或立即并行"
-        );
-        crate::media::persist_all(&tx, &v["images"])?;
-        let h = text(&team[0]["harness"]);
-        tx.execute(
-            "INSERT INTO turns(session,client_key,harness,prompt,state) VALUES(?,?,?,?,'done')",
-            params![sid, Uuid::new_v4().to_string(), h, ask],
-        )?;
-        let anchor = tx.last_insert_rowid();
-        let meta = json!({"team":team,"images":v["images"],"refs":v["refs"],"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
-        tx.execute(
-            "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
-            params![anchor, sid, mode, Uuid::new_v4().to_string(), meta],
-        )?;
-        tx.execute("UPDATE auto_runs SET visible=1 WHERE session=?", [sid])?;
-        tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
-        if immediately {
-            let g = header(&tx, anchor)?;
-            if let Err(error) = prepare(&tx, &self.home, &g) {
-                let _ = copies::retire(&self.home, Path::new(&root), text(&g["token"]));
-                return Err(error);
-            }
-        }
-        tx.commit()?;
-        Ok(json!({"session":sid,"turn":anchor}))
+        validate(p, !Path::new(&root).starts_with(home.join("scratch")))?;
     }
-
+    let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=?1 AND state IN ('queued','running','waiting','blocked') UNION ALL SELECT 1 FROM rounds WHERE parent=?1 AND state IN ('queued','running','paused'))",[sid],|r|r.get(0))?;
+    ensure!(
+        !busy || immediately || v["queue"] == true,
+        "会话仍有任务，请选择排队或立即并行"
+    );
+    crate::media::persist_all(tx, &v["images"])?;
+    let h = text(&team[0]["harness"]);
+    tx.execute(
+        "INSERT INTO turns(session,client_key,harness,prompt,state) VALUES(?,?,?,?,'done')",
+        params![sid, Uuid::new_v4().to_string(), h, ask],
+    )?;
+    let anchor = tx.last_insert_rowid();
+    let meta = json!({"team":team,"images":v["images"],"refs":v["refs"],"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
+    tx.execute(
+        "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
+        params![anchor, sid, mode, Uuid::new_v4().to_string(), meta],
+    )?;
+    tx.execute("UPDATE auto_runs SET visible=1 WHERE session=?", [sid])?;
+    tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
+    if immediately {
+        let g = header(tx, anchor)?;
+        if let Err(error) = prepare(tx, home, &g) {
+            let _ = copies::retire(home, Path::new(&root), text(&g["token"]));
+            return Err(error);
+        }
+    }
+    Ok(json!({"session":sid,"turn":anchor}))
+}
+impl Store {
+    pub fn launch_round(&mut self, sid: i64, v: &Value) -> Result<Value> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = launch_tx(&tx, &self.home, sid, v)?;
+        tx.commit()?;
+        Ok(result)
+    }
     // The worker owns scheduling. An IMMEDIATE transaction prevents double
     // dispatch if an inbox decision races with an automatic transition.
     pub fn advance(&mut self) -> Result<()> {

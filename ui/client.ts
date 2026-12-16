@@ -1,4 +1,4 @@
-import {runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
+import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
 import { windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
@@ -40,26 +40,29 @@ export type Instance={profile?:string;harness:Harness;model:string;effort:string
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
-export type Job = {review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
+export type Job = {preview?:string;staged?:boolean;review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
 export type CodexStatus = {
   phase:"connecting"|"handoff"|"waiting"|"thinking"|"tool"|"retrying"|"fallback"|"replying"|"done";
   transport:"http"|"fallback"|"native"; reused:boolean; forked:boolean;
   readyMs:number|null; firstMs:number|null; elapsedMs:number; retries:number;
 };
+export type Todo={id:string;step:string;status:string;source:string;turn?:number;suggestion?:{source:string;status:string;turn:number}};
+export type QueueItem={turn:number;prompt:string;harness:string;state:State;pos:number;plan:number;options:Turn["options"]};
+export type Rescue={session:number;turn:number;prompt:string;title:string;harness:string;target:string;state:State;reason:string;access?:Access;model?:string};
 export type Turn = Omit<Job, "session"> & {
-  steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
-  elapsed?:number; usage?:number; options:{exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
+  elapsed?:number; usage?:number; options:{staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
 export type Variant={original:number;turn:number;session:number};
 export type Guidance={id:number;turn:number;body:string;state:"queued"|"sent"|"accepted"|"unknown"|"expired"|"rejected"};
-type Detail = Session & {versions:Variant[];guidance:Guidance[];kept:number[];capacities:{model:string;harness:string;usage:{used?:number;window?:number;model?:string}}[]; activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
+type Detail = Session & {queue:{token:string;entries:QueueItem[]};tasks:{rev:number;items:Todo[]};policy:{mode:string;target:string;rev:number};versions:Variant[];guidance:Guidance[];kept:number[];capacities:{model:string;harness:string;usage:{used?:number;window?:number;model?:string}}[]; activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
 export type Field = { kind?:"command"|"write"|"git";cwd?:string;project?:string;argv?:string[];patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
 type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
-type Snapshot = {reviews:Review[];desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
+type Snapshot = {rescues:Rescue[];reviews:Review[];desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
@@ -71,7 +74,7 @@ export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
 };
-const initial: Snapshot = {reviews:[],desk:{id:"",places:[],projects:[],points:[],links:[],branches:[],advice:[]},hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
+const initial: Snapshot = {rescues:[],reviews:[],desk:{id:"",places:[],projects:[],points:[],links:[],branches:[],advice:[]},hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
 
 export async function request<T>(op: string, args: object = {}): Promise<T> {
@@ -85,6 +88,7 @@ export const epoch=signal(0);
 let landing:Page="chat";
 export function client() {
   const data = signal(initial), ready = signal(false), error = signal(""), pending = signal(false);
+  const organizer=signal(""),staging=signal(false);
   const calloutKey = "home.harnessCallout.dismissed";
   const showHarnessCallout = signal<boolean | undefined>(undefined);
   void Storage.getItem(calloutKey).catch(()=>null).then(value=>{
@@ -109,7 +113,7 @@ export function client() {
   const wf=flowState(()=>data().work,()=>sid());
   const decisions=computed(()=>data().reviews.filter(r=>r.state==="decision"));
   function asking(id:number){return desk().advice.some(a=>a.question===id&&activeAdvice(a.state))}
-  const badge=computed(()=>decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+
+  const badge=computed(()=>(data().rescues||[]).length+decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+
     data().decisions.length+new Set([...data().inbox.filter(q=>!asking(q.id)).map(requestKey),
     ...data().work.inbox.filter(q=>!q.step.consult).map(flowKey)]).size);
   const hasRequests=computed(()=>badge()>0||data().inbox.length>0||data().work.inbox.length>0);
@@ -446,7 +450,7 @@ export function client() {
       if (!byTurn.has(m.turn)) byTurn.set(m.turn,[]);
       byTurn.get(m.turn)!.push(m);
     }
-    return (detail?.turns ?? []).map(t => ({...t, messages: byTurn.get(t.turn) ?? []}));
+    return (detail?.turns||[]).map(t=>({...t,messages:byTurn.get(t.turn)??[]}));
   });
   // Keep at most one read outstanding. A slow snapshot must never replace the
   // newly selected session, even when selection changes during a native call.
@@ -477,6 +481,16 @@ export function client() {
       if (stopped || sid()!==session) return;
       if (snapshot) batch(() => {
         cross=Date.now();for(const a of snapshot.hub)labels[a.id]=a.title;
+        if(snapshot.current) {
+          const ordered=conversationOrder(snapshot.current.turns);
+          snapshot.current.turns=ordered;
+          // 0.14.0 could attach a graph to an unsent draft. Keep those
+          // existing graphs visible without rewriting their saved versions.
+          const ids=new Set(ordered.map(t=>t.turn));
+          for(const f of snapshot.work.items) if(f.after&&!ids.has(f.after)){
+            f.after=ordered.findLast(t=>t.turn<f.after)?.turn||0;
+          }
+        }
         data.set(snapshot);
         if(snapshot.opened){
           const [place,num,source="default"]=snapshot.opened.split(":");
@@ -516,22 +530,22 @@ export function client() {
       if (!stopped) {
         const soon=refreshAgain;
         refreshAgain=false;
-        timer=setTimeout(()=>refresh(soon),soon?0:data().active.length?160:data().work.running.length?500:1300);
+        timer=setTimeout(()=>refresh(soon),soon?0:data().active.some(j=>j.state!=="blocked")?160:data().work.running.length?500:1300);
       }
     }
   }
   // The first read must not subscribe the window factory to the selected ID.
   let saveTimer:number|undefined;
-  type ComposeState={text:string;files:Material[];choice:Choice;mode:"compare"|"talk";team:Instance[];index:number;profile:string;config:{model:string;effort:string};exclude:string[];permission:Access};
+  type ComposeState={staging?:boolean;text:string;files:Material[];choice:Choice;mode:"compare"|"talk";team:Instance[];index:number;profile:string;config:{model:string;effort:string};exclude:string[];permission:Access};
   const scopeKey=(id=sid(),root=project())=>id?String(id):JSON.stringify(["new",root]);
   const book=new Map<string,ComposeState>();
   function capture():ComposeState{
-    return {text:draft(),files:materials(),choice:choice(),mode:mode(),team:team().map(i=>({...i,access:draftAccess(i.access)})),index:index(),profile:profile(),config:config(),exclude:excluded(),permission:draftAccess(access())};
+    return {staging:staging(),text:draft(),files:materials(),choice:choice(),mode:mode(),team:team().map(i=>({...i,access:draftAccess(i.access)})),index:index(),profile:profile(),config:config(),exclude:excluded(),permission:draftAccess(access())};
   }
   function applyDraft(id:number,d:ComposeState){
     const slot=[id,id?data().sessions.find(v=>v.session===id)?.cwd:project(),d.choice.harness].join(":");
     drafts.set(id,d.text);savedFiles.set(id,d.files);targets.set(id,d.choice);modes.set(id,d.mode);
-    draft.set(d.text);materials.set(d.files);choice.set(d.choice);mode.set(d.mode);
+    staging.set(d.staging===true);draft.set(d.text);materials.set(d.files);choice.set(d.choice);mode.set(d.mode);
     teams.set({...teams(),[id]:d.team.map(m=>({...m,access:draftAccess(m.access)}))});index.set(Math.max(0,Math.min(d.index,d.team.length-1)));
     profile.set(d.profile);excluded.set(d.exclude);
     configs.set({...configs(),[slot]:d.config});overrides.set({...overrides(),[slot]:draftAccess(d.permission)});
@@ -598,12 +612,14 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
+    organizer.set("");
     const from=page();
     if(from!=="chat")pages.set([...pages().filter(p=>p!=="chat"&&p!==from),from]);
     else pages.set([]);
     if(id===sid()&&(id||cwd===undefined||project()===cwd)){page.set("chat");return}
     restoreLine();
     book.set(scopeKey(),capture());
+    staging.set(false);
     const incoming=book.get(scopeKey(id,cwd===undefined?project():cwd));
     location.set(null);editing.set(null);
     if(id===0&&cwd!==undefined&&project()!==cwd)views.delete(0);
@@ -798,7 +814,7 @@ export function client() {
   function toggleKeep(turn:number){
     void act("keep",{session:sid(),turn,keep:!current()?.kept?.includes(turn)});
   }
-  const budgetArgs=computed(()=>JSON.stringify({session:sid(),cwd:cwd(),_space:desk().id,targets:budgetTargets(),multi:multi(),exclude:excluded(),
+  const budgetArgs=computed(()=>JSON.stringify({session:sid(),cwd:cwd(),_space:desk().id,targets:budgetTargets().map(m=>({...m,window:modelFor(m,catalog())?.window})),prompt:draft(),images:images(),tasks:current()?.tasks?.rev,multi:multi(),exclude:excluded(),
     latest:current()?.messages.at(-1)?.seq,bindings:current()?.bindings,kept:current()?.kept,extra:library().materials.map(x=>[x.key,x.rev]),completed:data().work.items?.length}));
   const measured=signal("");
   const estimates=computed(()=>measured()===budgetArgs()?estimated():[]);
@@ -844,6 +860,10 @@ export function client() {
         (sid()!==0 && !current())) return;
     if(classifying()||importing())return;
     if(imageWarning()){error.set(imageWarning());return;}
+    const stage=staging();
+    if(stage&&(multi()||inDiscussion()||planning()||target()==="auto"||lineDraft()||access()==="full")){
+      error.set("安排消息时请选择一位执行者，使用只读或询问权限");return;
+    }
     if(inDiscussion()){
       if(materials().length){error.set("讨论插话只支持文字，请先移除附件");return}
       const g=latest()!;
@@ -853,7 +873,7 @@ export function client() {
     }
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
-    if(autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
+    if(!stage&&autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
     if(planning()){
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
@@ -862,14 +882,14 @@ export function client() {
       workflow("plan",{refs:refArgs(),exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
       return;
     }
-    if (jobs().some(j=>j.state==="blocked")) {error.set("请先核对并恢复暂停的队列");return;}
-    if (busy() && !confirmed) {queue.set(true);return;}
+    if (!stage&&jobs().some(j=>j.state==="blocked")) {organizer.set("queue");error.set("请先核对队列，或点「继续安排」加入新消息");return;}
+    if (!stage && busy() && !confirmed) {queue.set(true);return;}
     const session=sid(),destination=choice(),perm=access(),prefs=config();
     const text=draft()+plain().map(f=>"\n\n[Legato 附件 · "+f.name+"]\n"+f.text).join("");
     const previous=key();
     queue.set(false);
     const previousGroup=latest();
-    if(!images().length&&!excluded().length&&!immediate&&previousGroup?.state==="choice"&&previousGroup.mode==="compare"&&multi()&&mode()==="compare"&&
+    if(!stage&&!images().length&&!excluded().length&&!immediate&&previousGroup?.state==="choice"&&previousGroup.mode==="compare"&&multi()&&mode()==="compare"&&
       JSON.stringify(previousGroup.meta.team.map(p=>[p.harness,p.access,p.model,p.effort,p.profile||""]))===JSON.stringify(team().map(p=>[p.harness,p.access,p.model,p.effort,p.profile||""]))){
       decide(previousGroup,{action:"follow",refs:refArgs(),text},()=>{draft.set("");materials.set([])});return;
     }
@@ -877,7 +897,8 @@ export function client() {
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
     const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,profile:profile(),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{session,text,images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    void act("send",{session,text,stage,window:modelFor({harness:target(),model:prefs.model},catalog())?.window,images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+      if(stage){organizer.set("queue");queue.set(false)}
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
       book.delete(scopeKey());drafts.delete(session);savedFiles.delete(session);materials.set([]);
       if(!session&&multi()){
@@ -907,7 +928,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
+  return {organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,

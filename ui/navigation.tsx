@@ -92,7 +92,7 @@ export function Sidebar(p:Props) {
           paddingRight:10,height:34,gap:6}} hoverStyle={{backgroundColor:active()?t().selected:t().hover}}>
         <Text style={{...text(13,active()?550:400,t().copy),numberOfLines:1,flex:1}}>{s().title}</Text>
         <If when={c.desk().branches.some(b=>b.session===s().session)}><Icon name="git_branch" size={13}/></If>
-        <If when={job()}>{a=><View tooltip={states[a().state]}><Icon name={a().state==="waiting"?"inbox":"activity"}
+        <If when={job()}>{a=><View tooltip={states[a().state]}><Icon name={a().state==="waiting"?"inbox":a().state==="blocked"||a().state==="queued"?"clock_3":"activity"}
           size={14} color={a().state==="waiting"?t().orange:t().blue}/></View>}</If>
       </View>;
     }}</Each>;

@@ -1,4 +1,39 @@
-# Legato Runtime 0.13.1
+# Legato Runtime 0.14.1
+
+## 会话队列与接管
+
+从 0.14.0 升级无需迁移。旧命令 `release <会话ID>` 仅兼容非预排队列。发现暂停的预排项会拒绝整批恢复。先用 `show` 重新查看，核对目标与实际顺序，再用 `continuity` 的 one 或 all 携带当前 token 提交。不要在脚本里遇到拒绝后无条件改用 all。
+
+数据库结构 13。[macOS 升级步骤](../docs/macos.md)同时适用于独立 Runtime。以下命令假设已有会话 1、清单为空，执行时请替换会话 ID 与当前版本。
+
+```sh
+legato-runtime send 1 claude "核对登录接口" --stage
+legato-runtime send 1 codex "审查兼容性" --stage
+legato-runtime continuity '{"session":1,"action":"add","revision":0,"title":"兼容旧客户端"}'
+legato-runtime show 1
+```
+
+- `--stage` 保存为暂停项。与 `--queue` 不同，它需要用户确认才执行。命令行的 `continuity` 只提交本地变更，执行消息还需要 `serve` 或 `once`。
+- `show` 返回 `queue.entries`、`queue.token`、`tasks.rev` 与 `policy.rev`。核对后将最新的 token 与待处理轮次 ID 传入 `legato-runtime continuity '{"session":1,"turn":2,"token":"替换为实际值","action":"before"}'`。队列支持 before、after、edit、pause、cancel、one、all、side 和 convert。修改后重新读取，过期请求会被拒绝。
+- `continuity '{"session":1,"turn":2,"action":"inspect"}'` 读取中断证据。确认后才可用 resume，参数包括原 turn、target、evidence（inspect 返回的 token）、confirmed、note 与 readOnly。dismiss 仅结束这项请求。策略 manual、suggest、auto 各自按会话保存，auto 还需要明确的 allow。
+- 清单使用 revision 防止覆盖。原生计划和 `legato_tasks` 更新保留来源。手动勾选不写入命令回执。history 可查最近 40 个清单快照。
+
+## 复测 0.14
+
+在 macOS 的仓库根目录运行。将 `LEGATO_RUNTIME` 设为构建出的可执行文件绝对路径。CLI 回归使用本机 Codex、Claude CLI、Node 和隔离的回环服务，窗口用例使用 Native Shell。可将 `LEGATO_TEST_SHOTS` 设为已创建的截图目录。
+
+```sh
+cargo test --locked --manifest-path runtime/Cargo.toml
+python3 runtime/tests/local_cli.py "$LEGATO_RUNTIME" --handoff
+python3 runtime/tests/local_cli.py "$LEGATO_RUNTIME" --long-handoff
+python3 runtime/tests/local_cli.py "$LEGATO_RUNTIME" --lost-exit
+python3 runtime/tests/queue_ui.py "$LEGATO_RUNTIME"
+python3 runtime/tests/local_cli.py "$LEGATO_RUNTIME" --desktop --rescue-ui
+python3 runtime/tests/history_ui.py "$LEGATO_RUNTIME" 500
+python3 runtime/tests/history_ui.py "$LEGATO_RUNTIME" 1000
+```
+
+## 草稿与附件
 
 本地图片随草稿保存或在入队事务内提交。`send --image` 在选项校验或入队失败时不会留下未引用的图片。移除图片会在保存草稿时核对同一工作空间的其他引用。旧版无引用的图片在打开工作空间且记录已满一小时后回收。详见[图片回收规则](../docs/product/v0.12.md#0122-图片回收)。
 

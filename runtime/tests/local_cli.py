@@ -109,11 +109,19 @@ def desktop():
     auto='--auto-ui' in sys.argv
     command='--command-ui' in sys.argv
     retry='--retry-ui' in sys.argv
-    project=retry or command or daily or '--project-ui' in sys.argv or team or flow or memory or auto
+    rescue="--rescue-ui" in sys.argv
+    project=rescue or retry or command or daily or '--project-ui' in sys.argv or team or flow or memory or auto
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
     assert session==1
+    if rescue:
+        cli('continuity',encode(dict(session=1,action='policy',mode='suggest',target='codex',revision=0)))
+        srv.failure=(403,'用户额度不足')
+        cli('send',1,'claude','检查登录模块的兼容性')
+        cli('send',1,'codex','根据审查意见修改','--queue')
+        assert cli('once')['turns'][0]['state']=='failed'
+        srv.failure=None
     if auto:
         (file.parent/'docs').mkdir()
         for name,trigger in [('跟进接口变更','git'),('整理发布记录','manual')]:
@@ -155,6 +163,8 @@ def desktop():
             def daily_case(name):
                 return (root/('tests/mac-'+name+'.tsx.in')).read_text().replace('MARKER',marker).replace('SHOTS',shots).replace('PICTURE',json.dumps(str(picture))).replace('TEXTFILE',json.dumps(note.as_uri())).replace('DUPLICATE',json.dumps(second.as_uri()))
             case=daily_case('daily')
+        if rescue:
+            case=(root/'tests/mac-rescue.tsx.in').read_text().replace('MARKER',marker).replace('SHOTS',json.dumps(os.environ.get('LEGATO_TEST_SHOTS','')))
         if os.environ.get('LEGATO_TEST_SHOTS'):
             for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','COMMAND','SAVED','RESTORE','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
@@ -188,9 +198,20 @@ def desktop():
                     time.sleep(5)
                 srv.release.set()
             threading.Thread(target=release_after_steer,daemon=True).start()
+        if rescue:
+            srv.fix=False;srv.tool=None
         child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
         child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
         run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if rescue:
+            assert run.returncode==0
+            wait_for(lambda:cli('show',1)['turns'][2]['state']=='done')
+            turns=cli('show',1)['turns']
+            assert len(turns)==3 and turns[1]['state']=='blocked'
+            assert turns[0]['recovery']['successor']==3 and turns[2]['harness']=='codex'
+            assert '只读核对现有代码' in turns[2]['prompt']
+            print("Desktop inbox handoff once, successor blocked OK",flush=True)
+            return
         if steer:
             assert run.returncode==0
             show=cli('show',2)
@@ -455,6 +476,166 @@ def delivery():
             print(op,h,answer,'OK',flush=True)
         finally:
             if process.poll() is None:process.kill();process.wait()
+
+def lost_exit():
+    """Stop only this test's sandboxed worker, leaving a short-lived child running."""
+    if Path(binary).parent.name == 'MacOS':
+        env.pop('LEGATO_BRIDGE', None)
+    project = home/'workspace'
+    script = project/'check_compat.py'
+    counter, release = project/'counter.txt', home/'finish'
+    script.write_text("""from pathlib import Path
+import time
+with Path('counter.txt').open('a') as f:
+    f.write('X')
+print('CHECK_BEGAN', flush=True)
+for _ in range(150):
+    if Path('../finish').exists(): break
+    time.sleep(0.1)
+""")
+    sid = cli('new', 'Lost command exit', project)['session']
+    srv.tool = ('legato_run', dict(command='python3 check_compat.py'))
+    turn = cli('send', sid, 'codex', 'Run compatibility check', '--access', 'ask')['turn']
+    follow = cli('send', sid, 'claude', 'Fix after review', '--queue')['turn']
+    worker = subprocess.Popen(base+['once'], start_new_session=True, **options)
+    def control(action, fail=False, **args):
+        return cli('continuity', encode(dict(session=sid, turn=turn, action=action, **args)), fail=fail)
+    try:
+        q = wait_for(lambda:cli('inbox'))
+        cli('answer', q[0]['id'], '仅允许本次')
+        wait_for(lambda:any('CHECK_BEGAN' in e['data'].get('tail', '') for e in cli('show', sid)['activity'] if e['kind']=='action'))
+        assert counter.read_text() == 'X'
+        worker.kill()
+        worker.wait(timeout=5)
+        assert cli('once')['idle']
+        assert [t['state'] for t in cli('show',sid)['turns']] == ['unknown','blocked']
+        live = control('inspect')
+        assert live['active'] and not live['checks'] and 'CHECK_BEGAN' in live['last']['tail'], live
+        assert live['observed']['paths'] == ['workspace/counter.txt'],live
+        assert not live['files']
+        control('resume', fail=True, target='claude', evidence=live['token'], confirmed=True)
+        release.touch()
+        wait_for(lambda:not control('inspect')['active'])
+        ev = control('inspect')
+        assert not ev['checks'] and ev['commands'][0]['ended'] is False
+        counter.write_text('X+human')
+        control('resume', fail=True, target='claude', evidence=ev['token'], confirmed=True)
+        current = control('inspect')
+        args = dict(target='claude', evidence=current['token'], confirmed=True, readOnly=True)
+        srv.tool = None
+        next_turn = control('resume', **args)['turn']
+        control('resume', fail=True, **args)
+        turns = {t['turn']:t for t in cli('once')['turns']}
+        assert turns[next_turn]['state']=='done' and turns[follow]['state']=='blocked',turns
+        for token in ['CHECK_BEGAN', 'workspace/counter.txt', 'python3 check_compat.py']:
+            assert token in encode(srv.requests[-1])
+        assert cli('once')['idle'] and counter.read_text() == 'X+human'
+        print('Worker crash, single command, live child gate, lost exit, stale preview, one handoff, no replay OK')
+    finally:
+        release.touch(exist_ok=True)
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=5)
+
+def long_handoff():
+    """Actual CLI and loopback model, 500 / 1000 turns and an early pinned reply."""
+    import sqlite3
+    if Path(binary).parent.name == 'MacOS':
+        env.pop('LEGATO_BRIDGE', None)
+    for size, target in [(500, 'codex'), (1000, 'claude')]:
+        sid = cli('new', 'Long session', home/'workspace')['session']
+        source = 'codex' if target == 'claude' else 'claude'
+        database = home/'runtime/legato.sqlite3'
+        with sqlite3.connect(database) as db:
+            for i in range(1, size + 1):
+                prompt = f'Probe data {i}'
+                reply = f'RESULT-{i}-END ' + 'synthetic data ' * 30
+                t = db.execute("INSERT INTO turns(session,client_key,harness,prompt,state) VALUES(?,?,?,?,'done')",
+                               (sid, f'seed-{sid}-{i}', source, prompt)).lastrowid
+                db.executemany("INSERT INTO messages(turn,role,body) VALUES(?,?,?)",
+                               [(t,'user',prompt), (t,'assistant',reply)])
+                if i == 2:
+                    db.execute('INSERT INTO kept VALUES(?)', (t,))
+        cli('continuity', encode(dict(session=sid, action='add', title='preserve V1', revision=0)))
+        turn = cli('send', sid, target, 'Read the handoff')['turn']
+        started = time.monotonic()
+        doc = cli('once')
+        elapsed = round(time.monotonic() - started, 3)
+        assert doc['turns'][-1]['state'] == 'done', str(doc['turns'][-1])[:250]
+        receipt = cli('receipt', turn)
+        assert receipt['compressed']
+        recent = [r for r in receipt['sent'] if r['role'] == 'assistant']
+        wire = encode(srv.requests[-1])
+        assert 'RESULT-2-END' in wire and f'RESULT-{size}-END' in wire and 'preserve V1' in wire
+        assert 'RESULT-10-END' not in wire and 'Probe data 10' in wire
+        with sqlite3.connect(database) as db:
+            original = db.execute("SELECT count(*) FROM messages JOIN turns ON turns.id=messages.turn WHERE session=? AND turn<?", (sid,turn)).fetchone()
+            assert original == (2*size,)
+        print(f'{source} -> {target}: {size} turns, {elapsed}s including local model and CLI, '
+              f'pinned #2 and #{size-len(recent)+2}..{size} verbatim, earlier excerpt, {2*size} source messages retained', flush=True)
+
+def handoff():
+    # Real CLI and SDK on a loopback-only sandbox. The simulated model
+    # requests a native plan tool or the cross-harness status tool.
+    if Path(binary).parent.name=='MacOS':env.pop('LEGATO_BRIDGE',None)
+    for h,name in [('codex','legato_tasks'),('claude','mcp__legato__legato_tasks'),('claude','TodoWrite')]:
+        sid=cli('new',name,home/'workspace')['session']
+        args=({'todos':[dict(content="compatibility",status="in_progress",activeForm="checking")]} if name=='TodoWrite'
+              else {'steps':encode([dict(step='compatibility',status='inProgress')])})
+        srv.tool=(name,args)
+        srv.tool_result=None
+        t=cli('send',sid,h,'organize','--stage')['turn']
+        assert cli('once')['idle']
+        token=cli('show',sid)['queue']['token']
+        req=encode(dict(session=sid,action='one',turn=t,token=token))
+        cli('continuity',req)
+        cli('continuity',req,fail=True)
+        doc=cli('once')
+        assert doc['turns'][-1]['state']=='done',doc['turns'][-1]
+        assert doc['tasks']['items'] and doc['tasks']['items'][0]['status']=='inProgress',(h,name,doc['tasks'],str(srv.tool_result)[:190])
+        item=doc['tasks']['items'][0]
+        cli('continuity',encode(dict(session=sid,action='rename',revision=doc['tasks']['rev'],id=item['id'],title='keep V1')))
+        srv.tool=None
+        nxt='codex' if h=='claude' else 'claude'
+        t=cli('send',sid,nxt,'review')['turn']
+        assert cli('once')['turns'][-1]['state']=='done'
+        assert any('keep V1' in r['body'] for r in cli('receipt',t)['sent'])
+        print(h,name,'->',nxt,'staging, release, plan and updated checklist receipt OK',flush=True)
+
+    # A thread opened before the user enabled a checklist has no dynamic
+    # task tool. Recreate it with verbatim history when that boundary changes.
+    sid=cli('new','scratch checklist')['session']
+    cli('send',sid,'codex','remember-first-message')
+    original=cli('once')['turns'][-1]
+    assert original['state']=='done' and 'legato_tasks' not in srv.offered
+    cli('continuity',encode(dict(session=sid,action='add',revision=0,title='scratch-check')))
+    srv.tool=('legato_tasks',{'steps':encode([dict(step='scratch-check',status='completed')])})
+    cli('send',sid,'codex','check progress')
+    view=cli('once')
+    update=view['turns'][-1]
+    assert update['state']=='done' and update['handoff']['rebuilt'],update
+    assert update['native']!=original['native']
+    assert 'legato_tasks' in srv.offered and 'remember-first-message' in encode(srv.requests[-1])
+    assert view['tasks']['items'][0]['suggestion']['status']=='completed',view['tasks']
+    srv.tool=None
+    print('Existing scratch thread reopened with the task tool, original text and protected user status OK',flush=True)
+    # Explicit per-session policy. A definite quota refusal can be switched,
+    # but a write-capable job or a recommendation must not auto-run.
+    srv.failure=(403,'用户额度不足')
+    for mode,access in [('auto','read'),('suggest','read'),('auto','ask'),('manual','read')]:
+        sid=cli('new','replacement',home/'workspace')['session']
+        if mode!='manual': cli('continuity',encode(dict(session=sid,action='policy',revision=0,mode=mode,target='codex',allow=True)))
+        calls=len(srv.requests)
+        t=cli('send',sid,'claude','synthetic','--access',access)['turn']
+        doc=cli('once')
+        x=doc['turns'][-1]
+        if mode=='auto' and access=='read':
+            assert x['state']=='done' and x['harness']=='codex' and x['options']['route']['from']=='claude',x
+            assert len(srv.requests)==calls+1
+        else:
+            assert x['state']=='failed' and len(srv.requests)==calls,x
+            assert x['recovery']['target']==('' if mode=='manual' else 'codex')
+        print(mode,access,'quota replacement policy OK',flush=True)
 
 def permissions():
     for h in ['claude','codex']:
@@ -971,7 +1152,13 @@ def workflow():
                 worker.wait(timeout=5)
 
 try:
-    if '--engineering' in sys.argv[2:]:
+    if '--lost-exit' in sys.argv[2:]:
+        lost_exit()
+    elif '--long-handoff' in sys.argv[2:]:
+        long_handoff()
+    elif '--handoff' in sys.argv[2:]:
+        handoff()
+    elif '--engineering' in sys.argv[2:]:
         engineering()
     elif '--delivery' in sys.argv[2:]:
         delivery()

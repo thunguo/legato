@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 12, "此数据目录需要更高版本的 Runtime");
-        if version < 12 {
+        ensure!(version <= 13, "此数据目录需要更高版本的 Runtime");
+        if version < 13 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -96,7 +96,9 @@ impl Store {
             } else {
                 let backup = home.join(format!(
                     "before-{}-{}.sqlite3",
-                    if version == 11 {
+                    if version == 12 {
+                        "v014"
+                    } else if version == 11 {
                         "v013"
                     } else if version == 10 {
                         "v012"
@@ -147,9 +149,12 @@ impl Store {
             if version < 11 {
                 db.execute_batch(include_str!("v11.sql"))?;
             }
-            db.execute_batch(include_str!("v12.sql"))?;
+            if version < 12 {
+                db.execute_batch(include_str!("v12.sql"))?;
+            }
+            db.execute_batch(include_str!("v13.sql"))?;
             // Resumed Codex threads retain their original tool schemas.
-            if version >= 10 {
+            if (10..12).contains(&version) {
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
             }
             if (2..10).contains(&version) {
@@ -325,7 +330,10 @@ impl Store {
             [sid],
             |r| r.get::<_, bool>(0),
         )?;
-        ensure!(!blocked, "请先处理暂停的队列");
+        ensure!(
+            !blocked || options["staged"] == true || options["resumeFrom"].is_i64(),
+            "请先处理暂停的队列"
+        );
         tx.execute(
             "INSERT INTO turns(session,harness,prompt,client_key,plan_mode,state) VALUES(?,?,?,?,?,'queued')",
             params![sid, h, prompt, key,plan_mode],
@@ -335,6 +343,11 @@ impl Store {
             "INSERT INTO run_options(turn,settings) VALUES(?,?)",
             params![id, options],
         )?;
+        if options["staged"] == true {
+            ensure!(access != "full", "排队任务不能预设完全访问");
+            tx.execute("UPDATE turns SET state='blocked' WHERE id=?", [id])?;
+            return Ok(json!({"turn":id,"key":key,"state":"blocked"}));
+        }
         Ok(json!({"turn":id,"key":key,"state":"queued"}))
     }
     pub fn claim(&mut self) -> Result<Option<Job>> {
@@ -342,9 +355,9 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
-            WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND u.state IN ('running','waiting','blocked'))
+            WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND (u.state IN ('running','waiting') OR u.state='blocked' AND NOT EXISTS(SELECT 1 FROM lanes WHERE turn=t.id AND solo=1) AND coalesce((SELECT pos FROM lanes WHERE turn=u.id),u.id)<coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)))
             AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND g.state IN ('queued','running','paused','choice'))
-            ORDER BY t.id LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
+            ORDER BY coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id) LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
         if let Some(j) = &mut job {
             if !crate::hub::list(&j.options["refs"]).is_empty() {
                 match crate::citations::render(&tx, &j.prompt, &j.options["refs"]) {
@@ -369,6 +382,9 @@ impl Store {
                 "UPDATE turns SET state='running',started=unixepoch() WHERE id=?",
                 [j.id],
             )?;
+        }
+        if let Some(j) = &job {
+            crate::continuity::claimed(&tx, j)?;
         }
         tx.commit()?;
         Ok(job)
@@ -449,6 +465,7 @@ impl Store {
             "UPDATE questions SET state='closed' WHERE turn=? AND state='forwarded'",
             [j.id],
         )?;
+        tx.execute("DELETE FROM final_replies WHERE turn=?", [j.id])?;
         crate::memory::after_reply(&tx, &self.home, j)?;
         crate::review::begin(&tx, j.id, j.sid, &j.cwd)?;
         tx.commit()?;
@@ -459,6 +476,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE turns SET state=?,error=?,ended=unixepoch() WHERE id=? AND state IN ('running','waiting')",params![state,error,id])?!=0 {
+            crate::continuity::interrupted(&tx,id,state,error)?;
             crate::guidance::close(&tx,id)?;
             record_tools(&tx,id)?;
             if dirty {
@@ -479,9 +497,17 @@ impl Store {
             [],
         )?;
         for r in ids {
+            let id = r["id"].as_i64().unwrap();
+            if crate::continuity::finish_pending(self, id)? {
+                continue;
+            }
             self.end(
                 r["id"].as_i64().unwrap(),
-                "unknown",
+                if self.cancelled(id)? {
+                    "cancelled"
+                } else {
+                    "unknown"
+                },
                 "执行进程断开，请核对原生记录。未自动重发",
                 true,
             )?;
@@ -489,6 +515,9 @@ impl Store {
         Ok(())
     }
     pub fn event(&self, id: i64, kind: &str, data: &Value) -> Result<()> {
+        if kind == "plan" {
+            return crate::tasks::native(&self.db, id, data);
+        }
         self.db.execute(
             "INSERT INTO events(turn,kind,data) VALUES(?,?,?)",
             params![id, kind, data.to_string()],
@@ -511,11 +540,19 @@ impl Store {
         data["turns"] = Value::Array(rows(
             &tx,
             "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,
+            'dispatchOrder',(SELECT min(id) FROM events WHERE turn=turns.id AND kind='started'),
             'written',(SELECT count(DISTINCT path) FROM writes w JOIN points p ON p.id=w.point WHERE p.turn=turns.id AND p.session=turns.session),
             'checks',(SELECT count(*) FROM checks WHERE turn=turns.id),'passed',(SELECT count(*) FROM checks WHERE turn=turns.id AND ok=1),'steps',json((SELECT data FROM events WHERE turn=turns.id AND kind='plan' ORDER BY id DESC LIMIT 1)),'elapsed',max(0,ended-started),'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
+        let anchors = tx
+            .prepare("SELECT anchor FROM rounds WHERE parent=?")?
+            .query_map([sid], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
         for turn in data["turns"].as_array_mut().unwrap() {
+            if !anchors.contains(&turn["turn"].as_i64().unwrap()) {
+                continue;
+            }
             if let Some(round) = crate::rounds::view(&tx, turn["turn"].as_i64().unwrap())? {
                 if let Some(images) = round["meta"]["images"].as_array()
                     && !images.is_empty()
@@ -531,6 +568,7 @@ impl Store {
             [sid],
         )?);
         crate::guidance::decorate(&tx, sid, &mut data)?;
+        crate::continuity::decorate(&tx, sid, &mut data)?;
         data["activity"] = Value::Array(rows(
             &tx,
             "SELECT json_object('id',e.id,'turn',e.turn,'kind',e.kind,'data',json(e.data)) FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind IN ('action','tool','diff') ORDER BY e.id",
@@ -565,25 +603,30 @@ fn record_tools(tx: &Connection, id: i64) -> Result<()> {
 
 // Budget for newly transferred material only. Keep the newest complete exchange,
 // exact decisions and constraints. No edits to the canonical messages table.
-pub(crate) fn compact(mut history: Vec<Value>) -> (Vec<Value>, bool) {
-    const LIMIT: usize = 192 * 1024;
+pub(crate) fn compact(history: Vec<Value>) -> (Vec<Value>, bool) {
+    compact_for(history, None)
+}
+pub(crate) fn compact_for(mut history: Vec<Value>, budget: Option<usize>) -> (Vec<Value>, bool) {
+    let limit = budget.unwrap_or(192 * 1024);
+    let size_of = |m: &Value| {
+        let text = m["body"].as_str().unwrap_or_default();
+        if budget.is_some() {
+            crate::context::estimate(text) + 8
+        } else {
+            text.len()
+        }
+    };
     let mut used = 0;
     let mut cut = history.len();
     for row in history.iter().rev() {
-        let size = row["body"].as_str().unwrap().len();
-        if used + size > LIMIT / 2 && history.len() - cut >= 4 && history[cut]["role"] == "user" {
+        let size = size_of(row);
+        if used + size > limit / 2 && history.len() - cut >= 4 && history[cut]["role"] == "user" {
             break;
         }
         used += size;
         cut -= 1;
     }
-    if cut == 0
-        || history
-            .iter()
-            .map(|m| m["body"].as_str().unwrap().len())
-            .sum::<usize>()
-            <= LIMIT
-    {
+    if cut == 0 || history.iter().map(size_of).sum::<usize>() <= limit {
         return (history, false);
     }
     // Do not flatten standing instructions or preferences into an excerpt.

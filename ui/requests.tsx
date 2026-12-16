@@ -1,3 +1,4 @@
+import {Recovery} from "./continuity";
 import {requestKey,flowKey} from "./workbench";
 import {ReviewCard} from "./review";
 import { View, Text, Scroll, signal, effect,computed,windowSize } from "nsh";
@@ -118,6 +119,7 @@ export function Inbox(p:Props){
       const old=list.get(key);
       list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,waiting:waiting&&(old?.waiting??true)});
     }
+    for(const r of c.data().rescues||[])append("rescue-"+r.turn,r.title,"待接管 · "+nameOf(r.harness)+" → "+nameOf(r.target));
     for(const q of c.data().inbox)append(requestKey(q),q.fields[0]?.question||q.title,nameOf(q.harness)+" · "+q.title,c.asking(q.id));
     for(const q of c.data().work.inbox)append(flowKey(q),q.step.title,q.title,!!q.step.consult);
     for(const m of c.data().pendingMemory)append("memory-"+m.id,m.body,"确认个人记忆");
@@ -154,6 +156,13 @@ export function Inbox(p:Props){
          </View>
         }</Each>
         <If when={(items().find(i=>i.key===key())?.count||0)>1}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
+        <Each of={(c.data().rescues||[]).filter(r=>key()==="rescue-"+r.turn)} key={r=>r.turn}>{r=>
+          <View style={{...card(),gap:10}}>
+            <Text style={text(15,550)}>{r().prompt}</Text>
+            <Text style={muted(13)}>{nameOf(r().harness)} · {r().reason}</Text>
+            <Recovery c={c} session={r().session} turn={r().turn} harness={r().harness} target={r().target} access={r().access}/>
+          </View>
+        }</Each>
         <Each of={c.data().inbox.filter(q=>requestKey(q)===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
         <Each of={c.data().pendingMemory.filter(m=>key()==="memory-"+m.id)} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
         <Each of={c.data().work.inbox.filter(q=>key()===flowKey(q))} key={q=>q.node}>{q=><Human c={c} q={q()}/>}</Each>
@@ -194,12 +203,17 @@ export function Running(p:Props){
             <Icon name={j().harness} size={23}/>
             <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
+              <If when={j().staged&&j().preview}><Text style={{...muted(12),numberOfLines:1}}>{j().preview}</Text></If>
               <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().review?"持续审查 · ":j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {!c.data().worker&&j().state==="running"?"本地服务已停止":states[j().state]}</Text>
             </View>
             <If when={j().state==="waiting"} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
               <Button label="去回答" primary action={()=>c.openInbox({turn:j().turn})}/>
             </If>
-            <Button label={j().state==="queued"||j().state==="blocked"?"取消":"停止"} disabled={c.pending()} action={()=>void c.act("cancel",{id:j().turn})}/>
+            <If when={j().staged&&(j().state==="queued"||j().state==="blocked")} else={
+              <Button label={j().state==="queued"||j().state==="blocked"?"取消":"停止"} disabled={c.pending()} action={()=>void c.act("cancel",{id:j().turn})}/>
+            }>
+              <Button label="查看队列" action={()=>{c.switchTo(j().session);c.organizer.set("queue")}}/>
+            </If>
           </View>
         }</Each>
       </View>

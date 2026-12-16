@@ -1,4 +1,4 @@
-import type { Instance, Material, Model, Question, Tab, Job } from "./client";
+import type { Instance, Material, Model, Question, Tab, Job, Turn } from "./client";
 
 export const tools: Record<Tab,{label:string;icon:string}>={
   flow:{label:"工作流",icon:"workflow"},files:{label:"文件",icon:"files"},
@@ -110,4 +110,14 @@ export function activityGroups<T extends {kind:string;id:number;data:{ok:boolean
     else groups.push({key:item.id,label,items:[item]});
   }
   return groups;
+}
+
+// Reordering a queue doesn't change its IDs. Apply the same order to chat,
+// prompt recall, the context inspector and the default for the next turn.
+export function conversationOrder<T extends Pick<Turn,"state"|"options"|"dispatchOrder">>(rows:T[]):T[]{
+  const visible=rows.filter(t=>!t.options.moved && !(t.options.staged && !t.dispatchOrder &&
+    (t.state==="blocked"||t.state==="queued"||t.state==="cancelled")));
+  const started=visible.filter(t=>t.dispatchOrder).sort((a,b)=>a.dispatchOrder!-b.dispatchOrder!);
+  let next=0;
+  return visible.map(row=>row.dispatchOrder?started[next++]:row);
 }

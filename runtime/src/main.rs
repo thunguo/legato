@@ -17,12 +17,13 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   cite <JSON|->                           引用快照与变化
   review <JSON|->                         持续审查与决策
   changes <JSON|->                        本轮文件差异、命令凭据和按块撤销
+  continuity <JSON|->                     清单、队列和接管
   grants <JSON|->                         查看和撤销此项目或会话的命令授权
   desk <JSON|->                           工作空间、项目、分支和检查点
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
-  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--refs JSON] [--image 图片路径] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--refs JSON] [--image 图片路径] [--queue|--stage] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
   steer <会话ID> <轮次ID> <文本|->        向正在执行的 Codex 补充指令
   hub <JSON|->                           管理执行者、扩展与自动路由
   auto <JSON|->                          自动化、规则历史与通知
@@ -34,7 +35,7 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   once                                   处理一项任务后退出，与 serve 互斥
   events <任务ID> [上次事件ID]            读取增量事件
   inbox | answer <请求ID> <答案|->        待答问题，多项用 JSON 对象
-  cancel <任务ID> | release <会话ID>     请求停止或恢复暂停队列
+  cancel <任务ID> | release <会话ID>     请求停止或恢复非预排队列
   reset <会话ID> codex|claude            解除本地绑定，保留会话原文
 send 只入队，使用 serve 或 once 执行。实际派发会调用本机 Harness。
 消息或答案为 - 时读取标准输入。数据目录可通过 LEGATO_HOME 指定。"#;
@@ -89,6 +90,9 @@ fn run() -> Result<Option<Value>> {
         ["changes", raw] => {
             legato_runtime::changes::action(&mut store, &serde_json::from_str(&payload(raw)?)?)?
         }
+        ["continuity", raw] => {
+            legato_runtime::continuity::control(&mut store, &serde_json::from_str(&payload(raw)?)?)?
+        }
         ["grants", raw] => {
             legato_runtime::execution::manage(&store, &serde_json::from_str(&payload(raw)?)?)?
         }
@@ -123,6 +127,10 @@ fn run() -> Result<Option<Value>> {
                 match *flag {
                     "--key" => key = it.next().context("需要请求标识")?.to_string(),
                     "--queue" => queue = true,
+                    "--stage" => {
+                        queue = true;
+                        options["staged"] = json!(true);
+                    }
                     "--image" => {
                         let image =
                             store.attach_image(Path::new(it.next().context("请提供图片路径")?))?;

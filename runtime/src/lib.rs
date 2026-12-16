@@ -7,6 +7,7 @@ pub mod client;
 mod codex;
 mod connectors;
 mod context;
+pub mod continuity;
 mod copies;
 pub mod db;
 mod delivery;
@@ -26,6 +27,8 @@ mod review;
 mod rounds;
 pub mod service;
 mod spaces;
+mod storage;
+mod tasks;
 mod terminal;
 mod timeline;
 
@@ -70,5 +73,7 @@ mod daily_tests;
 #[cfg(test)]
 mod media_tests;
 
+#[cfg(test)]
+mod continuity_tests;
 #[cfg(test)]
 mod engineering_tests;

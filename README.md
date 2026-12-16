@@ -55,6 +55,8 @@ open .nsh/out/Legato.app
 
 In conversations you start in Legato, the next agent receives completed messages and relevant tool results. Press <kbd>⇧ ⌘ I</kbd> to inspect the context or leave something out for one turn.
 
+[Task continuity in 0.14](docs/product/v0.14.md) lets you arrange several messages before sending, edit a shared checklist, or transfer pending steps to a workflow. Open **＋ → 安排消息…** to queue a task. If an agent stops, review what it did before you choose who should continue. Automatic handoff requires explicit authorization and is limited to eligible read-only attempts.
+
 [Project work in 0.13](docs/product/v0.13.md) explains how to approve commands, retry a turn with a different agent, and undo selected changes without overwriting later edits.
 
 [Daily conversations](docs/product/v0.12.md) covers adding a message while an agent works, editing a question into a new branch, attaching images, and checking context usage.

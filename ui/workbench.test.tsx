@@ -118,3 +118,18 @@ test("a line question and restored team draft cannot revive one-shot access",()=
   expect(draftAccess("ask")).toBe("ask");
   expect(draftAccess("read")).toBe("read");
 });
+
+import {conversationOrder} from "./workbench";
+test("queue drafts stay out of recall and started instructions follow execution order",()=>{
+  const rows=[
+    {turn:1,state:"done" as const,options:{}},
+    {turn:2,state:"failed" as const,options:{staged:true},dispatchOrder:36},
+    {turn:3,state:"done" as const,options:{staged:true},dispatchOrder:18},
+    {turn:4,state:"cancelled" as const,options:{staged:true}},
+    {turn:5,state:"blocked" as const,options:{staged:true}},
+    {turn:6,state:"cancelled" as const,options:{moved:true}},
+    {turn:7,state:"cancelled" as const,options:{staged:true},dispatchOrder:72}
+  ];
+  expect(conversationOrder(rows).map(t=>t.turn).join(",")).toBe("1,3,2,7");
+  expect(rows[1].turn).toBe(2);
+});

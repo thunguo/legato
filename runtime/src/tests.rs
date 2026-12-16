@@ -93,7 +93,9 @@ fn restart_quarantines_unacknowledged_native_turn_and_expires_its_question() {
     db.release(1).unwrap();
     let j = db.claim().unwrap().unwrap();
     assert_eq!(j.prompt, "later");
-    assert_eq!(db.plan(&j, "sdk").unwrap().history.len(), 2);
+    let history = db.plan(&j, "sdk").unwrap().history;
+    assert_eq!(history.iter().filter(|m| m["seq"] != 0).count(), 2);
+    assert!(history.iter().any(|m| m["key"] == "queue-release"));
 }
 
 #[test]

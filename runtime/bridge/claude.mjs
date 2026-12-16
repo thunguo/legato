@@ -63,7 +63,7 @@ try {
     return {}
   }
   async function canUseTool(name, input, options) {
-    if (allowedTools.includes(name)) return {behavior:'allow',updatedInput:input}
+    if (name === 'TodoWrite' || allowedTools.includes(name)) return {behavior:'allow',updatedInput:input}
     if (name !== 'AskUserQuestion' || !input.questions?.length) return denied()
     const key = randomUUID()
     const fields = input.questions.map((q, i) => ({
@@ -133,7 +133,7 @@ try {
       ...(start.model ? {model:start.model} : {}),
       ...(start.effort ? {effort:start.effort} : {}),
       ...(tools.length ? {allowedTools,mcpServers:{legato:createSdkMcpServer({name:'legato',tools,alwaysLoad:true,timeout:1800000})}} : {}),
-      tools:['AskUserQuestion',...files],
+      tools:['AskUserQuestion','TodoWrite',...files],
       ...(files.length ? {hooks:{PreToolUse:[{matcher,hooks:[before]}],
         PostToolUse:[{matcher,hooks:[after]}],PostToolUseFailure:[{matcher,hooks:[after]}]}} : {}),
       canUseTool, permissionMode:'default',
@@ -151,6 +151,13 @@ try {
     }
     if (msg.type === 'stream_event' && msg.event.delta?.type === 'text_delta') {
       emit('delta', {text:msg.event.delta.text})
+    }
+    if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
+      for (const block of msg.message.content) {
+        if (block.type === 'tool_use' && block.name === 'TodoWrite' && Array.isArray(block.input?.todos)) {
+          emit('plan', {steps:block.input.todos.map(x=>({step:x.content,status:x.status==='in_progress'?'inProgress':x.status}))})
+        }
+      }
     }
     if (msg.type==='assistant' && msg.message?.usage) {
       const u=msg.message.usage

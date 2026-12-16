@@ -293,6 +293,7 @@ fn branch(
                 params![turn, s(&m["role"]), s(&m["body"])],
             )?;
         }
+        crate::tasks::fork(&db, sid, new, cutoff)?;
         inherited.extend(rows(&db,"INSERT INTO memories(scope,root,owner,body,state,source)
             SELECT 'session','',?,body,'active',json_object('session',?,'manual',1,'inherited','m:'||id)
             FROM memories WHERE scope='session' AND owner=? AND state='active' AND id IN (SELECT memory FROM memory_start WHERE after_seq<=?)

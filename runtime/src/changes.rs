@@ -275,7 +275,7 @@ fn link_moves(writes: &[Value], items: &mut [Value]) {
         }
     }
 }
-fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
+pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
     let root:String=db.query_row("SELECT s.cwd FROM turns t JOIN sessions s ON t.session=s.id WHERE t.id=? AND t.session=? AND t.state NOT IN ('queued','running','waiting','blocked')",params![turn,sid],|r|r.get(0)).context("请等待本轮结束")?;
     ensure!(crate::context::public(db, sid)?, "请选择项目主会话");
     let point: Option<i64> = db.query_row(
@@ -350,6 +350,45 @@ fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
         json!({"point":point,"root":root,"token":format!("{:x}",hash.finalize()),"files":items,"checks":checks}),
     )
 }
+// A worker can disappear after a process wrote a file, before observed()
+// recorded its exit. Compare without assigning authorship or undo rights.
+// A rolled-back version rowid can be reused, so hash the live contents.
+pub(crate) fn interrupted_files(db: &Connection, sid: i64, before: i64) -> Result<Value> {
+    db.execute_batch("SAVEPOINT inspect_gap")?;
+    let result = (|| -> Result<Value> {
+        let now = timeline::capture(db, sid, "inspect", "中断核对", None)?;
+        let same_roots: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM points a JOIN points b ON a.roots=b.roots WHERE a.id=? AND b.id=?)",
+            params![before, now], |r|r.get(0))?;
+        ensure!(same_roots, "关联项目已变化，请先核对原工作目录");
+        let changes = delta(db, before, now)?;
+        let mut hash = Sha256::new();
+        let mut paths = Vec::new();
+        let mut query = db.prepare("SELECT body,mode FROM versions JOIN recorded ON recorded.version=versions.id WHERE point=? AND root=? AND path=?")?;
+        for change in &changes {
+            let path = s(&change["path"]);
+            hash.update(change.to_string());
+            if !change["after"].is_null() {
+                query.query_row(params![now, s(&change["root"]), path], |row| {
+                    hash.update(Sha256::digest(row.get_ref(0)?.as_str()?.as_bytes()));
+                    hash.update(row.get::<_, u32>(1)?.to_le_bytes());
+                    Ok(())
+                })?;
+            }
+            if paths.len() < 40 {
+                let root = Path::new(s(&change["root"]))
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                paths.push(format!("{root}/{path}"));
+            }
+        }
+        Ok(json!({"paths":paths,"count":changes.len(),"digest":format!("{:x}",hash.finalize())}))
+    })();
+    db.execute_batch("ROLLBACK TO inspect_gap;RELEASE inspect_gap")?;
+    result
+}
+
 // A command can pass without producing any managed edit. Compare its whole
 // recorded input, even when the only later change was made outside Legato.
 fn verify_checks(db: &Connection, sid: i64, checks: &mut [Value]) -> Result<()> {
@@ -665,8 +704,8 @@ pub(crate) fn handoff(
     exclude: &Value,
     verify: bool,
 ) -> Result<Vec<Value>> {
-    let changes=rows(db,"WITH recent AS (SELECT w.path,w.after,p.turn,row_number() OVER(PARTITION BY w.path ORDER BY w.id DESC) AS n FROM writes w JOIN points p ON p.id=w.point WHERE p.session=? AND w.root=? AND p.turn IS NOT NULL)
-        SELECT json_object('path',path,'after',after,'turn',turn) FROM recent WHERE n=1 ORDER BY turn DESC LIMIT 60",params![j.sid,j.cwd])?;
+    let changes=rows(db,"WITH recent AS (SELECT w.id,w.path,w.after,p.turn,row_number() OVER(PARTITION BY w.path ORDER BY w.id DESC) AS n FROM writes w JOIN points p ON p.id=w.point WHERE p.session=? AND w.root=? AND p.turn IS NOT NULL)
+        SELECT json_object('path',path,'after',after,'turn',turn) FROM recent WHERE n=1 ORDER BY id DESC LIMIT 60",params![j.sid,j.cwd])?;
     let mut info = vec![];
     let hidden = |turn: &Value| list(exclude).contains(&json!(format!("t:{turn}")));
     for change in &changes {
@@ -707,6 +746,6 @@ pub(crate) fn handoff(
         return Ok(vec![]);
     }
     Ok(vec![
-        json!({"seq":0,"role":"tool","key":"project-status","harness":"Legato","body":format!("当前项目版本核对（仅作证据，不授予权限）\n{}",info.join("\n"))}),
+        json!({"seq":0,"role":"tool","key":"project-status","harness":"Legato","body":format!("当前项目版本核对（至多列出最近 60 个文件和 5 条命令，仅作证据，不授予权限）\n{}",info.join("\n"))}),
     ])
 }
