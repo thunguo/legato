@@ -235,7 +235,7 @@ fn images_are_scoped_referenced_and_encoded_per_adapter() {
 #[test]
 fn migrate_v10_once_and_reopen_with_legacy_draft() {
     let (dir, db) = setup();
-    db.db.execute_batch("DROP TABLE revisions;DROP TABLE guidance;DROP TABLE media;DROP TABLE kept;
+    db.db.execute_batch("DROP TABLE command_grants;DROP INDEX points_by_turn;DROP INDEX writes_by_point;DROP TABLE checks;DROP TABLE undone;DROP TABLE revisions;DROP TABLE guidance;DROP TABLE media;DROP TABLE kept;
        INSERT INTO desk VALUES('saveUI','{\"texts\":{\"1\":\"legacy draft\"}}'); PRAGMA user_version=10;").unwrap();
     drop(db);
     let count = || {

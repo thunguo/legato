@@ -202,7 +202,9 @@ impl Adapter for Claude {
         let (specs, instructions) = crate::workspace::specs(ctx);
         let image_ids = crate::media::all(&plan.history, &ctx.job.options["images"]);
         let images = crate::media::inputs(&ctx.db.db, "claude", &image_ids)?;
-        child.send(json!({"images":images,"specs":specs,"instructions":instructions,"model":ctx.job.options["model"],"effort":ctx.job.options["effort"],"type":"start","v":1,"id":id,"resume":plan.native.is_some(),"cli":self.cli,"prompt":plan.quoted_prompt(&ctx.job.prompt)}))?;
+        let native_files = !specs.is_empty() && crate::delivery::eligible(ctx);
+        let mut pending = std::collections::HashMap::<String, crate::changes::NativeEdit>::new();
+        child.send(json!({"nativeRead":native_files,"nativeWrite":crate::changes::full(ctx),"images":images,"specs":specs,"instructions":instructions,"model":ctx.job.options["model"],"effort":ctx.job.options["effort"],"type":"start","v":1,"id":id,"resume":plan.native.is_some(),"cli":self.cli,"prompt":plan.quoted_prompt(&ctx.job.prompt)}))?;
         loop {
             let msg = ctx.receive(&mut child)?;
             ensure!(
@@ -210,6 +212,23 @@ impl Adapter for Claude {
                 "SDK 发送了不属于本次会话的消息"
             );
             match msg["type"].as_str() {
+                Some("fileBegin") => {
+                    ensure!(native_files, "当前会话不支持原生文件操作");
+                    let key = msg["key"].as_str().context("缺少原生调用 ID")?;
+                    let answer = match crate::changes::NativeEdit::begin(ctx, &msg) {
+                        Ok(state) => {
+                            pending.insert(key.into(), state);
+                            json!({"ok":true})
+                        }
+                        Err(err) => json!({"ok":false,"message":err.to_string()}),
+                    };
+                    child.send(json!({"type":"answer","v":1,"id":id,"key":key,"answer":answer}))?;
+                }
+                Some("fileEnd") => {
+                    if let Some(op) = pending.remove(crate::hub::s(&msg["key"])) {
+                        op.finish(ctx, &msg)?;
+                    }
+                }
                 Some("tool") => {
                     let key = msg["key"].as_str().context("缺少工具 ID")?;
                     let result = crate::workspace::execute(

@@ -35,6 +35,17 @@ pub(crate) fn exclusive<T>(
     path: &str,
     f: impl FnOnce(&mut ContextRun<'_>) -> Result<T>,
 ) -> Result<T> {
+    // Native full-access turns can touch more than one file between events.
+    // They hold the project ticket until the native adapter has returned.
+    if ctx.db.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM writers WHERE turn=? AND acquired=1 AND path='*' AND root=?)",
+        params![ctx.job.id, ctx.job.cwd],
+        |r| r.get::<_, bool>(0),
+    )? {
+        ctx.check()?;
+        crate::review::guard(&ctx.db.db, ctx.job.id)?;
+        return f(ctx);
+    }
     let ticket = acquire(ctx.db, ctx.job.id, &ctx.job.cwd, path)?;
     let result = ctx
         .check()

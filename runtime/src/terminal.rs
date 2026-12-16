@@ -300,8 +300,15 @@ mod mac {
                 let requested: Value = serde_json::from_str(reply.trim())?;
                 let line = s(&requested["command"]);
                 ensure!(v["command"] == line, "请求与命令不匹配");
-                crate::workspace::program(line)?;
-                t.input(&format!("{line}\r"))?;
+                let args = crate::execution::argv(line)?;
+                // Quote every token for the interactive zsh. Never paste a raw model line.
+                let safe = shlex::try_join(args.iter().map(String::as_str))?;
+                if args[0] == "git" {
+                    crate::workspace::program(line)?;
+                } else {
+                    crate::adapter::executable(&args[0])?;
+                }
+                t.input(&format!("command {safe}\r"))?;
             }
             _ => bail!("未知终端操作"),
         }

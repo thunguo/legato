@@ -76,27 +76,46 @@ test("home callout leaves room for the composer in a narrow split",async()=>{
   await app.waitUntil(()=>app.layout("id:harness-callout")?.height===134);
 },15000);
 
+// The macOS host removes a dismissed popover from the tree before its
+// window finishes closing. Let it detach before opening the next one.
+function composerControls(app:Awaited<ReturnType<typeof open>>){
+  return async(name:string)=>{
+    if(name==="target"){
+      await app.waitUntil(()=>!app.shows("id:toggle-multi"));
+      await app.wait(250);
+    }
+    await app.waitFor("id:"+name);
+    const wasSingle=name==="toggle-multi"&&app.shows("id:pick-codex");
+    await app.press("id:"+name);
+    if(name.startsWith("pick-")||name==="apply-team"){
+      await app.waitUntil(()=>!app.shows("id:toggle-multi"));
+    }
+    if(name==="target"||name==="toggle-multi"){
+      await app.waitFor("id:toggle-multi");
+      if(name==="toggle-multi")await app.waitFor(wasSingle?"id:apply-team":"id:pick-codex");
+      await app.wait(250);
+    }
+  };
+}
+
 test("draft survives switching harness and checking the inbox",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790});
+  const id=composerControls(app);
   await app.waitFor("id:composer");
   await app.clear("id:composer");
   await app.type("id:composer","请审查这段逻辑");
-  await app.press("id:target");
-  if(app.shows("id:recipient-0"))await app.press("id:toggle-multi");
-  await app.press("id:pick-claude");
+  await id("target");
+  if(app.shows("id:recipient-0"))await id("toggle-multi");
+  await id("pick-claude");
   expect(app.texts()).toContain("Claude Code");
   await app.press("收件箱");
   await app.press("返回会话");
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
-  await app.press("id:target");
-  if(app.shows("id:recipient-0"))await app.press("id:toggle-multi");
-  await app.press("id:pick-codex");
-  // Let the dismissed native popover finish leaving before reopening it.
-  await app.wait(250);
-  await app.press("id:target");
-  await app.waitFor("id:plan");
-  await app.wait(250);
-  await app.press("id:plan");
+  await id("target");
+  if(app.shows("id:recipient-0"))await id("toggle-multi");
+  await id("pick-codex");
+  await id("target");
+  await id("plan");
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
 },15000);
 
@@ -120,14 +139,15 @@ test("blank messages stay disabled and navigation restores the composer",async()
 
 test("a narrow split keeps the model control and composer inside the conversation",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
+  const id=composerControls(app);
   await app.waitFor("id:composer");
   await app.press("新会话");
   if(app.shows("id:close-panel"))await app.press("id:close-panel");
   await app.clear("id:composer");
   await app.type("id:composer","未发送的分工草稿");
-  await app.press("id:target");
-  if(app.shows("id:recipient-0"))await app.press("id:toggle-multi");
-  await app.press("id:pick-codex");
+  await id("target");
+  if(app.shows("id:recipient-0"))await id("toggle-multi");
+  await id("pick-codex");
   await app.press("id:compose-workflow");
   await app.waitFor("id:flow-board");
   expect(app.shows("id:tool-back")).toBe(false);
@@ -141,13 +161,20 @@ test("a narrow split keeps the model control and composer inside the conversatio
   }
   const left=app.layout("id:show-sidebar")!.x;
   expect(left>=92).toBe(true);
-  await app.press("id:tool-switch");
-  await app.press("id:move-panel");
+  async function chooseTool(name:string){
+    await app.waitUntil(()=>!app.shows("id:move-panel"));
+    await app.wait(250);
+    await app.press("id:tool-switch");
+    await app.waitFor("id:"+name);
+    await app.press("id:"+name);
+    await app.waitUntil(()=>!app.shows("id:move-panel"));
+  }
+  await chooseTool("move-panel");
+  await app.waitUntil(()=>app.layout("id:tool-switch")?.x===left);
   expect(app.layout("id:tool-switch")!.x).toBe(left);
-  await app.press("id:tool-switch");
-  await app.press("id:move-panel");
-  await app.press("id:tool-switch");
-  await app.press("id:tab-context");
+  await chooseTool("move-panel");
+  await app.waitUntil(()=>app.layout("id:tool-switch")!.x!==left);
+  await chooseTool("tab-context");
   await app.press("id:expand-panel");
   expect(app.layout("id:tool-back")!.x).toBe(left);
   await app.press("id:expand-panel");
@@ -161,15 +188,7 @@ test("a narrow split keeps the model control and composer inside the conversatio
 test("recipient changes are staged, copies are independent and Escape cancels",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
   await app.waitFor("id:composer");await app.press("新会话");
-  const id=async(name:string)=>{
-    await app.waitFor("id:"+name);
-    await app.press("id:"+name);
-    if(name==="target"||name==="toggle-multi"){
-      await app.waitFor("id:toggle-multi");
-      // Switching between single and multiple changes the native popover's frame.
-      await app.wait(250);
-    }
-  };
+  const id=composerControls(app);
   const has=(name:string)=>app.shows("id:"+name);
   await app.clear("id:composer");await app.type("id:composer","保留这个草稿");
   await id("target");
@@ -194,15 +213,7 @@ test("recipient changes are staged, copies are independent and Escape cancels",a
 
 test("composer popovers keep the team and draft when dismissed or changed",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos",colorScheme:"dark"});
-  const id=async(name:string)=>{
-    await app.waitFor("id:"+name);
-    await app.press("id:"+name);
-    if(name==="target"||name==="toggle-multi"){
-      await app.waitFor("id:toggle-multi");
-      // Switching between single and multiple changes the native popover's frame.
-      await app.wait(250);
-    }
-  };
+  const id=composerControls(app);
   const has=(name:string)=>app.shows("id:"+name);
   await app.waitFor("id:composer");await app.press("新会话");
   await app.clear("id:composer");await app.type("id:composer","对比方案");
@@ -250,9 +261,9 @@ test("navigation menus stay anchored, dismiss cleanly and keep the draft",async(
   await app.keyboard.press("escape");
   expect(app.shows("id:local-service")).toBe(false);
   await id("more-options");
-  expect(app.shows("id:more-commands")).toBe(true);
+  await app.waitFor("id:more-commands");
   await app.keyboard.press("down");await app.keyboard.press("down");await app.keyboard.press("enter");
-  expect(app.shows("id:palette-query")).toBe(true);
+  await app.waitFor("id:palette-query");
   expect(app.shows("id:more-commands")).toBe(false);
   await app.keyboard.press("escape");
   expect(app.value("id:composer")).toBe("保留这份草稿");

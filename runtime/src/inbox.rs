@@ -67,6 +67,12 @@ impl Store {
         let mut output = json!({});
         for f in fields {
             let id = f["id"].as_str().unwrap();
+            if f["kind"] == "command"
+                && supplied[id] == "批准"
+                && f["options"][0]["label"] == "仅允许本次"
+            {
+                supplied[id] = json!("仅允许本次");
+            }
             let values = match &supplied[id] {
                 Value::String(v) => vec![json!(v)],
                 Value::Array(arr) if f["multi"] == true => arr.clone(),

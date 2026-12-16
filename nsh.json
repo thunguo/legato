@@ -1,8 +1,8 @@
 {
   "name": "Legato",
   "id": "com.legato.app",
-  "version": "0.12.2",
-  "build": 19,
+  "version": "0.13.1",
+  "build": 21,
   "nsh": ">=0.9.0",
   "dependencies": {
     "legato-native": {

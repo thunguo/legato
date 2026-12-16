@@ -70,6 +70,11 @@ export function matchScore(label:string,query:string){
   return 1000+at;
 }
 
+// One-shot grants and the old automatic write mode are never draft defaults.
+export function draftAccess(a:Instance["access"]){
+  return a==="full"||a==="auto"?"ask" as const:a;
+}
+
 // A retry or edited version is a new operation. Never carry over a write grant.
 export function revisionPrefs(harness:string,plan:boolean,project:boolean,options:Partial<Instance>){
   const readOnly=!project||plan||harness==="pi"||!options.access||options.access==="read";
@@ -90,4 +95,19 @@ export function mergeMaterials(before:Material[],incoming:Material[]){
     list.push(name===item.name?item:{...item,name});
   }
   return list;
+}
+
+// Collapse adjacent successful operations only. A failure or open approval
+// always gets its own row and splits the surrounding groups.
+export function activityGroups<T extends {kind:string;id:number;data:{ok:boolean;label:string}}>(items:T[]){
+  const groups:{key:number;label:string;items:T[]}[]=[];
+  for(const item of items){
+    const label=item.kind==="action"||!item.data.ok?"":item.kind==="diff"?"文件修改":
+      /^(读取|搜索|列出|原生读取|只读参考)/.test(item.data.label)?"查找与阅读":
+      item.data.label.startsWith("运行 ")?"运行命令":"";
+    const last=groups.at(-1);
+    if(label&&last?.label===label)last.items.push(item);
+    else groups.push({key:item.id,label,items:[item]});
+  }
+  return groups;
 }

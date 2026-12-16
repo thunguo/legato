@@ -1,6 +1,7 @@
 pub mod adapter;
 mod automation;
 pub mod catalog;
+pub mod changes;
 mod citations;
 pub mod client;
 mod codex;
@@ -10,6 +11,7 @@ mod copies;
 pub mod db;
 mod delivery;
 mod editor;
+pub mod execution;
 mod forge;
 mod guidance;
 pub mod hub;
@@ -67,3 +69,6 @@ mod daily_tests;
 
 #[cfg(test)]
 mod media_tests;
+
+#[cfg(test)]
+mod engineering_tests;

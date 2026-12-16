@@ -204,8 +204,14 @@ pub(super) fn acquire(
     let (specs, instructions) = crate::workspace::specs(ctx);
     if !specs.is_empty() {
         params["developerInstructions"] = json!(instructions);
-        params["config"] =
-            json!({"features.shell_tool":false,"features.apply_patch_freeform":false});
+        let full = crate::changes::full(ctx);
+        params["config"] = json!({"features.shell_tool":full});
+        if full {
+            // Offer native workspace tools only for this turn. Leave approvals
+            // that require sandbox escalation closed; Git uses its own policy.
+            params["sandbox"] = json!("workspace-write");
+            params["approvalPolicy"] = json!("untrusted");
+        }
         if plan.native.is_none() {
             params["dynamicTools"] = json!(specs);
         }

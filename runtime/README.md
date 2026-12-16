@@ -1,4 +1,4 @@
-# Legato Runtime 0.12.2
+# Legato Runtime 0.13.1
 
 本地图片随草稿保存或在入队事务内提交。`send --image` 在选项校验或入队失败时不会留下未引用的图片。移除图片会在保存草稿时核对同一工作空间的其他引用。旧版无引用的图片在打开工作空间且记录已满一小时后回收。详见[图片回收规则](../docs/product/v0.12.md#0122-图片回收)。
 
@@ -135,9 +135,17 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 
 - `/plan` 选择 Codex 的计划模式，可触发结构化提问。用 `/codex` 或 `/claude` 改选。`chat` 一次只收一行，多行输入可从标准输入交给 `send`。
 - `doctor` 只定位程序和 SDK 文件，不检查用户账号。使用真实服务前请先在执行机通过官方工具完成适用的登录。真实消息和允许转交的历史会交给所选 Harness，可能使用网络及账户额度。
-- `new "名称" "/绝对路径"` 可以绑定已有项目。省略目录会创建独立空目录。Claude 保留用户级登录设置，用 SDK 内的 MCP 工具请求项目操作。Codex 经 App Server 动态工具发起同样的请求，原生命令沙箱保持 read-only。Rust 负责校验与提交。尚未审核所有原生扩展、外部工具和沙箱组合，请先用不含私密资料的独立目录。不要据此授权无人值守写操作。
+- `new "名称" "/绝对路径"` 可以绑定已有项目。省略目录会创建独立空目录。Claude 保留用户级登录设置，使用 SDK 原生文件工具及 MCP。Codex 在完全访问时启用工作区沙箱下的原生工具，支持情况取决于所用接口与文件回执，普通项目命令通过 App Server 动态工具交给 Rust。尚未审核所有原生扩展、外部工具和沙箱组合，请先用不含私密资料的独立目录。不要据此授权无人值守写操作。
 
 ## 项目工具与审批
+
+0.13 的 macOS 入口提供只读、询问与单次完全访问三档。CLI 为旧脚本保留 `auto`。普通项目使用 `legato_run` 或带项目相对子目录的 `legato_exec`。子进程直接接收参数。Git 写操作仍走 `legato_git`。
+
+- `answer 5 本次会话允许` 或 `answer 5 此项目始终允许` 只适用于提供该选项的命令问题。`批准` 兼容旧版单次决定。
+- `grants '{"session":1}'` 查看授权。加上 `"revoke":7` 撤销返回列表中的对应编号。
+- `changes '{"session":1,"turn":2}'` 查看代码块、冲突和命令证据。确认后使用 `changes '{"session":1,"turn":2,"action":"restore","token":"预览返回值","keys":["src/main.rs:0"]}'`。预览过期须重新确认。原回复和其他路径保持可读。
+- 从客户端撤销并重答时，把预览的 `token` 和全部 `keys` 放在同一次 `send` 的 `edit.restore` 里，使用 `kind: "dialog"`。运行时在同一数据库事务中创建对话版本、校验历史附件、复核文件并提交。不要分两次调用恢复与派发。独立撤销可选择部分代码块，但 `linked` 列出的同一次移动需要一起提交。
+- 通过 `python3 tests/local_cli.py ./target/release/legato-runtime --engineering` 在隔离环境验证 SDK 原生文件调用、命令授权复用与撤销、权限降级、实时输出及中断回执。使用同一脚本的 `--desktop --command-ui` 测试收件箱与授权管理。
 
 使用 `models codex` 或 `models claude` 查看可选模型。`send` 支持 `--model ID`、`--effort 档位` 和 `--access read|ask|auto|full`。省略权限按只读处理。`chat` 也保持只读。`--plan` 不能同时请求修改权限。`auto` 会直接编辑，`full` 允许本轮直接使用全部已支持的命令，详情见[权限范围](../docs/macos.md)。
 

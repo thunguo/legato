@@ -45,6 +45,23 @@ try {
       })
       return {content:[{type:'text',text:result?.text || '(empty)'}],isError:!result?.ok}
     }))
+  const files=start.nativeRead ? (start.nativeWrite ? ['Read','Edit','Write'] : ['Read']) : []
+  const matcher='^('+files.join('|')+')$'
+  const before=async event=>{
+    const key=event.tool_use_id
+    const result=await new Promise(resolve=>{
+      pending.set(key,resolve)
+      emit('fileBegin',{key,name:event.tool_name,input:event.tool_input})
+    })
+    return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:result?.ok?'allow':'deny',
+      permissionDecisionReason:result?.message||'Legato project permissions'}}
+  }
+  const after=async event=>{
+    const body=event.tool_name==='Read' ? event.tool_response?.file?.content : ''
+    emit('fileEnd',{key:event.tool_use_id,ok:event.hook_event_name==='PostToolUse',
+      body:typeof body==='string'?body.slice(0,65536):''})
+    return {}
+  }
   async function canUseTool(name, input, options) {
     if (allowedTools.includes(name)) return {behavior:'allow',updatedInput:input}
     if (name !== 'AskUserQuestion' || !input.questions?.length) return denied()
@@ -116,7 +133,10 @@ try {
       ...(start.model ? {model:start.model} : {}),
       ...(start.effort ? {effort:start.effort} : {}),
       ...(tools.length ? {allowedTools,mcpServers:{legato:createSdkMcpServer({name:'legato',tools,alwaysLoad:true,timeout:1800000})}} : {}),
-      tools:['AskUserQuestion'], canUseTool, permissionMode:'default',
+      tools:['AskUserQuestion',...files],
+      ...(files.length ? {hooks:{PreToolUse:[{matcher,hooks:[before]}],
+        PostToolUse:[{matcher,hooks:[after]}],PostToolUseFailure:[{matcher,hooks:[after]}]}} : {}),
+      canUseTool, permissionMode:'default',
       // On Claude Code 2.1.328, --restricted and empty sources both hide user OAuth.
       // Keep project settings and customizations out, and route project actions through the Runtime.
       settingSources:['user'], strictMcpConfig:true, extraArgs:{'safe-mode':null},

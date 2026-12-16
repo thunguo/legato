@@ -16,6 +16,8 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   models codex|claude                    查询本机模型与推理档位
   cite <JSON|->                           引用快照与变化
   review <JSON|->                         持续审查与决策
+  changes <JSON|->                        本轮文件差异、命令凭据和按块撤销
+  grants <JSON|->                         查看和撤销此项目或会话的命令授权
   desk <JSON|->                           工作空间、项目、分支和检查点
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
@@ -84,6 +86,12 @@ fn run() -> Result<Option<Value>> {
         }
         ["review", raw] => store.review(&serde_json::from_str(&payload(raw)?)?)?,
         ["cite", raw] => store.cite(&serde_json::from_str(&payload(raw)?)?)?,
+        ["changes", raw] => {
+            legato_runtime::changes::action(&mut store, &serde_json::from_str(&payload(raw)?)?)?
+        }
+        ["grants", raw] => {
+            legato_runtime::execution::manage(&store, &serde_json::from_str(&payload(raw)?)?)?
+        }
         ["desk", raw] => store.desk(&serde_json::from_str(&payload(raw)?)?)?,
         ["hub", raw] => store.hub(&serde_json::from_str(&payload(raw)?)?)?,
         ["auto", raw] => store.automation(&serde_json::from_str(&payload(raw)?)?)?,

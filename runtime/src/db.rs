@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 11, "此数据目录需要更高版本的 Runtime");
-        if version < 11 {
+        ensure!(version <= 12, "此数据目录需要更高版本的 Runtime");
+        if version < 12 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -96,7 +96,13 @@ impl Store {
             } else {
                 let backup = home.join(format!(
                     "before-{}-{}.sqlite3",
-                    if version == 10 { "v012" } else { "v010" },
+                    if version == 11 {
+                        "v013"
+                    } else if version == 10 {
+                        "v012"
+                    } else {
+                        "v010"
+                    },
                     Uuid::new_v4()
                 ));
                 db.execute(
@@ -138,7 +144,14 @@ impl Store {
             if version < 10 {
                 db.execute_batch(include_str!("v10.sql"))?;
             }
-            db.execute_batch(include_str!("v11.sql"))?;
+            if version < 11 {
+                db.execute_batch(include_str!("v11.sql"))?;
+            }
+            db.execute_batch(include_str!("v12.sql"))?;
+            // Resumed Codex threads retain their original tool schemas.
+            if version >= 10 {
+                db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
+            }
             if (2..10).contains(&version) {
                 // Resumed Codex threads cannot register new dynamic tools. Keep the
                 // transcript and re-open project threads with the Git tool enabled.
@@ -497,7 +510,9 @@ impl Store {
             .context("会话不存在")?;
         data["turns"] = Value::Array(rows(
             &tx,
-            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,'elapsed',max(0,ended-started),'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
+            "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,
+            'written',(SELECT count(DISTINCT path) FROM writes w JOIN points p ON p.id=w.point WHERE p.turn=turns.id AND p.session=turns.session),
+            'checks',(SELECT count(*) FROM checks WHERE turn=turns.id),'passed',(SELECT count(*) FROM checks WHERE turn=turns.id AND ok=1),'steps',json((SELECT data FROM events WHERE turn=turns.id AND kind='plan' ORDER BY id DESC LIMIT 1)),'elapsed',max(0,ended-started),'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
         for turn in data["turns"].as_array_mut().unwrap() {
@@ -620,10 +635,9 @@ pub(crate) fn compact(mut history: Vec<Value>) -> (Vec<Value>, bool) {
         ]
         .iter()
         .any(|k| text.contains(k))
+            && let Some(last) = history[..i].iter().rev().find(|x| x["role"] == "assistant")
         {
-            if let Some(last) = history[..i].iter().rev().find(|x| x["role"] == "assistant") {
-                protected.insert(last["turn"].as_i64().unwrap_or(-1));
-            }
+            protected.insert(last["turn"].as_i64().unwrap_or(-1));
         }
     }
 

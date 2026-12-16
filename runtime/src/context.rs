@@ -237,8 +237,19 @@ fn build(
         .iter()
         .any(|p| !old.iter().any(|key| key == s(&p["pin"])));
     // A resumed CLI thread cannot forget a revoked or temporarily excluded item.
+    // Claude can retain the first turn's system permissions across SDK resume.
+    // Rebuild from the same Legato transcript on changed tool boundaries.
+    let previous_access = if cursor > 0 {
+        db.query_row("SELECT coalesce(json_extract(o.settings,'$.access'),'read') FROM messages m LEFT JOIN run_options o ON o.turn=m.turn WHERE m.seq=?",[cursor],|r|r.get::<_,String>(0)).optional()?
+    } else {
+        None
+    };
+    let access = j.options["access"].as_str().unwrap_or("read");
+    let changed = previous_access
+        .is_some_and(|a| a != access && (j.harness == "claude" || a == "full" || access == "full"));
     let rebuild = cursor > 0
-        && (limited
+        && (changed
+            || limited
             || newly_pinned
             || !list(excludes).is_empty()
             || old.iter().any(|k| !selected.contains(k)));
@@ -261,7 +272,10 @@ fn build(
         .into_iter()
         .filter(|m| prior == 0 || !old.contains(&key(m)))
         .collect();
-    let input = combine(regular, extra, excludes);
+    let mut input = combine(regular, extra, excludes);
+    if public(db, j.sid)? && j.options["classify"] != true && j.options["extract"] != true {
+        input.extend(crate::changes::handoff(db, j, excludes, write)?);
+    }
     let (sent, compressed) = crate::db::compact(input);
     if !write {
         return Ok((sent, rebuild, compressed));

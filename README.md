@@ -55,6 +55,8 @@ open .nsh/out/Legato.app
 
 In conversations you start in Legato, the next agent receives completed messages and relevant tool results. Press <kbd>⇧ ⌘ I</kbd> to inspect the context or leave something out for one turn.
 
+[Project work in 0.13](docs/product/v0.13.md) explains how to approve commands, retry a turn with a different agent, and undo selected changes without overwriting later edits.
+
 [Daily conversations](docs/product/v0.12.md) covers adding a message while an agent works, editing a question into a new branch, attaching images, and checking context usage.
 
 ## Agents
@@ -145,6 +147,10 @@ Open a project to manage its instructions and memories. Automatic extraction is 
 <summary><strong>What protects my local edits?</strong></summary>
 
 Ordinary tasks with write access can edit your project directly. When you merge a parallel candidate, Legato checks the affected files against their starting versions. If a file changed, the merge stops and preserves your edit.
+
+Choose read-only, ask, or one-turn full access in the composer. For supported commands, approve once, for the current conversation, or for this project. Legato checks the working directory, arguments and tracked scripts again before running a saved command. Approve only scripts you trust. They can run other programs and access the network.
+
+Open the retry control below a reply to keep the current files or preview a rollback. You can undo individual edits to tracked text files. Overlapping manual changes stay in place. Command side effects, staged changes and Git history require separate review.
 
 Branch from a reply to continue in the same folders, an independent copy, or a matching checkpoint. Checkpoints cover eligible UTF-8 text files up to 192 KiB each. Preview the diff before restoring. [Workspaces and recovery](docs/product/v0.8.md)
 

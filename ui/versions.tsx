@@ -45,7 +45,7 @@ export function Versions(p:{c:Client;turn:Turn}){
    const extras=m?p.turn.prompt.slice(source().length):"";
    void c.act("send",{session:c.sid(),text:text+extras,...prefs(),exclude:c.excluded(),
      images:m?p.turn.options.images:[],
-     edit:{turn:id(),kind:kind(),point:point()||undefined}},v=>{
+     edit:{turn:id(),kind:current()?.restored?"dialog":kind(),point:point()||undefined}},v=>{
       c.editing.set(null);
       setTimeout(()=>c.jumpTurn(v.session,v.turn),0);
    });
@@ -64,7 +64,8 @@ export function Versions(p:{c:Client;turn:Turn}){
        <Text style={text(13,600)}>编辑历史消息 · 原对话保留</Text>
        <Input testID="edit-text" multiline autoFocus value={e().text} onChange={v=>c.editing.set({...e(),text:v.value})}
           style={{...text(15),height:86,padding:9,borderRadius:10,backgroundColor:t().fill,borderWidth:0,caretColor:t().blue}}/>
-       <If when={c.cwd()}>
+       <If when={e().restored}><Text style={muted(12)}>已撤销本轮修改 · 将基于当前目录发送</Text></If>
+       <If when={c.cwd()&&!e().restored}>
         <View style={{...row,gap:5,flexWrap:"wrap"}}>
           <Button id="edit-dialog" primary={kind()==="dialog"} label="当前目录" action={()=>kind.set("dialog")}/>
           <Button id="edit-work" primary={kind()==="work"} label="独立副本" action={()=>kind.set("work")}/>

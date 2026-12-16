@@ -1,9 +1,10 @@
 import {receiveFiles} from "./attachments";
+import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
 import {List,type ListRef} from "nsh";
 import {ContextButton} from "./budget";
 import {Target} from "./recipients";
-import {levelName} from "./workbench";
+import {activityGroups,levelName} from "./workbench";
 import {letter,accessName} from "./client";
 import {ReviewCard} from "./review";
 import { View, Text, Image, Scroll, Clipboard, signal, computed, effect, cleanup,
@@ -335,10 +336,23 @@ function Conversation(p:Props) {
                 <If when={turn().handoff?.mode==="verbatim"}><Text style={muted(11)}>原文转交 · {turn().handoff?.items??turn().handoff?.transferred.length} 条</Text></If>
                 <If when={turn().handoff?.mode==="compressed"}><Text style={muted(11)}>早期已压缩 · 原文已保留</Text></If>
               </View>
+              <If when={turn().steps?.length&&(turn().state==="running"||turn().state==="waiting"||c.expanded()[turn().turn])}>
+               <Each of={turn().steps||[]}>{step=>
+                <View style={{...row,gap:7}}>
+                 <Icon name={step().status==="completed"?"check":step().status==="inProgress"?"activity":"minus"} color={step().status==="inProgress"?t().blue:t().muted} size={13}/>
+                 <Text style={{...text(13,step().status==="inProgress"?550:400,step().status==="inProgress"?t().copy:t().muted),flex:1}}>{step().step}</Text>
+                </View>
+               }</Each>
+              </If>
+              <If when={turn().state==="running"||turn().state==="waiting"}>
+               <Each of={c.events().filter(e=>e.turn===turn().turn&&e.kind==="action"&&!!e.data.tail)}>{ev=>
+                 <View selectable style={{backgroundColor:t().fill,borderRadius:9,padding:9}}><Text style={{...muted(11),fontFamily:"Menlo",lineHeight:17}}>{ev().data.tail?.trimEnd().split("\n").slice(-4).join("\n").slice(-560)}</Text></View>
+               }</Each>
+              </If>
               <Each of={c.events().filter(e=>e.turn===turn().turn&&(e.kind==="action"||e.kind==="tool"&&!e.data.ok))} key={e=>e.id}>{e=>
                 <View role="button" onPress={()=>c.show("log",e().id)} style={{...row,gap:6}}>
                   <Icon name={e().kind==="action"?"activity":"circle_alert"} size={14} color={e().kind==="action"?t().blue:t().orange}/>
-                  <Text style={{...text(12,500,e().kind==="action"?t().copy:t().orange),flex:1}}>{e().data.label} · {e().kind==="action"?(turn().state==="waiting"?"等待审批":"执行中"):"未执行成功"}</Text>
+                  <Text style={{...text(12,500,e().kind==="action"?t().copy:t().orange),flex:1}}>{e().data.label} · {e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未收到结果"):"未执行成功"}</Text>
                 </View>
               }</Each>
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
@@ -351,6 +365,7 @@ function Conversation(p:Props) {
                   <Icon name="file_diff"/><Text style={{...text(12,500),flex:1}}>{c.changes().filter(e=>e.turn===turn().turn).length} 处修改</Text><Text style={muted(12)}>查看差异</Text><Icon name="chevron_right" size={12}/>
                 </View>
               </If>
+              <TurnActions c={c} turn={turn()}>
               <View style={{...row,gap:3,flexWrap:"wrap"}}>
               <If when={turn().messages.find(m=>m.role==="assistant")}>{m=><View style={{...row,gap:2}}>
                     <Copy value={m().body}/>
@@ -358,7 +373,7 @@ function Conversation(p:Props) {
                     <IconButton id={"branch-"+m().seq} label="从此回答创建分支" icon="git_branch" size={14} action={()=>c.manage("分支",m().seq)}/>
                     <Pin c={c} id={"pin-"+m().seq} source={{kind:"answer",session:c.sid(),id:turn().turn}}/>
                     <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
-                    <IconButton label="重新生成草稿" icon="rotate_ccw" size={14} action={()=>c.compose("请结合目前的上下文，重新回答这条消息。\n"+turn().prompt,turn().harness)}/>
+
               </View>}</If>
               <View role="button" accessibilityLabel="执行详情" accessibilityState={{expanded:!!c.expanded()[turn().turn]}} testID={"details-"+turn().turn} onPress={()=>c.expanded.update(all=>({...all,[turn().turn]:!all[turn().turn]}))} style={{...row,alignSelf:"flex-start",gap:5,paddingVertical:3}}>
                 <Icon name={c.expanded()[turn().turn]?"chevron_down":"chevron_right"} size={12}/>
@@ -366,20 +381,33 @@ function Conversation(p:Props) {
               </View>
               <If when={turn().options.access&&turn().options.access!=="read"}><Text style={text(11,500,t().orange)}>{accessName[turn().options.access!]}</Text></If>
               </View>
+              </TurnActions>
               <If when={c.expanded()[turn().turn]}>
                 <View style={{gap:8,padding:12,borderRadius:11,backgroundColor:t().fill}}>
                   <Text style={{...muted(12),lineHeight:20}}>{[turn().options.profile,turn().options.model||"本机默认模型",turn().options.effort?"强度 · "+levelName(turn().options.effort!):"",turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
                   <If when={turn().codex}>{info=><CodexTime info={info()}/>}</If>
-              <Each of={c.events().filter(e=>e.turn===turn().turn)} key={e=>e.id}>{e=>
+              <Each of={activityGroups(c.events().filter(e=>e.turn===turn().turn))} key={group=>group.key}>{group=>{
+               const open=signal(false);
+               return <View style={{gap:5}}>
+                <If when={group().items.length>1}>
+                 <View role="button" onPress={()=>open.update(v=>!v)} accessibilityState={{expanded:open()}} style={{...row,gap:6,paddingVertical:4}}>
+                  <Icon name={open()?"chevron_down":"chevron_right"} size={12}/>
+                  <Text style={muted(12,500)}>{group().label} · {group().items.length} 项</Text>
+                 </View>
+                </If>
+                <Each of={open()||group().items.length===1?group().items:[]} key={e=>e.id}>{e=>
                 <View role="button" onPress={()=>{c.show(e().kind==="diff"?"diff":"log",e().id)}} style={{...row,gap:7,borderRadius:7,paddingVertical:3}}>
                   <Icon name={e().kind==="action"?"activity":e().kind==="diff"?"file_diff":e().data.ok?"check":"circle_alert"} size={14}
                     color={e().kind==="action"?t().blue:e().data.ok?t().green:t().orange}/>
                   <Text style={{...muted(12,500),numberOfLines:1,flexShrink:1}}>{e().data.label}</Text>
+                  <If when={e().data.via}><Text style={muted(11)}>{e().data.via}</Text></If>
                   <If when={e().kind==="diff"}><Pin c={c} source={{kind:"diff",session:c.sid(),id:e().id}}/><Source c={c} label={"Diff · "+e().data.label} value={e().data.body}/></If>
                   <Text style={muted(11)}>{e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未完成"):e().kind==="diff"?"查看 Diff":e().data.ok?"":"未执行成功"}</Text>
                   <Icon name="chevron_right" size={12}/>
                 </View>
-              }</Each>
+                }</Each>
+               </View>
+              }}</Each>
                 </View>
               </If>
               <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>

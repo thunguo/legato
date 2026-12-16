@@ -63,14 +63,20 @@ function Request(p:Props & {q:Question;space?:string}) {
           <Text style={{...text(15,600),lineHeight:22}}>{f().question}{f().multi?"（可多选）":""}</Text>
         </View>
         <If when={f().kind}>
-          <Text style={muted(12)}>{f().cwd}</Text>
-          <If when={f().kind==="write"} else={<Text style={{...text(13,450,t().orange),lineHeight:20}}>{f().patch}</Text>}>
+          <If when={f().kind==="command"&&f().project&&f().argv} else={<Text style={muted(12)}>{f().cwd}</Text>}>
+            <View selectable style={{gap:5,padding:10,borderRadius:9,backgroundColor:t().fill}}>
+              <Text style={{...muted(12),lineHeight:18}}>{f().project===f().cwd?"项目根目录":"项目"} · {f().project}</Text>
+              <If when={f().project!==f().cwd}><Text style={{...muted(12),lineHeight:18}}>工作目录 · {f().cwd}</Text></If>
+              <Text style={{...text(12),fontFamily:"Menlo",lineHeight:18}}>{f().argv?.map(arg=>JSON.stringify(arg)).join("  ")}</Text>
+            </View>
+          </If>
+          <If when={f().kind==="write"&&f().patch?.startsWith("--- ")} else={<Text style={{...text(13,450,t().orange),lineHeight:20}}>{f().patch}</Text>}>
             <DiffView patch={f().patch} fontFamily="Menlo" lineNumbers layout="unified" fontSize={12} lineHeight={21} softWrap
               style={{height:Math.max(112,Math.min(270,(f().patch?.split("\n").length??5)*22)),borderRadius:9}}/>
           </If>
         </If>
         <Each of={f().options}>{o=>
-          <View testID={f().kind?(o().label==="批准"?"approve-":"reject-")+p.q.id:undefined} role="button" onPress={()=>toggle(f(),o().label)} accessibilityLabel={o().label}
+          <View testID={f().kind?(o().label==="拒绝"?"reject-":o().label==="本次会话允许"?"grant-session-":o().label==="此项目始终允许"?"grant-project-":"approve-")+p.q.id:undefined} role="button" onPress={()=>toggle(f(),o().label)} accessibilityLabel={o().label}
             accessibilityState={{selected:selected(f(),o().label)}} hoverStyle={{backgroundColor:t().hover}}
             style={{...row,gap:10,borderRadius:10,paddingHorizontal:12,paddingVertical:10,borderWidth:1,
               borderColor:selected(f(),o().label)?t().blue:t().border, backgroundColor:selected(f(),o().label)?t().faint:"transparent"}}>

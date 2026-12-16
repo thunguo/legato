@@ -70,7 +70,7 @@ test("suggestion boundaries preserve suffixes and favor exact words",()=>{
   expect(matchScore("README","src")).toBe(Infinity);
 });
 
-import {mergeMaterials,revisionPrefs} from "./workbench";
+import {mergeMaterials,revisionPrefs,draftAccess} from "./workbench";
 test("revisions keep read-only, plan and profile, without repeating write grants",()=>{
   const opts={profile:"review",model:"a",effort:"high",access:"read" as const};
   const prefs=revisionPrefs("codex",false,true,opts);
@@ -99,4 +99,22 @@ test("activity counts execution only, grouped by workflow and gated on a live wo
   const running=[{flow:1,state:"running" as const},{flow:1,state:"running" as const},{state:"running" as const}];
   expect(runningTotal(running,true)).toBe(2);
   expect(runningTotal(running,false)).toBe(0);
+});
+
+import {activityGroups} from "./workbench";
+test("adjacent tool calls group only across confirmed successes",()=>{
+  const events=["读取 a","搜索 b","读取失败","读取 c","读取 d","运行 test","运行 build"].map((label,id)=>({
+    id,kind:id===4?"action":"tool",data:{label,ok:id!==2},
+  }));
+  const groups=activityGroups(events);
+  expect(groups.map(g=>g.items.length).join(",")).toBe("2,1,1,1,2");
+  expect(groups[1].label).toBe("");
+  expect(groups[3].items[0].kind).toBe("action");
+});
+
+test("a line question and restored team draft cannot revive one-shot access",()=>{
+  expect(draftAccess("full")).toBe("ask");
+  expect(draftAccess("auto")).toBe("ask");
+  expect(draftAccess("ask")).toBe("ask");
+  expect(draftAccess("read")).toBe("read");
 });

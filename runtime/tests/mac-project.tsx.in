@@ -24,6 +24,18 @@ test("project, write approval, diff, review, fix",async()=>{
   await app.press("返回会话");
   await wait("id:diff-1");
   await app.waitUntil(()=>app.count("label:复制回复")===1,{timeout:20000});
+  await wait("id:retry-1");
+  await app.press("id:retry-1");
+  await wait("id:retry-agent");
+  await app.press("id:retry-agent");
+  await app.press("id:retry-codex");
+  await app.press("id:retry-restore");
+  await wait("id:part-compat.ts:0");
+  await app.wait(180);
+  // RESTORESHOT
+  await app.press("id:mode-undo");
+  await app.press("id:part-compat.ts:0");
+  await app.press("id:retry-1");
   await app.press("id:diff-1");
   await wait("id:review");
   await app.wait(400);
@@ -67,4 +79,28 @@ test("project, write approval, diff, review, fix",async()=>{
   await app.setViewport(870,610);await app.wait(320);
   // NARROWSHOT
   expect(app.shows("id:composer")).toBe(true);
-},125000);
+  if(RETRY_FLOW){
+    await app.setViewport(1320,820);
+    await app.press("id:retry-3");
+    await wait("撤销并编辑");
+    await app.press("撤销并编辑");
+    await wait("id:part-compat.test.ts:0");
+    await app.press("id:retry-commit");
+    await wait("id:edit-text");
+    expect(app.value("id:edit-text")).toBe("修复第二个问题。");
+    await app.press("id:edit-cancel");
+    await app.press("id:retry-1");
+    await wait("id:retry-agent");
+    await app.press("id:retry-agent");
+    await app.press("id:retry-codex");
+    await app.press("id:retry-restore");
+    await wait("id:part-compat.ts:0");
+    await app.press("id:retry-commit");
+    await wait("id:version-prev-4");
+    await wait("id:retry-4");
+    await app.press("id:version-prev-4");
+    await wait("id:version-next-1");
+    await app.press("id:version-next-1");
+    await wait("id:version-prev-4");
+  }
+},150000);

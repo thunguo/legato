@@ -82,8 +82,8 @@ function Log(props:Props){
             <Text style={{...text(12,500),flex:1}}>{e().data.label}</Text><Text style={muted(11)}>#{e().turn}</Text>
             <Icon name={opened()===e().id?"chevron_down":"chevron_right"} size={13}/>
           </View>
-          <If when={opened()===e().id&&e().data.body}>
-            <View selectable><Text style={{...text(12,400,t().copy),fontFamily:"Menlo",lineHeight:19}}>{e().data.body}</Text></View>
+          <If when={opened()===e().id&&(e().data.body||e().data.tail)}>
+            <View selectable><Text style={{...text(12,400,t().copy),fontFamily:"Menlo",lineHeight:19}}>{e().data.body||e().data.tail}</Text></View>
           </If>
         </View>
       }</Each>

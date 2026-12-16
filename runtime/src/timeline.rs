@@ -381,6 +381,25 @@ fn branch(
             )?;
             db.execute("INSERT INTO revisions VALUES(?1,coalesce((SELECT original FROM revisions WHERE turn=?2),?2))",params![sent["turn"],origin])?;
             reply["turn"] = sent["turn"].clone();
+            let restore = &request["edit"]["restore"];
+            if !restore.is_null() {
+                ensure!(
+                    kind == "dialog" && restore.is_object(),
+                    "撤销仅适用于当前项目中的新版本"
+                );
+                // The target may accept the question but reject an image in
+                // the inherited conversation. Validate before touching disk.
+                let previous = crate::context::history(&db, new, 0)?;
+                let input = crate::context::combine(previous, vec![], &options["exclude"]);
+                let (history, _) = crate::db::compact(input);
+                crate::media::validate(
+                    &db,
+                    s(&request["harness"]),
+                    &crate::media::all(&history, &options["images"]),
+                )?;
+                crate::changes::restore_and_commit(db, sid, origin, restore, true)?;
+                return Ok(reply);
+            }
         }
         db.commit()?;
         Ok(reply)
@@ -430,7 +449,7 @@ fn changes(db: &Connection, sid: i64, point: i64) -> Result<Vec<Value>> {
     }
     Ok(result)
 }
-fn apply(change: &Value, reverse: bool) -> Result<()> {
+pub(crate) fn apply(change: &Value, reverse: bool) -> Result<()> {
     let root = valid(s(&change["root"]))?;
     let path = s(&change["path"]);
     let (from, to) = if reverse {
@@ -439,6 +458,13 @@ fn apply(change: &Value, reverse: bool) -> Result<()> {
         ("before", "after")
     };
     match change[to].as_str() {
+        #[cfg(unix)]
+        Some(text) if change[from].is_null() => {
+            let mode = change[if reverse { "reverseMode" } else { "mode" }]
+                .as_u64()
+                .map(|v| v as u32);
+            files::save_with_mode(root, path, None, text, mode)
+        }
         Some(text) => files::save(root, path, change[from].as_str(), text),
         None => files::remove(
             root,

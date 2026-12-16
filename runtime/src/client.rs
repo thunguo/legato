@@ -182,10 +182,11 @@ impl Client {
             view = db.show(sid)?;
             for turn in view["turns"].as_array_mut().unwrap() {
                 if matches!(turn["state"].as_str(), Some("running" | "waiting")) {
-                    let partial:String=db.db.query_row(
-                        "SELECT coalesce(group_concat(piece,''),'') FROM (SELECT json_extract(data,'$') AS piece FROM events WHERE turn=? AND kind='delta' ORDER BY id)",
-                        [turn["turn"].as_i64().unwrap()],|r|r.get(0))?;
+                    let (partial,cursor):(String,i64)=db.db.query_row(
+                        "SELECT coalesce(group_concat(piece,''),''),coalesce(max(id),0) FROM (SELECT id,json_extract(data,'$') AS piece FROM events WHERE turn=? AND kind='delta' ORDER BY id)",
+                        [turn["turn"].as_i64().unwrap()],|r|Ok((r.get(0)?,r.get(1)?)))?;
                     turn["partial"] = json!(partial);
+                    turn["streamCursor"] = json!(cursor);
                 }
             }
         }
@@ -241,8 +242,22 @@ impl Client {
             self.probes.insert(key, job);
             return Ok(state);
         }
+        if op == "grants" {
+            return crate::execution::manage(&self.store, v);
+        }
+        if op == "changes" {
+            self.previous = None;
+            return crate::changes::action(&mut self.store, v);
+        }
         if op == "pty" {
             return crate::terminal::handle(&self.store, v);
+        }
+        if op == "tail" {
+            let sid = number(v, "session")?;
+            let turn = number(v, "turn")?;
+            let cursor = number(v, "cursor")?;
+            let stream:Value=self.store.db.query_row("SELECT json_object('state',(SELECT state FROM turns WHERE id=?1 AND session=?2),'cursor',coalesce(max(id),?3),'text',coalesce(group_concat(piece,''),'')) FROM (SELECT id,json_extract(data,'$') AS piece FROM events WHERE turn=?1 AND id>?3 AND kind='delta' AND EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session=?2) ORDER BY id)",rusqlite::params![turn,sid,cursor],|r|r.get(0))?;
+            return Ok(stream);
         }
         if op == "snapshot" {
             return self.snapshot(number(v, "session")?, v["force"] == true);
@@ -590,6 +605,21 @@ mod tests {
         assert_eq!(next["sessions"][0]["cwd"], Value::Null);
         assert_eq!(next["current"]["turns"][0]["partial"], "需要确认");
         assert!(ui.snapshot(1, false)?.is_null());
+        let cursor = &next["current"]["turns"][0]["streamCursor"];
+        worker.event(job.id, "delta", &json!("这项"))?;
+        let incremental =
+            ui.handle(&json!({"op":"tail","session":1,"turn":job.id,"cursor":cursor}))?;
+        assert_eq!(incremental["text"], "这项");
+        let wrong = ui.handle(&json!({"op":"tail","session":2,"turn":job.id,"cursor":0}))?;
+        assert!(wrong["state"].is_null());
+        assert_eq!(wrong["text"], "");
+        assert_eq!(wrong["cursor"], 0);
+        assert_eq!(
+            ui.handle(
+                &json!({"op":"tail","session":1,"turn":job.id,"cursor":incremental["cursor"]})
+            )?["text"],
+            ""
+        );
         worker.ask(
             job.id,
             "q",

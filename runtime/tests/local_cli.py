@@ -107,7 +107,9 @@ def desktop():
     flow='--flow-ui' in sys.argv
     memory='--memory-ui' in sys.argv
     auto='--auto-ui' in sys.argv
-    project=daily or '--project-ui' in sys.argv or team or flow or memory or auto
+    command='--command-ui' in sys.argv
+    retry='--retry-ui' in sys.argv
+    project=retry or command or daily or '--project-ui' in sys.argv or team or flow or memory or auto
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
@@ -136,6 +138,9 @@ def desktop():
     try:
         assert not cli('status')['worker']
         case=(root/('tests/mac-auto.tsx.in' if auto else 'tests/mac-memory.tsx.in' if memory else 'tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        case=case.replace('RETRY_FLOW',json.dumps(retry))
+        if command:
+            case=(root/'tests/mac-command.tsx.in').read_text().replace('MARKER',marker)
         if steer:
             case=(root/'tests/mac-steer.tsx.in').read_text().replace('MARKER',marker).replace('SHOTS',json.dumps(os.environ.get('LEGATO_TEST_SHOTS','')))
         if daily:
@@ -151,7 +156,7 @@ def desktop():
                 return (root/('tests/mac-'+name+'.tsx.in')).read_text().replace('MARKER',marker).replace('SHOTS',shots).replace('PICTURE',json.dumps(str(picture))).replace('TEXTFILE',json.dumps(note.as_uri())).replace('DUPLICATE',json.dumps(second.as_uri()))
             case=daily_case('daily')
         if os.environ.get('LEGATO_TEST_SHOTS'):
-            for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
+            for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','COMMAND','SAVED','RESTORE','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
                 case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
         tmp.write_text(case)
@@ -163,6 +168,10 @@ def desktop():
             srv.fix=True
             srv.guard_prompt='让空数组'
             srv.tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (items.length === 0) return undefined;\n  return items[0];'})
+        if command:
+            srv.fix=False
+            srv.guard_prompt='运行项目测试'
+            srv.tool=('legato_run',dict(command='python3 -m unittest'))
         if team:
             srv.fix=False;srv.team=True;srv.tool=None;srv.guard_prompt=''
         if flow:
@@ -258,12 +267,29 @@ def desktop():
             assert len(second[1]['round']['lines'])==3 and second[1]['round']['state']=='done',second[1]['round']['state']
             print('desktop parallel, fusion, merge, duplicate instances and discussion OK',flush=True)
             return
+        if command:
+            assert run.returncode==0
+            turn,=cli('show',1)['turns']
+            assert turn['state']=='done' and turn['checks']==turn['passed']==1
+            assert not cli('grants',encode(dict(session=1)))
+            print('desktop command receipt, project grant and revoke OK',flush=True)
+            return
         if project:
             doc=cli('show',1)
             print('project states',[(t['harness'],t['state'],t.get('error')) for t in doc['turns']],flush=True)
             assert run.returncode==0 and cli('status')['worker']
             a,b,c=doc['turns']
             assert a['native']==c['native'] and a['options']['access']=='ask' and c['options']['access']=='ask'
+            if retry:
+                assert b['options']['access']=='read' and 'items.length' not in file.read_text()
+                assert not file.with_name('compat.test.ts').exists()
+                assert len(cli('list'))==2
+                version,=cli('show',2)['turns']
+                assert version['harness']=='codex' and version['state']=='done'
+                assert version['prompt']==a['prompt'] and version['options']['access']!='full'
+                assert len([e for e in doc['activity'] if e['kind']=='diff'])==2
+                print('desktop undo + edit draft, restore + retry cross agent, switch both versions OK',flush=True)
+                return
             assert b['options']['access']=='read' and 'items.length' in file.read_text()
             assert 'items.length' in encode([x for x in srv.requests if x[0]=='codex'])
             assert '空数组测试' in encode(srv.requests[-1])
@@ -471,6 +497,139 @@ def permissions():
             print(case,h,'OK',flush=True)
         finally:
             if process.poll() is None:process.kill();process.wait()
+
+def engineering():
+    """Real SDK / CLI, loopback model only. Verify actual command receipts."""
+    project=home/'workspace'
+    (project/'demo.txt').write_text('before\n')
+    (project/'test_task.py').write_text('from pathlib import Path\nwith Path("runs.txt").open("a") as f: f.write("X")\n')
+    sid=cli('new','Engineering',project)['session']
+    def dispatch(h,task,tool,args,access,approval=None,before_reply=None):
+        srv.tool=(tool,args)
+        srv.tool_result=None
+        turn=cli('send',sid,h,task,'--access',access)['turn']
+        process=subprocess.Popen(base+['once'],**options)
+        try:
+            if approval:
+                q=wait_for(lambda:cli('inbox') or process.poll() is not None)
+                assert isinstance(q,list),cli('events',turn)
+                assert len(q[0]['fields'][0]['options'])==4
+                field=q[0]['fields'][0]
+                assert field['argv']==args['command'].split()
+                assert field['cwd']==str(Path(field['project'])/args.get('path','.'))
+                assert field['cwd'] not in field['patch']
+                if before_reply:before_reply()
+                cli('answer',q[0]['id'],approval)
+            out,err=process.communicate(timeout=32)
+            assert process.returncode==0,err[:240]
+            doc=json.loads(out)
+            assert doc['turns'][-1]['state']=='done',doc['turns'][-1]
+            return doc['turns'][-1],[e['data'] for e in doc['activity'] if e['turn']==turn]
+        finally:
+            if process.poll() is None:process.kill();process.wait()
+    a,log=dispatch('claude','Read demo','Read',dict(file_path=str(project/'demo.txt')),'read')
+    assert log[-1]['ok'] and 'before' in log[-1]['body'],log
+    line=dict(command='python3 -m unittest test_task')
+    b,log=dispatch('codex','Check now','legato_run',line,'ask','本次会话允许')
+    assert b['passed']==1 and (project/'runs.txt').read_text()=='X',log
+    c,log=dispatch('claude','Check again','mcp__legato__legato_run',line,'ask')
+    assert c['native']!=a['native'] and c['handoff']['rebuilt']
+    assert c['passed']==1 and (project/'runs.txt').read_text()=='XX',log
+    assert len(cli('grants',encode(dict(session=sid))))==1
+    d,log=dispatch('claude','Now full','Write',dict(file_path=str(project/'new.txt'),content='native write\n'),'full')
+    assert d['written']==1 and (project/'new.txt').read_text()=='native write\n',log
+    preview=cli('changes',encode(dict(session=sid,turn=d['turn'])))
+    assert preview['files'][0]['path']=='new.txt'
+    cli('changes',encode(dict(session=sid,turn=d['turn'],action='restore',token=preview['token'],keys=['new.txt:0'])))
+    assert not (project/'new.txt').exists()
+    e,log=dispatch('claude','Downgrade','mcp__legato__legato_run',line,'read')
+    assert not log[-1]['ok'] and e['native']!=d['native'] and (project/'runs.txt').read_text()=='XX'
+    sid=cli('new','Native Codex',project)['session']
+    f,log=dispatch('codex','Native read','exec_command',dict(cmd='cat demo.txt',workdir=str(project)),'full')
+    assert log[-1]['ok'] and 'before' in log[-1]['body'],log
+    print('Native read, approval, permission-transition rebuild, session grant, native write, undo, downgrade OK')
+    # Every request starts a new CLI and a new session. A successful process
+    # must append exactly one character. A rejected one must not start.
+    other=home/'second'/project.name
+    sub=project/'sub'
+    script=project/'test_task.py'
+    for target in (other,sub):
+        target.mkdir(parents=True)
+        (target/script.name).write_bytes(script.read_bytes())
+    def run(label,approval,expected,root=project,args=line,change=None):
+        nonlocal sid
+        sid=cli('new',label,root)['session']
+        tool='legato_exec' if 'path' in args else 'legato_run'
+        _,log=dispatch('codex',label,tool,args,'ask',approval,change)
+        assert log[-1]['ok']==expected,(label,log)
+        return cli('grants',encode(dict(session=sid)))
+    run('Session grant does not follow','拒绝',False)
+    run('Once','仅允许本次',True)
+    grants=run('Save','此项目始终允许',True)
+    assert len(grants)==1 and grants[0]['session']==0,grants
+    run('Reuse',None,True)
+    run('Other project','拒绝',False,root=other)
+    run('Subdirectory','拒绝',False,args=dict(line,path='sub'))
+    run('Arguments','拒绝',False,args=dict(command=line['command']+' -v'))
+    assert (project/'runs.txt').read_text()=='XXXXX'
+    assert not (sub/'runs.txt').exists() and not (other/'runs.txt').exists()
+    assert cli('grants',encode(dict(session=sid,revoke=grants[0]['id'])))==[]
+    run('Revoked','拒绝',False)
+    def change():
+        script.write_text(script.read_text()+'# new script version\n')
+    assert not run('Pending approval changed','此项目始终允许',False,change=change)
+    assert (project/'runs.txt').read_text()=='XXXXX'
+    run('Reauthorize','此项目始终允许',True)
+    change()
+    assert not run('Script changed','拒绝',False)
+    assert (project/'runs.txt').read_text()=='XXXXXX'
+    plain=project/'check'
+    plain.write_text('from pathlib import Path\nPath("counter").write_text("original")\n')
+    command=dict(command='python3 check')
+    run('Remember extensionless script','此项目始终允许',True,args=command)
+    assert (project/'counter').read_text()=='original'
+    plain.write_text(plain.read_text().replace('original','changed'))
+    assert not run('Recheck extensionless script','拒绝',False,args=command)
+    assert (project/'counter').read_text()=='original'
+    print('Single, session, project, process restart, scope, script and extensionless script checks, revoke and exact counts OK')
+
+    # An actual subprocess group, including its child, must stop on cancel.
+    (project/'long_run.py').write_text('''import os,subprocess,sys
+from pathlib import Path
+child=subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"])
+Path("command-pids").write_text(f"{os.getpid()} {child.pid}")
+print("READY_TO_CANCEL",flush=True)
+child.wait()
+''')
+    sid=cli('new','Cancel command',project)['session']
+    srv.tool=('legato_run',dict(command='python3 long_run.py'))
+    turn=cli('send',sid,'codex','Interrupt command','--access','ask')['turn']
+    process=subprocess.Popen(base+['once'],**options)
+    try:
+        q=wait_for(lambda:cli('inbox'))
+        cli('answer',q[0]['id'],'仅允许本次')
+        wait_for(lambda:any('READY_TO_CANCEL' in e.get('data',{}).get('tail','') for e in cli('show',sid)['activity'] if e['kind']=='action'))
+        pids=list(map(int,(project/'command-pids').read_text().split()))
+        assert len(pids)==2
+        def stopped(pid):
+            try:os.kill(pid,0)
+            except ProcessLookupError:return True
+            return False
+        assert not any(map(stopped,pids))
+        cli('cancel',turn)
+        process.communicate(timeout=12)
+        wait_for(lambda:all(map(stopped,pids)))
+        assert cli('show',sid)['turns'][-1]['state']=='cancelled',cli('show',sid)['turns'][-1]
+        assert cli('events',turn)[-1]['kind']=='interrupted'
+        assert not cli('inbox')
+        (project/'command-pids').unlink()
+        cli('once')
+        assert not (project/'command-pids').exists()
+        print('Live output before completion, parent and child stopped, no duplicate run OK')
+    finally:
+        if process.poll() is None:
+            cli('cancel',turn)
+            process.communicate(timeout=12)
 
 def transport():
     """A/B using a real Codex App Server and local HTTP only. No account needed."""
@@ -812,7 +971,9 @@ def workflow():
                 worker.wait(timeout=5)
 
 try:
-    if '--delivery' in sys.argv[2:]:
+    if '--engineering' in sys.argv[2:]:
+        engineering()
+    elif '--delivery' in sys.argv[2:]:
         delivery()
     elif '--review' in sys.argv[2:]:
         continuous()

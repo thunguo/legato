@@ -48,6 +48,51 @@ fn deny(p: &mut Process, msg: &Value) -> Result<()> {
     };
     p.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
+// Approve only a single native read that matches both the raw command and
+// Codex's parsed action. Never persist an exec-policy amendment.
+fn native_read(cwd: &str, a: &Value) -> bool {
+    let Some(raw) = a["command"].as_str() else {
+        return false;
+    };
+    let Some(cmd) = shlex::split(raw) else {
+        return false;
+    };
+    let [shell, flag, inner] = cmd.as_slice() else {
+        return false;
+    };
+    if !matches!(shell.as_str(), "/bin/zsh" | "/bin/bash" | "/bin/sh")
+        || !matches!(flag.as_str(), "-lc" | "-c")
+        || a["kind"] != "command"
+        || a["environmentId"] != "local"
+        || a["cwd"] != cwd
+        || !a["networkApprovalContext"].is_null()
+        || !a["reason"].is_null()
+        || !inner
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._- /".contains(c))
+    {
+        return false;
+    }
+    let mut words = inner.split_whitespace();
+    let (Some("cat"), Some(file), None) = (words.next(), words.next(), words.next()) else {
+        return false;
+    };
+    if file.starts_with('-') {
+        return false;
+    }
+    let root = std::path::Path::new(cwd);
+    let Ok(path) = crate::workspace::validate(root, file) else {
+        return false;
+    };
+    let [action] = crate::hub::list(&a["commandActions"]) else {
+        return false;
+    };
+    action["type"] == "read"
+        && action["path"] == json!(path)
+        && action["command"] == *inner
+        && crate::workspace::read(root, file).is_ok()
+}
+
 fn input(ctx: &mut ContextRun<'_>, p: &mut Process, msg: &Value) -> Result<()> {
     let id = &msg["id"];
     let fields:Vec<_>=msg["params"]["questions"].as_array().context("Codex 问题格式无效")?.iter()
@@ -191,6 +236,15 @@ fn run_turn(
         start["collaborationMode"] = json!({"mode":"plan","settings":{"model":model,"reasoning_effort":start["effort"],"developer_instructions":null}});
     }
     timing.phase(ctx, "waiting")?;
+    let mut patch_base = if crate::changes::full(ctx) {
+        Some(crate::timeline::before(
+            &ctx.db.db,
+            ctx.job.sid,
+            Some(ctx.job.id),
+        )?)
+    } else {
+        None
+    };
     let started = request(ctx, p, 4, "turn/start", start)?;
     let turn = started["turn"]["id"]
         .as_str()
@@ -243,12 +297,37 @@ fn run_turn(
                 live.transport = "fallback";
                 timing.phase(ctx, "fallback")?;
             }
+            "turn/plan/updated" if a["plan"].is_array() => {
+                ctx.event("plan", &a["plan"])?;
+            }
+            "item/started" if a["item"]["type"] == "fileChange" => {
+                ctx.event("action", &json!({"label":"原生补丁","key":a["item"]["id"]}))?;
+            }
+            "item/completed" if a["item"]["type"] == "fileChange" => {
+                let success = a["item"]["status"] == "completed";
+                if let Some(before) = patch_base
+                    && success
+                {
+                    crate::changes::codex_patch(ctx, before, &a["item"])?;
+                    patch_base = Some(crate::timeline::capture(
+                        &ctx.db.db,
+                        ctx.job.sid,
+                        "native",
+                        "原生写入后",
+                        Some(ctx.job.id),
+                    )?);
+                }
+                ctx.event("tool",&json!({"label":"原生补丁","body":format!("原生补丁 · {}",a["item"]["status"]),"key":a["item"]["id"],"ok":success}))?;
+            }
             "item/started"
                 if matches!(
                     a["item"]["type"].as_str(),
                     Some("reasoning" | "commandExecution")
                 ) =>
             {
+                if a["item"]["type"] == "commandExecution" {
+                    ctx.event("action",&json!({"label":a["item"]["command"],"key":a["item"]["id"],"via":"Codex 原生"}))?;
+                }
                 timing.phase(
                     ctx,
                     if a["item"]["type"] == "reasoning" {
@@ -270,7 +349,28 @@ fn run_turn(
                     &msg["id"].to_string(),
                     a["tool"].as_str().unwrap_or(""),
                     &a["arguments"],
-                )?;
+                );
+                // A cancellation can arrive during a managed command or its
+                // approval, while the App Server is waiting for our tool reply.
+                if ctx.cancelled {
+                    interrupt(ctx, p, &native, turn)?;
+                }
+                let result = result?;
+                if patch_base.is_some()
+                    && result["ok"] == true
+                    && matches!(
+                        a["tool"].as_str(),
+                        Some("legato_edit" | "legato_move" | "legato_run" | "legato_exec")
+                    )
+                {
+                    patch_base = Some(crate::timeline::capture(
+                        &ctx.db.db,
+                        ctx.job.sid,
+                        "native",
+                        "托管写入后",
+                        Some(ctx.job.id),
+                    )?);
+                }
                 timing.phase(ctx, "waiting")?;
                 p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"success":result["ok"],"contentItems":[{"type":"inputText","text":result["text"]}]}}))?;
             }
@@ -278,7 +378,24 @@ fn run_turn(
                 let command = a["item"]["command"].as_str().unwrap_or_default();
                 let output = a["item"]["aggregatedOutput"].as_str().unwrap_or_default();
                 timing.phase(ctx, "waiting")?;
-                ctx.event("tool",&json!({"label":command,"ok":a["item"]["exitCode"]==0,"body":format!("{}\n{}",command,output)}))?;
+                let ok = a["item"]["exitCode"] == 0;
+                let body = output.chars().take(65536).collect::<String>();
+                ctx.event("tool",&json!({"label":command,"via":"Codex 原生","key":a["item"]["id"],"ok":ok,"body":format!("{}\n{}",command,body)}))?;
+            }
+            "item/commandExecution/requestApproval"
+                if msg.get("id").is_some()
+                    && patch_base.is_some()
+                    && a["threadId"] == native
+                    && a["turnId"] == turn
+                    && native_read(&ctx.job.cwd, a) =>
+            {
+                ctx.check()?;
+                p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"decision":"accept"}}))?;
+            }
+            "item/commandExecution/outputDelta" if a["itemId"].is_string() => {
+                if let Some(delta) = a["delta"].as_str() {
+                    ctx.db.db.execute("UPDATE events SET data=json_set(data,'$.tail',substr(coalesce(json_extract(data,'$.tail'),'')||?1,-4096)) WHERE id=(SELECT max(id) FROM events WHERE turn=?2 AND kind='action' AND json_extract(data,'$.key')=?3)",rusqlite::params![delta,ctx.job.id,a["itemId"].as_str()])?;
+                }
             }
             "item/tool/requestUserInput" if msg.get("id").is_some() => {
                 if let Err(e) = input(ctx, p, &msg) {

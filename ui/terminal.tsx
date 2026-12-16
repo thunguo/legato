@@ -106,7 +106,7 @@ function Console(p:{c:Client;root:string;item:Tab}){
  const proposal=computed(()=>{
   const r=turn();if(r?.state!=="done")return "";
   try{const cmd=String(JSON.parse(r.messages.find(m=>m.role==="assistant")?.body||"").command||"");
-   return ["cargo test","cargo check","npm test","npm run build","python3 -m unittest","git status --short","git diff"].includes(cmd)?cmd:""}catch{return ""}
+   return cmd.length<=4096&&/^[A-Za-z0-9_][A-Za-z0-9_.+-]*(?: +[A-Za-z0-9_./@=:+,-]+)*$/.test(cmd)&&(!/^git(?: |$)/.test(cmd)||cmd==="git diff"||cmd==="git status --short")?cmd:""}catch{return ""}
  });
  async function offer(){
   problem.set("");
@@ -121,7 +121,7 @@ function Console(p:{c:Client;root:string;item:Tab}){
    if(c.attach("终端 "+item.n,body)){proc.set(null);input.set("")}return
   }
   const sid=c.sid(),agent=c.target(),token=++gen;
-  const prompt="请分析以下用户选中的终端材料。不要自行执行，只回复 JSON 对象，包含 reason 和 command。command 只能为 cargo test、cargo check、npm test、npm run build、python3 -m unittest、git status --short、git diff 或空字符串，由用户批准后执行。\n要求："+ask().trim()+"\n"+body;
+  const prompt="请分析以下用户选中的终端材料。不要自行执行，只回复 JSON 对象，包含 reason 和 command。command 为一条项目命令及简单参数，例如 nsh check、cargo test -p app 或 pnpm run test。不要拼接 Shell，Git 仅支持 git status --short 和 git diff。没有建议时返回空字符串，由用户批准后执行。\n要求："+ask().trim()+"\n"+body;
   void c.act("send",{session:sid,harness:agent,terminal:id,text:prompt,access:"read",exclude:c.excluded(),profile:c.profile(),...c.config()},(v:{turn:number})=>{
    if(closed||token!==gen||agent!==c.target()||sid!==c.sid())return;
    input.set("");ask.set("");proc.set(null);

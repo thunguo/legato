@@ -118,7 +118,11 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
         };
         let source = adapter.source()?;
         let plan = ctx.db.plan(job, &source)?;
-        let reply = adapter.run(&mut ctx, &plan)?;
+        let reply = if crate::changes::full(&ctx) {
+            crate::workflow::exclusive(&mut ctx, "*", |ctx| adapter.run(ctx, &plan))?
+        } else {
+            adapter.run(&mut ctx, &plan)?
+        };
         ctx.check()?;
         crate::workflow::post_check(&mut ctx)?;
         ctx.check()?;
