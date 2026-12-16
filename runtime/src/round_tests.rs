@@ -88,6 +88,13 @@ fn isolated_edits_fuse_into_new_copy_then_merge_once() {
     assert!(!Path::new(&f.cwd).exists());
     let view = db.show(1).unwrap();
     assert_eq!(view["turns"][0]["round"]["picked"], f.sid);
+    assert_eq!(view["turns"][0]["written"], 1);
+    let diff = crate::changes::action(
+        &mut db,
+        &json!({"action":"index","session":1,"turn":1,"scope":"task"}),
+    )
+    .unwrap();
+    assert_eq!(diff["entries"][0]["path"], "note.txt");
     assert!(!view["messages"].to_string().contains("a-data"));
     assert!(view["messages"].to_string().contains("combine"));
     assert_eq!(
@@ -319,7 +326,25 @@ fn mixed_acceptance_keeps_private_candidates_and_latest_disk_changes() {
         .unwrap()["files"]
         .clone();
     db.round_action(1, &req).unwrap();
-    assert_eq!(fs::read_to_string(path).unwrap(), "A\nmanual\nB\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "A\nmanual\nB\n");
+    // Simulate a 0.15.0 merge. It recorded the before image and final message
+    // sequence, but omitted the publishing turn on the checkpoint.
+    db.db.execute_batch("UPDATE points SET turn=NULL,title='合入前' WHERE kind='before' AND turn=1; PRAGMA user_version=14;").unwrap();
+    let home = db.home.clone();
+    drop(db);
+    let mut db = Store::open(&home).unwrap();
+    let files = crate::changes::action(
+        &mut db,
+        &json!({"action":"index","session":1,"turn":1,"scope":"turn"}),
+    )
+    .unwrap();
+    assert_eq!(files["entries"][0]["path"], "note.txt");
+    let d=crate::changes::action(&mut db,&json!({"action":"file","session":1,"turn":1,"path":"note.txt","written":files["entries"][0]["written"]})).unwrap();
+    assert_eq!(d["before"], "one\nmanual\nthree\n");
+    assert_eq!(d["after"], "A\nmanual\nB\n");
+    assert_eq!(d["parts"].as_array().unwrap().len(), 2);
+    crate::changes::action(&mut db,&json!({"action":"restore","session":1,"turn":1,"only":"note.txt","token":d["token"],"keys":["note.txt:1"]})).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "A\nmanual\nthree\n");
     assert!(
         !db.show(1).unwrap()["messages"]
             .to_string()

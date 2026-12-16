@@ -115,6 +115,7 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
     let (ok, output) = if approved {
         let run = exclusive(ctx, "*", |ctx| {
             let root = Path::new(&ctx.job.cwd);
+            crate::outcomes::guard(&ctx.db.db, t)?;
             let program = workspace::program(&line)?;
             if candidate.is_none() && !pre {
                 crate::timeline::before(&ctx.db.db, ctx.job.sid, Some(t))?;
@@ -133,11 +134,18 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
     } else {
         (false, "用户拒绝检查，未执行".to_owned())
     };
+    let empty = ok && crate::outcomes::empty_suite(&line, &output);
     let body = format!(
         "运行 {line} · {}\n{output}",
-        if ok { "通过" } else { "未通过" }
+        if empty {
+            "未发现用例"
+        } else if ok {
+            "通过"
+        } else {
+            "未通过"
+        }
     );
-    ctx.event(if direct.is_some(){"check"}else{"tool"},&json!({"key":format!("check-{t}"),"workflowCheck":true,"label":format!("运行 {line}"),"ok":ok,"body":body}))?;
+    ctx.event(if direct.is_some(){"check"}else{"tool"},&json!({"key":format!("check-{t}"),"workflowCheck":true,"label":format!("运行 {line}"),"ok":ok,"empty":empty,"body":body}))?;
     if direct.is_some() {
         ensure!(approved, "检查被拒绝，未执行");
     }

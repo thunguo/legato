@@ -233,7 +233,14 @@ fn apply(db: &Connection, sid: i64, root: &Path, edits: Vec<Change>) -> Result<(
             c.path
         );
     }
+    // Only a public conversation owns a result panel. A workflow candidate
+    // has a private anchor and publishes through its workflow's return path.
     let point = crate::timeline::before(db, sid, None)?;
+    db.execute(
+        "UPDATE points SET turn=g.anchor FROM members m JOIN rounds g ON m.anchor=g.anchor
+         WHERE m.session=? AND points.id=? AND points.session=g.parent",
+        rusqlite::params![sid, point],
+    )?;
     for (i, c) in edits.iter().enumerate() {
         if let Err(e) = files::save(root, &c.path, c.old.as_deref(), &c.new) {
             let mut conflicts = vec![];

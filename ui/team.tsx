@@ -30,7 +30,7 @@ function Tabs(p:{prefix?:string;members:Member[];selected:number;choose:(m:Membe
   </View>;
 }
 
-function Answer(p:{body:string}){
+export function Answer(p:{body:string}){
   return <TextView markdown={p.body} selectable links="report" options={{html:false,links:false,images:false,preserveLineBreaks:true}}
     codeBlockLanguageLabel codeBlockScrollbar tableScrollbar
     styles={{root:{...text(14,400,t().copy),lineHeight:22},paragraph:{...text(14,400,t().copy),lineHeight:22},

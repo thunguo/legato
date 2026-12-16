@@ -1,3 +1,4 @@
+import {Results} from "./results";
 import {barHeight,controlsInset} from "./windowBar";
 import {FlowPanel} from "./workflow";
 import {Inspector} from "./memory";
@@ -123,7 +124,7 @@ function Contents(props:Props){
     <If when={c.tab()==="flow"}><FlowPanel c={c}/></If>
     <If when={c.tab()==="context"}><Inspector c={c}/></If>
     <If when={c.tab()==="diff"}>
-      <If when={c.nodeChange()} else={<If when={c.compareGroup()} else={<Changes c={c}/>}>{g=><ComparisonPanel c={c} g={g()}/>}</If>}>
+      <If when={c.nodeChange()} else={<If when={c.compareGroup()} else={<Results c={c}><Changes c={c}/></Results>}>{g=><ComparisonPanel c={c} g={g()}/>}</If>}>
         <If when={c.nodePatch()} else={<Empty title="无法读取这份差异" icon="file_diff" detail="请返回画布核对运行记录。"/>}>{change=>
           <View style={{flex:1}}>
             <View style={{...row,gap:9,padding:12}}>

@@ -46,6 +46,87 @@ def wait_for(fn):
         time.sleep(.15)
     raise TimeoutError('runtime timeout: '+str(cli('list')))
 
+def outcomes():
+    """Two real adapters, local simulated responses, a real gated edit and test."""
+    if Path(binary).parent.name=='MacOS':
+        env.pop('LEGATO_BRIDGE',None)
+    project=home/'workspace'
+    source=project/'login.py'
+    source.write_text('def login(token):\n    return False\n')
+    (project/'test_login.py').write_text('import unittest,login\nclass Test(unittest.TestCase):\n    def test_empty(self):self.assertIs(login.login(""),False)\n')
+    sid=cli('new','登录兼容性',project)['session']
+    def act(action,**extra):
+        return cli('outcome',encode(dict(session=sid,turn=1,action=action,**extra)))
+    def view():
+        return act('view')
+    def perform(action,**extra):
+        return act(action,revision=view()['doc']['rev'],**extra)
+    def done(kind,count=1):
+        def complete():
+            jobs=[j for j in view()['jobs'] if j['kind']==kind]
+            if len(jobs)<count or any(j['state'] in ['running','queued','waiting','blocked'] for j in jobs):
+                return None
+            assert all(j['state']=='done' for j in jobs),[(j['turn'],j.get('error')) for j in jobs]
+            return jobs
+        return wait_for(complete)
+    def approve(kind):
+        q=wait_for(lambda:cli('inbox'))[0]
+        assert q['session']==sid and q['fields'][0]['kind']==kind,(q['session'],q['fields'][0]['kind'])
+        cli('answer',q['id'],'批准')
+    worker=subprocess.Popen(base+['serve'],start_new_session=True,**options)
+    try:
+        srv.tool=('mcp__legato__legato_edit',dict(path='login.py',old='return False',new='return True'))
+        cli('send',sid,'claude','兼容旧客户端，空输入要拒绝','--access','ask')
+        approve('write')
+        wait_for(lambda:cli('show',sid)['turns'][0]['state']=='done')
+        assert 'return True' in source.read_text()
+        srv.tool=None
+        srv.answers={'claude':encode(dict(criteria=['空输入返回 False']))}
+        perform('extract',harness='claude')
+        suggestion=done('extract')[0]
+        perform('add',title=suggestion['suggestions'][0],source=suggestion['turn'])
+        item=view()['items'][0]['id']
+        def report(*issues):
+            return encode({'pass':not issues,'summary':'checked','issues':[dict(path='login.py',line=2,message=m) for m in issues]})
+        srv.answers={'codex':report('Keep marker A-134','Correct empty input F-231'),'claude':report('Change marker B-917')}
+        begin=len(srv.requests)
+        perform('review',profile=view()['profile'])
+        a,b=done('review',2)
+        for harness in ('codex','claude'):
+            material=encode([m for h,m in srv.requests[begin:] if h==harness])
+            assert '空输入返回 False' in material and 'return True' in material,harness
+        assert a['point']==b['point'] and not a['stale'] and not b['stale']
+        srv.answers={'codex':'分歧 · 保留或调整标记，交用户判断。'}
+        perform('merge',batch=a['batch'])
+        assert '分歧' in done('merge')[0]['reply']
+        assert all(v in encode(srv.requests[-1]) for v in ('A-134','F-231','B-917'))
+        srv.tool=('legato_edit',dict(path='login.py',old='return True',new='return False'))
+        srv.answers={'codex':'已修复'}
+        begin=len(srv.requests)
+        perform('fix',issues=[a['issues'][1]['id']],harness='codex')
+        approve('write')
+        done('fix')
+        sent=encode(srv.requests[begin:])
+        assert 'F-231' in sent and 'B-917' not in sent and 'A-134' not in sent
+        assert 'return False' in source.read_text()
+        srv.tool=None
+        perform('check',item=item,command='python3 -m unittest')
+        approve('command')
+        done('check')
+        assert view()['items'][0]['status']=='passed'
+        srv.answers={'codex':report(),'claude':report()}
+        perform('review',profile=view()['profile'])
+        done('review',4)
+        result=act('summary')
+        assert result['passed']==1 and not result['issues'] and not result['incomplete'],result
+        source.write_text(source.read_text()+'# manual change\n')
+        assert act('summary')['expired']==1
+        print('SDK and CLI on loopback, two reviewers, selected issue only, approval, actual unittest, re-review and stale evidence OK')
+    finally:
+        if worker.poll() is None:
+            cli('stop')
+            worker.wait(timeout=12)
+
 def continuous():
     srv.continuous=True
     if Path(binary).parent.name=='MacOS':
@@ -1174,6 +1255,8 @@ try:
         engineering()
     elif '--delivery' in sys.argv[2:]:
         delivery()
+    elif '--outcomes' in sys.argv[2:]:
+        outcomes()
     elif '--review' in sys.argv[2:]:
         continuous()
     elif '--continuity' in sys.argv[2:]:

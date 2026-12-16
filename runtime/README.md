@@ -1,10 +1,44 @@
-# Legato Runtime 0.14.1
+# Legato Runtime 0.15.1
+
+## 修改、审查与验收
+
+数据库结构 15。从 0.15.0 首次升级会保存 `before-v0151-*.sqlite3`。从结构 13 首次升级会在数据目录保存 `before-v015-*.sqlite3`，完整步骤见 [macOS 使用说明](../docs/macos.md)。先等待旧任务结束并停止旧 Runtime。下面使用示例项目会话 1 的第 1 轮。
+
+```sh
+legato-runtime changes '{"session":1,"turn":1,"action":"index","scope":"turn"}'
+legato-runtime outcome '{"session":1,"turn":1,"action":"view"}'
+legato-runtime outcome '{"session":1,"turn":1,"action":"add","revision":0,"title":"旧客户端仍能登录"}'
+legato-runtime outcome '{"session":1,"turn":1,"action":"summary"}'
+```
+
+- `changes` 的 index 仅返回索引。file、seen、mark、note 使用对应行的 turn、written 和 path。mark 另带 part 的 key、布尔 value 和当前 token。撤销使用 restore、keys 和最新 token。单文件预览要带 only 指定同一路径。移动要包含 linked 中的全部 key。
+- `outcome` 的 turn 锚定任务起点。view 返回 doc、items、jobs、checks、profile。更新需提交 doc.rev 作为 revision，冲突时先重读。history 可回看规则和决定。profile 以 profile.rev 单独校验，保存不会触发推理或修改项目持续审查授权。
+- extract、review、retry、merge、discuss、fix 会创建真实推理任务，可能消耗额度。review 传入 profile，retry 用 job 指定缺席的轮次，merge 用 batch 指定整组。fix 和 discuss 使用 issues 中稳定的意见 ID 及目标 harness。前者按询问权限派发，后者只读。check 使用 item 与 command 申请本机命令。sign 记录人工依据。命令行只入队，执行使用 serve 或 once。界面会请求启动 Runtime。
+- `summary` 的 `active` 统计全部进行中的任务。查看审查、命令验证和标准提取的进度分别读取 `reviewActive`、`verifying` 和 `extracting`。活动和收件箱中的 `outcome`、`task` 分别对应操作和来源轮次。
+- 核对时保留受管文本版本。命令成功记录范围限于用户明确关联的检查。评审意见有原始输出，无法解析时保留原文供核对。
+
+在仓库根目录使用已构建的本机 Runtime 复测。下列 Python 测试均使用临时数据库。最后一项在只允许回环网络的 macOS 沙箱内调用本机 Codex 与 Claude Code，模型回复由本地测试服务提供。
+
+```sh
+cargo test --locked --manifest-path runtime/Cargo.toml
+python3 runtime/tests/outcome_checks.py "$LEGATO_RUNTIME" --cargo
+python3 runtime/tests/outcome_ui.py "$LEGATO_RUNTIME"
+python3 runtime/tests/outcome_inbox.py "$LEGATO_RUNTIME"
+python3 runtime/tests/local_cli.py "$LEGATO_RUNTIME" --outcomes
+```
+
+
+可选的升级对照测试需要另备 0.14.1 的可执行文件。在临时目录验证待发顺序、清单、接管策略、数据库备份和完整性，再对 1,000 轮历史、300 份文件修改做三次采样。新建的两份审查仅排队，无需登录。
+
+```sh
+python3 runtime/tests/outcome_upgrade.py "$LEGATO_0141_RUNTIME" "$LEGATO_RUNTIME"
+```
 
 ## 会话队列与接管
 
-从 0.14.0 升级无需迁移。旧命令 `release <会话ID>` 仅兼容非预排队列。发现暂停的预排项会拒绝整批恢复。先用 `show` 重新查看，核对目标与实际顺序，再用 `continuity` 的 one 或 all 携带当前 token 提交。不要在脚本里遇到拒绝后无条件改用 all。
+旧命令 `release <会话ID>` 仅兼容非预排队列。发现暂停的预排项会拒绝整批恢复。先用 `show` 重新查看，核对目标与实际顺序，再用 `continuity` 的 one 或 all 携带当前 token 提交。不要在脚本里遇到拒绝后无条件改用 all。
 
-数据库结构 13。[macOS 升级步骤](../docs/macos.md)同时适用于独立 Runtime。以下命令假设已有会话 1、清单为空，执行时请替换会话 ID 与当前版本。
+[macOS 升级步骤](../docs/macos.md)同时适用于独立 Runtime。以下命令假设已有会话 1、清单为空，执行时请替换会话 ID 与当前版本。
 
 ```sh
 legato-runtime send 1 claude "核对登录接口" --stage

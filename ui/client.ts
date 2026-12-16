@@ -40,7 +40,7 @@ export type Instance={profile?:string;harness:Harness;model:string;effort:string
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
-export type Job = {preview?:string;staged?:boolean;review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
+export type Job = {task?:number;outcome?:string;preview?:string;staged?:boolean;review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
 export type CodexStatus = {
   phase:"connecting"|"handoff"|"waiting"|"thinking"|"tool"|"retrying"|"fallback"|"replying"|"done";
   transport:"http"|"fallback"|"native"; reused:boolean; forked:boolean;
@@ -50,7 +50,7 @@ export type Todo={id:string;step:string;status:string;source:string;turn?:number
 export type QueueItem={turn:number;prompt:string;harness:string;state:State;pos:number;plan:number;options:Turn["options"]};
 export type Rescue={session:number;turn:number;prompt:string;title:string;harness:string;target:string;state:State;reason:string;access?:Access;model?:string};
 export type Turn = Omit<Job, "session"> & {
-  dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
+  assessment?:number;criteria?:number;dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
   elapsed?:number; usage?:number; options:{staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
@@ -75,6 +75,11 @@ type Snapshot = {rescues:Rescue[];reviews:Review[];desk:Desk;hub:Agent[]; opened
 export type Choice = { harness: Harness; plan: boolean };
 
 export const nameOf = (h: Harness) => Object.prototype.hasOwnProperty.call(labels,h)?labels[h]:h;
+const outcomeNames:Record<string,string>={check:"本机验证",extract:"提取标准",review:"分工审查",merge:"汇总意见",fix:"定向修复",discuss:"只读讨论"};
+export const jobName=(j:Job)=>j.outcome==="check"?outcomeNames.check:
+  (j.outcome?outcomeNames[j.outcome]+" · ":j.review?"持续审查 · ":j.extract?"提取记忆 · ":"")+nameOf(j.harness);
+export const jobDestination=(j:Job)=>j.task&&(j.outcome==="review"||j.outcome==="merge")?"审查":
+  j.task&&(j.outcome==="extract"||j.outcome==="check")?"验收":"会话";
 export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 export const states: Record<State, string> = {
   queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
@@ -171,6 +176,23 @@ export function client() {
     jump.set({root,path,line,version,issue});show("files");
   }
   const focusEvent=signal(0);
+  type ResultPlace={turn:number;tab:string;scope:string;written:number;split:boolean;offset?:number};
+  const resultPulse=signal(0);
+  const resultPlaces=signal<Record<number,ResultPlace>>({});
+  const resultPlace=computed(()=>resultPlaces()[sid()]||{turn:0,tab:"修改",scope:"turn",written:0,split:false,offset:0});
+  function rememberResult(patch:Partial<ResultPlace>){
+    const next={...resultPlace(),...patch};resultPlaces.set({...resultPlaces(),[sid()]:next});
+  }
+  function openJob(j:Job){
+    if(pending())return;
+    switchTo(j.session);
+    const to=jobDestination(j);
+    if(j.task&&to!=="会话")openResult(j.task,to);
+  }
+  function openResult(turn:number,tab="修改"){
+    rememberResult(resultPlace().turn===turn?{tab}:{turn,tab,scope:"turn",written:0,offset:0});
+    show("diff");compareId.set(0);nodeChange.set(undefined);focusEvent.set(0);
+  }
   const panel=signal(false), floating=signal(false), tab=signal<Tab>("files"), archives=signal(false);
   const library=signal(blank),projectRoot=signal(""),inspect=signal(false),excluded=signal<string[]>([]),receipt=signal<Receipt|null>(null);
   const inspectVisible=computed(()=>panel()&&tab()==="context"&&page()==="chat");
@@ -237,7 +259,11 @@ export function client() {
     trail.set(panel()?pushTrail(prev,position(),next):prev);
     if(prior&&!event)restorePlace(prior);else visit(next);
     if(next==="diff"&&(!prior||event)){nodeChange.set(undefined);compareId.set(0)}
-    if(event){focusEvent.set(event);compareId.set(0)}
+    if(event){
+      focusEvent.set(event);compareId.set(0);
+      const e=next==="diff"?changes().find(a=>a.id===event):undefined;
+      if(e)rememberResult({turn:e.turn,tab:"修改",scope:"turn",written:0,offset:0});
+    }
   }
   function returnTool(){
     const last=trail().at(-1);
@@ -562,13 +588,14 @@ export function client() {
     const texts=Object.fromEntries([...drafts].filter(([id])=>id!==sid()&&id&&!book.has(scopeKey(id))));
     const attachments=Object.fromEntries([...savedFiles].filter(([id])=>id!==sid()&&id&&!book.has(scopeKey(id))));
     const saved=Object.fromEntries(book);saved[scopeKey()]=capture();
-    return {draftBook:saved,showModel:showModel(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+    return {resultPlaces:resultPlaces(),draftBook:saved,showModel:showModel(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
   async function restore(){
     try{
       const saved=await request<ReturnType<typeof state>|null>("desk",{action:"loadUI"});
       if(saved&&!stopped){
+        resultPlaces.set(saved.resultPlaces||{});
         for(const [k,d] of Object.entries(saved.draftBook||{}))book.set(k,d);
         resumeDraft=book.get(scopeKey(saved.session,saved.project));
         for(const k of Object.keys(saved.texts))drafts.set(Number(k),saved.texts[k]);
@@ -934,7 +961,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
+  return {openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,

@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 13, "此数据目录需要更高版本的 Runtime");
-        if version < 13 {
+        ensure!(version <= 15, "此数据目录需要更高版本的 Runtime");
+        if version < 15 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -96,7 +96,11 @@ impl Store {
             } else {
                 let backup = home.join(format!(
                     "before-{}-{}.sqlite3",
-                    if version == 12 {
+                    if version == 14 {
+                        "v0151"
+                    } else if version == 13 {
+                        "v015"
+                    } else if version == 12 {
                         "v014"
                     } else if version == 11 {
                         "v013"
@@ -152,7 +156,13 @@ impl Store {
             if version < 12 {
                 db.execute_batch(include_str!("v12.sql"))?;
             }
-            db.execute_batch(include_str!("v13.sql"))?;
+            if version < 13 {
+                db.execute_batch(include_str!("v13.sql"))?;
+            }
+            if version < 14 {
+                db.execute_batch(include_str!("v14.sql"))?;
+            }
+            db.execute_batch(include_str!("v15.sql"))?;
             // Resumed Codex threads retain their original tool schemas.
             if (10..12).contains(&version) {
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
@@ -554,6 +564,8 @@ impl Store {
         data["turns"] = Value::Array(rows(
             &tx,
             "SELECT json_object('turn',id,'harness',harness,'state',state,'prompt',prompt,
+            'criteria',(SELECT json_array_length(doc,'$.items') FROM outcomes WHERE anchor=turns.id),
+            'assessment',(SELECT rev FROM outcomes WHERE anchor=turns.id),
             'dispatchOrder',(SELECT min(id) FROM events WHERE turn=turns.id AND kind='started'),
             'written',(SELECT count(DISTINCT path) FROM writes w JOIN points p ON p.id=w.point WHERE p.turn=turns.id AND p.session=turns.session),
             'checks',(SELECT count(*) FROM checks WHERE turn=turns.id),'passed',(SELECT count(*) FROM checks WHERE turn=turns.id AND ok=1),'steps',json((SELECT data FROM events WHERE turn=turns.id AND kind='plan' ORDER BY id DESC LIMIT 1)),'elapsed',max(0,ended-started),'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
@@ -564,6 +576,10 @@ impl Store {
             .query_map([sid], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
         for turn in data["turns"].as_array_mut().unwrap() {
+            if turn["assessment"].is_null() {
+                turn.as_object_mut().unwrap().remove("assessment");
+                turn.as_object_mut().unwrap().remove("criteria");
+            }
             if !anchors.contains(&turn["turn"].as_i64().unwrap()) {
                 continue;
             }

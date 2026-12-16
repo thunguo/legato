@@ -8,7 +8,12 @@ use serde_json::{Value, json};
 
 impl Store {
     pub fn inbox(&self) -> Result<Value> {
-        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),'title',coalesce(ps.title,s.title),'flow',w.id,'run',j.run,'node',j.node,'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session LEFT JOIN sessions ps ON ps.id=coalesce(rj.owner,w.owner,g.parent) WHERE q.state='pending' AND t.state IN ('running','waiting') AND t.cancel=0 ORDER BY q.id")?;
+        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),'title',coalesce(ps.title,s.title),'flow',w.id,'run',j.run,'node',j.node,'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'outcome',oj.kind,'task',oj.anchor,
+        'prompt',CASE WHEN oj.kind='review' THEN '只读审查 · '||json_extract(oj.meta,'$.role')
+                      WHEN oj.kind='extract' THEN '提取验收标准'
+                      WHEN oj.kind='merge' THEN '汇总审查意见'
+                      WHEN oj.kind IN ('fix','discuss') THEN coalesce((SELECT json_extract(settings,'$.submitted') FROM run_options WHERE turn=t.id),t.prompt)
+                      ELSE t.prompt END,'fields',json(q.fields)) FROM questions q JOIN turns t ON t.id=q.turn JOIN sessions s ON s.id=t.session LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN outcome_jobs oj ON oj.turn=t.id LEFT JOIN memory_jobs z ON z.session=t.session LEFT JOIN sessions ps ON ps.id=coalesce(rj.owner,w.owner,g.parent) WHERE q.state='pending' AND t.state IN ('running','waiting') AND t.cancel=0 ORDER BY q.id")?;
         let list = st
             .query_map([], |row| row.get::<_, Value>(0))?
             .collect::<rusqlite::Result<_>>()?;

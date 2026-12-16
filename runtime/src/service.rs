@@ -98,6 +98,7 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
     let result = (|| -> Result<()> {
         ctx.check()?;
         crate::review::guard(&ctx.db.db, job.id)?;
+        crate::outcomes::guard(&ctx.db.db, job.id)?;
         ensure!(Path::new(&job.cwd).is_dir(), "原工作目录不可用");
         if job.options["check"].is_string() {
             let output = crate::workflow::post_check(&mut ctx)?.context("缺少命令结果")?;

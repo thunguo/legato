@@ -16,6 +16,7 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   models codex|claude                    查询本机模型与推理档位
   cite <JSON|->                           引用快照与变化
   review <JSON|->                         持续审查与决策
+  outcome <JSON|->                        多方审查、标准和验证依据
   changes <JSON|->                        本轮文件差异、命令凭据和按块撤销
   continuity <JSON|->                     清单、队列和接管
   grants <JSON|->                         查看和撤销此项目或会话的命令授权
@@ -84,6 +85,9 @@ fn run() -> Result<Option<Value>> {
         ["chat", id, h] => {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
+        }
+        ["outcome", raw] => {
+            legato_runtime::outcomes::action(&mut store, &serde_json::from_str(&payload(raw)?)?)?
         }
         ["review", raw] => store.review(&serde_json::from_str(&payload(raw)?)?)?,
         ["cite", raw] => store.cite(&serde_json::from_str(&payload(raw)?)?)?,

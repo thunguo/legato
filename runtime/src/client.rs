@@ -168,11 +168,11 @@ impl Client {
         let mut sessions = db.list()?;
         let scratch = db.home.join("scratch");
         let mut active = Vec::new();
-        let mut stmt=db.db.prepare("SELECT t.id,coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner,rj.review,
+        let mut stmt=db.db.prepare("SELECT t.id,coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),t.state,t.harness,m.slot,g.anchor,w.id,j.node,z.owner,CASE WHEN rj.turn IS NOT NULL THEN coalesce(rj.review,-rj.turn) END,
             CASE WHEN t.state IN ('queued','blocked') THEN substr(t.prompt,1,88) END,
-            EXISTS(SELECT 1 FROM run_options o WHERE o.turn=t.id AND json_extract(o.settings,'$.staged')=1)
-            FROM turns t LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.state IN ('running','waiting') DESC,coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)")?;
-        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"review":r.get::<_,Option<i64>>(9)?,"extract":r.get::<_,Option<i64>>(8)?.is_some(),"preview":r.get::<_,Option<String>>(10)?,"staged":r.get::<_,bool>(11)?})))?{
+            EXISTS(SELECT 1 FROM run_options o WHERE o.turn=t.id AND json_extract(o.settings,'$.staged')=1),oj.kind,oj.anchor
+            FROM turns t LEFT JOIN outcome_jobs oj ON oj.turn=t.id LEFT JOIN members m ON m.session=t.session LEFT JOIN rounds g ON g.anchor=m.anchor LEFT JOIN flow_jobs j ON j.session=coalesce(g.parent,t.session) LEFT JOIN workflows w ON w.id=j.flow LEFT JOIN review_jobs rj ON rj.session=t.session LEFT JOIN memory_jobs z ON z.session=t.session WHERE t.state IN ('queued','running','waiting','blocked') ORDER BY t.state IN ('running','waiting') DESC,coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)")?;
+        for row in stmt.query_map([], |r|Ok(json!({"turn":r.get::<_,i64>(0)?,"session":r.get::<_,i64>(1)?,"state":r.get::<_,String>(2)?,"harness":r.get::<_,String>(3)?,"slot":r.get::<_,Option<i64>>(4)?,"anchor":r.get::<_,Option<i64>>(5)?,"flow":r.get::<_,Option<i64>>(6)?,"node":r.get::<_,Option<String>>(7)?,"review":r.get::<_,Option<i64>>(9)?,"extract":r.get::<_,Option<i64>>(8)?.is_some(),"preview":r.get::<_,Option<String>>(10)?,"staged":r.get::<_,bool>(11)?,"outcome":r.get::<_,Option<String>>(12)?,"task":r.get::<_,Option<i64>>(13)?})))?{
             active.push(row?);
         }
         for session in sessions.as_array_mut().unwrap() {
@@ -269,11 +269,13 @@ impl Client {
         if !(matches!(
             op,
             "meter" | "media" | "receipt" | "read" | "ide" | "files" | "cite"
-        ) || (op == "desk"
-            && matches!(
-                v["action"].as_str(),
-                Some("saveUI" | "loadUI" | "info" | "preview" | "search")
-            ))
+        ) || (op == "outcome"
+            && matches!(v["action"].as_str(), Some("view" | "history" | "summary")))
+            || (op == "desk"
+                && matches!(
+                    v["action"].as_str(),
+                    Some("saveUI" | "loadUI" | "info" | "preview" | "search")
+                ))
             || (op == "hub"
                 && matches!(
                     v["action"].as_str(),
@@ -289,6 +291,13 @@ impl Client {
             self.previous = None;
         }
         let db = &mut self.store;
+        if op == "outcome" {
+            let result = crate::outcomes::action(db, v)?;
+            if result["queued"] == true {
+                start(db)?;
+            }
+            return Ok(result);
+        }
         if op == "review" {
             if v["action"] == "continue" {
                 start(db)?;

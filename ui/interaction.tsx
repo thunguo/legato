@@ -1,6 +1,6 @@
 import { View, Text, signal, effect } from "nsh";
 import { Input, DiffView } from "nsh/base";
-import { type Client, type Field, type Question, nameOf, states, letter } from "./client";
+import { type Client, type Field, type Question, jobDestination, jobName, nameOf, states, letter } from "./client";
 import { Button, Icon, card, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client;q:Question;inline?:boolean;space?:string};
@@ -80,7 +80,7 @@ function External(p:Props){
     <If when={!p.inline||q.flow||q.slot!=null}>
       <View style={{...row,gap:8}}>
         <Text style={{...muted(),flex:1,numberOfLines:2}}>{q.title}{q.flow?" · 工作流 "+q.flow+" · "+(q.node||"拟图"):""}{q.slot!=null?" · 候选 "+letter(q.slot):""}</Text>
-        <If when={!p.inline}><Button label={p.space?"进入空间":"查看会话"} action={()=>p.space?void c.switchSpace(p.space,"inbox"):c.switchTo(q.session)}/></If>
+        <If when={!p.inline}><Button label={p.space?"进入空间":"查看"+jobDestination(p.q)} action={()=>p.space?void c.switchSpace(p.space,"inbox"):c.openJob(q)}/></If>
       </View>
     </If>
     <View selectable style={{gap:5}}>
@@ -156,17 +156,17 @@ function Questions(p:Props) {
     sending.set(true);
     const result=Object.fromEntries(p.q.fields.map(f=>[f.id,f.multi?answers(f):answers(f)[0]]));
     if(p.q.fields[0].kind&&feedback().trim())result.feedback=feedback();
-    const done=()=>{c.answers.delete(key);c.inboxResult.set(nameOf(p.q.harness)+" · "+(p.q.fields[0].kind?"已提交决定":"已提交回答")+" · "+p.q.title)};
+    const done=()=>{c.answers.delete(key);c.inboxResult.set(jobName(p.q)+" · "+(p.q.fields[0].kind?"已提交决定":"已提交回答")+" · "+p.q.title)};
     if(p.space)await c.act("desk",{session:c.sid(),action:"answerSpace",source:p.space,id:p.q.id,turn:p.q.turn,answer:JSON.stringify(result)},done);
     else await c.act("answer",{id:p.q.id,answer:JSON.stringify(result)},done);
     if(c.error())sending.set(false);
   }
   return <View style={card()} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
-      <Icon name={p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{nameOf(p.q.harness)}</Text>
+      <Icon name={p.q.outcome==="check"?"terminal":p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{jobName(p.q)}</Text>
       <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.flow?"工作流 "+p.q.flow+" · 运行 "+p.q.run+" · "+(p.q.node||"拟图"):p.q.title}</Text>
-      <If when={!p.inline}><View role="button" onPress={()=>p.space?void c.switchSpace(p.space,"inbox"):c.switchTo(p.q.session)} style={{...row,gap:4,padding:4}}>
-        <Text style={text(12,500,t().blue)}>{p.space?"进入空间":"查看会话"}</Text><Icon name="arrow_right" size={13} color={t().blue}/>
+      <If when={!p.inline}><View role="button" onPress={()=>p.space?void c.switchSpace(p.space,"inbox"):c.openJob(p.q)} style={{...row,gap:4,padding:4}}>
+        <Text style={text(12,500,t().blue)}>{p.space?"进入空间":"查看"+jobDestination(p.q)}</Text><Icon name="arrow_right" size={13} color={t().blue}/>
       </View></If>
     </View>
     <If when={p.q.fields[0].blocking===false}><Text style={muted(12)}>可稍后回答，任务仍在执行</Text></If>

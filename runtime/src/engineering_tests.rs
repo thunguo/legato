@@ -170,7 +170,7 @@ fn migrating_v11_retains_transcript_and_creates_upgrade_backup() -> Result<()> {
         store
             .db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        13
+        15
     );
     assert!(
         fs::read_dir(home)?
@@ -283,6 +283,22 @@ fn undo_move_never_deletes_one_side_and_keeps_executable_mode() -> Result<()> {
     store.commit(&j, "cli", "native", "ok")?;
     let v = preview(&mut store, &j)?;
     assert_eq!(v["files"][0]["linked"].as_array().unwrap().len(), 2);
+    let file = json!({"session":1,"turn":j.id,"path":"final","written":v["files"][0]["written"],"action":"file"});
+    let mut mark = file.clone();
+    mark["action"] = json!("mark");
+    mark["key"] = json!("final:0");
+    for value in [true, false] {
+        mark["token"] = changes::action(&mut store, &file)?["token"].clone();
+        mark["value"] = json!(value);
+        changes::action(&mut store, &mark)?;
+        assert!(
+            preview(&mut store, &j)?["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["parts"][0]["kept"] == value)
+        );
+    }
     assert!(undo(&mut store, &j, &v, json!(["final:0"])).is_err());
     assert_eq!(fs::read_to_string(root.join("final"))?, "source");
     fs::write(root.join("start"), "manual")?;
@@ -302,5 +318,72 @@ fn undo_move_never_deletes_one_side_and_keeps_executable_mode() -> Result<()> {
         fs::metadata(root.join("start"))?.permissions().mode() & 0o777,
         0o755
     );
+    Ok(())
+}
+
+#[test]
+fn diff_read_marks_and_restore_have_separate_effects() -> Result<()> {
+    let (_tmp, mut db, j) = start()?;
+    let path = std::path::Path::new(&j.cwd).join("two.txt");
+    fs::write(&path, "old\nunchanged\nsecond\n")?;
+    edit(&db, &j, "two.txt", "first edit\nunchanged\nsecond edit\n")?;
+    db.commit(&j, "source", "native", "ok")?;
+    let diff = |db: &mut Store, op: &str, more: Value| {
+        let mut v =
+            json!({"session":1,"turn":1,"action":op,"scope":"unread","path":"two.txt","written":1});
+        for (key, x) in more.as_object().unwrap() {
+            v[key] = x.clone();
+        }
+        changes::action(db, &v)
+    };
+    let doc = diff(&mut db, "file", json!({}))?;
+    assert_eq!(doc["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(diff(&mut db, "index", json!({}))?["entries"][0]["seen"], 0);
+    diff(&mut db, "seen", json!({"value":true}))?;
+    assert_eq!(diff(&mut db, "index", json!({}))?["entries"], json!([]));
+    let mark = json!({"token":doc["token"],"key":"two.txt:0","value":true});
+    diff(&mut db, "mark", mark.clone())?;
+    assert!(diff(&mut db, "mark", mark).is_err());
+    diff(&mut db, "note", json!({"body":"why","line":3}))?;
+    let home = db.home.clone();
+    drop(db);
+    let mut db = Store::open(&home)?;
+    let doc = diff(&mut db, "file", json!({}))?;
+    assert_eq!(doc["note"]["line"], 3);
+    assert_eq!(doc["parts"][0]["kept"], true);
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        "first edit\nunchanged\nsecond edit\n"
+    );
+    let undo = json!({"token":doc["token"],"only":"two.txt","keys":["two.txt:1"]});
+    fs::write(&path, "first edit\nunchanged\nhuman\n")?;
+    assert!(diff(&mut db, "restore", undo).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "first edit\nunchanged\nhuman\n");
+    assert_eq!(
+        diff(&mut db, "file", json!({}))?["parts"][1]["conflict"],
+        true
+    );
+    fs::write(&path, "first edit\nmanual\nsecond edit\n")?;
+    let doc = diff(&mut db, "file", json!({}))?;
+    diff(
+        &mut db,
+        "restore",
+        json!({"token":doc["token"],"only":"two.txt","keys":["two.txt:1"]}),
+    )?;
+    assert_eq!(fs::read_to_string(&path)?, "first edit\nmanual\nsecond\n");
+    let doc = diff(&mut db, "file", json!({}))?;
+    assert_eq!(doc["parts"][0]["kept"], true);
+    assert_eq!(doc["undone"], false);
+    diff(
+        &mut db,
+        "restore",
+        json!({"token":doc["token"],"only":"two.txt","keys":["two.txt:0"]}),
+    )?;
+    assert_eq!(fs::read_to_string(&path)?, "old\nmanual\nsecond\n");
+    let restored = diff(&mut db, "file", json!({}))?;
+    assert_eq!(restored["undone"], true);
+    assert_eq!(restored["parts"], json!([]));
+    assert!(restored["manual"].as_str().unwrap().contains("manual"));
+    assert_eq!(preview(&mut db, &j)?["files"], json!([]));
     Ok(())
 }

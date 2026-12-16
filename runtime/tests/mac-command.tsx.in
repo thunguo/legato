@@ -23,10 +23,14 @@ test("remember a project command, inspect the receipt, then revoke",async()=>{
   await app.press("返回会话");
   await wait("id:turn-changes-1");
   await app.press("id:turn-changes-1");
-  await wait("id:retry-agent");
-  await app.press("id:retry-1");
+  await wait("原始命令记录");
+  expect(app.shows("id:retry-agent")).toBe(false);
+  await app.press("id:close-panel");
+  await app.waitUntil(()=>!app.shows("id:tool-switch")&&app.shows("id:access"),{timeout:4000});
+  // Let the composer finish moving from the split pane to full width.
+  await app.wait(420);
   await app.press("id:access");
-  await app.press("id:saved-grants");
+  await wait("id:saved-grants");await app.press("id:saved-grants");
   await wait("id:revoke-grant-1");
   await app.wait(250);
   // SAVEDSHOT

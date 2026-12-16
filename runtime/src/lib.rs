@@ -21,6 +21,7 @@ mod interaction;
 mod media;
 mod memory;
 mod mix;
+pub mod outcomes;
 mod probe;
 mod quota;
 mod resources;
@@ -78,3 +79,6 @@ mod media_tests;
 mod continuity_tests;
 #[cfg(test)]
 mod engineering_tests;
+
+#[cfg(test)]
+mod outcome_tests;

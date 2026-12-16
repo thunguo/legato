@@ -44,6 +44,9 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   await wait("没有待处理的请求");
   await press("返回会话");
   await wait("已采纳");
+  await press("id:turn-changes-1");
+  await wait("id:diff-seen");
+  await press("id:close-panel");
   expect(app.count("id:instance-0")).toBe(0);
   await press("新会话");await app.wait(850);
   await press("id:target");await press("id:pick-codex");

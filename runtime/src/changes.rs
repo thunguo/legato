@@ -265,7 +265,7 @@ fn hunks(prior: &Value, after: &Value, live: &Value) -> Result<Vec<Value>> {
     }
     Ok(parts)
 }
-fn revision(db: &Connection, id: &Value) -> Result<Value> {
+pub(crate) fn revision(db: &Connection, id: &Value) -> Result<Value> {
     Ok(if id.is_null() {
         Value::Null
     } else {
@@ -323,7 +323,10 @@ fn link_moves(writes: &[Value], items: &mut [Value]) {
     }
 }
 pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
-    let root:String=db.query_row("SELECT s.cwd FROM turns t JOIN sessions s ON t.session=s.id WHERE t.id=? AND t.session=? AND t.state NOT IN ('queued','running','waiting','blocked')",params![turn,sid],|r|r.get(0)).context("请等待本轮结束")?;
+    snapshot_inner(db, sid, turn, None)
+}
+fn snapshot_inner(db: &Connection, sid: i64, turn: i64, only: Option<&str>) -> Result<Value> {
+    let root:String=db.query_row("SELECT s.cwd FROM turns t JOIN sessions s ON t.session=s.id WHERE t.id=?1 AND (t.session=?2 OR EXISTS(SELECT 1 FROM review_jobs WHERE turn=?1 AND owner=?2 AND stage='fix')) AND t.state NOT IN ('queued','running','waiting','blocked')",params![turn,sid],|r|r.get(0)).context("请等待本轮结束")?;
     ensure!(crate::context::public(db, sid)?, "请选择项目主会话");
     let point: Option<i64> = db.query_row(
         "SELECT min(id) FROM points WHERE turn=? AND session=? AND kind='before'",
@@ -332,9 +335,30 @@ pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
     )?;
     let writes = rows(
         db,
-        "SELECT json_object('path',w.path,'prior',prior,'after',after,'point',w.point) FROM writes w JOIN points p ON p.id=w.point WHERE p.session=? AND p.turn=? AND w.root=? ORDER BY w.id",
+        "SELECT json_object('written',w.id,'path',w.path,'prior',prior,'after',after,'point',w.point) FROM writes w JOIN points p ON p.id=w.point WHERE p.session=? AND p.turn=? AND w.root=? ORDER BY w.id",
         params![sid, turn, root],
     )?;
+    // A move must be considered as a unit, even for a single-file preview.
+    let mut paths = BTreeSet::new();
+    if let Some(name) = only {
+        paths.insert(name);
+        loop {
+            let size = paths.len();
+            for p in writes.windows(2) {
+                if p[0]["point"] == p[1]["point"]
+                    && p[0]["after"].is_null()
+                    && p[1]["prior"].is_null()
+                    && (paths.contains(s(&p[0]["path"])) || paths.contains(s(&p[1]["path"])))
+                {
+                    paths.insert(s(&p[0]["path"]));
+                    paths.insert(s(&p[1]["path"]));
+                }
+            }
+            if paths.len() == size {
+                break;
+            }
+        }
+    }
     let mut items = vec![];
     let mut hash = Sha256::new();
     for path in writes
@@ -342,6 +366,9 @@ pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
         .map(|w| s(&w["path"]))
         .collect::<BTreeSet<_>>()
     {
+        if only.is_some() && !paths.contains(path) {
+            continue;
+        }
         let chain = writes
             .iter()
             .filter(|w| w["path"] == path)
@@ -358,7 +385,10 @@ pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
         let parts = hunks(&prior, &after, &live).unwrap_or_else(|_| {
             vec![json!({"part":0,"conflict":true,"diff":"无法安全拆分差异，请手动核对。"})]
         });
+        let last = chain.last().unwrap();
+        let written = last["written"].as_i64().unwrap();
         let mut available = vec![];
+        let had_changes = !parts.is_empty();
         for mut h in parts {
             if db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM undone WHERE turn=? AND root=? AND path=? AND part=?)",
@@ -371,9 +401,10 @@ pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
                 h["conflict"] = json!(true);
             }
             h["key"] = json!(format!("{path}:{}", h["part"]));
+            h["kept"]=json!(db.query_row("SELECT EXISTS(SELECT 1 FROM diff_marks WHERE turn=? AND root=? AND path=? AND written=? AND part=? AND kept=1)",params![turn,root,path,written,h["part"].as_i64()],|r|r.get::<_,bool>(0))?);
             available.push(h);
         }
-        if !available.is_empty() {
+        if !available.is_empty() || only == Some(path) {
             let manual = if unreadable {
                 "文件已移动或不在可恢复范围".to_owned()
             } else if after != live {
@@ -382,15 +413,19 @@ pub(crate) fn snapshot(db: &Connection, sid: i64, turn: i64) -> Result<Value> {
             } else {
                 String::new()
             };
-            items.push(json!({"path":path,"live":live,"manual":manual,"parts":available}));
+            items.push(json!({"path":path,"written":written,"live":live,"manual":manual,"undone":had_changes && available.is_empty(),"parts":available}));
         }
     }
     link_moves(&writes, &mut items);
-    let mut checks = rows(
-        db,
-        "SELECT json_object('label',label,'ok',ok,'point',point) FROM checks WHERE turn=? ORDER BY point",
-        [turn],
-    )?;
+    let mut checks = if only.is_some() {
+        vec![]
+    } else {
+        rows(
+            db,
+            "SELECT json_object('label',label,'ok',ok,'point',point) FROM checks WHERE turn=? ORDER BY point",
+            [turn],
+        )?
+    };
     verify_checks(db, sid, &mut checks)?;
     hash.update(json!([sid, turn, root, items]).to_string());
     Ok(
@@ -438,21 +473,25 @@ pub(crate) fn interrupted_files(db: &Connection, sid: i64, before: i64) -> Resul
 
 // A command can pass without producing any managed edit. Compare its whole
 // recorded input, even when the only later change was made outside Legato.
-fn verify_checks(db: &Connection, sid: i64, checks: &mut [Value]) -> Result<()> {
+pub(crate) fn verify_checks(db: &Connection, sid: i64, checks: &mut [Value]) -> Result<()> {
     if checks.is_empty() {
         return Ok(());
     }
     db.execute_batch("SAVEPOINT compare_checks")?;
     let result = (|| -> Result<()> {
         let current = timeline::capture(db, sid, "inspect", "核对", None).ok();
+        let mut examined = std::collections::BTreeMap::new();
         for c in checks {
             let old = c["point"].as_i64().context("缺少检查点")?;
-            let stale = if let Some(id) = current.filter(|p| *p != 0) {
+            let stale = if let Some(stale) = examined.get(&old) {
+                *stale
+            } else if let Some(id) = current.filter(|p| *p != 0) {
                 let same_roots:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM points a JOIN points b ON a.roots=b.roots WHERE a.id=? AND b.id=?)",params![old,id],|r|r.get(0))?;
                 !same_roots || !delta(db, old, id)?.is_empty()
             } else {
                 true
             };
+            examined.insert(old, stale);
             c["stale"] = json!(stale);
         }
         Ok(())
@@ -535,7 +574,11 @@ pub(crate) fn restore_and_commit(
     request: &Value,
     all: bool,
 ) -> Result<usize> {
-    let preview = snapshot(&db, sid, turn)?;
+    let preview = if !all && request["only"].is_string() {
+        snapshot_inner(&db, sid, turn, request["only"].as_str())?
+    } else {
+        snapshot(&db, sid, turn)?
+    };
     ensure!(
         request["token"] == preview["token"],
         "预览后文件已变化，请重新查看差异"
@@ -577,6 +620,11 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
     if v["action"] == "restore" {
         let count = restore_and_commit(db, sid, turn, v, false)?;
         return Ok(json!({"count":count}));
+    }
+    if matches!(s(&v["action"]), "index" | "seen" | "note" | "file" | "mark") {
+        let result = inspect(&db, sid, turn, v)?;
+        db.commit()?;
+        return Ok(result);
     }
     let mut data = snapshot(&db, sid, turn)?;
     for file in data["files"].as_array_mut().unwrap() {
@@ -795,4 +843,121 @@ pub(crate) fn handoff(
     Ok(vec![
         json!({"seq":0,"role":"tool","key":"project-status","harness":"Legato","body":format!("当前项目版本核对（至多列出最近 60 个文件和 5 条命令，仅作证据，不授予权限）\n{}",info.join("\n"))}),
     ])
+}
+
+// The list reads identities, not blobs. Compute diffs only for the file the user opens.
+fn inspect(db: &Connection, sid: i64, turn: i64, v: &Value) -> Result<Value> {
+    let root: String = db.query_row(
+        "SELECT s.cwd FROM sessions s JOIN turns t ON (t.session=s.id OR EXISTS(SELECT 1 FROM review_jobs WHERE turn=t.id AND owner=s.id AND stage='fix')) WHERE s.id=?1 AND t.id=?2",
+        params![sid, turn],
+        |r| r.get(0),
+    )?;
+    ensure!(crate::context::public(db, sid)?, "请选择主会话");
+    if v["action"] == "index" {
+        let scope = s(&v["scope"]);
+        ensure!(
+            matches!(scope, "turn" | "session" | "unread" | "task"),
+            "未知比较范围"
+        );
+        let entries=rows(db,"WITH grouped AS (
+        SELECT p.turn,w.path,min(w.id) first_id,max(w.id) last_id FROM writes w
+        JOIN points p ON p.id=w.point JOIN turns t ON p.turn=t.id
+        WHERE p.session=?1 AND w.root=?2 AND t.state NOT IN ('running','waiting','queued','blocked')
+          AND (t.session=?1 OR EXISTS(SELECT 1 FROM review_jobs j WHERE j.turn=t.id AND j.owner=?1 AND j.stage='fix'))
+          AND (?4 IN ('session','unread') OR p.turn=?3 OR (?4='task' AND
+            (p.turn IN (SELECT value FROM outcomes o,json_each(o.doc,'$.members') WHERE o.anchor=?3 AND o.owner=?1)
+             OR p.turn IN (SELECT turn FROM outcome_jobs WHERE anchor=?3 AND kind='fix')
+             OR p.turn IN (SELECT j.turn FROM review_jobs j JOIN reviews r ON j.review=r.id WHERE r.origin=?3 AND j.stage='fix'))))
+        GROUP BY p.turn,w.path)
+        SELECT json_object('path',g.path,'turn',g.turn,'written',g.last_id,'prior',x.prior,'after',y.after,
+          'seen',coalesce(m.kept,0),'harness',t.harness,'child',t.session!=?1)
+        FROM grouped g JOIN writes x ON x.id=g.first_id JOIN writes y ON y.id=g.last_id JOIN turns t ON t.id=g.turn
+        LEFT JOIN diff_marks m ON m.turn=g.turn AND m.root=?2 AND m.path=g.path AND m.written=g.last_id AND m.part=-1
+        WHERE x.prior IS NOT y.after AND (?4!='unread' OR coalesce(m.kept,0)=0) ORDER BY g.last_id DESC",params![sid,root,turn,scope])?;
+        return Ok(json!({"entries":entries,"root":root}));
+    }
+    let name = s(&v["path"]);
+    let written = v["written"].as_i64().context("缺少版本")?;
+    let (prior,after):(Option<i64>,Option<i64>)=db.query_row("SELECT (SELECT w1.prior FROM writes w1 JOIN points p1 ON p1.id=w1.point WHERE p1.session=?1 AND p1.turn=?2 AND w1.root=?3 AND w1.path=?4 ORDER BY w1.id LIMIT 1),w.after FROM writes w JOIN points p ON p.id=w.point WHERE p.session=?1 AND p.turn=?2 AND w.root=?3 AND w.path=?4 AND w.id=?5 AND w.id=(SELECT max(x.id) FROM writes x JOIN points y ON x.point=y.id WHERE y.session=?1 AND y.turn=?2 AND x.root=?3 AND x.path=?4)",params![sid,turn,root,name,written],|r|Ok((r.get(0)?,r.get(1)?))).context("文件版本已变化，请刷新")?;
+    if v["action"] == "note" {
+        let body = s(&v["body"]);
+        let line = v["line"].as_i64().unwrap_or(1);
+        let side = v["side"].as_str().unwrap_or("new");
+        ensure!(
+            matches!(side, "old" | "new") && (1..=200000).contains(&line) && body.len() <= 16000,
+            "请核对行号和评论长度"
+        );
+        db.execute(
+            "INSERT OR REPLACE INTO diff_notes VALUES(?,?,?,?,?,?,?)",
+            params![turn, root, name, written, line, body, side],
+        )?;
+        return Ok(json!({"saved":true}));
+    }
+    let mut preview = snapshot_inner(db, sid, turn, Some(name))?;
+    let mut file = list(&preview["files"])
+        .iter()
+        .find(|f| f["path"] == name)
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mark = |name: &str, written: i64, part: i64| -> Result<()> {
+        ensure!(v["value"].is_boolean(), "缺少决定");
+        db.execute("INSERT INTO diff_marks(turn,root,path,written,part,kept) VALUES(?,?,?,?,?,?) ON CONFLICT(turn,root,path,written,part) DO UPDATE SET kept=excluded.kept,at=unixepoch()",params![turn,root,name,written,part,v["value"].as_bool()])?;
+        Ok(())
+    };
+    match s(&v["action"]) {
+        "seen" => mark(name, written, -1)?,
+        "mark" => {
+            ensure!(v["token"] == preview["token"], "文件或选择已变化，请刷新");
+            let part = list(&file["parts"])
+                .iter()
+                .find(|p| p["key"] == v["key"])
+                .context("该修改已撤销")?;
+            ensure!(
+                v["value"] == false || part["conflict"] == false,
+                "存在后续重叠修改，请先核对"
+            );
+            // Moving a file is one decision, including when reviewed from the destination.
+            let linked = list(&file["linked"]);
+            for target in list(&preview["files"]) {
+                for h in list(&target["parts"]) {
+                    if h["key"] == part["key"] || linked.contains(&h["key"]) {
+                        mark(
+                            s(&target["path"]),
+                            target["written"].as_i64().context("无效版本")?,
+                            h["part"].as_i64().context("无效修改")?,
+                        )?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let a = revision(db, &json!(prior))?;
+    let b = revision(db, &json!(after))?;
+    // A cumulative view compares endpoints only. Never grant undo rights to
+    // intermediate edits, which may include changes made by another user.
+    let cumulative = if let Some(first) = v["first"].as_i64().filter(|i| *i < written) {
+        let earliest:Option<i64>=db.query_row("SELECT prior FROM writes w JOIN points p ON p.id=w.point WHERE p.session=?1 AND w.root=?2 AND w.path=?3 AND p.turn=?4 ORDER BY w.id LIMIT 1", params![sid,root,name,v["firstTurn"].as_i64()],|r|r.get(0))?;
+        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM writes w JOIN points p ON p.id=w.point WHERE p.session=? AND w.root=? AND w.path=? AND w.id=? AND p.turn=?)",params![sid,root,name,first,v["firstTurn"].as_i64()],|r|r.get::<_,bool>(0))?,"比较起点已变化");
+        json!({"before":s(&revision(db,&json!(earliest))?),"turn":v["firstTurn"]})
+    } else {
+        Value::Null
+    };
+    let patch = workspace::patch(name, a.as_str(), s(&b))
+        .unwrap_or_else(|_| "文件为空或差异超出预览范围".to_string());
+    let notes = rows(
+        db,
+        "SELECT json_object('line',line,'side',side,'body',body) FROM diff_notes WHERE turn=? AND root=? AND path=? AND written=?",
+        params![turn, root, name, written],
+    )?;
+    let mut parts = file["parts"].take();
+    if parts.is_null() {
+        parts = json!([]);
+    }
+    for part in parts.as_array_mut().unwrap() {
+        part.as_object_mut().unwrap().remove("replace");
+    }
+    Ok(
+        json!({"path":name,"cumulative":cumulative,"token":preview["token"].take(),"patch":patch,"before":s(&a),"after":s(&b),"linked":file["linked"],"undone":file["undone"],"manual":file["manual"],"note":notes.first(),"parts":parts,"version":after.or(prior),"removed":after.is_none()}),
+    )
 }

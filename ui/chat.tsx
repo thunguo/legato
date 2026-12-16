@@ -1,6 +1,7 @@
 import { Request, pendingLabel } from "./interaction";
 import {Organizer,Recovery} from "./continuity";
 import {receiveFiles} from "./attachments";
+import {ResultSummary} from "./results";
 import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
 import {List,type ListRef} from "nsh";
@@ -335,7 +336,12 @@ function Conversation(p:Props) {
             <If when={turn().options.refs?.length||turn().options.images?.length}><View role="button" onPress={()=>void c.reuse(turn())} style={{alignSelf:"flex-end"}}>
               <Text style={text(12,500,t().blue)}>再次引用这组材料</Text>
             </View></If>
-            <If when={turn().round}>{g=><RoundView c={c} g={g()}/>}</If>
+            <If when={turn().round}>{g=><View style={{gap:5}}>
+              <RoundView c={c} g={g()}/>
+              <If when={g().state==="done"&&(turn().written||turn().assessment||c.changes().some(e=>e.turn===turn().turn))}>
+                <ResultSummary c={c} turn={turn()}/>
+              </If>
+            </View>}</If>
             <If when={!turn().round}>
             <View style={{gap:10}}>
               <View style={{...row,gap:8}}>
@@ -373,10 +379,8 @@ function Conversation(p:Props) {
                   <Body value={m().body}/>
                 </If>
               }</Each>
-              <If when={c.changes().some(e=>e.turn===turn().turn)}>
-                <View role="button" testID={"diff-"+turn().turn} onPress={()=>c.show("diff",c.changes().find(e=>e.turn===turn().turn)?.id)} style={{...row,gap:8,padding:10,borderRadius:10,backgroundColor:t().fill}}>
-                  <Icon name="file_diff"/><Text style={{...text(12,500),flex:1}}>{c.changes().filter(e=>e.turn===turn().turn).length} 处修改</Text><Text style={muted(12)}>查看差异</Text><Icon name="chevron_right" size={12}/>
-                </View>
+              <If when={turn().written||turn().checks||turn().assessment||c.changes().some(e=>e.turn===turn().turn)}>
+                <ResultSummary c={c} turn={turn()}/>
               </If>
               <TurnActions c={c} turn={turn()}>
               <View style={{...row,gap:3,flexWrap:"wrap"}}>
@@ -399,7 +403,10 @@ function Conversation(p:Props) {
                 <View style={{gap:8,padding:12,borderRadius:11,backgroundColor:t().fill}}>
                   <Text style={{...muted(12),lineHeight:20}}>{[turn().options.profile,turn().options.model||"本机默认模型",turn().options.effort?"强度 · "+levelName(turn().options.effort!):"",turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
                   <If when={turn().codex}>{info=><CodexTime info={info()}/>}</If>
-              <Each of={activityGroups(c.events().filter(e=>e.turn===turn().turn))} key={group=>group.key}>{group=>{
+              <If when={c.cwd()&&turn().state==="done"&&!turn().written&&!turn().checks&&!turn().assessment}>
+                  <Button label="设定验收标准" id={"criteria-"+turn().turn} action={()=>c.openResult(turn().turn,"验收")}/>
+                </If>
+                <Each of={activityGroups(c.events().filter(e=>e.turn===turn().turn))} key={group=>group.key}>{group=>{
                const open=signal(false);
                return <View style={{gap:5}}>
                 <If when={group().items.length>1}>

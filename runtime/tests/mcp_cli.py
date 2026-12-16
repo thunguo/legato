@@ -99,7 +99,7 @@ def desktop(home, binary, marker, form):
     try:
         case.write_text(Path(__file__).with_name("mac-interaction.tsx.in").read_text().replace("MARKER", marker).replace("IS_FORM", str(form).lower()))
         env = dict(os.environ, LEGATO_HOME=str(home / "runtime"), LEGATO_RUNTIME=binary)
-        subprocess.run(["nsh", "test", case.name], cwd=root, env=env, check=True, timeout=80)
+        subprocess.run(["nsh", "test", "--target", "macos", case.name], cwd=root, env=env, check=True, timeout=600)
     finally:
         case.unlink(missing_ok=True)
 

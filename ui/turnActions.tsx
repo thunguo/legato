@@ -4,7 +4,7 @@ import {type Client,type Turn,nameOf,accessName} from "./client";
 import {revisionPrefs} from "./workbench";
 import {Button,Icon,IconButton,muted,text,row,theme as t} from "./common";
 
-type Part={key:string;conflict:boolean;diff:string};
+type Part={key:string;kept?:boolean;conflict:boolean;diff:string};
 type Change={path:string;manual:string;parts:Part[];linked?:string[]};
 type Preview={point?:number;token:string;files:Change[];checks:{label:string;ok:number;stale:boolean}[]};
 type Mode="retry"|"undo"|"edit";
@@ -30,7 +30,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
     void c.act("changes",{session,turn:turn()},(v:Preview)=>{
       if(c.sid()!==session)return;
       data.set(v);agent.set(original());mode.set(next);showAgents.set(false);
-      reset.set(false);note.set("");chosen.set(v.files.flatMap(f=>f.parts.filter(x=>!x.conflict).map(x=>x.key)));
+      reset.set(false);note.set("");chosen.set(v.files.flatMap(f=>f.parts.filter(x=>!x.conflict&&!x.kept).map(x=>x.key)));
     });
  }
  function toggle(ids:string[]){
@@ -62,7 +62,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
     }
     void c.act("changes",{session,turn:origin,action:"restore",...restore},()=>{
       if(session!==c.sid()||space!==c.desk().id)return;
-      data.set(null);note.set("已撤销所选修改，原始记录保留");
+      c.resultPulse.update(v=>v+1);data.set(null);note.set("已撤销所选修改，原始记录保留");
       if(next==="edit"){
         c.editing.set({session,turn:origin,text:(p.turn.options.submitted||prompt).split("\n\n[Legato 附件 · ")[0],restored:true});
         setTimeout(()=>{if(session===c.sid()&&space===c.desk().id)c.jumpTurn(session,origin)},0);
@@ -73,12 +73,6 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
   <View style={{...row,gap:5,flexWrap:"wrap"}}>
    {p.children}
    <If when={canRetry()}><IconButton id={"retry-"+turn()} icon="rotate_ccw" size={14} label="重新生成或更换执行者" action={()=>data()?data.set(null):open("retry")}/></If>
-   <If when={["done","failed","unknown","cancelled"].includes(p.turn.state)&&!!(p.turn.written||p.turn.checks)}>
-    <View role="button" testID={"turn-changes-"+turn()} accessibilityLabel="查看本轮改动与命令" onPress={()=>data()?data.set(null):open(p.turn.written?"undo":"retry")} style={{...row,gap:5}}>
-     <Text style={muted(12,500)}>{[p.turn.written?p.turn.written+" 个文件":"",p.turn.checks?"执行时 "+p.turn.passed+"/"+p.turn.checks+" 条命令成功":""].filter(Boolean).join(" · ")}</Text>
-     <Icon name={data()?"chevron_down":"chevron_right"} size={12}/>
-    </View>
-   </If>
    <If when={note()}><Text style={muted(12)}>{note()}</Text></If>
   </View>
   <If when={data()}>{info=>
@@ -86,7 +80,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
       <View style={{...row,gap:6,flexWrap:"wrap"}}>
        <If when={canRetry()}><Button id="mode-retry" label="重新生成" primary={mode()==="retry"} action={()=>{if(reset())chosen.set(safe());mode.set("retry")}}/></If>
        <If when={parts().length}>
-        <Button id="mode-undo" label="撤销本轮" primary={mode()==="undo"} action={()=>mode.set("undo")}/>
+        <Button id="mode-undo" label="撤销本轮" primary={mode()==="undo"} action={()=>{mode.set("undo");chosen.set(parts().filter(x=>!x.conflict&&!x.kept).map(x=>x.key))}}/>
         <If when={canRetry()}><Button label="撤销并编辑" primary={mode()==="edit"} action={()=>{chosen.set(safe());mode.set("edit")}}/></If>
        </If>
        <View style={{flex:1}}/><IconButton icon="x" label="关闭" action={()=>data.set(null)}/>
@@ -110,6 +104,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
        <Text style={text(12,500,check().stale||!check().ok?t().orange:t().green)}>{check().stale?"已过期 · "+(check().ok?"曾成功 · ":"曾失败 · "):check().ok?"成功 · ":"失败 · "}{check().label}</Text>
       }</Each>
       <If when={needsUndo()&&parts().length}>
+        <If when={parts().some(x=>x.kept&&chosen().includes(x.key))}><Text style={text(12,500,t().orange)}>本次选择包含已标记保留的修改，确认后也会撤销。</Text></If>
         <Text style={muted(12)}>仅撤销选中的受管文本修改。命令副作用、目录和暂存区保持不变。</Text>
         <Scroll style={{maxHeight:320}}>
          <Each of={files()}>{f=>{

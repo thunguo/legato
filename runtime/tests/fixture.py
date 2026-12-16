@@ -37,7 +37,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         msg=json.loads(raw)
         if 'count_tokens' in self.path:return self.reply('{"input_tokens":100}')
         tool=self.server.tool
-        reply=None
+        reply=getattr(self.server,'answers',{}).get('claude' if '/messages' in self.path else 'codex')
         if getattr(self.server,'continuous',False):
             query=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
             if '只读审查当前变更' in query:

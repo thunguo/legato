@@ -60,7 +60,8 @@ test("project, write approval, diff, review, fix",async()=>{
   // REVIEWSHOT
   const tool=async(name:string)=>{
     if(!app.shows("id:tool-switch"))await app.press("id:work");
-    await wait("id:tool-switch");await app.press("id:tool-switch");await app.press("id:tab-"+name);
+    await wait("id:tool-switch");await app.press("id:tool-switch");
+    await wait("id:tab-"+name);await app.press("id:tab-"+name);
   };
   await tool("files");await wait("id:file-compat.ts");await app.press("id:file-compat.ts");
   await wait("label:引用此文件");await app.press("label:引用此文件");
@@ -69,11 +70,11 @@ test("project, write approval, diff, review, fix",async()=>{
   await tool("git");await wait("id:repo-历史");
   expect(app.value("id:composer")).toBe("");
   await app.press("label:移除引用");
-  await app.type("id:composer","@compat.ts");await app.press("引用 compat.ts");
+  await app.type("id:composer","@compat.ts");await wait("引用 compat.ts");await app.press("引用 compat.ts");
   await wait("label:移除引用");await app.press("label:移除引用");
-  await app.type("id:composer","#");await app.press("#Codex");
+  await app.type("id:composer","#");await wait("#Codex");await app.press("#Codex");
   await app.type("id:composer","/review");await app.submit("id:composer");await wait("id:review");
-  await app.press("id:tool-switch");await app.press("id:detach");
+  await app.press("id:tool-switch");await wait("id:detach");await app.press("id:detach");
   await app.waitUntil(()=>!!app.window("workspace").state(),{timeout:6000});
   await app.window("workspace").pressClose();await wait("id:review");
   await app.setViewport(870,610);await app.wait(320);

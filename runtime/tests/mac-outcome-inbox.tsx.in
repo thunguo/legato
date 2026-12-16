@@ -1,0 +1,19 @@
+import {open,test,expect} from "nsh/test";
+test("the second acceptance task opens its own local command approval",async()=>{
+ const app=await open("./App.tsx",{width:1240,height:820,platform:"macos"});
+ const press=async(s:string)=>{await app.waitFor(s,{timeout:7000});await app.press(s);await app.wait(200)};
+ await press("id:session-1");
+ await press("id:turn-changes-2");
+ await press("前往收件箱处理");
+ await app.waitFor("id:question-2");
+ await app.waitFor("本机验证");
+ expect(app.shows("id:question-1")).toBe(false);
+ if(String(SHOTS).length)await app.screenshot(SHOTS+"/CheckInbox.png");
+ await app.waitFor("验证「Check task 1」 · python3 -m unittest");
+ await press("查看验收");
+ await app.waitFor("Check task 2");
+ await press("前往收件箱处理");
+ await press("id:reject-2");
+ await press("id:submit-2");
+ await app.waitUntil(()=>!app.shows("id:question-2"),{timeout:5500});
+},35000);

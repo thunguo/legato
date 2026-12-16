@@ -6,7 +6,7 @@ import { Request, pendingLabel } from "./interaction";
 import { PendingMemory } from "./memory";
 import { Human } from "./workflow";
 import { RoundView } from './team';
-import { type Client, folderName,nameOf, states, letter } from "./client";
+import { type Client, jobDestination, jobName, folderName,nameOf, states, letter } from "./client";
 import { Button, Empty, Icon, IconButton, card, column, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client};
@@ -20,7 +20,9 @@ export function Inbox(p:Props){
       list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,waiting:waiting&&(old?.waiting??true)});
     }
     for(const r of c.data().rescues||[])append("rescue-"+r.turn,r.title,"待接管 · "+nameOf(r.harness)+" → "+nameOf(r.target));
-    for(const q of c.data().inbox)append(requestKey(q),q.fields[0]?.question||q.title,nameOf(q.harness)+" · "+q.title,c.asking(q.id));
+    for(const q of c.data().inbox)append(requestKey(q),
+      q.outcome==="check"?q.prompt:q.fields[0]?.question||q.title,
+      jobName(q)+(q.task?" · #"+q.task:"")+" · "+q.title,c.asking(q.id));
     for(const q of c.data().work.inbox)append(flowKey(q),q.step.title,q.title,!!q.step.consult);
     for(const m of c.data().pendingMemory)append("memory-"+m.id,m.body,"确认个人记忆");
     for(const r of c.decisions())append("review-"+r.id,r.reason||"审查结果","持续审查 · "+folderName(r.root));
@@ -101,13 +103,13 @@ export function Running(p:Props){
         }</Each>
         <Each of={c.data().active.filter(j=>!j.flow)} key={j=>j.turn}>{j=>
           <View style={{...card(),...row}}>
-            <Icon name={j().harness} size={23}/>
-            <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>
+            <Icon name={j().outcome==="check"?"terminal":j().harness} size={23}/>
+            <View role="button" onPress={()=>c.openJob(j())} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
               <If when={j().staged&&j().preview}><Text style={{...muted(12),numberOfLines:1}}>{j().preview}</Text></If>
-              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().review?"持续审查 · ":j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {!c.data().worker&&j().state==="running"?"本地服务已停止":j().state==="waiting"?pendingLabel(c.data().inbox,j().turn).state:states[j().state]}</Text>
+              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{jobName(j())}{j().task?" · #"+j().task:""} · {!c.data().worker&&j().state==="running"?"本地服务已停止":j().state==="waiting"?pendingLabel(c.data().inbox,j().turn).state:states[j().state]}</Text>
             </View>
-            <If when={c.data().inbox.some(q=>q.turn===j().turn)} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
+            <If when={c.data().inbox.some(q=>q.turn===j().turn)} else={<Button label={"查看"+jobDestination(j())} action={()=>c.openJob(j())}/>}>
               <Button label={pendingLabel(c.data().inbox,j().turn).action} primary action={()=>c.openInbox({turn:j().turn})}/>
             </If>
             <If when={j().staged&&(j().state==="queued"||j().state==="blocked")} else={
