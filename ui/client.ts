@@ -10,13 +10,20 @@ export type Material={image?:string;size?:number;mime?:string;url?:string;name:s
 export type SourceFile={root:string;path:string;value:string;original:string;line?:number;issue?:string};
 export type ReviewPolicy={enabled:boolean;developer:string;reviewer:string;command:string;approveCheck:boolean;autoFix?:boolean;limit:number;rev:number};
 export type Review={id:number;revision:number;owner:number;origin:number;state:string;stage:string;round:number;root:string;policy:ReviewPolicy;summary?:string;reason:string;test?:string;ok?:boolean;waiting?:number;issues:{message:string;path:string;line:number;version:number}[];log:{turn:number;round:number;stage:string;harness:string;reply?:string;error?:string;files:{path:string;version:number}[]}[];changes:{turn?:number;patches:{path:string;body:string}[]}[]};
-export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:{version?:string;reason?:string;models?:Model[];checked?:number}};
+export type ProbeStep={key:string;command:string;ok:boolean;ms:number;result:string;value?:string;output?:Record<string,unknown>};
+export type QuotaWindow={minutes:number;remaining:number;reset?:number|string|null;group?:string};
+export type Credit={currency:"CNY"|"USD";amount:number};
+export type Capabilities={
+  state:string;current?:string;version?:string;issue?:string;reason?:string;models?:Model[];checked?:number;steps?:ProbeStep[];accountType?:string;error?:string;
+  quota?:QuotaWindow[];balances?:Credit[];balanceAvailable?:boolean|null;quotaSource?:string;quotaAt?:number;quotaNote?:string;
+};
+export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:Capabilities};
 export type Profile={name:string;target:string;access:Access;prompt:string;model:string;effort:string};
 export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
-export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean};
+export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;releaseDate?:string|null};
 export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};

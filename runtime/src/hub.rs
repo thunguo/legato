@@ -1,6 +1,6 @@
 //! Device-local agent registry. Discovery never executes an application.
 use crate::{
-    adapter, connectors,
+    adapter,
     db::{Store, rows},
     resources,
 };
@@ -285,27 +285,35 @@ impl Store {
                 );
                 Ok(json!({"ok":true}))
             }
-            "probe" => {
-                let item = agent(&self.db, id)?;
-                let path = Path::new(s(&item["path"]));
-                ensure!(path.is_file(), "没有找到可调用的入口");
-                let source = fingerprint(path, &item["args"]);
-                let result = if native(id) {
-                    crate::catalog::models(id, &self.home)
-                        .map(|models| json!({"state":"ready","models":models,"protocol":"native"}))
-                } else {
-                    connectors::probe(&item)
+            "probe" => crate::probe::run(self, id, Default::default()),
+            #[cfg(target_os = "macos")]
+            "login" => {
+                // Only the built-in login actions can launch Terminal. AppleScript quotes
+                // the resolved path as one argument. No shell input comes from the UI.
+                let args = match id {
+                    "codex" => " login",
+                    "claude" | "opencode" => " auth login",
+                    "kimi" | "antigravity" | "pi" | "dsh" => "",
+                    _ => anyhow::bail!("请在原生工具中登录"),
                 };
-                let cap=result.unwrap_or_else(|e|json!({"state":if e.to_string().contains("登录"){"login"}else{"blocked"},"reason":e.to_string()}));
-                self.db.execute(
-                    "INSERT OR REPLACE INTO capabilities(id,source,doc) VALUES(?,?,?)",
-                    params![id, source, cap],
-                )?;
-                if cap["state"] == "ready" {
-                    self.db
-                        .execute("DELETE FROM quota_limits WHERE id=?", [id])?;
-                }
-                Ok(cap)
+                let entry = agent(&self.db, id)?;
+                let path = Path::new(s(&entry["path"]));
+                ensure!(path.is_absolute() && path.is_file(), "未找到命令行入口");
+                let script = r#"on run argv
+                    set cmd to "cd ~ && " & quoted form of (item 1 of argv) & (item 2 of argv)
+                    tell application "Terminal"
+                        do script cmd
+                        activate
+                    end tell
+                end run"#;
+                let out = std::process::Command::new("/usr/bin/osascript")
+                    .arg("-e")
+                    .arg(script)
+                    .arg(path)
+                    .arg(args)
+                    .output()?;
+                ensure!(out.status.success(), "无法打开终端，请在本机工具中登录");
+                Ok(json!({"ok": true}))
             }
             "choices" => {
                 let cfg = effective(&self.db, &root(v)?)?;

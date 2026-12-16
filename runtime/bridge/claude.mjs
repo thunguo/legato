@@ -8,7 +8,7 @@ import { once } from 'node:events'
 
 const lines = createInterface({input: stdin, crlfDelay: Infinity})
 const controller = new AbortController()
-let id, stream, reason, model, used
+let id, stream, reason, model, used, releaseCatalog
 const pending = new Map()
 const emit = (type, data = {}) => stdout.write(JSON.stringify({v: 1, id, type, ...data}) + '\n')
 const denied = () => ({behavior: 'deny', message: 'Only questions are enabled in this session.'})
@@ -19,7 +19,7 @@ function stop() {
 }
 lines.on('close', stop)
 const boot = once(lines, 'line')
-emit('ready')
+emit('ready',{node:process.version})
 try {
   const [raw] = await boot
   const start = JSON.parse(raw)
@@ -67,12 +67,43 @@ try {
   }
 
   if(start.catalog){
-    stream=query({prompt:(async function*(){})(), options:{
+    // An empty iterator ends the SDK's control channel immediately after
+    // initialize. Keep it open for get_usage without submitting a message.
+    const done=new Promise(resolve=>{releaseCatalog=resolve})
+    stream=query({prompt:(async function*(){await done})(), options:{
       pathToClaudeCodeExecutable:start.cli, tools:[],settingSources:['user'],persistSession:false,
       strictMcpConfig:true,extraArgs:{'safe-mode':null},abortController:controller
     }})
     const models=await stream.supportedModels()
-    emit('catalog',{models:models.map(m=>({id:m.value,title:m.displayName,levels:m.supportedEffortLevels||[],isDefault:m.value==="default"}))})
+    emit('catalog',{models:models.map(m=>({id:m.value,title:m.displayName,isDefault:m.value==="default",releaseDate:m.releaseDate,levels:m.supportedEffortLevels||[]}))})
+    // Deliver the catalog first. Older CLIs and non-subscription accounts may
+    // not support the optional /usage control request.
+    if(start.quota){
+      const windows=[]
+      try {
+        const usage=await stream.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.({skipBehaviors:true})
+        const limits=usage?.rate_limits_available && usage.rate_limits
+        const add=(row,minutes,group='')=>{
+          const used=row?.utilization
+          if(!Number.isFinite(used)||used<0)return
+          const when=Date.parse(row.resets_at)
+          windows.push({minutes,group,remaining:Math.max(0,Math.round(100-used)),
+            reset:Number.isFinite(when)?Math.floor(when/1000):null})
+        }
+        if(limits){
+          add(limits.five_hour,300)
+          add(limits.seven_day,10080)
+          add(limits.seven_day_oauth_apps,10080,'OAuth 应用')
+          add(limits.seven_day_opus,10080,'Opus')
+          add(limits.seven_day_sonnet,10080,'Sonnet')
+          if(limits.extra_usage?.is_enabled===true)add(limits.extra_usage,0,'额外用量')
+          for(const row of limits.model_scoped??[]){
+            if(typeof row.display_name==='string'&&row.display_name.trim())add(row,10080,row.display_name)
+          }
+        }
+      } catch { /* Optional in this SDK version. */ }
+      emit('quota',{windows})
+    }
   } else {
   stream = query({
     prompt: (async function* () {
@@ -125,6 +156,7 @@ try {
   emit('error', {reason})
   process.exitCode = 1
 } finally {
+  releaseCatalog?.()
   stream?.close()
   lines.close()
   stdin.destroy()

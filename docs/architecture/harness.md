@@ -8,6 +8,22 @@
 
 2026 年 12 月 16 日，macOS 版将七类入口与用户添加的 ACP 执行者放在同一个本机注册表。发现只查找程序，点击「检查连接」才启动对应的协议检查。可以在[版本验收记录](../product/v0.7.md)逐项核对安装样本、会话创建和在线推理的区别。
 
+## 额度来源
+
+「重新检测」只查找本机入口。打开内置工具详情时会检查过期的连接信息，也可点「重新检查」立即刷新。额度最多显示三分钟，单个周期到达重置时间后会提前隐藏。查不到额度时列表留空，具体原因见「检查日志」。额度查询失败不改变连接结果。
+
+| 工具 | 查询条件 | 可显示的数据 |
+| --- | --- | --- |
+| Codex | ChatGPT 登录，App Server 支持 `account/rateLimits/read` | 套餐周期和独立限额组 |
+| Claude Code | Claude 订阅，SDK 与 CLI 支持 `get_usage` | 五小时、每周、各模型和额外用量的剩余比例 |
+| Antigravity | Google 登录，[agy usage --json](https://antigravity.google/docs/cli/commands/usage/) 可用 | 各模型组共享的五小时和每周额度 |
+| OpenCode | Go 订阅，`OPENCODE_GO_API_KEY` 或 `OPENCODE_API_KEY` | Go 的五小时、每周和每月额度 |
+| Kimi Code | `KIMI_CODE_API_KEY`，默认使用 `api.kimi.com`，国际站可设 `KIMI_CODE_BASE_URL=https://api.kimi.ai/coding/v1` | 账户提供的周期和月度总额度 |
+| DSH | `DEEPSEEK_API_KEY` | [DeepSeek 余额](https://api-docs.deepseek.com/api/get-user-balance)，按人民币或美元分别显示 |
+| Pi | `get_state` 指向上面三个 API 服务之一，地址及对应密钥可用 | 当前服务商的额度或余额 |
+
+API 查询使用 Legato 进程已有的环境变量，只请求对应的官方地址。详情标注密钥所属服务，密钥对应的账户可能与 CLI 登录账户不同。Legato 不从浏览器或本地认证文件提取密钥，也不会根据聊天记录估算剩余额度。
+
 ## 早期证据与缺口
 
 2026 年 12 月 15 日在 macOS arm64 上，七类工具、八个入口均返回协议响应。四类工具使用隔离安装样本。模拟服务验证了 Claude Code 与 Codex 的短原文往返、测试 PNG 传递及问答回传。Claude Code 与 Codex 已通过短文本在线往返。其余工具的在线行为、客户端单装、分发授权与其他平台仍待验证。见 [进程架构及验证范围](sdk-bridge.md)。
