@@ -17,6 +17,8 @@ mod inbox;
 mod media;
 mod memory;
 mod mix;
+mod probe;
+mod quota;
 mod resources;
 mod review;
 mod rounds;

@@ -4,6 +4,7 @@ use crate::{
     adapter::{Adapter, ContextRun, Reply},
     db::Plan,
     hub::{list, s},
+    probe::{Report, model},
     transport::Process,
     workspace,
 };
@@ -20,6 +21,13 @@ struct Link {
     _scratch: tempfile::TempDir,
 }
 fn start(entry: &Value, cwd: &Path) -> Result<Link> {
+    let (mut cmd, scratch) = controlled(entry, cwd)?;
+    Ok(Link {
+        p: Process::start(&mut cmd)?,
+        _scratch: scratch,
+    })
+}
+fn controlled(entry: &Value, cwd: &Path) -> Result<(Command, tempfile::TempDir)> {
     let scratch = tempfile::tempdir()?;
     let tmp = scratch.path().canonicalize()?;
     let path = Path::new(s(&entry["path"]));
@@ -90,10 +98,16 @@ fn start(entry: &Value, cwd: &Path) -> Result<Link> {
         "/usr/bin".into(),
     ]);
     cmd.env("PATH", std::env::join_paths(dirs)?);
-    Ok(Link {
-        p: Process::start(&mut cmd)?,
-        _scratch: scratch,
-    })
+    Ok((cmd, scratch))
+}
+// Standalone CLI report, available with Google sign-in on agy >= 1.5.22.
+// Never fall back to a prompt or the interactive /usage UI.
+fn agy_usage(entry: &Value, cwd: &Path) -> Result<Value> {
+    let usage = json!({"id":"antigravity","path":entry["path"],"args":["usage","--json"]});
+    let (mut cmd, _scratch) = controlled(&usage, cwd)?;
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("BROWSER", "/usr/bin/false");
+    crate::quota::command_json(&mut cmd, Duration::from_secs(5))
 }
 fn rpc(p: &mut Process, id: i64, method: &str, params: Value) -> Result<Value> {
     p.send(json!({"jsonrpc":"2.0","method":method,"id":id,"params":params}))?;
@@ -158,56 +172,126 @@ fn pi_cmd(p: &mut Process, cmd: &str, mut v: Value) -> Result<Value> {
         ensure!(Instant::now() < end, "Pi RPC 超时");
     }
 }
-pub fn probe(entry: &Value) -> Result<Value> {
+pub(crate) fn probe(entry: &Value, report: &mut Report) -> Result<Value> {
+    let pi = entry["protocol"] == "rpc";
+    let command = if entry["custom"] == true {
+        "自定义 ACP 入口".into()
+    } else {
+        format!(
+            "{} {}",
+            Path::new(s(&entry["path"]))
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+            list(&entry["args"])
+                .iter()
+                .map(s)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    report.begin("service", command);
     let dir = tempfile::tempdir()?;
     let cwd = dir.path().canonicalize()?;
     let mut link = start(entry, &cwd)?;
     let p = &mut link.p;
-    if entry["protocol"] == "rpc" {
-        pi_cmd(p, "get_state", json!({}))?;
-        let result = pi_cmd(p, "get_available_models", json!({}))?;
-        let models:Vec<Value>=list(&result["models"]).iter().map(|m|json!({"id":format!("{}/{}",s(&m["provider"]),s(&m["id"])),"title":m["name"],"levels":[]})).collect();
-        return Ok(
-            json!({"state":if models.is_empty(){"login"}else{"ready"},"models":models,"protocol":"rpc"}),
+    report.pass(
+        "",
+        json!({"stdin":"open","stdout":"open"}),
+        "已启动本机进程，输入输出管道已打开",
+    );
+    if pi {
+        report.begin("state", "get_state");
+        let state = pi_cmd(p, "get_state", json!({}))?;
+        report.pass(
+            "",
+            json!({"id":"get_state","success":true}),
+            "已匹配 Pi RPC 响应",
         );
+        report.begin("available", "get_available_models");
+        let result = pi_cmd(p, "get_available_models", json!({}))?;
+        let rows = list(&result["models"]);
+        report.evidence(json!({"success":true,"count":rows.len()}));
+        ensure!(!rows.is_empty(), "未返回可用模型");
+        report.pass(
+            "",
+            json!({"success":true,"count":rows.len()}),
+            "已读取服务商模型列表",
+        );
+        report.begin("models", "data.models[] → provider / id");
+        let mut models: Vec<Value> = rows
+            .iter()
+            .filter(|m| !s(&m["id"]).is_empty() && !s(&m["provider"]).is_empty())
+            .map(|m| {
+                model(
+                    m,
+                    json!(format!("{}/{}", s(&m["provider"]), s(&m["id"]))),
+                    &m["name"],
+                    json!([]),
+                )
+            })
+            .collect();
+        report.catalog(&mut models, false)?;
+        let mut cap = json!({"state":"ready","models":models,"protocol":"rpc"});
+        drop(link);
+        crate::quota::external(&mut cap, "pi", &state["model"]);
+        return Ok(cap);
     }
+    report.begin("acp", "initialize  { protocolVersion: 1 }");
     let data = init(p, false)?;
     if entry["id"] == "dsh" {
         let name = s(&data["agentInfo"]["name"]).to_lowercase();
         ensure!(
             name.contains("deepseek") || name.contains("dsh"),
-            "请确认 dsh 入口属于 DeepSeek Harness"
+            "当前 dsh 入口未识别为 DeepSeek Harness"
         );
     }
-    let mut cap = json!({"state":"ready","protocol":"acp","version":data["agentInfo"]["version"],"name":data["agentInfo"]["name"],"load":data["agentCapabilities"]["loadSession"],"models":[]});
-    let sess = match new_session(p, &cwd, &[]) {
-        Ok(x) => x,
-        Err(e) => {
-            cap["state"] = json!(if e.to_string().contains("登录") {
-                "login"
-            } else {
-                "blocked"
-            });
-            cap["reason"] = json!(e.to_string());
-            return Ok(cap);
-        }
-    };
-    let mut models: Vec<Value> = list(&sess["models"]["availableModels"])
+    let version = s(&data["agentInfo"]["version"]);
+    report.pass(
+        version,
+        json!({"id":1,"protocolVersion":1,"version":version}),
+        "已匹配响应编号，双方均支持 ACP 1",
+    );
+    let mut cap = json!({"state":"ready","protocol":"acp","version":version,"name":data["agentInfo"]["name"],"load":data["agentCapabilities"]["loadSession"]});
+    report.begin("session", "session/new  { mcpServers: [] }");
+    let sess = new_session(p, &cwd, &[])?;
+    report.pass(
+        "",
+        json!({"id":2,"sessionIdPresent":true}),
+        "已创建空白会话，已收到会话编号",
+    );
+    report.begin("models", "session/new → availableModels / configOptions");
+    let mut models: Vec<_> = list(&sess["models"]["availableModels"])
         .iter()
-        .map(|m| json!({"id":m["modelId"],"title":m["name"],"levels":[]}))
+        .map(|m| model(m, m["modelId"].clone(), &m["name"], json!([])))
         .collect();
     if let Some(option) = list(&sess["configOptions"])
         .iter()
         .find(|m| m["category"] == "model" || m["id"] == "model")
     {
         cap["modelOption"] = option["id"].clone();
-        for val in list(&option["options"]) {
-            if val["value"].is_string() && !models.iter().any(|m| m["id"] == val["value"]) {
-                models.push(json!({"id":val["value"],"title":val["name"],"levels":[]}))
+        for group in list(&option["options"]) {
+            let options = if group["options"].is_array() {
+                list(&group["options"])
+            } else {
+                std::slice::from_ref(group)
+            };
+            for val in options {
+                models.push(model(val, val["value"].clone(), &val["name"], json!([])));
             }
         }
     }
+    // ACP permits a server to offer a single default without publishing a catalog.
+    report.catalog(&mut models, true)?;
     cap["models"] = json!(models);
+    drop(link);
+    if entry["id"] == "antigravity" {
+        if let Ok(report) = agy_usage(entry, &cwd) {
+            crate::quota::antigravity(&mut cap, &report)
+        }
+    } else {
+        crate::quota::external(&mut cap, s(&entry["id"]), &Value::Null);
+    }
     Ok(cap)
 }
 impl Adapter for External {

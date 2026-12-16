@@ -1,4 +1,44 @@
 import { open, test, expect } from "nsh/test";
+import { money, quotaView, windowName } from "./ui/quota";
+
+test("quota snapshots expire per window and keep account balances in their currency",async()=>{
+  const at=Date.parse("2026-12-15T12:00:00Z");
+  const plan={state:"ready",quotaAt:at/1000,quota:[
+    {minutes:300,remaining:60,reset:"2026-12-15T12:00:10.000000Z"},
+    {minutes:10080,remaining:38,reset:at/1000+86400},
+    {minutes:10080,remaining:0,group:"Opus"}
+  ]};
+  expect(quotaView(plan,at).summary.length).toBe(2);
+  expect(quotaView(plan,at+10000).summary[0].remaining).toBe(38);
+  expect(quotaView(plan,at+10000).refresh).toBe(true);
+  expect(quotaView(plan,at+180000).hint).toBe("");
+  expect(quotaView({...plan,state:"login"},at).hint).toBe("");
+  const grouped=quotaView({...plan,quota:[{minutes:300,remaining:90,group:"Gemini"},plan.quota[2]]},at);
+  expect(grouped.summary[0].group).toBe("Opus");
+  expect(grouped.groups.length).toBe(2);
+  expect(windowName(0)).toBe("月");
+  expect(money({amount:0,currency:"CNY"})).toBe("¥0.00");
+  expect(money({amount:0.004,currency:"USD"})).toBe("<$0.01");
+  const expired=quotaView({state:"ready",quotaAt:at/1000,quotaSource:"DeepSeek",balances:[{amount:2,currency:"CNY"}]},at+180000);
+  expect(expired.balances.length).toBe(0);
+  expect(expired.hint).toBe("");
+});
+
+test("agent list keeps each connection status next to its navigation target",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790});
+  await app.waitFor("id:composer");
+  await app.press("id:settings");
+  await app.press("id:open-hub");
+  await app.waitFor("id:refresh-agents");
+  for(const id of ["codex","claude","antigravity","opencode","pi","dsh","kimi"]){
+    await app.waitFor("id:agent-"+id);
+    expect(app.shows("id:status-"+id)).toBe(true);
+  }
+  expect(app.shows("状态与模型")).toBe(false);
+  expect(app.shows("配置")).toBe(false);
+  await app.press("id:add-acp");
+  expect(app.shows("id:acp-path")).toBe(true);
+},15000);
 
 test("home callout opens local agents without dropping the draft",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790});

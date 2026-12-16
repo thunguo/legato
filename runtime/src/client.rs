@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 pub struct Client {
     store: Store,
+    probes: std::collections::HashMap<(PathBuf, String), crate::probe::Progress>,
     previous: Option<(i64, i64, bool, bool)>,
 }
 
@@ -146,6 +147,7 @@ impl Client {
         Ok(Self {
             store: crate::spaces::selected(&default_home()?)?,
             previous: None,
+            probes: Default::default(),
         })
     }
     fn snapshot(&mut self, sid: i64, force: bool) -> Result<Value> {
@@ -217,6 +219,27 @@ impl Client {
                 space == crate::spaces::current(&self.store),
                 "工作空间已切换，请重新打开操作"
             );
+        }
+        if op == "checkAgent" {
+            let id = string(v, "id")?.to_owned();
+            let key = (self.store.home.clone(), id.clone());
+            if let Some(job) = self.probes.get(&key) {
+                let state = job.read();
+                if state["state"] == "checking" || v["poll"] == true {
+                    if state["state"] != "checking" {
+                        self.probes.remove(&key);
+                    }
+                    return Ok(state);
+                }
+            }
+            ensure!(v["poll"] != true, "检查已结束，请重新检查");
+            crate::hub::agent(&self.store.db, &id)?;
+            self.probes
+                .retain(|_, job| job.read()["state"] == "checking");
+            let job = crate::probe::Progress::start(&self.store, id)?;
+            let state = job.read();
+            self.probes.insert(key, job);
+            return Ok(state);
         }
         if op == "pty" {
             return crate::terminal::handle(&self.store, v);
@@ -552,6 +575,7 @@ mod tests {
         let mut ui = Client {
             store: Store::open(tmp.path())?,
             previous: None,
+            probes: Default::default(),
         };
         let mut worker = Store::open(tmp.path())?;
         let first = ui.snapshot(0, false)?;
@@ -592,6 +616,7 @@ mod tests {
         let mut ui = Client {
             store: Store::open(tmp.path())?,
             previous: None,
+            probes: Default::default(),
         };
         for v in [
             json!({"op":"send","text":" ","session":0,"harness":"codex"}),

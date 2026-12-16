@@ -1,6 +1,7 @@
+import {AgentChecks,AgentRow,Quiet} from "./agentChecks";
 import {View,Text,Scroll,signal,computed,effect,cleanup} from "nsh";
 import {Input} from "nsh/base";
-import {type Agent,type Client,type Profile,request,folderName,nameOf,stateNames} from "./client";
+import {type Client,type Profile,request,folderName,nameOf} from "./client";
 import {Button,Icon,row,text,muted,theme as t} from "./common";
 
 type Props={c:Client};
@@ -29,22 +30,24 @@ function Field(p:{id:string;value:string;placeholder:string;set:(x:string)=>void
   focusStyle={{borderColor:t().blue}} onChange={e=>p.set(e.value)}/>;
 }
 function Agents(p:Props){
- const {c}=p,active=signal(""),inspect=signal(false),title=signal(""),path=signal(""),args=signal(""),remove=signal(""),working=signal("");
- function probe(id:string){
-  working.set(id);
-  void c.act("hub",{action:"probe",id},result=>{
-   if(result.state==="ready") c.dismissHarnessCallout();
-  }).finally(()=>working.set(""));
- }
+ const selected=signal("");
+ const agent=computed(()=>p.c.data().hub.find(a=>a.id===selected()));
+ return <If when={agent()} else={<AgentList c={p.c} open={id=>selected.set(id)}/>}>
+   {a=><AgentChecks c={p.c} agent={a()} back={()=>selected.set("")}/>}
+ </If>;
+}
+function AgentList(p:Props&{open:(id:string)=>void}){
+ const {c}=p,inspect=signal(false),title=signal(""),path=signal(""),args=signal(""),width=signal(640);
  function add(){
-  void c.act("hub",{action:"add",title:title(),path:path().trim(),args:args().split("\n").filter(Boolean)},v=>{active.set(v.id);inspect.set(false);title.set("");path.set("");args.set("");});
+  void c.act("hub",{action:"add",title:title(),path:path().trim(),args:args().split("\n").filter(Boolean)},()=>{
+    inspect.set(false);title.set("");path.set("");args.set("");
+  });
  }
- const detail=(a:Agent)=>a.limited?"最近遇到额度限制，自动推荐将跳过 15 分钟 · 可重新检查":a.path?(a.protocol==="native"?"原生接口":a.protocol==="rpc"?"Pi RPC":"ACP")+(a.cap?.version?" · "+a.cap.version:"")+(a.cap?.models?.length?" · "+a.cap.models.length+" 个模型":"")+(a.app?" · 含桌面端":""):a.app?"仅发现桌面应用，未找到可调度入口":"未发现本机入口";
- return <View style={{gap:5}}>
-   <View style={{...row,gap:8,marginBottom:4}}>
-    <Text style={{...text(16,600),flex:1}}>本机执行者</Text>
-    <Button id="refresh-agents" label="重新检测" action={()=>void c.refresh(true)}/>
-    <Button id="add-acp" icon="plus" label="添加 ACP" action={()=>inspect.set(!inspect())}/>
+ return <View style={{gap:5}} onLayout={e=>width.set(e.bounds.size.width)}>
+   <View style={{...row,gap:8,marginBottom:10,flexWrap:"wrap"}}>
+    <Text style={{...text(20,550),flex:1}}>本机执行者</Text>
+    <Quiet id="refresh-agents" label="重新检测" icon="rotate_ccw" action={()=>void c.refresh(true)}/>
+    <Quiet id="add-acp" label="添加 ACP" icon="plus" action={()=>inspect.set(!inspect())}/>
    </View>
    <If when={inspect()}>
     <View style={{...line(),gap:10}}>
@@ -55,38 +58,10 @@ function Agents(p:Props){
      <View style={wrap}><Button id="confirm-acp" primary label="添加入口" disabled={!title().trim()||!path().trim()||c.pending()} action={add}/><Chip label="取消" action={()=>inspect.set(false)}/></View>
     </View>
    </If>
+   <View style={{height:1,backgroundColor:t().line,marginBottom:2}}/>
    <Each of={c.data().hub} key={a=>a.id}>{a=>
-    <View style={line()}>
-     <View role="button" testID={"agent-"+a().id} style={{...row,gap:12,borderRadius:8,padding:4}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>{active.set(active()===a().id?"":a().id);remove.set("")}}>
-      <Icon name={a().id} size={22}/>
-      <View style={{flex:1,gap:4}}><Text style={text(14,550)}>{a().title}</Text><Text style={muted(12)}>{detail(a())}</Text></View>
-      <Text style={text(12,500,a().state==="ready"?t().green:a().state==="login"||a().state==="blocked"?t().orange:t().muted)}>{stateNames[a().state]}</Text>
-      <Icon name={active()===a().id?"chevron_down":"chevron_right"} size={14}/>
-     </View>
-     <If when={active()===a().id}>
-      <View style={{gap:8,paddingLeft:38}}>
-       <Help value={[a().app,a().path,a().cap?.reason].filter(Boolean).join("\n")||"安装后可重新检测。兼容 ACP 的其他入口也可以手动添加。"} />
-       <Help value={a().limited?"额度受限。可在原工具确认额度，或手动改选执行者。":
-         a().state==="client"?"仅检测到客户端，尚未发现可调度入口。请在该工具中启用命令行入口，再重新检测。":
-         a().state==="missing"?"请先安装该工具并启用命令行入口。安装后重新检测即可。":
-         a().state==="login"?"请在原工具中登录，返回这里检查连接。":
-         a().state==="blocked"?"检查程序路径、版本和原工具状态，再检查连接。":
-         a().state==="found"?"尚未验证连接。检查连接不会发送推理请求。":
-         "连接检查仅验证接口。若模型不可用，请在输入框选择其他模型或恢复本机默认。"} />
-       <If when={a().path}>
-        <Help value={a().protocol==="rpc"?"只读对话 · 按原文转交，Pi 工具与扩展关闭":a().protocol==="acp"?"原文转交 · 可按协议处理读取请求和受控文件编辑，终端执行关闭":"原生线程 · 项目工具与审批"} />
-        <If when={a().cap?.models?.length}><Help value={a().cap!.models!.slice(0,8).map(m=>m.title||m.id).join(" · ")}/></If>
-        <View style={wrap}>
-         <Button id={"probe-"+a().id} label={working()===a().id?"正在检查…":"检查连接"} disabled={c.pending()} action={()=>probe(a().id)}/>
-         <If when={a().usable}><Chip label="在会话中使用" action={()=>{c.select(a().id);c.go("chat")}}/></If>
-        </View>
-       </If>
-       <If when={a().custom}><Chip label={remove()===a().id?"确认移除入口，保留对话":"移除入口"} action={()=>remove()===a().id?void c.act("hub",{action:"remove",id:a().id}):remove.set(a().id)}/></If>
-      </View>
-     </If>
-    </View>
+    <AgentRow agent={a()} width={width()} open={()=>p.open(a().id)}/>
    }</Each>
-   <Help value="重新检测只查找本机入口。检查连接会启动所选工具，读取它提供的模型或建立空会话。连接成功后，实际推理仍取决于登录和可用额度。"/>
  </View>;
 }
 function summary(v:Change){
