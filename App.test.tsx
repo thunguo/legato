@@ -32,6 +32,8 @@ test("home callout leaves room for the composer in a narrow split",async()=>{
   expect(app.layout("id:composer")!.clipped).toBe(false);
   await app.setViewport(1220,790);
   await app.waitFor("id:harness-callout");
+  await app.press("id:close-panel");
+  await app.waitUntil(()=>app.layout("id:harness-callout")?.height===134);
 },15000);
 
 test("draft survives switching harness and checking the inbox",async()=>{
