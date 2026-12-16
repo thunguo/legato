@@ -12,6 +12,7 @@ import { Attachments,Pin,References,SentImages } from "./references";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
 import { Permission, Models, TeamMode } from "./options";
+import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { Input, TextView } from "nsh/base";
 import { type Client, type Harness, type Turn, type CodexStatus, nameOf, states,folderName } from "./client";
 import { Button, Icon, IconButton, column, row, center, theme as t, dark, muted, text } from "./common";
@@ -397,13 +398,22 @@ function Conversation(p:Props) {
 
 export function Chat(p:Props) {
   const {c}=p;
-  return <View style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
+  const height=signal(0), form=signal({width:0,height:0});
+  const remaining=()=>height()-form().height;
+  const extra=()=>calloutHeight(form().width)+calloutGap;
+  const guide=computed(()=>!c.sid()&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
+  const bottom=()=>c.sid()?22:c.consoleOpen()?10:86;
+  // Keep the composer in its original position while there is room below it.
+  const top=()=>guide()?Math.min(extra()-bottom(),remaining()-extra()-16):0;
+  return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
     <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
-    <View style={{paddingHorizontal:c.visiblePanel()?16:36,paddingBottom:c.sid()?22:c.consoleOpen()?10:86,gap:30}}>
-      <If when={!c.sid()}><Image src={dark()?Dark:Light} accessibilityLabel="Legato"
-        style={{alignSelf:"center",width:168,height:61,objectFit:"contain"}}/></If>
-      <Composer c={c}/>
+    <View style={{paddingHorizontal:c.visiblePanel()?16:36,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
+      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:30}}>
+        <If when={!c.sid()}><Image src={dark()?Dark:Light} accessibilityLabel="Legato"
+          style={{alignSelf:"center",width:168,height:61,objectFit:"contain"}}/></If>
+        <Composer c={c}/>
+      </View>
+      <If when={guide()}><HarnessCallout width={form().width} open={()=>c.go("hub")} dismiss={c.dismissHarnessCallout}/></If>
     </View>
   </View>;
 }
-
