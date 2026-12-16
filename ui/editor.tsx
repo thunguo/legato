@@ -1,3 +1,4 @@
+import {Selector,projectOptions} from "./navigationMenu";
 import {View,Text,Scroll,signal,computed,untracked,effect,cleanup} from "nsh";
 import {Editor,Input,type EditorDiagnostic,type EditorSelection,type EditorRef,type EditorCompletionItem} from "nsh/base";
 import {Menu} from "nsh/desktop";
@@ -107,10 +108,7 @@ export function Files(p:Props){
     <If when={!file()}>
       <View style={{...row,padding:10,gap:6}}>
         <If when={dir()!=="."}><IconButton label="上一级" icon="chevron_left" action={()=>void list(listRoot(),dir().split("/").slice(0,-1).join("/")||".")}/></If>
-        <View role="button" style={{...row,flex:1,gap:4}} tooltip={listRoot()} onPress={()=>choose(roots(),i=>void list(roots()[i]))}>
-          <Text style={{...text(12,550),numberOfLines:1,flexShrink:1}}>{folderName(listRoot())}{dir()==="."?"":"/"+dir()}</Text>
-          <If when={roots().length>1}><Icon name="chevron_down" size={12}/></If>
-        </View>
+        <Selector id="files-project" plain wide title="选择项目" label={folderName(listRoot())+(dir()==="."?"":"/"+dir())} options={()=>projectOptions(roots(),listRoot(),path=>void list(path))}/>
         <IconButton label="刷新文件" icon="rotate_ccw" size={14} action={()=>void list(listRoot(),dir())}/>
       </View>
       <If when={problem()}><Text style={{...muted(),padding:12}}>{problem()}</Text></If>

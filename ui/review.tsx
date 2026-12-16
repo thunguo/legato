@@ -1,13 +1,10 @@
 import {View,Text,Scroll,signal,untracked} from "nsh";
 import {Input} from "nsh/base";
-import {Menu} from "nsh/desktop";
+import {Selector} from "./navigationMenu";
 import {type Client,type Review,type ReviewPolicy,nameOf,folderName,request} from "./client";
 import {row,card,theme as t,text,muted,Button,Icon,IconButton} from "./common";
 
 const stage=(s:string)=>s==="fix"?"修复":s==="check"?"测试":"审查";
-function pick(values:string[],selected:string,cb:(v:string)=>void){
-  void Menu.popup(values.map(value=>({label:nameOf(value)||"不运行测试",checked:value===selected,onSelect:()=>cb(value)})));
-}
 export function ReviewSettings(p:{c:Client}){
   const {c}=p;
   const root=c.projectRoot();
@@ -31,13 +28,13 @@ export function ReviewSettings(p:{c:Client}){
         <Each of={["developer","reviewer"] as const}>{role=>
           <View style={{...row,gap:8}}>
             <Text style={{...text(13,550),flex:1}}>{role()==="developer"?"负责修复":"负责审查"}</Text>
-            <Button id={"reviews-"+role()} label={nameOf(rule()[role()])+"  ›"} icon={rule()[role()]} action={()=>pick(role()==="developer"?choices():c.agents(),rule()[role()],h=>patch({[role()]:h}))}/>
+            <Selector id={"reviews-"+role()} label={nameOf(rule()[role()])} icon={rule()[role()]} options={()=>(role()==="developer"?choices():c.agents()).map(h=>({label:nameOf(h),checked:h===rule()[role()],onSelect:()=>patch({[role()]:h})}))}/>
           </View>
         }</Each>
         <View style={{height:1,backgroundColor:t().line}}/>
         <View style={{...row,gap:8}}>
           <Text style={{...text(13,550),flex:1}}>每轮检查</Text>
-          <Button id="reviews-command" label={rule().command||"不运行测试"} action={()=>pick(["","cargo test","cargo check","npm test","npm run build","python3 -m unittest"],rule().command,command=>patch({command,approveCheck:false}))}/>
+          <Selector id="reviews-command" label={rule().command||"不运行测试"} options={()=>["","cargo test","cargo check","npm test","npm run build","python3 -m unittest"].map(command=>({label:command||"不运行测试",checked:command===rule().command,onSelect:()=>patch({command,approveCheck:false})}))}/>
         </View>
         <If when={rule().command}>
           <View role="button" testID="reviews-grant" onPress={()=>patch({approveCheck:!rule().approveCheck})} style={{...row,gap:9}}>

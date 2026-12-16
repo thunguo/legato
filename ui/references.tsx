@@ -1,4 +1,5 @@
-import {View,Text,Scroll,computed,signal,PanResponder,Overlay,windowSize,type ViewRef} from "nsh";
+import {chooseFiles} from "./attachments";
+import {Image,View,Text,Scroll,computed,signal,PanResponder,Overlay,windowSize,type ViewRef} from "nsh";
 import {DiffView} from "nsh/base";
 import {type Citation,type Client,type Material,request} from "./client";
 import {theme as t,Icon,IconButton,Button,flyout,text,muted,row} from "./common";
@@ -46,6 +47,9 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
     <If when={open()}>
       <Overlay anchor={anchor} align="start" placement="top" offset={6} margin={12}
         onCancel={close} onPressOutside={()=>open.set(false)} style={flyout(318)}>
+        <View role="button" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="paperclip" size={16}/><Text style={text(13,500)}>添加图片或文件…</Text>
+        </View>
         <If when={c.cwd()}>
           <View role="button" testID="browse-references" onPress={()=>{open.set(false);p.clear?.();c.show("files")}}
             style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
@@ -69,18 +73,31 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
     </If>
   </View>
 }
-const key=(m:Material)=>m.id?"pin-"+m.id:m.name;
+const key=(m:Material)=>m.image|| (m.id?"pin-"+m.id:m.name);
 export function Attachments(p:{c:Client}){
   const {c}=p,active=signal(""),view=signal<Material|null>(null),changes=signal(true);
   const item=computed(()=>c.materials().find(m=>key(m)===active()));
   let token=0;
   async function preview(f:Material){
     const n=++token;active.set(key(f));view.set(null);changes.set(true);
+    if(f.image){
+      try{const url=await request<string>("media",{preview:f.image,_space:c.desk().id});if(n===token)view.set({...f,url})}
+      catch(e){c.error.set((e as Error).message)}
+      return;
+    }
     if(!f.id){view.set(f);return}
     try{
       const v=await request<Material>("cite",{action:"preview",id:f.id,live:!!f.live,_space:c.desk().id});
       if(token===n)view.set(v);
     }catch(e){if(token===n){view.set(f);c.error.set((e as Error).message)}}
+  }
+  function remove(f:Material){
+    if(active()===key(f)){
+      ++token;active.set("");view.set(null);
+    }
+    c.materials.update(list=>list.filter(x=>key(x)!==key(f)));
+    // Persist the last unlink immediately, even if the window closes next.
+    if(f.image)void c.flushDraft();
   }
   function toggle(f:Material){
     const next={...f,live:!f.live};
@@ -93,24 +110,47 @@ export function Attachments(p:{c:Client}){
           <View role="button" testID={"cite-"+key(f())} onPress={()=>active()===key(f())?active.set(""):void preview(f())} style={{...row,height:30,gap:5}}>
             <Icon name={f().live?"rotate_ccw":"paperclip"} size={12} color={f().live?t().blue:t().muted}/>
             <Text style={{...muted(12),maxWidth:180,numberOfLines:1}}>{f().name}</Text>
-            <Text style={text(11,500,f().live?t().blue:t().muted)}>{f().live?"动态":"快照"}</Text>
+            <Text style={text(11,500,f().live?t().blue:t().muted)}>{f().image?"图片":f().live?"动态":"快照"}</Text>
           </View>
-          <IconButton label="移除引用" icon="x" size={12} action={()=>c.materials.update(list=>list.filter(x=>key(x)!==key(f())))}/>
+          <IconButton id={f().image?"remove-image-"+c.images().indexOf(f().image!):"remove-"+key(f())} label="移除引用" icon="x" size={12} action={()=>remove(f())}/>
         </View>
       }</Each>
     </Scroll>
     <If when={item()}>{m=>
       <View style={{padding:10,gap:7,borderRadius:12,borderWidth:1,borderColor:t().line}}>
         <View style={{...row,gap:6,flexWrap:"wrap"}}>
-          <Text style={{...muted(),flex:1,numberOfLines:1}}>{m().rev||"选区"}{view()?.changed?" · 来源有更新":""}{m().live?" · 发送时取最新":" · 固定原文"}</Text>
+          <Text style={{...muted(),flex:1,numberOfLines:1}}>{m().image?m().name:m().rev||m().name}{view()?.changed?" · 来源有更新":""}{m().live?" · 发送时取最新":" · 固定原文"}</Text>
           <If when={view()?.patch}><Button label={changes()?"查看正文":"查看变化"} action={()=>changes.update(v=>!v)}/></If>
           <If when={m().id&&m().source?.kind!=="answer"}><Button id="cite-toggle" label={m().live?"改为快照":"动态引用"} action={()=>toggle(m())}/></If>
           <IconButton icon="rotate_ccw" label="核对最新版本" action={()=>void preview(m())}/>
         </View>
-        <If when={changes()&&view()?.patch} else={<Scroll style={{maxHeight:120}}><View selectable><Text style={{...text(12),lineHeight:18}}>{view()?.text||"正在核对…"}</Text></View></Scroll>}>
+        <If when={view()?.url}>{src=><Image src={src()} accessibilityLabel={m().name} style={{height:128,width:"100%",objectFit:"contain"}}/>}</If>
+        <If when={!view()?.image}><If when={changes()&&view()?.patch} else={<Scroll style={{maxHeight:120}}><View selectable><Text style={{...text(12),lineHeight:18}}>{view()?.text||"正在核对…"}</Text></View></Scroll>}>
           <DiffView patch={view()?.patch||""} layout="unified" fontFamily="Menlo" fontSize={11} lineHeight={18} style={{height:112}}/>
-        </If>
+        </If></If>
       </View>
     }</If>
   </View>;
+}
+
+export function SentImages(p:{c:Client;ids:string[]}){
+ const current=signal(""),url=signal(""),error=signal("");
+ async function show(id:string){
+   url.set("");error.set("");
+   if(current()===id){current.set("");return}
+   current.set(id);
+   try{
+     const data=await request<string>("media",{preview:id,_space:p.c.desk().id});
+     if(current()===id)url.set(data);
+   }catch(e){if(current()===id)error.set((e as Error).message)}
+ }
+ return <View style={{gap:6,marginBottom:5}}>
+   <View style={{...row,gap:7,flexWrap:"wrap"}}>
+     <Each of={p.ids}>{(id,i)=><View role="button" onPress={()=>void show(id())} style={{...row,gap:4}}>
+       <Icon name="paperclip" size={12}/><Text style={text(12,500,current()===id()?t().blue:t().muted)}>图片 {i()+1}</Text>
+     </View>}</Each>
+   </View>
+   <If when={url()}><Image src={url()} accessibilityLabel="原始图片" style={{height:170,width:214,objectFit:"contain"}}/></If>
+   <If when={error()}><Text style={muted(12)}>{error()}</Text></If>
+ </View>
 }

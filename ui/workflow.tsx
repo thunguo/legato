@@ -1,7 +1,7 @@
 import {Pin} from "./references";
 import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
-import {Menu} from "nsh/desktop";
+import {Selector,projectOptions} from "./navigationMenu";
 import {GraphCanvas} from "./graphCanvas";
 import {type Client,type Harness,type Instance,nameOf,letter,folderName} from "./client";
 import {type Decision,type Node,type Step,type StepKind,type Graph,cleanGraph,emptyGraph,conditions,kinds,phase,phases,live,pair,diff} from "./flow";
@@ -10,7 +10,7 @@ import {RoundView} from "./team";
 type Props={c:Client};
 const actor=(h:string)=>nameOf(h)||"选择执行者";
 const tone=(a?:Step)=>a?.pass===false||a?.state==="failed"||a?.state==="human"||a?.phase==="choice"||a?.phase==="waiting"?t().orange:a?.state==="done"?t().green:a?.state==="active"?t().blue:t().muted;
-const choose=(options:string[],cb:(s:string,i:number)=>void)=>void Menu.popup(options.map((label,i)=>({label,onSelect:()=>cb(label,i)})));
+
 function Tool(p:{label:string;action:()=>void;on?:boolean;id?:string}){
  return <View role="button" accessibilityLabel={p.label} onPress={()=>p.action()} testID={p.id}
    style={{...center,borderRadius:8,paddingHorizontal:8,height:28,backgroundColor:p.on?t().faint:"transparent"}}
@@ -103,7 +103,7 @@ function Actor(p:{c:Client;m:Partial<Instance>&{harness:string};apply:(x:Partial
        <Tool label={nameOf(h())} on={p.m.harness===h()} action={()=>p.apply({harness:h(),profile:"",model:"",effort:""})}/>
      }</Each>
      <If when={p.access}><Tool label={p.m.access==="ask"?"写前询问":"只读"} on={p.m.access==="ask"} action={()=>p.apply({access:p.m.access==="ask"?"read":"ask"})}/></If>
-     <Tool label={p.m.effort||"推理强度"} action={()=>choose(["默认","low","medium","high","xhigh","max"],(s,i)=>p.apply({effort:i?s:""}))}/>
+     <Selector id="node-effort" label={p.m.effort||"推理强度"} options={()=>["","low","medium","high","xhigh","max"].map(effort=>({label:effort||"默认",checked:effort===(p.m.effort||""),onSelect:()=>p.apply({effort})}))}/>
    </View>
    <If when={p.c.profiles().length}>
     <View style={{...row,gap:4,flexWrap:"wrap"}}>
@@ -135,8 +135,7 @@ function Inspector(p:Props&{n:Node}){
            name:title+" · 候选 "+letter(m.slot),text:[m.reply,...m.patches.map(d=>d.patch),...m.checks.map(c=>c.body)].join("\n")
          }))];
      })))];
-   if(!sources.length){c.error.set("请先在输入框引用文件、回答或变更");return;}
-   choose(sources.map(m=>m.name),(_,i)=>c.addMaterial(sources[i].name,sources[i].text));
+   return sources.filter(s=>s.text).map(m=>({label:m.name,onSelect:()=>c.addMaterial(m.name,m.text)}));
  }
  return <View style={{gap:9}}>
    <Field id="node-title" hint="步骤名称" value={p.n.title} set={title=>set({title})}/>
@@ -148,7 +147,7 @@ function Inspector(p:Props&{n:Node}){
    <If when={paths().length>0&&p.n.kind!=="human"}>
     <View style={{gap:6,backgroundColor:t().fill,borderRadius:10,padding:10}}>
      <Text style={muted(12,550)}>执行目录</Text>
-     <Button id="node-project" label={p.n.project?folderName(p.n.project):paths().length===1?folderName(paths()[0]):"选择目标项目"} action={()=>choose(paths(),project=>set({project,references:p.n.references?.filter(x=>x!==project)}))}/>
+     <Selector id="node-project" title="选择目标项目" label={p.n.project?folderName(p.n.project):paths().length===1?folderName(paths()[0]):"选择目标项目"} options={()=>projectOptions(paths(),p.n.project||"",project=>set({project,references:p.n.references?.filter(x=>x!==project)}))}/>
      <Text style={muted(11)}>{p.n.project||(paths().length===1?paths()[0]:"每个节点只在所选目录执行")}</Text>
      <If when={paths().length>1&&p.n.project}>
       <View style={{...row,gap:4,flexWrap:"wrap"}}>
@@ -186,7 +185,7 @@ function Inspector(p:Props&{n:Node}){
    </If>
    <If when={p.n.kind==="check"||p.n.kind==="compare"}>
      <View style={{...row,gap:6,flexWrap:"wrap"}}>
-       <Button label={p.n.command||"选择逐份检查命令"} action={()=>choose(p.n.kind==="compare"?["不运行",...commands]:commands,x=>set({command:x==="不运行"?"":x,strict:x==="不运行"?false:p.n.strict}))}/>
+       <Selector id="node-command" label={p.n.command||"选择逐份检查命令"} options={()=>(p.n.kind==="compare"?["",...commands]:commands).map(command=>({label:command||"不运行",checked:command===(p.n.command||""),onSelect:()=>set({command,strict:command?p.n.strict:false})}))}/>
        <If when={p.n.kind==="compare"&&p.n.command}><Tool label="仅通过可合入" on={p.n.strict} action={()=>set({strict:!p.n.strict})}/></If>
      </View>
    </If>
@@ -203,7 +202,7 @@ function Inspector(p:Props&{n:Node}){
    </View></If>
    <If when={p.n.input}><Body value={p.n.input||""}/><Tool label="移除引用" action={()=>set({input:""})}/></If>
    <View style={{...row,gap:6}}>
-     <Tool label="引用材料" action={material}/>
+     <Selector id="node-material" label="引用材料" options={material} empty={()=>c.error.set("请先在输入框引用文件、回答或变更")}/>
      <Tool label="添加下游" action={()=>w.add("","新步骤",c.target())}/>
      <View style={{flex:1}}/>
      <Tool label="删除节点" action={()=>w.remove(p.n.id)}/>
@@ -379,17 +378,13 @@ function Controls(p:Props){
 export function FlowPanel(p:Props){
  const {c}=p,w=c.wf,editing=signal("");
  const nodeKey=()=>[w.fid(),w.number(),w.selection()].join("/");
- function pick(){
-   const list=w.items();
-   choose([...list.map(f=>f.title+" · "+f.id),"新工作流"],(_,i)=>c.openFlow(list[i]?.id||0));
+ function graphs(){
+   return [...w.items().map(f=>({label:f.title+" · "+f.id,checked:f.id===w.fid(),onSelect:()=>c.openFlow(f.id)})),{label:"新工作流",onSelect:()=>c.openFlow(0)}];
  }
  return <View style={{flex:1,minHeight:0,flexDirection:"row",backgroundColor:t().paper}} testID="flow-board">
    <View style={{flex:1,minWidth:0}}>
      <View style={{...row,height:40,gap:6,paddingHorizontal:15}}>
-       <View role="button" onPress={pick} style={{...row,gap:4,flex:1}}>
-         <Text style={{...text(14,600),flexShrink:1,numberOfLines:1}}>{w.current()?.title||"工作流"}</Text>
-         <Icon name="chevron_down" size={13}/>
-       </View>
+       <Selector id="select-workflow" plain wide label={w.current()?.title||"工作流"} options={graphs}/>
        <IconButton id="new-flow" label="新工作流" icon="plus" action={()=>c.planWith(0)}/>
 
      </View>

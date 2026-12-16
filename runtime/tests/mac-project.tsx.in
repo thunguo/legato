@@ -22,9 +22,9 @@ test("project, write approval, diff, review, fix",async()=>{
   await app.press("确认决定");
   await wait("没有待处理的请求");
   await app.press("返回会话");
-  await wait("查看 Diff");
+  await wait("id:diff-1");
   await app.waitUntil(()=>app.count("label:复制回复")===1,{timeout:20000});
-  await app.press("id:work");
+  await app.press("id:diff-1");
   await wait("id:review");
   await app.wait(400);
   // PATCHSHOT
@@ -46,34 +46,25 @@ test("project, write approval, diff, review, fix",async()=>{
   await app.waitUntil(()=>app.count("label:复制回复")===3,{timeout:22000});
   await app.wait(350);
   // REVIEWSHOT
-  await app.press("id:tab-files");
-  await wait("compat.ts");
-  await app.press("compat.ts");
-  await wait("引用");
-  await app.press("引用");
+  const tool=async(name:string)=>{
+    if(!app.shows("id:tool-switch"))await app.press("id:work");
+    await wait("id:tool-switch");await app.press("id:tool-switch");await app.press("id:tab-"+name);
+  };
+  await tool("files");await wait("id:file-compat.ts");await app.press("id:file-compat.ts");
+  await wait("label:引用此文件");await app.press("label:引用此文件");
   await wait("label:移除引用");
-  await app.press("id:tab-log");
-  await wait("打开系统终端");
-  await app.press("id:tab-git");
-  await wait("工作区状态");
+  await tool("log");await wait("打开系统终端");
+  await tool("git");await wait("id:repo-历史");
   expect(app.value("id:composer")).toBe("");
   await app.press("label:移除引用");
-  await app.type("id:composer","@compat.ts");
-  await app.press("引用 compat.ts");
-  await wait("label:移除引用");
-  await app.press("label:移除引用");
-  await app.type("id:composer","#");
-  await app.press("#Codex");
-  await app.type("id:composer","/review");
-  await app.press("/review  变更");
-  await wait("id:review");
-  await app.press("label:在独立窗口打开");
+  await app.type("id:composer","@compat.ts");await app.press("引用 compat.ts");
+  await wait("label:移除引用");await app.press("label:移除引用");
+  await app.type("id:composer","#");await app.press("#Codex");
+  await app.type("id:composer","/review");await app.submit("id:composer");await wait("id:review");
+  await app.press("id:tool-switch");await app.press("id:detach");
   await app.waitUntil(()=>!!app.window("workspace").state(),{timeout:6000});
-  await app.window("workspace").pressClose();
-  await wait("id:review");
-  await app.setViewport(870,610);
-  await app.wait(320);
+  await app.window("workspace").pressClose();await wait("id:review");
+  await app.setViewport(870,610);await app.wait(320);
   // NARROWSHOT
   expect(app.shows("id:composer")).toBe(true);
 },125000);
-

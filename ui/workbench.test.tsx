@@ -58,3 +58,45 @@ test("a new workflow draft belongs to its originating session",()=>{
   a.stash();session=1;a.select(0,0,0,true);
   expect(a.graph().nodes[0].title).toBe("保留此步骤");
 });
+
+import {triggerWord,matchScore} from "./workbench";
+test("suggestion boundaries preserve suffixes and favor exact words",()=>{
+  expect(triggerWord("a@b.net",7)).toBe(null);
+  expect(triggerWord("检查 @src/index 然后提交",7)?.end).toBe(13);
+  expect(triggerWord("/pla",4)?.tag).toBe("/");
+  expect(triggerWord("查看 /tmp",7)).toBe(null);
+  expect(matchScore("claude code","ccd")<Infinity).toBe(true);
+  expect(matchScore("claude code","cd")>matchScore("cd","cd")).toBe(true);
+  expect(matchScore("README","src")).toBe(Infinity);
+});
+
+import {mergeMaterials,revisionPrefs} from "./workbench";
+test("revisions keep read-only, plan and profile, without repeating write grants",()=>{
+  const opts={profile:"review",model:"a",effort:"high",access:"read" as const};
+  const prefs=revisionPrefs("codex",false,true,opts);
+  expect(prefs.profile).toBe("review");
+  expect(prefs.access).toBe("read");
+  expect(prefs.model).toBe("a");
+  expect(prefs.effort).toBe("high");
+  expect(revisionPrefs("codex",true,true,{access:"auto"}).access).toBe("read");
+  expect(revisionPrefs("codex",true,true,opts).plan).toBe(true);
+  expect(revisionPrefs("claude",false,true,{access:"full"}).access).toBe("ask");
+  expect(revisionPrefs("claude",false,false,{access:"ask"}).access).toBe("read");
+});
+test("same-name files coexist across drops and never replace an image or citation",()=>{
+  const a={name:"notes",text:"a"},b={name:"notes",text:"b"};
+  const single=mergeMaterials([a],[b]);
+  expect(single[1].name).toBe("notes (2)");
+  const group=mergeMaterials([{...a,image:"image1"},{...a,id:12}],[a,b]);
+  expect(group.length).toBe(4);
+  expect(new Set(group.slice(2).map(m=>m.name)).size).toBe(2);
+  expect(mergeMaterials(group,[{...a,id:12,text:"new"}])[1].text).toBe("new");
+});
+
+import {runningTotal} from "./workbench";
+test("activity counts execution only, grouped by workflow and gated on a live worker",()=>{
+  expect(runningTotal([{state:"waiting"},{flow:4,state:"waiting"},{flow:5,state:"queued"}],true)).toBe(0);
+  const running=[{flow:1,state:"running" as const},{flow:1,state:"running" as const},{state:"running" as const}];
+  expect(runningTotal(running,true)).toBe(2);
+  expect(runningTotal(running,false)).toBe(0);
+});

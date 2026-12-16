@@ -20,7 +20,8 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
-  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--refs JSON] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--refs JSON] [--image 图片路径] [--queue] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  steer <会话ID> <轮次ID> <文本|->        向正在执行的 Codex 补充指令
   hub <JSON|->                           管理执行者、扩展与自动路由
   auto <JSON|->                          自动化、规则历史与通知
   memory <JSON|-> | receipt <轮次ID>      记忆、上下文与实际交付记录
@@ -103,6 +104,7 @@ fn run() -> Result<Option<Value>> {
         }
         ["models", h] => legato_runtime::catalog::models(h, &store.home)?,
         ["show", id] => store.show(id.parse()?)?,
+        ["steer", id, turn, text] => store.steer(id.parse()?, turn.parse()?, &payload(text)?)?,
         ["send", id, h, message, opts @ ..] => {
             let mut key = Uuid::new_v4().to_string();
             let mut queue = false;
@@ -113,6 +115,18 @@ fn run() -> Result<Option<Value>> {
                 match *flag {
                     "--key" => key = it.next().context("需要请求标识")?.to_string(),
                     "--queue" => queue = true,
+                    "--image" => {
+                        let image =
+                            store.attach_image(Path::new(it.next().context("请提供图片路径")?))?;
+                        options
+                            .as_object_mut()
+                            .unwrap()
+                            .entry("images")
+                            .or_insert(json!([]))
+                            .as_array_mut()
+                            .unwrap()
+                            .push(image);
+                    }
                     "--refs" => {
                         let refs: Value =
                             serde_json::from_str(it.next().context("请提供引用列表")?)?;

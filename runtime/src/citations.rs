@@ -140,6 +140,18 @@ fn fetch(db: &Connection, src: &Value, latest: bool) -> Result<(String, String, 
 }
 fn freeze(db: &Connection, src: &Value) -> Result<Value> {
     let roots = scope(db, src)?;
+    if src["kind"] == "file" {
+        let path = s(&src["path"]);
+        if [".png", ".jpeg", ".jpg", ".webp", ".gif"]
+            .iter()
+            .any(|e| path.to_lowercase().ends_with(e))
+        {
+            let bytes = workspace::files::read_image(spaces::valid(s(&src["root"]))?, path)?;
+            let image = crate::media::store(db, path, bytes)?;
+            ensure!(image["image"].is_string(), "图片文件格式无效");
+            return Ok(image);
+        }
+    }
     let (name, body, rev) = fetch(db, src, false)?;
     let ver = crate::timeline::version(db, &body)?;
     let rev = if rev.is_empty() {
@@ -217,6 +229,13 @@ impl Store {
             "render" => json!(render(&tx, s(&v["text"]), &v["refs"])?),
             _ => bail!("引用操作无效"),
         };
+        // Standalone CLI pins return an ID to a different process. The desktop
+        // keeps its pin staged until its draft or turn is saved.
+        if v["op"] != "cite"
+            && let Some(id) = res["image"].as_str()
+        {
+            crate::media::persist(&tx, id)?;
+        }
         tx.commit()?;
         Ok(res)
     }

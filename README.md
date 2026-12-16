@@ -55,6 +55,8 @@ open .nsh/out/Legato.app
 
 In conversations you start in Legato, the next agent receives completed messages and relevant tool results. Press <kbd>⇧ ⌘ I</kbd> to inspect the context or leave something out for one turn.
 
+[Daily conversations](docs/product/v0.12.md) covers adding a message while an agent works, editing a question into a new branch, attaching images, and checking context usage.
+
 ## Agents
 
 Legato uses each tool’s own login and configuration. **Requests may incur charges on your account.** A detected desktop app still needs a callable entry point.
@@ -126,7 +128,7 @@ Legato can pass original messages and relevant tool results with their sources. 
 <details>
 <summary><strong>Where does my data go?</strong></summary>
 
-Legato stores conversations, tool output, and patches in plain text under `~/Library/Application Support/com.legato.app`. Your chosen agent can send prompts, context, and project content to its provider using your existing configuration. Share only the terminal output you want the agent to see. GitHub and GitLab access tokens stay in memory until you disconnect or quit.
+Legato stores conversations, unsent drafts, attachments, tool output, and patches locally without application-level encryption under `~/Library/Application Support/com.legato.app`. Removing a draft image releases the local copy once no other draft, message, or task references it. The original file stays on disk. Your chosen agent can send prompts, context, and project content to its provider using your existing configuration. Share only the terminal output you want the agent to see. GitHub and GitLab access tokens stay in memory until you disconnect or quit.
 
 </details>
 

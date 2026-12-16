@@ -1,6 +1,6 @@
 import {View,Scroll,Text,signal,computed} from "nsh";
 import {Input,DiffView} from "nsh/base";
-import {Menu} from "nsh/desktop";
+import {Selector} from "./navigationMenu";
 import {type Client,folderName,request} from "./client";
 import {Button,Icon,muted,row,text,theme as t} from "./common";
 type Props={c:Client};
@@ -106,7 +106,7 @@ function Branch(p:Props){const c=p.c;
  const related=computed(()=>c.desk().branches.filter(x=>x.parent===c.sid()));
  return <View style={{gap:10}}>
   <View style={wrap}><Text style={{...text(22,620),flex:1}}>从这里继续</Text>
-    <Button label={seq()?"消息 #"+seq():"会话起点"} action={()=>void Menu.popup(messages().map(m=>({label:"#"+m.seq+"   "+m.body.slice(0,36),checked:m.seq===seq(),onSelect:()=>{c.cut.set(m.seq);c.point.set(0);manual.set("")}})))}/>
+    <Selector id="branch-cut" label={seq()?"消息 #"+seq():"会话起点"} width={320} options={()=>messages().map(m=>({label:"#"+m.seq+"   "+m.body.slice(0,46),checked:m.seq===seq(),onSelect:()=>{c.cut.set(m.seq);c.point.set(0);manual.set("")}}))}/>
   </View>
   <Text style={{...muted(13),lineHeight:20,numberOfLines:3}}>{messages().find(m=>m.seq===seq())?.body||"仅带入当前项目，不重放任务和审批。"}</Text>
   <Each of={Object.keys(kinds)}>{k=>
@@ -122,7 +122,7 @@ function Branch(p:Props){const c=p.c;
   <If when={mode()==="history"}>
     <If when={chosen()} else={<Text style={text(13,500,t().orange)}>此处没有对应的检查点。可从「检查点」选择其他时刻。</Text>}>{pt=>
       <View style={{gap:6}}>
-        <Button label={pt().title+" · "+time(pt().at)} action={()=>void Menu.popup(points().map(x=>({label:x.title+" · "+time(x.at),checked:x.id===pt().id,onSelect:()=>c.point.set(x.id)})))}/>
+        <Selector id="branch-snapshot" label={pt().title+" · "+time(pt().at)} options={()=>points().map(x=>({label:x.title+" · "+time(x.at),checked:x.id===pt().id,onSelect:()=>c.point.set(x.id)}))}/>
         <Text style={muted(12)}>记录 {pt().files} 个文本文件，跳过 {pt().skipped} 项 · {pt().roots.map(folderName).join("、")}</Text>
         <If when={disabled()}><Text style={text(12,500,t().orange)}>项目不一致，缺少 {missing().join("、")||"对应的关联目录"}。未引入当前文件。</Text></If>
       </View>
@@ -195,7 +195,7 @@ function History(p:Props){const c=p.c;
  </View>;
 }
 function Search(p:Props){const c=p.c;
- const query=signal(""),hits=signal<{title:string;session:number;text:string}[]>([]),searched=signal(false);
+ const query=signal(""),hits=signal<{title:string;session:number;text:string;turn?:number;matches:number[]}[]>([]),searched=signal(false);
  function find(){c.deskAction("search",{query:query()},r=>{hits.set(r);searched.set(true)})}
  return <View style={{gap:12}}>
   <Text style={text(22,620)}>搜索「{c.here()}」</Text>
@@ -205,7 +205,7 @@ function Search(p:Props){const c=p.c;
   </View>
   <If when={searched()&&!hits().length}><Text style={muted()}>没有匹配的会话</Text></If>
   <Each of={hits()} key={x=>x.session}>{h=>
-   <View style={line()} role="button" onPress={()=>c.switchTo(h().session)}>
+   <View style={line()} role="button" onPress={()=>h().turn?c.jumpTurn(h().session,h().turn!,h().matches,query()):c.switchTo(h().session)}>
     <Text style={text(14,550)}>{h().title}</Text><Text style={{...muted(13),numberOfLines:3}}>{h().text}</Text>
    </View>
   }</Each>

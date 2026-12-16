@@ -64,6 +64,13 @@ function Agents(p:Props){
      <If when={active()===a().id}>
       <View style={{gap:8,paddingLeft:38}}>
        <Help value={[a().app,a().path,a().cap?.reason].filter(Boolean).join("\n")||"安装后可重新检测。兼容 ACP 的其他入口也可以手动添加。"} />
+       <Help value={a().limited?"额度受限。可在原工具确认额度，或手动改选执行者。":
+         a().state==="client"?"仅检测到客户端，尚未发现可调度入口。请在该工具中启用命令行入口，再重新检测。":
+         a().state==="missing"?"请先安装该工具并启用命令行入口。安装后重新检测即可。":
+         a().state==="login"?"请在原工具中登录，返回这里检查连接。":
+         a().state==="blocked"?"检查程序路径、版本和原工具状态，再检查连接。":
+         a().state==="found"?"尚未验证连接。检查连接不会发送推理请求。":
+         "连接检查仅验证接口。若模型不可用，请在输入框选择其他模型或恢复本机默认。"} />
        <If when={a().path}>
         <Help value={a().protocol==="rpc"?"只读对话 · 按原文转交，Pi 工具与扩展关闭":a().protocol==="acp"?"原文转交 · 可按协议处理读取请求和受控文件编辑，终端执行关闭":"原生线程 · 项目工具与审批"} />
         <If when={a().cap?.models?.length}><Help value={a().cap!.models!.slice(0,8).map(m=>m.title||m.id).join(" · ")}/></If>

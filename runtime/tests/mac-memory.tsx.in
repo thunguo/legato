@@ -2,13 +2,13 @@ import {open,test} from "nsh/test";
 test("memory provenance, confirmation and next delivery",async()=>{
   const app=await open("./App.tsx",{width:1340,height:860});
   const wait=async(s:string)=>app.waitFor(s,{timeout:20000});
-  const press=async(s:string)=>{await wait(s);await app.press(s)};
+  const press=async(s:string)=>{await wait(s);await app.press(s);};
   await wait("MARKER");await press("id:session-1");
   await app.type("id:composer","以后审查意见用中文，保留旧客户端。");
-  await press("id:send");await wait("id:receipt-1");
+  await press("id:send");await wait("id:details-1");
   await press("id:context");await press("id:extract");await press("id:confirm-extract");
   await app.waitUntil(()=>app.texts().some(t=>t.includes("已记入项目 1 条")),{timeout:20000});
-  await press("id:close-context");await press("id:settings");
+  await press("id:close-panel");await press("id:settings");await press("id:settings-memory");
   await wait("id:approve-memory-2");await app.wait(300);
   // CONFIRMSHOT
   await press("id:approve-memory-2");
@@ -27,7 +27,7 @@ test("memory provenance, confirmation and next delivery",async()=>{
   await press("id:detail-m:2");await app.wait(300);
   // INSPECTORSHOT
   await app.type("id:composer","请列出这次审查的关注点。");
-  await press("id:send");await wait("id:receipt-3");await press("id:receipt-3");
+  await press("id:send");await press("id:details-3");await wait("id:receipt-3");await press("id:receipt-3");
   await wait("id:next-context");await app.wait(320);
   // RECEIPTSHOT
   await press("id:next-context");await wait("id:toggle-m:3");

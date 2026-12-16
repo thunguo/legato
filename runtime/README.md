@@ -1,4 +1,8 @@
-# Legato Runtime 0.10.0
+# Legato Runtime 0.12.2
+
+本地图片随草稿保存或在入队事务内提交。`send --image` 在选项校验或入队失败时不会留下未引用的图片。移除图片会在保存草稿时核对同一工作空间的其他引用。旧版无引用的图片在打开工作空间且记录已满一小时后回收。详见[图片回收规则](../docs/product/v0.12.md#0122-图片回收)。
+
+日常会话支持 `send <会话ID> codex|claude <消息> --image <本机图片路径>`，可重复指定图片。`steer <会话ID> <任务ID> <文字>` 只提交补充请求。通过 `show <会话ID>` 核对 guidance 状态，失去回执时不重放。详见[输入、权限和迁移说明](../docs/product/v0.12.md)。
 
 Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs/macos.md) 和终端共用同一份本地数据库。支持同一条主会话在 Codex 与 Claude Code 间切换、排队、查看已完成原文和从另一个终端答题。
 
@@ -99,7 +103,7 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 - `flow -` 从标准输入读取 JSON。`validate` 校验结构和执行入口，`save` 与 `plan` 使用 `base` 指定已有版本数，`template` 使用 `version`。草稿的基线过旧会拒绝写入。图定义和校验见 [graph.rs](src/workflow/graph.rs)。
 - `pause`、`resume`、`stop`、`retry`、`restart`、`preview`、`apply`、`consult`、`reply` 带上 `session`、`flow`、`run` 和最新 `rev`。步骤操作还需 `node`。`apply` 逐项比对上次 `preview` 返回的完整预览对象。若状态有变，重新预览。人工决定用 `pass` 布尔值和可选 `text`。追问用 `harness` 与 `text`。
 - `inbox` 和 `answer` 处理工具提问与审批，`decisions` 和 `decide` 处理候选，`flows` 返回人工节点。`flow_log` 记录事件，`flow_jobs` 将执行任务映射回图和节点。见 [调度器](src/workflow/schedule.rs) 和 [本机写入队列](src/workflow/writes.rs)。
-- 升级前停止旧服务。首次迁移会生成 `before-v06-*.sqlite3`，升级至 SQLite 用户版本 6。备份包含原始明文数据。
+- 升级前停止旧服务。从 0.11 迁移会生成 `before-v012-*.sqlite3`，升级至 SQLite 用户版本 11。备份包含原始明文数据。
 
 ## 在这台 Mac 上试用
 
@@ -143,7 +147,7 @@ Rust 进程拥有 SQLite 日志、任务和原生绑定。[macOS 窗口](../docs
 
 主项目会话向兼容的 Harness 注册 `legato_git` 工具。`status`、`diff`、`log` 可以直接读取。操作参数 `paths` 是换行分隔的相对路径。`commit` 仅提交指定路径。`stage`、`commit`、`branch` 与 `worktree` 在窗口的「Git → 权限」里按项目预授权。`push`、`force`、`delete` 和 `amend` 均需单项批准。`full` 不会取消这些 Git 审批。计划、自动化和隔离候选不会获得此写入工具。
 
-数据库 v10 保存各工作空间内的项目授权、提交关联、远端元数据及发送指纹。令牌存于桌面进程的内存。内嵌 PTY 生命周期跟随应用，退出后不会重放命令。详见 [0.10 使用范围](../docs/product/v0.10.md)。
+数据库自 v10 起保存各工作空间内的项目授权、提交关联、远端元数据及发送指纹。令牌存于桌面进程的内存。内嵌 PTY 生命周期跟随应用，退出后不会重放命令。详见 [0.10 使用范围](../docs/product/v0.10.md)。
 
 本地验证在项目根目录运行 `cargo test --locked --manifest-path runtime/Cargo.toml`。macOS 构建后可运行 `python3 runtime/tests/local_cli.py runtime/legato-runtime --delivery` 和 `python3 runtime/tests/delivery_ui.py runtime/legato-runtime`。前者使用本机 Codex 与 Claude Code，测试沙箱只允许连接本机模拟接口。后者在临时仓库检查原生窗口操作与 Git 暂存内容。
 

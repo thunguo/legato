@@ -1,4 +1,4 @@
-import type { Instance, Model, Question, Tab } from "./client";
+import type { Instance, Material, Model, Question, Tab, Job } from "./client";
 
 export const tools: Record<Tab,{label:string;icon:string}>={
   flow:{label:"工作流",icon:"workflow"},files:{label:"文件",icon:"files"},
@@ -14,6 +14,16 @@ export function pushTrail(stack:Place[],current:Place,next:Tab){
 }
 export const flowKey=(q:{flow:number;run:number})=>"workflow-"+q.flow+"-"+q.run;
 export const requestKey=(q:Pick<Question,"flow"|"run"|"id"|"anchor">)=>q.flow?flowKey({flow:q.flow,run:q.run||0}):q.anchor?"round-"+q.anchor:"ask-"+q.id;
+// One row per workflow, even when several nodes are executing together.
+export function runningTotal(jobs:Pick<Job,"state"|"flow">[],worker:boolean){
+  if(!worker)return 0;
+  const flows=new Set<number>();
+  let singles=0;
+  for(const j of jobs)if(j.state==="running"){
+    if(j.flow)flows.add(j.flow);else singles++;
+  }
+  return singles+flows.size;
+}
 export const activeAdvice=(state:string)=>["queued","running","waiting","blocked"].includes(state);
 export const intensity:Record<string,string>={none:"关闭",minimal:"最低",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最高"};
 export const levelName=(v:string)=>intensity[v]||v||"默认";
@@ -39,3 +49,45 @@ export function groupTune(team:Instance[],level:string,catalog:Catalog){
   return {members,applied,skipped};
 }
 
+
+// Look only at the word under the caret. An email or an inline URL is never
+// a command. Replacing a suggestion must leave the rest of the draft intact.
+export function triggerWord(value:string,end:number){
+  const left=value.slice(0,end);
+  const token=left.match(/(?:^|\s)([@#$][^\s@#$]*)$/)?.[1]||left.match(/^\/[\w-]*$/)?.[0]||"";
+  if(!token)return null;
+  const tail=value.slice(end).match(/^[^\s@#$]*/)?.[0]||"";
+  return {tag:token[0],query:token.slice(1),start:end-token.length,end:end+tail.length};
+}
+
+export function matchScore(label:string,query:string){
+  const s=label.toLowerCase(),q=query.toLowerCase();
+  if(!q||q===s)return 0;
+  const start=s.indexOf(q);
+  if(start>=0)return start===0?1:2+start;
+  let at=-1;
+  for(const ch of q){at=s.indexOf(ch,at+1);if(at<0)return Infinity}
+  return 1000+at;
+}
+
+// A retry or edited version is a new operation. Never carry over a write grant.
+export function revisionPrefs(harness:string,plan:boolean,project:boolean,options:Partial<Instance>){
+  const readOnly=!project||plan||harness==="pi"||!options.access||options.access==="read";
+  return {harness,plan,model:options.model||"",effort:options.effort||"",profile:options.profile||"",
+    access:readOnly?"read" as const:"ask" as const};
+}
+
+// Local text files have no persistent id. A basename isn't unique across folders.
+export function mergeMaterials(before:Material[],incoming:Material[]){
+  const list=[...before];
+  for(const item of incoming){
+    const i=list.findIndex(f=>item.image?item.image===f.image:item.id?item.id===f.id:
+      !f.id&&!f.image&&item.name===f.name&&item.text===f.text);
+    if(i>=0){list[i]=item;continue}
+    if(item.image||item.id){list.push(item);continue}
+    let name=item.name,n=2;
+    while(list.some(f=>f.name===name))name=item.name+" ("+(n++)+")";
+    list.push(name===item.name?item:{...item,name});
+  }
+  return list;
+}

@@ -326,3 +326,100 @@ fn mixed_acceptance_keeps_private_candidates_and_latest_disk_changes() {
             .contains("candidate secrets")
     );
 }
+
+fn pictured(db: &Store, mode: &str) -> Value {
+    let image =
+        crate::media::store(&db.db, "round.png", b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap();
+    let mut v = group(mode);
+    v["images"] = json!([image["image"]]);
+    v
+}
+
+#[test]
+fn comparison_image_is_not_a_preference_or_a_follow_up_attachment() {
+    let (_tmp, mut db) = setup();
+    let v = pictured(&db, "compare");
+    db.launch_round(1, &v).unwrap();
+    assert_eq!(
+        db.show(1).unwrap()["turns"][0]["options"]["images"],
+        v["images"]
+    );
+    db.advance().unwrap();
+    for _ in 0..2 {
+        let first = db.claim().unwrap().unwrap();
+        assert_eq!(first.options["images"], v["images"]);
+        db.plan(&first, "source").unwrap();
+        complete(&mut db, &first, "first");
+    }
+    db.advance().unwrap();
+    db.round_action(1, &json!({"action":"follow","text":"more"}))
+        .unwrap();
+    let mut selected = None;
+    for _ in 0..2 {
+        let next = db.claim().unwrap().unwrap();
+        let plan = db.plan(&next, "source").unwrap();
+        assert!(
+            crate::hub::list(&crate::media::all(&plan.history, &next.options["images"])).is_empty(),
+            "resuming with the old picture duplicated"
+        );
+        complete(&mut db, &next, "next");
+        selected = Some(next);
+    }
+    let chosen = selected.unwrap();
+    db.advance().unwrap();
+    db.round_action(
+        1,
+        &json!({"action":"adopt","member":chosen.sid,"turn":chosen.id}),
+    )
+    .unwrap();
+    let history = crate::context::history(&db.db, 1, 0).unwrap();
+    assert_eq!(crate::media::all(&history, &Value::Null), v["images"]);
+    assert_eq!(history[0]["images"], v["images"]);
+    let mut next = group("compare");
+    next["team"] = db.show(1).unwrap()["turns"][0]["round"]["meta"]["team"].clone();
+    assert!(next["team"][0]["images"].is_null());
+    // A restored draft from 0.12.0 may still have round-local fields.
+    next["team"][1]["images"] = v["images"].clone();
+    next["exclude"] = json!(["t:1"]);
+    db.launch_round(1, &next).unwrap();
+    db.advance().unwrap();
+    for _ in 0..2 {
+        let j = db.claim().unwrap().unwrap();
+        let plan = db.plan(&j, "source").unwrap();
+        assert!(
+            crate::hub::list(&crate::media::all(&plan.history, &j.options["images"])).is_empty()
+        );
+    }
+}
+
+#[test]
+fn discussion_keeps_picture_once_on_main_timeline_and_once_per_speaker() {
+    let (_tmp, mut db) = setup();
+    let v = pictured(&db, "talk");
+    db.launch_round(1, &v).unwrap();
+    assert_eq!(
+        db.show(1).unwrap()["turns"][0]["options"]["images"],
+        v["images"]
+    );
+    db.advance().unwrap();
+    for (i, answer) in ["opening", "feedback", "summary\n[LEGATO_END]"]
+        .iter()
+        .enumerate()
+    {
+        let job = db.claim().unwrap().unwrap();
+        assert_eq!(
+            crate::hub::list(&job.options["images"]).len(),
+            usize::from(i < 2)
+        );
+        db.plan(&job, "source").unwrap();
+        complete(&mut db, &job, answer);
+        db.advance().unwrap();
+    }
+    assert_eq!(
+        crate::media::all(
+            &crate::context::history(&db.db, 1, 0).unwrap(),
+            &Value::Null
+        ),
+        v["images"]
+    );
+}

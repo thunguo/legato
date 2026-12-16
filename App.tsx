@@ -1,10 +1,11 @@
-import { mount, View, Text } from "nsh";
+import { mount, View, Text, cleanup } from "nsh";
 import {mainTitleBar} from "./ui/windowBar";
-import { Window } from "nsh/desktop";
+import { Window, Application } from "nsh/desktop";
 import { Desk } from './ui/desk';
 import { client,epoch } from "./ui/client";
 import { Sidebar, Header, navigation } from "./ui/navigation";
 
+import {OutlinePanel} from "./ui/outline";
 import {Launcher} from "./ui/launcher";
 import {Dock} from "./ui/terminal";
 import { Panel } from "./ui/panel";
@@ -15,8 +16,12 @@ import { MemoryPage } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
 import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
 
+let saveOnClose:(()=>Promise<void>)|undefined;
 function App(){
   const c=client();
+  saveOnClose=c.flushDraft;
+  cleanup(Application.on("quit",c.flushDraft));
+  cleanup(()=>{if(saveOnClose===c.flushDraft)saveOnClose=undefined});
   const nav=navigation(c);
   return <View style={{flex:1,flexDirection:"row"}}>
     <If when={c.visibleSide()}><Sidebar c={c} nav={nav}/></If>
@@ -54,11 +59,11 @@ function App(){
      </View>
      <Dock c={c}/>
     </View>
-    <If when={c.launcher()}><Launcher c={c}/></If>
+    <If when={c.launcher()}><If when={c.launcher()==="outline"} else={<Launcher c={c}/>}><OutlinePanel c={c}/></If></If>
   </View>;
 }
 
-mount(()=><Window id="main" title="Legato" titleBar={mainTitleBar}
+mount(()=><Window id="main" onClosePress={()=>void saveOnClose?.()} title="Legato" titleBar={mainTitleBar}
   defaultSize={{width:1220,height:790}} minSize={{width:820,height:540}} restoreBounds defaultPosition="center">
   <Each of={[epoch()]} key={id=>id}>{_id=><App/>}</Each>
 </Window>);

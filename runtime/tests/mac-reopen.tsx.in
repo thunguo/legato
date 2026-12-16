@@ -1,0 +1,14 @@
+import {open,test,expect} from "nsh/test";
+test("reopen an unsent discussion with files and recipients intact",async()=>{
+ const app=await open("./App.tsx",{platform:"macos",width:1210,height:800,colorScheme:"dark"});
+ await app.waitFor("MARKER",{timeout:15000});await app.waitFor("讨论");
+ expect(app.value("id:composer")).toBe("留待下次继续");
+ await app.waitFor("image.png");await app.waitFor("note.txt");await app.waitFor("workspace/compat.ts");
+ await app.press("id:target");await app.waitFor("id:recipient-1");
+ await app.keyboard.press("escape");await app.wait(400);if(String(SHOTS).length)await app.screenshot(SHOTS+"/RESTORED.png");
+ await app.press("image.png");await app.wait(300);
+ await app.press("id:remove-image-0");await app.wait(280);
+ expect(app.shows("image.png")).toBe(false);
+ expect(app.shows("note.txt")).toBe(true);
+ expect(app.value("id:composer")).toBe("留待下次继续");
+},28000);

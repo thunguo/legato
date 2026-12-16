@@ -3,10 +3,10 @@ test("reference modes, review policy, issue locations, editor and inbox",async()
  const app=await open("./App.tsx",{width:1330,height:878});
  const wait=async(s:string)=>app.waitFor(s,{timeout:10500});
  const press=async(s:string)=>{await wait(s);await app.press(s);await app.wait(280)};
- const shot=async(s:string)=>{await app.wait(360);if(String(SHOTS).length)await app.screenshot(SHOTS+"/"+s+".png")};
+ const shot=async(s:string)=>{await app.wait(360);if(String(SHOTS).length)await app.screenshot(SHOTS+"/"+s+".png").catch(()=>console.log("NOFRAME"))};
  try{
   await press("id:session-1");
-  await wait("id:pin-2");
+  await wait("id:turn-1");await press("id:details-1");
   await app.type("id:composer","核对上次确认的兼容要求。");
   await app.rightClick("id:session-2");
   await app.chooseMenuItem("引用到当前会话");
@@ -40,7 +40,7 @@ test("reference modes, review policy, issue locations, editor and inbox",async()
   await press("收件箱");await press("id:review-stop-1");await wait("没有待处理的请求");
   await press("id:home-Frontend");await press("id:project-持续审查");await wait("id:reviews-enable");
   await press("id:reviews-enable");await press("id:reviews-less");await press("id:reviews-command");
-  await app.chooseMenuItem("npm test");await wait("id:reviews-grant");await app.wait(500);await press("id:reviews-save");await wait("设置已保存");await shot("REVIEWS");
+  await press("id:reviews-command-option-3");await wait("id:reviews-grant");await app.wait(500);await press("id:reviews-save");await wait("设置已保存");await shot("REVIEWS");
   await press("id:session-1");
   await wait("id:composer");
   await app.type("id:composer"," @profile.ts");

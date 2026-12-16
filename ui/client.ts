@@ -1,4 +1,4 @@
-import {requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
+import {runningTotal,revisionPrefs,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
 import { windowSize, effect, batch, cleanup, computed, signal, untracked } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
@@ -6,7 +6,7 @@ import { Runtime } from "legato-native";
 
 export type Harness = string;
 export type Citation={kind:"session"|"file"|"node"|"answer"|"diff"|"result";session:number;id?:number;root?:string;path?:string;node?:string;run?:number};
-export type Material={name:string;text:string;id?:number;source?:Citation;live?:boolean;rev?:string;patch?:string;latest?:string;changed?:boolean};
+export type Material={image?:string;size?:number;mime?:string;url?:string;name:string;text:string;id?:number;source?:Citation;live?:boolean;rev?:string;patch?:string;latest?:string;changed?:boolean};
 export type SourceFile={root:string;path:string;value:string;original:string;line?:number;issue?:string};
 export type ReviewPolicy={enabled:boolean;developer:string;reviewer:string;command:string;approveCheck:boolean;autoFix?:boolean;limit:number;rev:number};
 export type Review={id:number;revision:number;owner:number;origin:number;state:string;stage:string;round:number;root:string;policy:ReviewPolicy;summary?:string;reason:string;test?:string;ok?:boolean;waiting?:number;issues:{message:string;path:string;line:number;version:number}[];log:{turn:number;round:number;stage:string;harness:string;reply?:string;error?:string;files:{path:string;version:number}[]}[];changes:{turn?:number;patches:{path:string;body:string}[]}[]};
@@ -16,7 +16,7 @@ export type Route={id:string;reason:string;by?:string;eligible:string[];classifi
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
-export type Model={id:string;title:string;levels:string[];isDefault?:boolean};
+export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean};
 export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
@@ -40,12 +40,14 @@ export type CodexStatus = {
   readyMs:number|null; firstMs:number|null; elapsedMs:number; retries:number;
 };
 export type Turn = Omit<Job, "session"> & {
-  round?:Group;codex?:CodexStatus|null;
-  elapsed?:number; usage?:number; options:{refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  steer?:boolean;round?:Group;codex?:CodexStatus|null;
+  elapsed?:number; usage?:number; options:{exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
-type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "tool"; body: string };
-type Detail = Session & { activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
+type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
+export type Variant={original:number;turn:number;session:number};
+export type Guidance={id:number;turn:number;body:string;state:"queued"|"sent"|"accepted"|"unknown"|"expired"|"rejected"};
+type Detail = Session & {versions:Variant[];guidance:Guidance[];kept:number[];capacities:{model:string;harness:string;usage:{used?:number;window?:number;model?:string}}[]; activity:Activity[]; turns: Turn[]; messages: Message[]; bindings: { harness: Harness; cursor: number }[] };
 export type Field = { kind?:"command"|"write"|"git";cwd?:string;patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
 export type Question = Job & { id: number; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
@@ -107,10 +109,17 @@ export function client() {
     selectedAnswers.update(v=>({...v,[g.anchor]:id}));
     if(compareId()===g.anchor)compareMember.set(id);
   }
-  const runningCount=computed(()=>data().active.filter(j=>!j.flow).length+data().work.running.length);
+  const runningCount=computed(()=>runningTotal(data().active,data().worker));
   const compareId=signal(0),compareMember=signal(0);
   const draft = signal(""), queue = signal(false);
   const drafts = new Map<number,string>(), targets = new Map<number,Choice>();
+  const editing=signal<{session:number;turn:number;text:string}|null>(null);
+  const location=signal<{session:number;turn:number;matches:number[];query:string}|null>(null);
+  function jumpTurn(session:number,turn:number,matches=[turn],query=""){
+    if(pending())return;
+    if(session!==sid()||page()!=="chat")switchTo(session);
+    location.set({session,turn,matches,query});
+  }
   const current = computed(() => data().current?.session === sid() ? data().current : null);
   const jobs = computed(() => data().active.filter(j => j.session === sid()&&!j.flow&&!j.extract&&!j.review));
   const selected = computed(() => data().sessions.find(s => s.session === sid()));
@@ -127,16 +136,6 @@ export function client() {
     h === "claude" && !tools().sdk ? "缺少 Agent SDK" : "";
   const missing = computed(() => !ready() ? "" : team().map(x=>unavailable(x.harness)).find(Boolean)||unavailable(target()) ||
     (!data().worker && !tools().runtime ? "未找到 Runtime" : ""));
-  const transfer = computed(() => {
-    const detail = current();
-    if(multi())return detail?.messages.length??0;
-    const cursor = !["codex","claude"].includes(target())?0:detail?.bindings.find(b => b.harness === target())?.cursor ?? 0;
-    return detail?.messages.filter(m => m.seq > cursor).length ?? 0;
-  });
-  const willCompact=computed(()=>{
-    const detail=current(),cursor=multi()||!["codex","claude"].includes(target())?0:detail?.bindings.find(b=>b.harness===target())?.cursor??0;
-    return (detail?.messages.filter(m=>m.seq>cursor).reduce((n,m)=>n+encodeURIComponent(m.body).replace(/%[0-9A-F]{2}/g,"_").length,0)??0)>192*1024;
-  });
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
   const editorPositions=new Map<string,{line:number;column:number}>();
   const editors=signal<Record<string,SourceFile>>({});
@@ -194,6 +193,7 @@ export function client() {
   }
   const position=():Place=>({change:nodeChange(),tab:tab(),event:focusEvent(),group:compareId(),member:compareMember(),file:editKey(),repo:repoPage()});
   function visit(next:Tab){
+    error.set("");
     tab.set(next);inspect.set(next==="context");wf.open.set(next==="flow");panel.set(true);
     if(next==="context")void readLibrary();
   }
@@ -204,6 +204,7 @@ export function client() {
     visit(p.tab);
   }
   function show(next:Tab,event=0){
+    error.set("");
     if(page()!=="chat")go("chat");
     if(["files","git"].includes(next)&&!cwd()){error.set("选择项目后可打开文件和 Git。");return}
     const prev=panel()||tab()===next?trail():[],prior=prev.find(p=>p.tab===next);
@@ -218,6 +219,7 @@ export function client() {
     trail.set(trail().slice(0,-1));restorePlace(last);
   }
   function closePanel(){
+    error.set("");
     maximized.set(false);floating.set(false);forceSide.set(false);panel.set(false);wf.open.set(false);inspect.set(false);
   }
   function togglePanel(){
@@ -312,6 +314,9 @@ export function client() {
         const k=[g.session,data().sessions.find(s=>s.session===g.session)?.cwd??null,selected.harness].join(":");
         configs.set({...configs(),[k]:{model:selected.model||"",effort:selected.effort||""}});
         overrides.set({...overrides(),[k]:selected.access==="auto"?"ask":selected.access||"read"});
+        const saved=book.get(scopeKey(g.session));
+        if(saved)book.set(scopeKey(g.session),{...saved,choice:{harness:selected.harness,plan:false},team:[],index:0,mode:"compare",
+          profile:selected.profile||"",config:{model:selected.model||"",effort:selected.effort||""},permission:selected.access==="read"?"read":"ask"});
         if(sid()===g.session){profile.set(selected.profile||"");index.set(0);choice.set({harness:selected.harness,plan:false});compareId.set(0);}
       }
       done?.();
@@ -347,29 +352,58 @@ export function client() {
     if(x>=point.x&&x<=point.x+size.width&&y>=point.y&&y<=point.y+size.height)pin(source);
   }
   const refArgs=()=>materials().filter(m=>m.id).map(m=>({id:m.id,live:!!m.live}));
-  const plain=()=>materials().filter(m=>!m.id);
+  const plain=()=>materials().filter(m=>!m.id&&!m.image);
+  const images=()=>materials().flatMap(m=>m.image?[m.image]:[]);
   function addFiles(items:Material[]){
-    const next=[...materials().filter(f=>!items.some(x=>x.id?x.id===f.id:x.name===f.name)),...items];
+    const next=mergeMaterials(materials(),items);
+    const pictures=next.filter(m=>m.image);
+    if(pictures.length>8||pictures.reduce((n,m)=>n+(m.size||0),0)>8*1024*1024){error.set("最多 8 张图片，总计 8 MiB");return false;}
     if(next.reduce((n,x)=>n+x.text.length,0)>260000){error.set("引用内容过长，请减少文件或修改数量");return false;}
-    materials.set(next);return true;
+    materials.set(next);error.set("");
+    if(items.some(m=>m.image))void flushDraft();
+    return true;
   }
-  async function reuse(t:Turn){
+  // The runtime accepts only IDs staged on this connection. Discarding an
+  // unsuccessful import cannot affect a sent message or another workspace.
+  async function discardImport(space:string,items:Material[]){
+    const discard=items.flatMap(m=>m.image?[m.image]:[]);
+    if(stopped||space!==desk().id||!discard.length)return;
+    try{await request("media",{discard,_space:space})}
+    catch(e){if(!stopped&&space===desk().id)error.set((e as Error).message)}
+  }
+  async function reuse(t:Turn,restoreInput=false){
     if(pending())return;
     const dest=sid(),space=desk().id;
+    if(restoreInput&&(draft().trim()||materials().length)){error.set("请先处理输入框现有内容");return;}
+    pending.set(true);
     try{
-      const items=await Promise.all((t.options.refs||[]).map(m=>request<Material>("cite",{action:"preview",id:m.id,live:false,_space:space}).then(v=>({name:v.name,id:v.id,text:v.text,rev:v.rev,source:v.source,live:m.live}))));
-      if(!stopped&&dest===sid()&&space===desk().id)addFiles(items);
-    }catch(e){error.set((e as Error).message)}
+      const items:Material[]=await Promise.all((t.options.refs||[]).map(m=>request<Material>("cite",{action:"preview",id:m.id,live:false,_space:space}).then(v=>({name:v.name,id:v.id,text:v.text,rev:v.rev,source:v.source,live:m.live}))));
+      items.push(...await Promise.all((t.options.images||[]).map(metadata=>request<Material>("media",{metadata,_space:space}))));
+      if(stopped||dest!==sid()||space!==desk().id||!addFiles(items)||!restoreInput)return;
+      pending.set(false);
+      const prefs=revisionPrefs(t.harness,!!t.plan_mode,!!cwd(),t.options);
+      select(prefs.harness,prefs.plan);profile.set(prefs.profile);configure(prefs.model,prefs.effort);
+      permission(prefs.access);excluded.set([...new Set([...excluded(),...(t.options.exclude||[])])]);
+      draft.set(t.options.submitted||t.prompt);
+    }catch(e){error.set((e as Error).message)}finally{pending.set(false)}
   }
   function attach(name:string,value:string){return addFiles([{name,text:value}]);}
-  function pin(source:Citation|Citation[],done?:()=>void){
+  async function pin(source:Citation|Citation[],done?:()=>void){
     const dest=sid(),which=desk().id;
     if(pending())return;
     pending.set(true);
     const sources=Array.isArray(source)?source:[source];
-    void Promise.all(sources.map(item=>request<Material>("cite",{action:"pin",source:item,_space:which})))
-      .then(list=>{if(dest===sid()&&!stopped&&addFiles(list)){done?.();floating.set(false)}})
-      .catch(e=>error.set(e.message)).finally(()=>pending.set(false));
+    const items:Material[]=[];
+    let added=false;
+    try{
+      for(const item of sources)items.push(await request<Material>("cite",{action:"pin",source:item,_space:which}));
+      added=dest===sid()&&!stopped&&which===desk().id&&addFiles(items);
+      if(added){done?.();floating.set(false)}
+    }catch(e){if(!stopped)error.set((e as Error).message)}
+    finally{
+      if(!added)await discardImport(which,items);
+      pending.set(false);
+    }
   }
   const lineDraft=signal<{text:string;files:Material[];choice:Choice;permission:Access}|null>(null);
   function restoreLine(){
@@ -420,7 +454,8 @@ export function client() {
           }else if(place==="inbox")go("inbox");
           else if(place==="run"&&Number(num)>0)switchTo(Number(num));
         }
-        if (!ready() && !snapshot.tools.codex && snapshot.tools.claude && !targets.has(0))
+        if(!ready()&&resumeDraft){applyDraft(session,resumeDraft);resumeDraft=undefined;}
+        if (!ready() && !snapshot.tools.codex && snapshot.tools.claude && !targets.has(session))
           choice.set({harness:"claude",plan:false});
         if (session && !targets.has(session)) {
           const last=snapshot.current?.turns.at(-1);
@@ -431,7 +466,12 @@ export function client() {
             }
             choice.set({harness:last.harness,plan:!!last.plan_mode});
             targets.set(session,choice());
-            if(!multi()&&(last.options.model||last.options.effort))configure(last.options.model||"",last.options.effort||"");
+            if(!multi()){
+              if(last.options.model||last.options.effort)configure(last.options.model||"",last.options.effort||"");
+              profile.set(last.options.profile||"");
+              if(last.options.access==="read"||last.options.access==="ask")permission(last.options.access);
+              if(last.options.access==="full")permission("ask");
+            }
           }
         }
         if (!busy()) queue.set(false);
@@ -451,16 +491,36 @@ export function client() {
   }
   // The first read must not subscribe the window factory to the selected ID.
   let saveTimer:number|undefined;
+  type ComposeState={text:string;files:Material[];choice:Choice;mode:"compare"|"talk";team:Instance[];index:number;profile:string;config:{model:string;effort:string};exclude:string[];permission:Access};
+  const scopeKey=(id=sid(),root=project())=>id?String(id):JSON.stringify(["new",root]);
+  const book=new Map<string,ComposeState>();
+  function capture():ComposeState{
+    const safe=(a:Access)=>a==="full"?"ask":a;
+    return {text:draft(),files:materials(),choice:choice(),mode:mode(),team:team().map(i=>({...i,access:safe(i.access)})),index:index(),profile:profile(),config:config(),exclude:excluded(),permission:safe(access())};
+  }
+  function applyDraft(id:number,d:ComposeState){
+    const slot=[id,id?data().sessions.find(v=>v.session===id)?.cwd:project(),d.choice.harness].join(":");
+    drafts.set(id,d.text);savedFiles.set(id,d.files);targets.set(id,d.choice);modes.set(id,d.mode);
+    draft.set(d.text);materials.set(d.files);choice.set(d.choice);mode.set(d.mode);
+    teams.set({...teams(),[id]:d.team});index.set(Math.max(0,Math.min(d.index,d.team.length-1)));
+    profile.set(d.profile);excluded.set(d.exclude);
+    configs.set({...configs(),[slot]:d.config});overrides.set({...overrides(),[slot]:d.permission==="full"?"ask":d.permission});
+  }
+  let resumeDraft:ComposeState|undefined;
   function state(){
-    const texts=Object.fromEntries(drafts);texts[sid()]=draft();
-    const attachments=Object.fromEntries(savedFiles);attachments[sid()]=materials();
-    return {showModel:showModel(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+    // Keep only legacy entries that have not yet been opened and upgraded.
+    const texts=Object.fromEntries([...drafts].filter(([id])=>id!==sid()&&id&&!book.has(scopeKey(id))));
+    const attachments=Object.fromEntries([...savedFiles].filter(([id])=>id!==sid()&&id&&!book.has(scopeKey(id))));
+    const saved=Object.fromEntries(book);saved[scopeKey()]=capture();
+    return {draftBook:saved,showModel:showModel(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
   async function restore(){
     try{
       const saved=await request<ReturnType<typeof state>|null>("desk",{action:"loadUI"});
       if(saved&&!stopped){
+        for(const [k,d] of Object.entries(saved.draftBook||{}))book.set(k,d);
+        resumeDraft=book.get(scopeKey(saved.session,saved.project));
         for(const k of Object.keys(saved.texts))drafts.set(Number(k),saved.texts[k]);
         sid.set(saved.session);project.set(saved.project);draft.set(drafts.get(saved.session)||"");const tabs:Record<string,SourceFile>={};
         for(const [k,item] of Object.entries(saved.editors||{})){const root=item.root||k;tabs[JSON.stringify([root,item.path])]={...item,root};}
@@ -479,6 +539,12 @@ export function client() {
     clearTimeout(saveTimer);
     saveTimer=setTimeout(()=>{if(!stopped)void saveUI(value).catch(e=>error.set(e.message));},160);
   });
+  // Last write on close/quit without changing the native window lifecycle.
+  async function flushDraft(){
+    if(!ready()||stopped)return;
+    clearTimeout(saveTimer);
+    try{await saveUI(state())}catch(e){if(!stopped)error.set((e as Error).message)}
+  }
   async function switchSpace(id:string,next:Page="chat"){
     if(stopped||pending()||!ready())return;
     pending.set(true);clearTimeout(saveTimer);clearTimeout(timer);
@@ -506,6 +572,10 @@ export function client() {
     if(from!=="chat")pages.set([...pages().filter(p=>p!=="chat"&&p!==from),from]);
     else pages.set([]);
     if(id===sid()&&(id||cwd===undefined||project()===cwd)){page.set("chat");return}
+    restoreLine();
+    book.set(scopeKey(),capture());
+    const incoming=book.get(scopeKey(id,cwd===undefined?project():cwd));
+    location.set(null);editing.set(null);
     if(id===0&&cwd!==undefined&&project()!==cwd)views.delete(0);
     if(sid()!==id)views.set(sid(),view());
     rememberLayout();restoreLine();jump.set(null);resetRoute();profile.set("");
@@ -518,11 +588,11 @@ export function client() {
       materials.set(savedFiles.get(id)??[]);
       sid.set(id);index.set(0);mode.set(modes.get(id)??"compare");compareId.set(0); page.set("chat"); queue.set(false);
       error.set("");
-      if (id===0 && cwd!==undefined) {if(project()!==cwd){materials.set([]);savedFiles.delete(0);}project.set(cwd);}
+      if (id===0 && cwd!==undefined) {if(project()!==cwd){materials.set([]);savedFiles.delete(0);drafts.delete(0);teams.set({...teams(),0:[]});mode.set("compare");targets.delete(0);}project.set(cwd);}
       applyLayout(id?data().sessions.find(s=>s.session===id)?.cwd:project());
       choice.set(targets.get(id) ?? {harness:target(),plan:false});
       resumeView(id);
-      if(team().length)editInstance(Math.min(views.get(id)?.index||0,team().length-1));draft.set(drafts.get(id)??"");
+      if(team().length)editInstance(Math.min(views.get(id)?.index||0,team().length-1));draft.set(drafts.get(id)??"");if(incoming)applyDraft(id,incoming);
     });
     void refresh(true);
   }
@@ -633,7 +703,7 @@ export function client() {
       if(action==="save"||action==="plan"){
         if(action==="save")wf.clear();
         if(!sid()){targets.set(r.session,choice());sid.set(r.session);project.set(null);}
-        if(action==="plan"){excluded.set([]);draft.set("");materials.set([]);drafts.delete(0);savedFiles.delete(0);}
+        if(action==="plan"){book.delete(scopeKey(0,project()));excluded.set([]);draft.set("");materials.set([]);drafts.delete(0);savedFiles.delete(0);}
         wf.intent.set(-1);openFlow(r.flow);
       }
       if(action==="run"||action==="restart"){wf.runId.set(0);wf.version.set(0);wf.tab.set("map");wf.selection.set("");}
@@ -692,10 +762,58 @@ export function client() {
   const speaker=(g:Group)=>g.members.find(m=>m.session===speakers()[g.anchor])??g.members[0];
   function chooseSpeaker(g:Group,session:number){speakers.update(v=>({...v,[g.anchor]:session}))}
   const nextSpeaker=computed(()=>inDiscussion()?speaker(latest()!):undefined);
+  const importing=signal(false);
+  const estimated=signal<import("./budget").Estimate[]>([]),budgetError=signal("");
+  const budgetTargets=computed<Instance[]>(()=>multi()?team():[{...config(),harness:target()==="auto"?route()?.id||"auto":target(),access:access(),profile:profile()}]);
+  function toggleKeep(turn:number){
+    void act("keep",{session:sid(),turn,keep:!current()?.kept?.includes(turn)});
+  }
+  const budgetArgs=computed(()=>JSON.stringify({session:sid(),cwd:cwd(),_space:desk().id,targets:budgetTargets(),multi:multi(),exclude:excluded(),
+    latest:current()?.messages.at(-1)?.seq,bindings:current()?.bindings,kept:current()?.kept,extra:library().materials.map(x=>[x.key,x.rev]),completed:data().work.items?.length}));
+  const measured=signal("");
+  const estimates=computed(()=>measured()===budgetArgs()?estimated():[]);
+  const transfer=computed(()=>Math.max(0,...estimates().map(e=>e.records||0)));
+  const willCompact=computed(()=>estimates().some(e=>e.compressed));
+  let budgetSerial=0;
+  effect(()=>{
+    const serial=++budgetSerial,raw=budgetArgs();
+    if(!ready()||page()!=="chat")return;
+    const timer=setTimeout(()=>{
+      void request<import("./budget").Estimate[]>("meter",JSON.parse(raw)).then(info=>{
+        if(!stopped&&serial===budgetSerial){estimated.set(info);measured.set(raw);budgetError.set("");}
+      }).catch(()=>{if(serial===budgetSerial){estimated.set([]);measured.set(raw);budgetError.set("暂时无法核对历史材料，估算仅包含当前输入。")}});
+    },110);
+    return ()=>clearTimeout(timer);
+  });
+
+  const imageWarning=computed(()=>{
+    const hasHistory=budgetTargets().some((m,i)=>m.harness===estimates()[i]?.target&&estimates()[i]?.images);
+    if(!images().length&&!hasHistory)return "";
+    if(!images().length&&(planning()||inDiscussion()))return "";
+    if(planning()||inDiscussion()||target()==="auto")return "图片需要指定执行者，请选择普通对话。";
+    const bad=budgetTargets().filter(i=>{
+      const media=modelFor(i,catalog())?.modalities;
+      return !["codex","claude"].includes(i.harness)||!!(media&&media.length&&!media.includes("image"));
+    });
+    return bad.length?bad.map(i=>nameOf(i.harness)).join("、")+" 暂不支持图片。请切换执行者、移除图片或排除含图的轮次。":"";
+  });
+  const steerable=computed(()=>{
+    if(multi()||target()!=="codex"||planning()||lineDraft()||materials().length||excluded().length)return undefined;
+    return current()?.turns.find(t=>t.steer&&t.state==="running"&&!t.cancel_requested&&t.harness===target()
+      && !!t.plan_mode===choice().plan && (t.options.model||"")===config().model && (t.options.effort||"")===config().effort
+      && (t.options.profile||"")===profile() && (t.options.access||"read")===access()
+      && !current()?.guidance.some(g=>g.turn===t.turn&&["queued","sent"].includes(g.state)));
+  });
+  function steer(){
+    const active=steerable(),text=draft();
+    if(!active||!text.trim()||pending())return;
+    void act("steer",{session:sid(),turn:active.turn,text},()=>{queue.set(false);if(draft()===text)draft.set("")});
+  }
   function send(confirmed=false,immediate=false) {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
-    if(classifying())return;
+    if(classifying()||importing())return;
+    if(imageWarning()){error.set(imageWarning());return;}
     if(inDiscussion()){
       if(materials().length){error.set("讨论插话只支持文字，请先移除附件");return}
       const g=latest()!;
@@ -721,17 +839,17 @@ export function client() {
     const previous=key();
     queue.set(false);
     const previousGroup=latest();
-    if(!excluded().length&&!immediate&&previousGroup?.state==="choice"&&previousGroup.mode==="compare"&&multi()&&mode()==="compare"&&
-      JSON.stringify(previousGroup.meta.team.map(p=>[p.harness,p.access,p.model,p.effort]))===JSON.stringify(team().map(p=>[p.harness,p.access,p.model,p.effort]))){
+    if(!images().length&&!excluded().length&&!immediate&&previousGroup?.state==="choice"&&previousGroup.mode==="compare"&&multi()&&mode()==="compare"&&
+      JSON.stringify(previousGroup.meta.team.map(p=>[p.harness,p.access,p.model,p.effort,p.profile||""]))===JSON.stringify(team().map(p=>[p.harness,p.access,p.model,p.effort,p.profile||""]))){
       decide(previousGroup,{action:"follow",refs:refArgs(),text},()=>{draft.set("");materials.set([])});return;
     }
     if(!immediate&&!multi()&&current()?.turns.some(t=>t.round?.state==="choice"||t.round?.state==="paused")){
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
-    const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?p.access:"read"})):immediate?[{...prefs,harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{session,text,refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?p.access:"read"})):immediate?[{...prefs,profile:profile(),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
+    void act("send",{session,text,images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
-      drafts.delete(session);savedFiles.delete(session);materials.set([]);
+      book.delete(scopeKey());drafts.delete(session);savedFiles.delete(session);materials.set([]);
       if(!session&&multi()){
         teams.set({...teams(),[v.session]:team(),0:[]});modes.set(v.session,mode());
       }
@@ -752,15 +870,14 @@ export function client() {
     });
   }
   function chooseProject(path:string|null){
-    if(cwd()!==path){rememberLayout();applyLayout(path);restoreLine();jump.set(null);excluded.set([]);inspect.set(false);teams.set({...teams(),0:[]});materials.set([]);panel.set(false);floating.set(false);}
-    project.set(path);page.set("chat");
+    switchTo(0,path);
     if(path)void request<Access>("defaults",{session:0,cwd:path}).then(value=>projectPrefs.set({...projectPrefs(),[path]:value})).catch(()=>{});
   }
   function compose(text:string,h:Harness){
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
+  return {flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,

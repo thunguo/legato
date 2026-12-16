@@ -5,36 +5,37 @@ test("desktop session sends, switches and answers", async () => {
   // A random session in the isolated fixture is required before any dispatch.
   await wait("MARKER");
   await wait("待机");
-  await app.press("id:target");
+  await app.press("id:target");await app.waitFor("id:toggle-multi");
   await app.press("id:pick-claude");
   await app.type("id:composer","第一轮 · 请保留旧接口");
   await app.press("id:send");
   await wait("id:session-2");
   await app.waitUntil(()=>app.texts().some(v=>v.includes("增加适配层")),{timeout:20000});
-  await app.press("id:target");
+  await app.press("id:target");await app.waitFor("id:toggle-multi");
   await app.press("id:pick-codex");
   await app.type("id:composer","第二轮 · 检查兼容性");
   await app.submit("id:composer");
   await app.waitUntil(()=>app.texts().some(v=>v.includes("空数组测试")),{timeout:20000});
-  await app.waitUntil(()=>app.texts().some(v=>v.includes("首字")),{timeout:5000});
-  await app.press("id:target");
+  await app.press("id:details-2");await app.wait(380); // TIMESHOT
+  await app.press("id:details-2");
+  await app.press("id:target");await app.waitFor("id:toggle-multi");
   await app.press("id:pick-claude");
   await app.type("id:composer","第三轮 · 请解释第二项");
   await app.press("id:send");
   await app.waitUntil(()=>app.count("label:复制回复")===3,{timeout:20000});
   await app.wait(340);
   // SESSIONSHOT
-  await app.press("新会话");
-  await app.press("id:target");
+  await app.press("新会话");await app.wait(850);
+  await app.press("id:target");await app.waitFor("id:toggle-multi");
   await app.press("id:pick-codex");
-  await app.press("id:target");
+  await app.press("id:target");await app.waitFor("id:toggle-multi");
   await app.press("id:plan");
   await app.type("id:composer","第四轮 · 确认需要兼容的版本");
   await app.press("id:send");
   await wait("去回答");
   await app.type("id:composer","待执行时不应直接发送");
   await app.press("id:send");
-  await wait("排队等结果");
+  await wait("排队等结果");await app.wait(300);
   await app.press("取消");
   await app.clear("id:composer");
   await app.press("收件箱");

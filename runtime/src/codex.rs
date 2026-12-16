@@ -173,7 +173,10 @@ fn run_turn(
     }
     ctx.check()?;
     ctx.sent = true;
-    let mut start = json!({"threadId":native,"input":[{"type":"text","text":ctx.job.prompt}]});
+    let mut input_items = vec![json!({"type":"text","text":ctx.job.prompt})];
+    let image_ids = crate::media::all(&plan.history, &ctx.job.options["images"]);
+    input_items.extend(crate::media::inputs(&ctx.db.db, "codex", &image_ids)?);
+    let mut start = json!({"threadId":native,"input":input_items});
     if ctx.job.options["effort"]
         .as_str()
         .is_some_and(|s| !s.is_empty())
@@ -192,10 +195,11 @@ fn run_turn(
     let turn = started["turn"]["id"]
         .as_str()
         .context("缺少 Codex 轮次 ID")?;
+    ctx.event("steer_ready", &json!(true))?;
     let mut replies = Vec::new();
     let mut deltas = String::new();
     loop {
-        let msg = match ctx.receive(p) {
+        let msg = match ctx.receive_turn(p, Some((&native, turn))) {
             Ok(msg) => msg,
             Err(e) => {
                 if ctx.cancelled {
@@ -204,6 +208,9 @@ fn run_turn(
                 return Err(e);
             }
         };
+        if crate::guidance::acknowledge(&ctx.db.db, ctx.job.id, turn, &msg)? {
+            continue;
+        }
         let m = msg["method"].as_str().unwrap_or("");
         let a = &msg["params"];
         if a["threadId"].as_str().is_some_and(|t| t != native)
@@ -300,7 +307,7 @@ fn run_turn(
             }
             "thread/tokenUsage/updated" if a["threadId"] == native && a["turnId"] == turn => {
                 if let Some(total) = a["tokenUsage"]["last"]["totalTokens"].as_i64() {
-                    ctx.event("usage", &json!({"total":total}))?
+                    ctx.event("usage", &json!({"total":total,"window":a["tokenUsage"]["modelContextWindow"],"model":live.model,"used":total}))?
                 }
             }
             "thread/compacted" => ctx.event("native_compaction", &json!(true))?,

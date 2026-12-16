@@ -1,3 +1,4 @@
+import {Budget} from "./budget";
 import {Settings} from "./settings";
 import {ReviewSettings} from "./review";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
@@ -6,7 +7,7 @@ import {type Client,type MemoryEntry,type Scope,type InputItem,nameOf,folderName
 import {Icon,IconButton,Button,muted,text,row,card,theme as t} from "./common";
 type Props={c:Client};
 const title:Record<Scope,string>={workspace:"工作空间记忆",user:"个人记忆",project:"项目记忆",instruction:"项目指令",session:"会话记忆"};
-const roles:Record<string,string>={user:"用户",assistant:"回复",tool:"工具",answer:"回答",question:"问题",excerpt:"早期摘录",workflow:"工作流",progress:"进度",instruction:"项目指令",project:"项目记忆",session:"会话记忆"};
+const roles:Record<string,string>={user:"用户",guidance:"运行中补充",assistant:"回复",tool:"工具",answer:"回答",question:"问题",excerpt:"早期摘录",workflow:"工作流",progress:"进度",instruction:"项目指令",project:"项目记忆",session:"会话记忆"};
 const size=(n:number)=>n<1024?n+" B":(n/1024).toFixed(1)+" KiB";
 function Link(p:{id?:string;label:string;action:()=>void;on?:boolean}){
  return <View role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
@@ -243,6 +244,7 @@ function Inputs(p:Props){
       <Icon name={c.target()} size={18}/><Text style={text(13,550)}>{c.multi()?"各实例共享材料":nameOf(c.target())}</Text>
       <View style={{flex:1}}/><Text style={muted(11)}>可用历史约 {size(c.library().bytes)}</Text>
     </View>
+    <Budget c={c}/>
     <CopyText small body={c.library().compressed?"完整重建时将摘录早期内容，原文仍可回看。":"预览按当前记录计算。已有线程只补发缺少的材料，排队任务会在执行时重新核对。"}/>
     <If when={c.excluded().length}>
       <CopyText small body="本轮将使用新线程重建历史。本轮暂停自动提取。排除仅针对勾选的条目，历史消息中的相同内容需另行排除。已发内容无法撤回。"/>
@@ -281,8 +283,11 @@ function Inputs(p:Props){
     <If when={rounds().length}>
       <Section label={"会话历史 · "+rounds().length+" 轮"}/>
       <Each of={rounds().slice(0,full()?undefined:6)} key={v=>v.turn}>{v=>
+        <View style={{gap:4}}>
         <Material c={c} id={"t:"+v().turn} label={"#"+v().turn+" · "+nameOf(v().harness)}
           value={v().messages.map(m=>(roles[m.role]||m.role)+" · "+m.body).join("\n")||v().prompt}/>
+        <View style={row}><Button id={"keep-"+v().turn} label={c.current()?.kept?.includes(v().turn)?"取消固定":"固定本轮原文"} action={()=>c.toggleKeep(v().turn)}/></View>
+        </View>
       }</Each>
       <If when={rounds().length>6}><Link label={full()?"收起":"显示全部历史"} action={()=>full.set(!full())}/></If>
     </If>

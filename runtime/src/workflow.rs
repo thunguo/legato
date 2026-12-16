@@ -230,7 +230,14 @@ impl Store {
                 }
             }
             if live || !f["planning"].is_null() {
-                running.push(json!({"session":f["session"],"flow":fid,"title":f["title"]}));
+                let paused = live
+                    && f["planning"].is_null()
+                    && !crate::hub::list(&f["runs"])
+                        .iter()
+                        .any(|r| r["state"] == "running");
+                running.push(
+                    json!({"session":f["session"],"flow":fid,"title":f["title"],"paused":paused}),
+                );
             }
             if mine {
                 f["events"] = json!(rows(

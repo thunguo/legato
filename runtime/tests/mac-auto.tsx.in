@@ -2,7 +2,7 @@ import {open,test} from "nsh/test";
 test("automation from a conversation, scopes, history and notifications",async()=>{
  const app=await open("./App.tsx",{width:1350,height:880});
  const wait=async(s:string)=>app.waitFor(s,{timeout:14000});
- const press=async(s:string)=>{await wait(s);await app.press(s)};
+ const press=async(s:string)=>{await wait(s);await app.press(s);};
  await wait("MARKER");await press("id:session-1");
  await app.type("id:composer","每天上午九点，审查昨天的代码变更，跟进上次的兼容性问题。");
  await press("id:send");await press("id:rule-plan");
@@ -23,8 +23,8 @@ test("automation from a conversation, scopes, history and notifications",async()
  await press("id:rule-toggle");await wait("启用");await press("id:rule-toggle");await wait("暂停");
  await press("id:rules-back");await wait("id:rule-3");await app.wait(270);
  // AUTOLISTSHOT
- await press("通知");await wait("id:notice-1");await app.wait(240);
+ await press("活动");await press("id:activity-notifications");await wait("id:notice-1");await app.wait(240);
  // NOTICESSHOT
  await press("id:read-all");await app.wait(420);await press("id:notice-1");
- await wait("id:composer");await wait("id:receipt-2");
+ await wait("id:composer");await wait("id:details-2");
 },136000);

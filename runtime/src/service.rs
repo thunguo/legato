@@ -138,7 +138,7 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
         if auto && !ctx.cancelled && !job.plan_mode && job.options["access"].as_str().unwrap_or("read")=="read"
             && (quota || !ctx.sent && crate::hub::ready(&ctx.db.db,&job.harness).is_err())
             && !ctx.db.cancelled(job.id)?
-            && !ctx.db.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind IN ('action','tool','diff','delta') UNION ALL SELECT 1 FROM questions WHERE turn=?1)",[job.id],|r|r.get::<_,bool>(0))?{
+            && !ctx.db.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE turn=?1 AND kind IN ('action','tool','diff','delta') UNION ALL SELECT 1 FROM questions WHERE turn=?1 UNION ALL SELECT 1 FROM guidance WHERE turn=?1)",[job.id],|r|r.get::<_,bool>(0))?{
             let cfg=crate::hub::effective(&ctx.db.db,&job.cwd)?;
             let backup=crate::hub::s(&cfg["doc"]["fallback"]);
             if backup!=job.harness && !backup.is_empty() && job.options["route"]["fallback"]==backup && job.options["route"]["rev"]==cfg["rev"] && crate::hub::ready(&ctx.db.db,backup).is_ok_and(|a|a["limited"]!=true){

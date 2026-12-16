@@ -2,7 +2,7 @@ import {open,test,expect} from "nsh/test";
 test("plan, edit, apply, approve, pass evidence to review and reuse a template",async()=>{
   const app=await open("./App.tsx",{width:1370,height:875});
   const wait=async(s:string)=>app.waitFor(s,{timeout:25000});
-  const press=async(s:string)=>{await wait(s);await app.press(s)};
+  const press=async(s:string)=>{await wait(s);await app.press(s);};
   const gone=async(s:string)=>app.waitUntil(()=>app.count(s)===0,{timeout:8000});
   await wait("MARKER");
   await press("id:session-1");
@@ -13,7 +13,7 @@ test("plan, edit, apply, approve, pass evidence to review and reuse a template",
   await app.wait(360);
   // GRAPHSHOT
   await press("id:node-implement");
-  await wait("id:node-prompt");
+  await wait("id:edit-node");await wait("查看输入");
   await app.wait(300);
   // STEPSHOT
   await press("id:close-step");
@@ -25,8 +25,8 @@ test("plan, edit, apply, approve, pass evidence to review and reuse a template",
   await app.wait(300);
   // IMPACTSHOT
   await press("id:flow-apply");await gone("id:flow-apply");
-  await press("id:top-inbox");await press("id:approve-1");await press("id:submit-1");
-  await wait("id:human-confirm");await app.wait(250);
+  await press(app.shows("id:top-inbox")?"id:top-inbox":"收件箱");await press("id:approve-1");await press("id:submit-1");
+  await app.wait(1200);if(!app.shows("id:human-confirm"))await press("id:request-workflow-1-1");await wait("id:human-confirm");await app.wait(250);
   // DECIDESHOT
   await app.type("id:human-note","按当前版本审查");await press("id:human-yes");
   await wait("没有待处理的请求");await press("返回会话");
@@ -50,6 +50,6 @@ test("plan, edit, apply, approve, pass evidence to review and reuse a template",
   await press("id:add-node");
   await wait("id:node-n5");
   await press("id:close-step");
-  await press("id:close-flow");
+  await press("id:close-panel");
   await wait("id:composer");
 },170000);

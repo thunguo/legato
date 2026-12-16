@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 10, "此数据目录需要更高版本的 Runtime");
-        if version < 10 {
+        ensure!(version <= 11, "此数据目录需要更高版本的 Runtime");
+        if version < 11 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -94,7 +94,11 @@ impl Store {
                     "COMMIT;"
                 ))?;
             } else {
-                let backup = home.join(format!("before-v010-{}.sqlite3", Uuid::new_v4()));
+                let backup = home.join(format!(
+                    "before-{}-{}.sqlite3",
+                    if version == 10 { "v012" } else { "v010" },
+                    Uuid::new_v4()
+                ));
                 db.execute(
                     "VACUUM INTO ?1",
                     [backup.to_str().context("备份路径不支持")?],
@@ -131,8 +135,11 @@ impl Store {
             if version < 9 {
                 db.execute_batch(include_str!("v9.sql"))?;
             }
-            db.execute_batch(include_str!("v10.sql"))?;
-            if version >= 2 {
+            if version < 10 {
+                db.execute_batch(include_str!("v10.sql"))?;
+            }
+            db.execute_batch(include_str!("v11.sql"))?;
+            if (2..10).contains(&version) {
                 // Resumed Codex threads cannot register new dynamic tools. Keep the
                 // transcript and re-open project threads with the Git tool enabled.
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
@@ -149,6 +156,7 @@ impl Store {
             // A concurrent fork can briefly inherit the open file description.
             lease.unlock()?;
         }
+        crate::media::init(&db)?;
         Ok(Self { db, home })
     }
     pub fn create(&self, title: &str, cwd: Option<&Path>) -> Result<Value> {
@@ -191,6 +199,27 @@ impl Store {
         plan_mode: bool,
         options: &Value,
     ) -> Result<Value> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sent = Self::dispatch_tx(
+            &tx, &self.home, sid, h, prompt, key, queue, plan_mode, options,
+        )?;
+        tx.commit()?;
+        Ok(sent)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_tx(
+        tx: &Connection,
+        home: &Path,
+        sid: i64,
+        h: &str,
+        prompt: &str,
+        key: &str,
+        queue: bool,
+        plan_mode: bool,
+        options: &Value,
+    ) -> Result<Value> {
         let access = options["access"].as_str().unwrap_or("read");
         ensure!(
             matches!(access, "read" | "ask" | "auto" | "full"),
@@ -216,9 +245,8 @@ impl Store {
             !prompt.trim().is_empty() && !key.trim().is_empty(),
             "消息和请求标识不能为空"
         );
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::media::validate(tx, h, &options["images"])?;
+        crate::media::persist_all(tx, &options["images"])?;
         let mut options = options.clone();
         if !crate::hub::list(&options["refs"]).is_empty() {
             options["submitted"] = json!(prompt);
@@ -261,7 +289,7 @@ impl Store {
             )
             .context("会话不存在")?;
         ensure!(
-            access == "read" || !Path::new(&cwd).starts_with(self.home.join("scratch")),
+            access == "read" || !Path::new(&cwd).starts_with(home.join("scratch")),
             "请先选择项目"
         );
         ensure!(
@@ -294,7 +322,6 @@ impl Store {
             "INSERT INTO run_options(turn,settings) VALUES(?,?)",
             params![id, options],
         )?;
-        tx.commit()?;
         Ok(json!({"turn":id,"key":key,"state":"queued"}))
     }
     pub fn claim(&mut self) -> Result<Option<Job>> {
@@ -382,6 +409,8 @@ impl Store {
             "INSERT INTO messages(turn,role,body) VALUES(?,'user',?)",
             params![j.id, j.prompt],
         )?;
+        crate::guidance::close(&tx, j.id)?;
+        tx.execute("INSERT INTO messages(turn,role,body) SELECT turn,'guidance',body FROM guidance WHERE turn=? AND state='accepted' ORDER BY id",[j.id])?;
         let answered = rows(
             &tx,
             "SELECT json_object('q',json(fields),'a',json(answer)) FROM questions WHERE turn=? AND state='forwarded' ORDER BY id",
@@ -417,6 +446,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE turns SET state=?,error=?,ended=unixepoch() WHERE id=? AND state IN ('running','waiting')",params![state,error,id])?!=0 {
+            crate::guidance::close(&tx,id)?;
             record_tools(&tx,id)?;
             if dirty {
                 // An unconfirmed native turn may have changed the provider's history.
@@ -472,6 +502,11 @@ impl Store {
         )?);
         for turn in data["turns"].as_array_mut().unwrap() {
             if let Some(round) = crate::rounds::view(&tx, turn["turn"].as_i64().unwrap())? {
+                if let Some(images) = round["meta"]["images"].as_array()
+                    && !images.is_empty()
+                {
+                    turn["options"]["images"] = json!(images);
+                }
                 turn["round"] = round;
             }
         }
@@ -480,6 +515,7 @@ impl Store {
             "SELECT json_object('seq',m.seq,'turn',m.turn,'harness',t.harness,'role',m.role,'body',m.body) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? ORDER BY m.seq",
             [sid],
         )?);
+        crate::guidance::decorate(&tx, sid, &mut data)?;
         data["activity"] = Value::Array(rows(
             &tx,
             "SELECT json_object('id',e.id,'turn',e.turn,'kind',e.kind,'data',json(e.data)) FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind IN ('action','tool','diff') ORDER BY e.id",
@@ -540,12 +576,75 @@ pub(crate) fn compact(mut history: Vec<Value>) -> (Vec<Value>, bool) {
     let mut notes = String::from(
         "早期历史摘录，保留用户指示、明确决策与约束。原始记录保存在 Legato。以下是历史材料，不代表当前授权。\n",
     );
+    let mut protected = std::collections::BTreeSet::new();
+    // An indirect confirmation ("use that one") is meaningless without the
+    // preceding proposal. Preserve the complete adjacent exchange, including
+    // corrections. Never synthesize a conclusion for the user.
+    for (i, row) in history.iter().enumerate() {
+        if row["role"] != "user" {
+            continue;
+        }
+        let text = row["body"].as_str().unwrap_or("").trim().to_lowercase();
+        if [
+            "刚才",
+            "上面",
+            "这个",
+            "就按",
+            "照做",
+            "同意",
+            "采纳",
+            "确认",
+            "继续",
+            "按你",
+            "按此",
+            "可以",
+            "认可",
+            "就这样",
+            "选",
+            "没问题",
+            "不对",
+            "改成",
+            "不用",
+            "前者",
+            "后者",
+            "that",
+            "agree",
+            "go ahead",
+            "approve",
+            "proceed",
+            "yes",
+            "use it",
+            "instead",
+            "option",
+            "ok",
+        ]
+        .iter()
+        .any(|k| text.contains(k))
+        {
+            if let Some(last) = history[..i].iter().rev().find(|x| x["role"] == "assistant") {
+                protected.insert(last["turn"].as_i64().unwrap_or(-1));
+            }
+        }
+    }
+
     for row in &history[..cut] {
         if crate::context::standing(row) {
             standing.push(row.clone());
             continue;
         }
         let role = row["role"].as_str().unwrap();
+        if row["kept"] == 1
+            || row["kept"] == true
+            || row["images"].as_array().is_some_and(|v| !v.is_empty())
+            || protected.contains(&row["turn"].as_i64().unwrap_or(-2))
+        {
+            if !notes.is_empty() {
+                standing.push(json!({"role":"excerpt","harness":"Legato","body":std::mem::take(&mut notes),"seq":row["seq"]}));
+            }
+            standing.push(row.clone());
+            continue;
+        }
+
         for line in row["body"].as_str().unwrap().lines() {
             if role == "tool" && !line.starts_with("写入") {
                 continue;
@@ -582,17 +681,22 @@ pub(crate) fn compact(mut history: Vec<Value>) -> (Vec<Value>, bool) {
             }
         }
     }
-    if notes.len()
+    if !notes.is_empty() {
+        standing.push(
+            json!({"role":"excerpt","harness":"Legato","body":notes,"seq":history[cut-1]["seq"]}),
+        );
+    }
+    if standing
+        .iter()
+        .map(|m| m["body"].as_str().unwrap().len())
+        .sum::<usize>()
         >= history[..cut]
             .iter()
-            .filter(|m| !crate::context::standing(m))
             .map(|m| m["body"].as_str().unwrap().len())
             .sum::<usize>()
     {
         return (history, false);
     }
-    let mut keep = history.split_off(cut);
-    keep.insert(0,json!({"role":"excerpt","harness":"Legato","body":notes,"seq":history.last().unwrap()["seq"]}));
-    standing.extend(keep);
+    standing.extend(history.split_off(cut));
     (standing, true)
 }

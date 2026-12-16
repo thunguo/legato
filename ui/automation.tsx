@@ -1,6 +1,6 @@
 import {View,Text,Scroll,signal,computed,effect,cleanup,windowSize} from "nsh";
 import {Input} from "nsh/base";
-import {Menu} from "nsh/desktop";
+import {Selector,projectOptions} from "./navigationMenu";
 import {type Client,type Harness,type State,states,folderName,nameOf,request} from "./client";
 import {type Graph,kinds} from "./flow";
 import {Button,Icon,IconButton,row,theme as t,text,muted,Empty} from "./common";
@@ -62,16 +62,19 @@ function Field(p:{id:string;value:string;placeholder:string;change:(s:string)=>v
   focusStyle={{borderColor:t().blue}} onChange={e=>p.change(e.value)}/>;
 }
 function Background(p:Props){
- const {c}=p, settings=()=>c.data().automation;
+ const {c}=p,more=signal(false), settings=()=>c.data().automation;
  return <View style={{gap:7,paddingTop:14,borderTopWidth:1,borderColor:t().line}}>
    <View style={wrap}>
     <Icon name="laptop" size={15}/><Label title={c.data().draining?"本地服务正在停止":c.data().worker?"本地服务运行中":"本地服务已停止"}/>
     <If when={!c.data().worker}><Chip label="启动服务" action={()=>void c.act("start")}/></If>
     <View style={{flex:1}}/>
+    <Chip label={more()?"收起设置":"服务设置"} action={()=>more.update(v=>!v)}/>
+   </View>
+   <If when={more()}><View style={wrap}>
     <Toggle id="auto-login" label="登录时启动服务" on={settings().login} action={()=>void c.act("auto",{action:"login",on:!settings().login})}/>
     <Toggle id="auto-notify" label="系统通知" on={!!settings().notify} action={()=>void c.act("auto",{action:"notify",on:!settings().notify})}/>
    </View>
-   <Help value="关窗后服务继续执行。登录启动使用当前应用位置，下次登录生效。系统通知仅提示有新结果或需要处理。"/>
+   <Help value="关窗后服务继续执行。登录启动使用当前应用位置，下次登录生效。系统通知仅提示有新结果或需要处理。"/></If>
  </View>;
 }
 export function Notifications(p:Props){
@@ -258,10 +261,10 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
    const spec={...d(),dirs:dirText().split(/[\n,，]/).map(v=>v.trim().replace(/\/+$/,"")).filter(Boolean)};
    void c.act("auto",{action:"save",spec,enabled,id:initial?.id||0,rev:initial?.rev||0,discardQueue:discard()},v=>{c.autoSeed.set(null);p.done(v.id)});
  }
- function choose(){
-    void Menu.popup([{label:"独立会话",onSelect:()=>patch({cwd:"",access:"read",syncMemory:false,graph:null})},
-      ...c.projects().map(cwd=>({label:cwd,checked:d().cwd===cwd,onSelect:()=>patch({cwd,access:"read",graph:null})})),
-      {label:"打开文件夹…",onSelect:()=>void c.act("pickFolder",{},v=>{if(v)patch({cwd:v,access:"read",graph:null})})}]);
+ function folders(){
+    return [{label:"独立会话",checked:!d().cwd,onSelect:()=>patch({cwd:"",access:"read",syncMemory:false,graph:null})},
+      ...projectOptions(c.projects(),d().cwd,cwd=>patch({cwd,access:"read",graph:null})),
+      {label:"打开文件夹…",onSelect:()=>void c.act("pickFolder",{},v=>{if(v)patch({cwd:v,access:"read",graph:null})})}];
  }
  const disabled=()=>busy()||c.pending()||!d().name.trim()||!d().prompt.trim();
  const graphs=computed(()=>c.data().work.items.filter(f=>f.versions.length&&d().cwd===(c.cwd()||"")));
@@ -294,7 +297,7 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       <Label title="名称"/>
       <Field id="auto-name" value={d().name} placeholder="每日代码审查" change={v=>patch({name:v})}/>
       <View style={wrap}><Label title="项目"/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{d().cwd||"独立会话"}</Text>
-       <If when={!initial}><Button id="rule-folder" icon="folder" label="选择" action={choose}/></If>
+       <If when={!initial}><Selector id="rule-folder" icon="folder" title="选择项目" label="选择" options={folders}/></If>
       </View>
       <Label title="执行方式"/>
       <View style={wrap}>

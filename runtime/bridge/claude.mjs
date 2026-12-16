@@ -8,7 +8,7 @@ import { once } from 'node:events'
 
 const lines = createInterface({input: stdin, crlfDelay: Infinity})
 const controller = new AbortController()
-let id, stream, reason
+let id, stream, reason, model, used
 const pending = new Map()
 const emit = (type, data = {}) => stdout.write(JSON.stringify({v: 1, id, type, ...data}) + '\n')
 const denied = () => ({behavior: 'deny', message: 'Only questions are enabled in this session.'})
@@ -76,7 +76,7 @@ try {
   } else {
   stream = query({
     prompt: (async function* () {
-      yield {type:'user', session_id:id, message:{role:'user',content:start.prompt},parent_tool_use_id:null}
+      yield {type:'user', session_id:id, message:{role:'user',content:start.images?.length?[{type:'text',text:start.prompt},...start.images]:start.prompt},parent_tool_use_id:null}
     })(),
     options: {
       pathToClaudeCodeExecutable:start.cli, cwd:process.cwd(), abortController:controller,
@@ -95,10 +95,16 @@ try {
   for await (const msg of stream) {
     if (msg.type === 'system' && msg.subtype === 'init') {
       if (msg.session_id !== id) throw Error('wrong session')
+      model=msg.model
       emit('accepted')
     }
     if (msg.type === 'stream_event' && msg.event.delta?.type === 'text_delta') {
       emit('delta', {text:msg.event.delta.text})
+    }
+    if (msg.type==='assistant' && msg.message?.usage) {
+      const u=msg.message.usage
+      used=(u.input_tokens||0)+(u.output_tokens||0)+(u.cache_creation_input_tokens||0)+(u.cache_read_input_tokens||0)
+      model=msg.message.model||model
     }
     if (msg.type === 'assistant' && msg.error) {
       // Some endpoints label a depleted balance as an authentication error (403).
@@ -111,7 +117,7 @@ try {
     }
     if (msg.type !== 'result') continue
     if (msg.session_id !== id || msg.is_error || msg.subtype !== 'success') throw Error('no result')
-    emit('done', {text:msg.result,usage:msg.usage})
+    emit('done', {text:msg.result,usage:msg.usage,model,used,window:msg.modelUsage?.[model]?.contextWindow})
     break
   }
   }

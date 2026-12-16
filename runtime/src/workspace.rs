@@ -190,6 +190,25 @@ pub(crate) mod files {
         }
         Ok(dir)
     }
+    pub(crate) fn read_image(root: &Path, rel: &str) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let path = validate(root, rel)?;
+        let f: fs::File = openat(
+            &parent(root, rel)?,
+            path.file_name().context("路径无效")?,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into();
+        let meta = f.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && meta.len() <= 4194304,
+            "请选择不超过 4 MiB 的项目图片"
+        );
+        let mut data = Vec::new();
+        f.take(4194305).read_to_end(&mut data)?;
+        Ok(data)
+    }
     fn snapshot(
         dir: &fs::File,
         name: &std::ffi::OsStr,
@@ -283,6 +302,14 @@ pub(crate) mod files {
             "仅支持项目内文本"
         );
         Ok(Some(fs::read_to_string(p)?))
+    }
+    pub(crate) fn read_image(root: &Path, rel: &str) -> Result<Vec<u8>> {
+        let p = validate(root, rel)?;
+        ensure!(
+            p.canonicalize()?.starts_with(root) && p.is_file() && p.metadata()?.len() <= 4194304,
+            "请使用项目内图片"
+        );
+        Ok(fs::read(p)?)
     }
     pub(crate) fn remove(_: &Path, _: &str, _: &str) -> Result<()> {
         bail!("此平台暂不支持恢复删除")

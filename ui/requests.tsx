@@ -120,9 +120,8 @@ export function Inbox(p:Props){
     for(const place of c.elsewhere())append("space-"+place.id,place.name,"其他工作空间 · "+place.waiting+" 项待处理");
     return [...list.values()].sort((a,b)=>Number(a.waiting)-Number(b.waiting));
   });
-  const active=computed(()=>c.inboxKey()||items()[0]?.key);
-  effect(()=>{if(!c.inboxKey()&&active())c.inboxKey.set(active()!)});
-  const resolved=()=>!!active()&&!items().some(i=>i.key===active());
+  const active=computed(()=>items().find(i=>i.key===c.inboxKey())?.key||items()[0]?.key);
+  effect(()=>{const next=active()||"";if(c.inboxKey()!==next)c.inboxKey.set(next)});
   const wide=()=>windowSize().width-(c.visibleSide()?244:0)>=786;
   return <View style={{flex:1,minHeight:0}}>
     <If when={c.inboxResult()}><View style={{...row,paddingHorizontal:22,gap:9,marginBottom:6}}>
@@ -143,12 +142,6 @@ export function Inbox(p:Props){
       <Each of={[active()]} key={key=>key}>{key=>
       <Scroll style={{flex:1,minWidth:0}} contentStyle={{padding:wide()?24:14,paddingTop:12}}>
       <View style={{...column,gap:14}}>
-        <If when={resolved()}>
-          <View style={{gap:8,padding:24}}>
-            <Text style={text(15,550)}>这组请求已结束</Text>
-            <Text style={muted(13)}>选择其他请求继续处理。</Text>
-          </View>
-        </If>
         <Each of={c.elsewhere().filter(i=>key()==="space-"+i.id)} key={p=>p.id}>{p=>
          <View style={{gap:10}}><View style={{...row,gap:8}}><Icon name="layers"/><Text style={{...text(14,550),flex:1}}>{p().name} · {p().waiting} 项待处理</Text><Button label="进入空间" action={()=>void c.switchSpace(p().id,"inbox")}/></View>
           <Each of={p().questions||[]} key={q=>q.id}>{q=><Request c={c} q={q()} space={p().id}/>}</Each>
@@ -171,12 +164,22 @@ export function Inbox(p:Props){
 }
 export function Running(p:Props){
   const {c}=p;
-  return <If when={c.runningCount()} else={<Empty title="没有运行中的任务" icon="activity" detail="执行、排队和等待回答的任务会出现在这里。"/>}>
+  function status(flow:number,paused?:boolean){
+    const d=c.data(),jobs=d.active.filter(j=>j.flow===flow);
+    if(d.worker&&jobs.some(j=>j.state==="running"))return "正在执行";
+    if(jobs.some(j=>j.state==="waiting")||d.work.inbox.some(q=>q.flow===flow)||d.decisions.some(q=>q.flow===flow))return "等待决定";
+    if(paused||jobs.some(j=>j.state==="blocked"))return "已暂停";
+    return d.worker?"排队中":"本地服务已停止";
+  }
+  return <If when={c.data().work.running.length||c.data().active.some(j=>!j.flow)} else={<Empty title="没有运行中的任务" icon="activity" detail="执行、排队和等待回答的任务会出现在这里。"/>}>
     <Scroll style={{flex:1}} contentStyle={{padding:28}}>
       <View style={{...column,gap:10}}>
         <Each of={c.data().work.running} key={w=>w.flow}>{w=>
           <View style={{...card(),...row}}><Icon name="git_branch" color={t().blue}/>
-            <Text style={{...text(14,550),flex:1}}>{w().title}</Text>
+            <View style={{flex:1,gap:4}}>
+              <Text style={{...text(14,550),numberOfLines:1}}>{w().title}</Text>
+              <Text style={muted()}>工作流 · {status(w().flow,w().paused)}</Text>
+            </View>
             <Button label="查看画布" action={()=>{c.switchTo(w().session);c.openFlow(w().flow)}}/>
           </View>
         }</Each>
@@ -185,7 +188,7 @@ export function Running(p:Props){
             <Icon name={j().harness} size={23}/>
             <View role="button" onPress={()=>c.switchTo(j().session)} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
-              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().review?"持续审查 · ":j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {states[j().state]}</Text>
+              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{j().review?"持续审查 · ":j().extract?"提取记忆 · ":""}{nameOf(j().harness)} · {!c.data().worker&&j().state==="running"?"本地服务已停止":states[j().state]}</Text>
             </View>
             <If when={j().state==="waiting"} else={<Button label="查看会话" action={()=>c.switchTo(j().session)}/>}>
               <Button label="去回答" primary action={()=>c.openInbox({turn:j().turn})}/>

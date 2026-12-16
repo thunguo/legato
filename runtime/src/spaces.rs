@@ -327,12 +327,23 @@ impl Store {
                     data.is_object() && data.to_string().len() <= 16 * 1024 * 1024,
                     "本地草稿超过限制"
                 );
-                self.db.execute(
-                    "INSERT OR REPLACE INTO desk VALUES(?,?)",
-                    params![action, data],
-                )?;
+                if action == "saveUI" {
+                    crate::media::save_drafts(&mut self.db, data)?;
+                } else {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO desk VALUES(?,?)",
+                        params![action, data],
+                    )?;
+                }
             }
-            "loadUI" => return prefs(&self.db, "saveUI"),
+            "loadUI" => {
+                // A failed housekeeping pass must never be mistaken for a
+                // missing draft. Leave the old rows intact and retry on open.
+                if crate::media::collect_legacy(&mut self.db).is_err() {
+                    eprintln!("下次打开工作空间时将重试清理未引用的图片");
+                }
+                return prefs(&self.db, "saveUI");
+            }
             "share" => {
                 let m = v["memory"].as_i64().context("请选择记忆")?;
                 let targets = all(top)?;
@@ -404,7 +415,7 @@ impl Store {
                 }
                 return Ok(json!(rows(
                     &self.db,
-                    "SELECT json_object('session',s.id,'title',s.title,'text',coalesce((SELECT substr(body,max(1,instr(lower(body),lower(?1))-30),120) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=s.id AND instr(lower(body),lower(?1))>0 ORDER BY seq DESC LIMIT 1),s.cwd)) FROM sessions s WHERE (instr(lower(title),lower(?1)) OR instr(lower(cwd),lower(?1)) OR EXISTS(SELECT 1 FROM messages m JOIN turns t ON m.turn=t.id WHERE t.session=s.id AND instr(lower(body),lower(?1)))) AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts UNION SELECT session FROM classifiers UNION SELECT session FROM consultations) ORDER BY s.id DESC LIMIT 60",
+                    "SELECT json_object('session',s.id,'title',s.title,'turn',(SELECT t.id FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=s.id AND instr(lower(body),lower(?1))>0 ORDER BY seq DESC LIMIT 1),'matches',json((SELECT json_group_array(turn) FROM (SELECT DISTINCT t.id AS turn FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=s.id AND instr(lower(body),lower(?1))>0 ORDER BY t.id DESC))),'text',coalesce((SELECT substr(body,max(1,instr(lower(body),lower(?1))-30),120) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=s.id AND instr(lower(body),lower(?1))>0 ORDER BY seq DESC LIMIT 1),s.cwd)) FROM sessions s WHERE (instr(lower(title),lower(?1)) OR instr(lower(cwd),lower(?1)) OR EXISTS(SELECT 1 FROM messages m JOIN turns t ON m.turn=t.id WHERE t.session=s.id AND instr(lower(body),lower(?1)))) AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM auto_drafts UNION SELECT session FROM classifiers UNION SELECT session FROM consultations) ORDER BY s.id DESC LIMIT 60",
                     [q]
                 )?));
             }

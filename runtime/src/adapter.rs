@@ -36,6 +36,13 @@ impl ContextRun<'_> {
         Ok(())
     }
     pub fn receive(&mut self, proc: &mut Process) -> Result<Value> {
+        self.receive_turn(proc, None)
+    }
+    pub(crate) fn receive_turn(
+        &mut self,
+        proc: &mut Process,
+        active: Option<(&str, &str)>,
+    ) -> Result<Value> {
         let start = Instant::now();
         loop {
             self.check()?;
@@ -43,6 +50,11 @@ impl ContextRun<'_> {
                 start.elapsed() < Duration::from_secs(300),
                 "原生接口 300 秒无响应"
             );
+            if let Some((native, turn)) = active
+                && let Some(cmd) = crate::guidance::take(&self.db.db, self.job.id, native, turn)?
+            {
+                proc.send(cmd)?;
+            }
             if let Some(value) = proc.poll(Duration::from_millis(150))? {
                 return Ok(value);
             }
@@ -188,7 +200,9 @@ impl Adapter for Claude {
         ctx.check()?;
         ctx.sent = true;
         let (specs, instructions) = crate::workspace::specs(ctx);
-        child.send(json!({"specs":specs,"instructions":instructions,"model":ctx.job.options["model"],"effort":ctx.job.options["effort"],"type":"start","v":1,"id":id,"resume":plan.native.is_some(),"cli":self.cli,"prompt":plan.quoted_prompt(&ctx.job.prompt)}))?;
+        let image_ids = crate::media::all(&plan.history, &ctx.job.options["images"]);
+        let images = crate::media::inputs(&ctx.db.db, "claude", &image_ids)?;
+        child.send(json!({"images":images,"specs":specs,"instructions":instructions,"model":ctx.job.options["model"],"effort":ctx.job.options["effort"],"type":"start","v":1,"id":id,"resume":plan.native.is_some(),"cli":self.cli,"prompt":plan.quoted_prompt(&ctx.job.prompt)}))?;
         loop {
             let msg = ctx.receive(&mut child)?;
             ensure!(
@@ -225,7 +239,7 @@ impl Adapter for Claude {
                         usage["input_tokens"].as_i64(),
                         usage["output_tokens"].as_i64(),
                     ) {
-                        ctx.event("usage",&json!({"total":i+o+usage["cache_creation_input_tokens"].as_i64().unwrap_or_default()+usage["cache_read_input_tokens"].as_i64().unwrap_or_default()}))?;
+                        ctx.event("usage",&json!({"model":msg["model"],"window":msg["window"],"used":msg["used"],"total":i+o+usage["cache_creation_input_tokens"].as_i64().unwrap_or_default()+usage["cache_read_input_tokens"].as_i64().unwrap_or_default()}))?;
                     }
                     return Ok(Reply {
                         native: id,

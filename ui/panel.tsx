@@ -2,7 +2,7 @@ import {barHeight,controlsInset} from "./windowBar";
 import {FlowPanel} from "./workflow";
 import {Inspector} from "./memory";
 import {tools} from "./workbench";
-import {Overlay,type ViewRef} from "nsh";
+import {menuTrigger,NavigationMenu,type MenuRow} from "./navigationMenu";
 import { View, Text, Scroll, signal, computed, untracked, PanResponder, windowSize } from "nsh";
 import { ComparisonPanel } from "./team";
 import { Files } from "./editor";
@@ -93,8 +93,16 @@ function Log(props:Props){
 import {Git} from "./repository";
 function Contents(props:Props){
   const {c}=props;
-  const menu=signal(false);
-  let anchor!:ViewRef;
+  const menu=menuTrigger();
+  function toolsMenu():MenuRow[]{
+    const items:MenuRow[]=(Object.keys(tools) as Tab[]).map(k=>({
+      id:"tab-"+k,label:tools[k].label,icon:tools[k].icon,selected:c.tab()===k,
+      disabled:!c.cwd()&&["files","git"].includes(k),action:()=>c.show(k)
+    }));
+    if(!c.floating())items.push({id:"move-panel",label:c.dockLeft()?"停靠到右侧":"停靠到左侧",divider:true,icon:"panel_left",action:()=>c.dockLeft.update(v=>!v)});
+    items.push({id:"detach",label:c.floating()?"放回主窗口":"移至独立窗口",icon:"external_link",divider:c.floating(),action:()=>{c.maximized.set(false);c.floating.update(v=>!v)}});
+    return items;
+  }
   const last=computed(()=>c.trail().at(-1)?.tab);
   const active=()=>tools[c.tab()];
   const previous=()=>last()==="flow"?"画布":tools[last()!]?.label||"";
@@ -104,22 +112,10 @@ function Contents(props:Props){
       <If when={last()}><View testID="tool-back" role="button" accessibilityLabel={"返回"+previous()} onPress={c.returnTool} style={{...row,padding:5,gap:4,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name="chevron_left" size={15}/><Text style={muted(12,500)}>返回{previous()}</Text>
       </View></If>
-      <View role="button" testID="tool-switch" ref={v=>anchor=v} onPress={()=>menu.set(!menu())} accessibilityLabel="切换工具" style={{...row,height:32,gap:6,paddingHorizontal:8,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
+      <View role="button" testID="tool-switch" ref={menu.ref} onPress={menu.toggle} accessibilityLabel="切换工具" style={{...row,height:32,gap:6,paddingHorizontal:8,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name={active().icon} color={t().ink}/><Text style={text(13,550)}>{active().label}</Text><Icon name="chevron_down" size={12}/>
       </View>
-      <If when={menu()}>
-        <Overlay anchor={anchor} placement="bottom" align="start" offset={6} margin={10} onCancel={()=>menu.set(false)} onPressOutside={()=>menu.set(false)} style={{padding:6,width:228,borderRadius:15,backgroundColor:t().raised,borderWidth:1,borderColor:t().border,boxShadow:t().shadow}}>
-          <Each of={Object.keys(tools) as Tab[]}>{k=>
-            <View role="button" testID={"tab-"+k()} disabled={!c.cwd()&&["files","git"].includes(k())} onPress={()=>{menu.set(false);c.show(k())}} style={{...row,gap:10,padding:9,borderRadius:8,opacity:(!c.cwd()&&["files","git"].includes(k()))?.45:1,backgroundColor:k()===c.tab()?t().fill:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
-              <Icon name={tools[k()].icon}/><Text style={{...text(13),flex:1}}>{tools[k()].label}</Text>
-              <If when={k()===c.tab()}><Icon name="check" color={t().blue}/></If>
-            </View>
-          }</Each>
-          <View style={{height:1,backgroundColor:t().line,margin:5}}/>
-          <If when={!c.floating()}><Button id="move-panel" label={c.dockLeft()?"停靠到右侧":"停靠到左侧"} action={()=>{menu.set(false);c.dockLeft.update(v=>!v)}}/></If>
-          <Button id="detach" icon="external_link" label={c.floating()?"放回主窗口":"移至独立窗口"} action={()=>{menu.set(false);c.maximized.set(false);c.floating.update(v=>!v)}}/>
-        </Overlay>
-      </If>
+      <If when={menu.open()}><NavigationMenu trigger={menu} items={toolsMenu()} width={224}/></If>
       <View style={{flex:1}}/>
       <If when={!c.floating()}><IconButton id="expand-panel" icon={c.maximized()?"shrink":"expand"} label={c.maximized()?"还原工作面板":"放大工作面板"} action={()=>c.maximized.update(v=>!v)}/></If>
       <IconButton id="close-panel" icon="x" label="收起工作面板" action={c.closePanel}/>

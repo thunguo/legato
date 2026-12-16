@@ -71,7 +71,7 @@ pub fn models(h: &str, home: &Path) -> Result<Value> {
                 .flatten()
                 .map(|s| s["reasoningEffort"].clone())
                 .collect();
-            models.push(json!({"id":model["model"],"title":model["displayName"],"levels":levels,"isDefault":model["isDefault"].as_bool().unwrap_or(false)}));
+            models.push(json!({"window":model["contextWindow"],"modalities":model["inputModalities"],"id":model["model"],"title":model["displayName"],"levels":levels,"isDefault":model["isDefault"].as_bool().unwrap_or(false)}));
         }
         cursor = reply["nextCursor"].clone();
         if cursor.is_null() {

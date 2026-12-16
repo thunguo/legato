@@ -171,7 +171,7 @@ pub(crate) fn combine(mut history: Vec<Value>, extras: Vec<Value>, exclude: &Val
 pub(crate) fn history(db: &Connection, sid: i64, cursor: i64) -> Result<Vec<Value>> {
     rows(
         db,
-        "SELECT json_object('seq',m.seq,'key','t:'||t.id,'turn',t.id,'role',m.role,'body',m.body,'harness',t.harness) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND m.seq>? AND (t.state='done' OR m.role='tool') ORDER BY m.seq",
+        "SELECT json_object('seq',m.seq,'images',CASE WHEN m.role='user' AND m.seq=(SELECT min(first.seq) FROM messages first WHERE first.turn=t.id AND first.role='user') THEN json(coalesce((SELECT json_extract(settings,'$.images') FROM run_options WHERE turn=t.id),(SELECT coalesce(json_extract(meta,'$.images'),json_extract(meta,'$.team[0].images')) FROM rounds WHERE anchor=t.id))) END,'kept',EXISTS(SELECT 1 FROM kept WHERE turn=t.id),'key','t:'||t.id,'turn',t.id,'role',m.role,'body',m.body,'harness',t.harness) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND m.seq>? AND (t.state='done' OR m.role='tool') ORDER BY m.seq",
         params![sid, cursor],
     )
 }
@@ -202,6 +202,14 @@ pub(crate) fn select(
     j: &crate::db::Job,
     cursor: i64,
 ) -> Result<(Vec<Value>, bool, bool)> {
+    build(db, j, cursor, true)
+}
+fn build(
+    db: &Connection,
+    j: &crate::db::Job,
+    cursor: i64,
+    write: bool,
+) -> Result<(Vec<Value>, bool, bool)> {
     let excludes = &j.options["exclude"];
     let mut items = if j.options["classify"] == true {
         vec![]
@@ -211,15 +219,29 @@ pub(crate) fn select(
     if j.options["classify"] != true && j.options["extract"] != true {
         items.extend(crate::resources::instructions(db, j)?);
     }
-    let selected: BTreeSet<_> = items
+    let mut selected: BTreeSet<_> = items
         .iter()
         .filter(|m| !excluded(excludes, s(&m["key"])))
         .map(key)
         .collect();
+    let pins = rows(
+        db,
+        "SELECT json_object('pin','pin:'||k.turn) FROM kept k JOIN turns t ON t.id=k.turn WHERE t.session=?",
+        [j.sid],
+    )?;
+    for pin in &pins {
+        selected.insert(s(&pin["pin"]).to_owned());
+    }
     let (old, limited) = previous(db, cursor)?;
+    let newly_pinned = pins
+        .iter()
+        .any(|p| !old.iter().any(|key| key == s(&p["pin"])));
     // A resumed CLI thread cannot forget a revoked or temporarily excluded item.
     let rebuild = cursor > 0
-        && (limited || !list(excludes).is_empty() || old.iter().any(|k| !selected.contains(k)));
+        && (limited
+            || newly_pinned
+            || !list(excludes).is_empty()
+            || old.iter().any(|k| !selected.contains(k)));
     let prior = if rebuild { 0 } else { cursor };
     let mut regular = history(db, j.sid, prior)?;
     if prior == 0
@@ -241,6 +263,14 @@ pub(crate) fn select(
         .collect();
     let input = combine(regular, extra, excludes);
     let (sent, compressed) = crate::db::compact(input);
+    if !write {
+        return Ok((sent, rebuild, compressed));
+    }
+    crate::media::validate(
+        db,
+        &j.harness,
+        &crate::media::all(&sent, &j.options["images"]),
+    )?;
     let size: usize = sent.iter().map(|m| s(&m["body"]).len()).sum();
     ensure!(
         size + j.prompt.len() <= 4 * 1024 * 1024,
@@ -263,4 +293,98 @@ impl Store {
     pub fn receipt(&self, t: i64) -> Result<Value> {
         self.db.query_row("SELECT json_object('turn',t.id,'state',t.state,'target',t.harness,'prompt',t.prompt,'sent',json(i.sent),'excluded',json(i.excluded),'compressed',i.compressed,'resumed',i.resumed) FROM input_receipts i JOIN turns t ON i.turn=t.id WHERE i.turn=?",[t],|r|r.get(0)).context("该次派发没有可核对的输入快照")
     }
+}
+
+// A preview uses the same filters and compactor without writing an input receipt.
+pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
+    let db = &store.db;
+    let sid = v["session"].as_i64().context("缺少会话")?;
+    let cwd = if sid > 0 {
+        ensure!(public(db, sid)?, "请选择主会话");
+        db.query_row("SELECT cwd FROM sessions WHERE id=?", [sid], |r| {
+            r.get::<_, String>(0)
+        })?
+    } else {
+        s(&v["cwd"]).to_owned()
+    };
+    let mut result = vec![];
+    for p in list(&v["targets"]).iter().take(4) {
+        let h = s(&p["harness"]);
+        let cursor = if v["multi"] == true || !crate::hub::native(h) {
+            0
+        } else {
+            db.query_row(
+                "SELECT cursor FROM bindings WHERE session=? AND harness=?",
+                params![sid, h],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+        };
+        let j = crate::db::Job {
+            id: 0,
+            sid,
+            cwd: cwd.clone(),
+            plan_mode: false,
+            prompt: String::new(),
+            harness: h.into(),
+            options: json!({"exclude":v["exclude"],"profile":p["profile"]}),
+        };
+        let (items, rebuild, compressed) = build(db, &j, cursor, false)?;
+        let resume = cursor > 0 && !rebuild;
+        // The binding follows the thread across model changes. A usage report
+        // from another turn (including a failed turn) is not its baseline.
+        let used = if resume {
+            db.query_row("SELECT json_extract(e.data,'$.used') FROM messages m JOIN events e ON e.turn=m.turn WHERE m.seq=? AND e.kind='usage' ORDER BY e.id DESC LIMIT 1",[cursor],|r|r.get::<_,Option<u64>>(0)).optional()?.flatten()
+        } else {
+            None
+        };
+        let mut counts = [0usize; 4];
+        if resume && used.is_none() {
+            counts[0] = history(db, sid, 0)?
+                .iter()
+                .filter(|m| m["seq"].as_i64().unwrap_or_default() <= cursor)
+                .map(|m| estimate(s(&m["body"])))
+                .sum();
+        }
+        let records = items
+            .iter()
+            .filter(|m| m["seq"].as_i64().unwrap_or_default() > 0)
+            .count();
+        let mut until = 0;
+        for item in &items {
+            let role = s(&item["role"]);
+            if role == "excerpt" {
+                until = item["seq"].as_i64().unwrap_or(0);
+            }
+            let i = if standing(item)
+                || matches!(role, "instruction" | "automation" | "workflow" | "profile")
+            {
+                1
+            } else if role == "tool" {
+                2
+            } else {
+                0
+            };
+            let body = s(&item["body"]);
+            let split = body.find("\n\n[Legato 附件 · ").unwrap_or(body.len());
+            counts[i] += estimate(&body[..split]);
+            counts[3] += estimate(&body[split..]);
+        }
+        let shortened = if compressed {
+            rows(db,"SELECT json_object('turn',t.id) FROM turns t JOIN messages m ON m.turn=t.id WHERE t.session=?1 AND m.seq>?2 AND m.seq<=?3 AND m.role='assistant' AND t.id NOT IN (SELECT turn FROM kept) ORDER BY t.id",params![sid,if rebuild{0}else{cursor},until])?.into_iter().filter(|r|!excluded(&v["exclude"],&format!("t:{}",r["turn"])) && !items.iter().any(|m|m["turn"]==r["turn"]&&m["role"]=="assistant")).map(|r|r["turn"].clone()).collect::<Vec<Value>>()
+        } else {
+            vec![]
+        };
+        result.push(json!({"counts":counts,"compressed":compressed,"earlier":shortened,"resume":resume,"used":used,"records":records,"images":media_count(&items),"target":h}));
+    }
+    Ok(json!(result))
+}
+fn media_count(items: &[Value]) -> usize {
+    items.iter().map(|v| list(&v["images"]).len()).sum()
+}
+// Deliberately labelled estimates, never used as an authorization or quota.
+fn estimate(s: &str) -> usize {
+    let non = s.chars().filter(|c| !c.is_ascii()).count();
+    non + s.bytes().filter(u8::is_ascii).count().div_ceil(4)
 }

@@ -225,12 +225,14 @@ impl Client {
             return self.snapshot(number(v, "session")?, v["force"] == true);
         }
         // SQLite data_version only changes for commits from other connections.
-        if !(matches!(op, "receipt" | "read" | "ide" | "files" | "cite")
-            || (op == "desk"
-                && matches!(
-                    v["action"].as_str(),
-                    Some("saveUI" | "loadUI" | "info" | "preview" | "search")
-                ))
+        if !(matches!(
+            op,
+            "meter" | "media" | "receipt" | "read" | "ide" | "files" | "cite"
+        ) || (op == "desk"
+            && matches!(
+                v["action"].as_str(),
+                Some("saveUI" | "loadUI" | "info" | "preview" | "search")
+            ))
             || (op == "hub"
                 && matches!(
                     v["action"].as_str(),
@@ -269,6 +271,25 @@ impl Client {
             v
         };
         match op {
+            "media" => crate::media::load(&db.db, v),
+            "meter" => crate::context::meter(db, v),
+            "keep" => {
+                let sid = number(v, "session")?;
+                let tid = number(v, "turn")?;
+                ensure!(crate::context::public(&db.db,sid)? && db.db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=? AND session=? AND state='done')",rusqlite::params![tid,sid],|r|r.get::<_,bool>(0))?,"无法固定这一轮");
+                if v["keep"] == true {
+                    db.db
+                        .execute("INSERT OR IGNORE INTO kept VALUES(?)", [tid])?;
+                } else {
+                    db.db.execute("DELETE FROM kept WHERE turn=?", [tid])?;
+                }
+                Ok(Value::Null)
+            }
+            "steer" => db.steer(
+                number(v, "session")?,
+                number(v, "turn")?,
+                string(v, "text")?,
+            ),
             "desk" => {
                 if v["action"] == "consult" {
                     start(db)?;
@@ -461,6 +482,9 @@ impl Client {
                         "项目目录已不可用"
                     )
                 }
+                if !v["team"].is_array() {
+                    crate::media::validate(&db.db, h, &v["images"])?;
+                }
                 if service::status(db, false)?["worker"] != true {
                     let queued: bool = db.db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM turns WHERE state='queued')",
@@ -485,7 +509,10 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                if v["edit"].is_object() {
+                    return crate::timeline::edit(db, v, sid, &settings);
+                }
                 let sent = db.dispatch(
                     sid,
                     h,

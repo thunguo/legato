@@ -1,6 +1,6 @@
 import {View,Text,Scroll,signal,computed,untracked,effect,type ScrollRef} from "nsh";
 import {Input,DiffView} from "nsh/base";
-import {Menu} from "nsh/desktop";
+import {Selector,projectOptions} from "./navigationMenu";
 import {type Client,request,folderName} from "./client";
 import {IconButton,Button,Icon,row,text,muted,theme as t} from "./common";
 import {Forge} from "./forge";
@@ -15,7 +15,7 @@ export function Git(p:{c:Client}){
  const roots=computed(()=>c.sid()?c.desk().projects:[c.cwd()||""]);
  const root=computed(()=>roots().includes(chosen())?chosen():c.cwd()||"");
  return <View style={{flex:1,minWidth:0}}>
- <If when={roots().length>1}><View style={{paddingHorizontal:7}}><Option label={folderName(root())} hint="切换项目" action={()=>void Menu.popup(roots().map(r=>({label:r,checked:r===root(),onSelect:()=>chosen.set(r)})))}/></View></If>
+ <If when={roots().length>1}><View style={{paddingHorizontal:7}}><Selector id="git-project" plain title="选择项目" label={folderName(root())} options={()=>projectOptions(roots(),root(),chosen.set)}/></View></If>
  <Each of={[root()]} key={r=>r}>{r=><Repository c={c} root={r()}/>}</Each>
  </View>
 }
@@ -155,13 +155,14 @@ function Repository(p:{c:Client;root:string}){
   }</Each></If>
  </If>
  <If when={!plan()&&page()==="分支"}>
-  <Each of={r().branches}>{b=><Option label={b()} active={b()===r().branch} action={()=>void Menu.popup([["switch","切换"],["merge","合并到当前分支"],["delete","删除本地分支…"]].map(([id,label])=>({label,onSelect:()=>preview(id,{branch:b()})})))}/>}</Each>
+  <Each of={r().branches}>{(b,i)=><Selector id={"git-branch-"+i()} plain label={b()+(b()===r().branch?"  · 当前":"")} options={()=>[["switch","切换"],["merge","合并到当前分支"],["delete","删除本地分支…"]].map(([id,label])=>({label,onSelect:()=>preview(id,{branch:b()})}))}/>}</Each>
   <Input placeholder="新分支或远端目标分支" value={name()} style={field()} onChange={e=>name.set(e.value)}/>
   <View style={{...row,gap:7,flexWrap:"wrap"}}>
-   <Each of={[["branch","新建分支"],["worktree","新建工作树"],["fetch","获取"],["pull","快进拉取"],["push","推送…"],["force","强制推送…"]]}>{a=>
+   <Each of={[["branch","新建分支"],["worktree","新建工作树"],["fetch","获取"],["pull","快进拉取"],["push","推送…"]]}>{a=>
     <Button label={a()[1]} action={()=>preview(a()[0],{branch:name().trim()||r().branch})}/>
    }</Each>
   </View>
+  <Selector id="git-advanced" plain label="高级操作" options={()=>[{label:"强制推送…",onSelect:()=>preview("force",{branch:name().trim()||r().branch})}]}/>
   <Text style={muted(12,550)}>工作树</Text><Note body={r().trees} mono/>
   <Input placeholder="改写最近提交的说明" value={msg()} style={field()} onChange={e=>msg.set(e.value)}/>
   <Button label="改写最近提交…" disabled={!msg().trim()} action={()=>preview("amend")}/>

@@ -7,7 +7,7 @@ import type {IconName} from "./icons";
 type Item={title:string;kind:string;run:()=>void;path?:string};
 const symbols:Record<string,IconName>={项目:"folder",会话:"clock_3",消息:"corner_down_right",文件:"files",工作流:"workflow",提交:"git_branch",设置:"settings",终端:"terminal"};
 const rowHeight=39;
-type Hit={session:number;title:string;text:string};
+type Hit={turn?:number;matches:number[];session:number;title:string;text:string};
 export function Launcher(p:{c:Client}){
  const {c}=p,query=signal(""),current=signal(0),files=signal<string[]>([]),history=signal<string[]>([]),hits=signal<Hit[]>([]);
  const root=c.cwd(),space=c.desk().id,session=c.sid(),only=computed(()=>c.launcher()==="files");
@@ -55,6 +55,7 @@ export function Launcher(p:{c:Client}){
     list.push({title:folderName(path),kind:"项目",path,run:()=>c.openProject(path)});
    for(const s of sessions){
     if(q&&!(s.title+" "+(s.cwd||"")).toLowerCase().includes(q))continue;
+    if(q&&hits().some(h=>h.session===s.session&&h.turn))continue;
     shown.add(s.session);
     list.push({title:s.title,kind:"会话",path:s.cwd||undefined,run:()=>c.switchTo(s.session)});
    }
@@ -62,7 +63,7 @@ export function Launcher(p:{c:Client}){
     list.push({title:folderName(path),kind:"项目",path,run:()=>c.openProject(path)});
    for(const h of hits())if(!shown.has(h.session)&&sessions.some(s=>s.session===h.session)){
     shown.add(h.session);
-    list.push({title:h.title+" · "+h.text.slice(0,50),kind:"消息",run:()=>c.switchTo(h.session)});
+    list.push({title:h.title+" · "+h.text.slice(0,50),kind:"消息",run:()=>h.turn?c.jumpTurn(h.session,h.turn,h.matches,query()):c.switchTo(h.session)});
    }
    for(const line of history()){const oid=line.match(/\b[0-9a-f]{6,40}\b/)?.[0];if(oid)add(line,"提交",()=>repo("历史",oid))}
   }

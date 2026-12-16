@@ -11,8 +11,10 @@ pub mod db;
 mod delivery;
 mod editor;
 mod forge;
+mod guidance;
 pub mod hub;
 mod inbox;
+mod media;
 mod memory;
 mod mix;
 mod resources;
@@ -57,3 +59,9 @@ mod memory_tests;
 
 #[cfg(test)]
 mod review_tests;
+
+#[cfg(test)]
+mod daily_tests;
+
+#[cfg(test)]
+mod media_tests;

@@ -180,8 +180,35 @@ fn materialize(db: &Connection, point: i64, root: &str, to: &Path) -> Result<()>
     }
     Ok(())
 }
-fn branch(store: &mut Store, v: &Value, sid: i64, point: i64) -> Result<Value> {
-    let db = store.db.transaction()?;
+pub(crate) fn edit(store: &mut Store, v: &Value, sid: i64, settings: &Value) -> Result<Value> {
+    let edit = &v["edit"];
+    let turn = edit["turn"].as_i64().context("请选择要修改的消息")?;
+    ensure!(
+        crate::context::public(&store.db, sid)?,
+        "请选择主会话中的消息"
+    );
+    let cutoff=store.db.query_row("SELECT coalesce((SELECT max(m.seq) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=?1 AND t.state='done' AND m.seq < (SELECT min(seq) FROM messages WHERE turn=?2)),0) FROM turns WHERE id=?2 AND session=?1 AND state='done' AND EXISTS(SELECT 1 FROM messages WHERE turn=?2 AND role='user')", params![sid,turn],|r|r.get::<_,i64>(0)).context("只能从已完成的历史消息创建版本")?;
+    let kind = s(&edit["kind"]);
+    ensure!(kind != "history" || edit["point"].is_number(), "缺少检查点");
+    let options = json!({"kind":kind,"seq":cutoff,"name":format!("{} · 新版本",s(&v["text"]).chars().take(32).collect::<String>())});
+    branch(
+        store,
+        &options,
+        sid,
+        edit["point"].as_i64().unwrap_or_default(),
+        Some((turn, v, settings)),
+    )
+}
+fn branch(
+    store: &mut Store,
+    v: &Value,
+    sid: i64,
+    point: i64,
+    edit: Option<(i64, &Value, &Value)>,
+) -> Result<Value> {
+    let db = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let kind = s(&v["kind"]);
     ensure!(
         matches!(kind, "dialog" | "work" | "history"),
@@ -236,6 +263,11 @@ fn branch(store: &mut Store, v: &Value, sid: i64, point: i64) -> Result<Value> {
             "INSERT INTO branches VALUES(?,?,?,?,?)",
             params![new, sid, cutoff, kind, (kind == "history").then_some(point)],
         )?;
+        // Copied turns and memories get new IDs. A one-shot exclusion must
+        // follow the copy, while workspace/user entries keep their IDs.
+        let mut keys = std::collections::HashMap::new();
+        let mut inherited = Vec::new();
+        let mut copied = Vec::new();
         let messages = rows(
             &db,
             "SELECT json_object('role',m.role,'body',m.body,'turn',t.id,'harness',t.harness,'prompt',t.prompt,'seq',m.seq) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? AND m.seq<=? AND t.state='done' ORDER BY m.seq",
@@ -246,23 +278,112 @@ fn branch(store: &mut Store, v: &Value, sid: i64, point: i64) -> Result<Value> {
         for m in messages {
             if old != m["turn"] {
                 old = m["turn"].as_i64().unwrap();
-                db.execute("INSERT INTO turns(session,client_key,harness,prompt,state,ended) VALUES(?,?,?,?,'done',unixepoch())",params![new,Uuid::new_v4().to_string(),s(&m["harness"]),s(&m["prompt"])])?;
+                db.execute("INSERT INTO turns(session,client_key,harness,prompt,state,ended,plan_mode) SELECT ?,?,harness,prompt,'done',unixepoch(),plan_mode FROM turns WHERE id=?",params![new,Uuid::new_v4().to_string(),old])?;
                 turn = db.last_insert_rowid();
+                db.execute(
+                    "INSERT INTO kept SELECT ? FROM kept WHERE turn=?",
+                    params![turn, old],
+                )?;
+                keys.insert(format!("t:{old}"), format!("t:{turn}"));
+                copied.push((turn, old));
+                db.execute("INSERT INTO guidance(turn,body,state) SELECT ?1,body,state FROM guidance WHERE turn=?2 AND state='accepted'",params![turn,old])?;
             }
             db.execute(
                 "INSERT INTO messages(turn,role,body) VALUES(?,?,?)",
                 params![turn, s(&m["role"]), s(&m["body"])],
             )?;
         }
-        db.execute("INSERT INTO memories(scope,root,owner,body,state,source) SELECT 'session','',?,body,'active',json_object('session',?,'manual',1) FROM memories WHERE scope='session' AND owner=? AND state='active' AND id IN (SELECT memory FROM memory_start WHERE after_seq<=?)",params![new,sid,sid,cutoff])?;
-        db.execute("INSERT INTO memories(scope,root,owner,body,state,source) SELECT 'session','',?,body,'active',json_object('session',?,'manual',1) FROM flow_context WHERE owner=? AND after_seq<?",params![new,sid,sid,cutoff])?;
+        inherited.extend(rows(&db,"INSERT INTO memories(scope,root,owner,body,state,source)
+            SELECT 'session','',?,body,'active',json_object('session',?,'manual',1,'inherited','m:'||id)
+            FROM memories WHERE scope='session' AND owner=? AND state='active' AND id IN (SELECT memory FROM memory_start WHERE after_seq<=?)
+            RETURNING json_array(json_extract(source,'$.inherited'),'m:'||id)",params![new,sid,sid,cutoff])?);
+        inherited.extend(rows(&db,"INSERT INTO memories(scope,root,owner,body,state,source)
+            SELECT 'session','',?,body,'active',json_object('session',?,'manual',1,'inherited','w:'||id)
+            FROM flow_context WHERE owner=? AND after_seq<?
+            RETURNING json_array(json_extract(source,'$.inherited'),'m:'||id)",params![new,sid,sid,cutoff])?);
         if kind != "dialog" {
             for (path, dir) in paths.iter().zip(&dirs) {
-                db.execute("INSERT INTO memories(scope,root,owner,body,state,source) SELECT scope,?,0,body,'active',json_object('session',?,'manual',1) FROM memories WHERE root=? AND state='active' AND scope IN ('project','instruction')",params![dir,sid,path])?;
+                keys.insert(format!("m:project-{path}"), format!("m:project-{dir}"));
+                for file in ["AGENTS.md", "CLAUDE.md"] {
+                    keys.insert(
+                        format!("m:ref-{path}/{file}"),
+                        format!("m:ref-{dir}/{file}"),
+                    );
+                }
+                inherited.extend(rows(&db,"INSERT INTO memories(scope,root,owner,body,state,source)
+                    SELECT scope,?,0,body,'active',json_object('session',?,'manual',1,'inherited','m:'||id)
+                    FROM memories WHERE root=? AND state='active' AND scope IN ('project','instruction')
+                    RETURNING json_array(json_extract(source,'$.inherited'),'m:'||id)",params![dir,sid,path])?);
             }
         }
+        for pair in inherited {
+            keys.insert(s(&pair[0]).to_owned(), s(&pair[1]).to_owned());
+        }
+        let remap = |entry: &Value| {
+            keys.get(s(entry))
+                .cloned()
+                .unwrap_or_else(|| s(entry).to_owned())
+        };
+        for (turn, old) in copied {
+            // Copy message metadata only, never a terminal or a routing grant.
+            let mut prefs = db.query_row(
+                "SELECT coalesce((SELECT settings FROM run_options WHERE turn=?),'{}')",
+                [old],
+                |r| r.get::<_, Value>(0),
+            )?;
+            if let Some(o) = prefs.as_object_mut() {
+                o.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "images"
+                            | "submitted"
+                            | "refs"
+                            | "exclude"
+                            | "profile"
+                            | "model"
+                            | "effort"
+                            | "access"
+                    )
+                });
+                if o.is_empty() {
+                    continue;
+                }
+                if let Some(exclude) = o.get_mut("exclude") {
+                    *exclude = json!(list(exclude).iter().map(remap).collect::<Vec<_>>());
+                }
+                db.execute("INSERT INTO run_options VALUES(?,?)", params![turn, prefs])?;
+            }
+        }
+        let mut reply = json!({"session":new,"seq":cutoff,"projects":dirs});
+        if let Some((origin, request, settings)) = edit {
+            let mut options = settings.clone();
+            let previous=db.query_row("SELECT coalesce((SELECT json_extract(settings,'$.exclude') FROM run_options WHERE turn=?),'[]')",[origin],|r|r.get::<_,Value>(0))?;
+            let exclude = list(&previous)
+                .iter()
+                .chain(list(&settings["exclude"]))
+                .map(remap)
+                .collect::<std::collections::BTreeSet<_>>();
+            options["exclude"] = json!(exclude);
+            ensure!(
+                matches!(options["access"].as_str(), None | Some("read" | "ask")),
+                "编辑历史消息需要重新确认写入权限"
+            );
+            let sent = Store::dispatch_tx(
+                &db,
+                &store.home,
+                new,
+                s(&request["harness"]),
+                s(&request["text"]),
+                &Uuid::new_v4().to_string(),
+                false,
+                request["plan"] == true,
+                &options,
+            )?;
+            db.execute("INSERT INTO revisions VALUES(?1,coalesce((SELECT original FROM revisions WHERE turn=?2),?2))",params![sent["turn"],origin])?;
+            reply["turn"] = sent["turn"].clone();
+        }
         db.commit()?;
-        Ok(json!({"session":new,"seq":cutoff,"projects":dirs}))
+        Ok(reply)
     })();
     if result.is_err() && base.is_dir() {
         let _ = fs::remove_dir_all(base);
@@ -331,7 +452,7 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
     let point = v["point"].as_i64().unwrap_or_default();
     let db = &store.db;
     match s(&v["action"]) {
-        "branch" => branch(store, v, sid, point),
+        "branch" => branch(store, v, sid, point, None),
         "checkpoint" => {
             let title = s(&v["name"]).trim();
             ensure!(

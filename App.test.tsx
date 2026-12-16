@@ -6,14 +6,20 @@ test("draft survives switching harness and checking the inbox",async()=>{
   await app.clear("id:composer");
   await app.type("id:composer","请审查这段逻辑");
   await app.press("id:target");
+  if(app.shows("id:recipient-0"))await app.press("id:toggle-multi");
   await app.press("id:pick-claude");
   expect(app.texts()).toContain("Claude Code");
   await app.press("收件箱");
   await app.press("返回会话");
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
   await app.press("id:target");
+  if(app.shows("id:recipient-0"))await app.press("id:toggle-multi");
   await app.press("id:pick-codex");
+  // Let the dismissed native popover finish leaving before reopening it.
+  await app.wait(250);
   await app.press("id:target");
+  await app.waitFor("id:plan");
+  await app.wait(250);
   await app.press("id:plan");
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
 },15000);
@@ -44,6 +50,7 @@ test("a narrow split keeps the model control and composer inside the conversatio
   await app.clear("id:composer");
   await app.type("id:composer","未发送的分工草稿");
   await app.press("id:target");
+  if(app.shows("id:recipient-0"))await app.press("id:toggle-multi");
   await app.press("id:pick-codex");
   await app.press("id:compose-workflow");
   await app.waitFor("id:flow-board");
@@ -78,10 +85,20 @@ test("a narrow split keeps the model control and composer inside the conversatio
 test("recipient changes are staged, copies are independent and Escape cancels",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
   await app.waitFor("id:composer");await app.press("新会话");
-  const id=(name:string)=>app.press("id:"+name);
+  const id=async(name:string)=>{
+    await app.waitFor("id:"+name);
+    await app.press("id:"+name);
+    if(name==="target"||name==="toggle-multi"){
+      await app.waitFor("id:toggle-multi");
+      // Switching between single and multiple changes the native popover's frame.
+      await app.wait(250);
+    }
+  };
   const has=(name:string)=>app.shows("id:"+name);
   await app.clear("id:composer");await app.type("id:composer","保留这个草稿");
-  await id("target");await id("pick-codex");await id("target");
+  await id("target");
+  if(has("recipient-0"))await id("toggle-multi");
+  await id("pick-codex");await id("target");
   expect(has("add-codex")).toBe(false);
   await id("toggle-multi");
   expect(has("pick-auto")).toBe(false);
@@ -101,11 +118,21 @@ test("recipient changes are staged, copies are independent and Escape cancels",a
 
 test("composer popovers keep the team and draft when dismissed or changed",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos",colorScheme:"dark"});
-  const id=(name:string)=>app.press("id:"+name);
+  const id=async(name:string)=>{
+    await app.waitFor("id:"+name);
+    await app.press("id:"+name);
+    if(name==="target"||name==="toggle-multi"){
+      await app.waitFor("id:toggle-multi");
+      // Switching between single and multiple changes the native popover's frame.
+      await app.wait(250);
+    }
+  };
   const has=(name:string)=>app.shows("id:"+name);
   await app.waitFor("id:composer");await app.press("新会话");
   await app.clear("id:composer");await app.type("id:composer","对比方案");
-  await id("target");await id("pick-codex");await id("target");await id("toggle-multi");
+  await id("target");
+  if(has("recipient-0"))await id("toggle-multi");
+  await id("pick-codex");await id("target");await id("toggle-multi");
   await id("duplicate-0");await id("apply-team");
   await id("team-mode");expect(has("mode-compare")).toBe(true);
   await app.keyboard.press("escape");expect(has("mode-talk")).toBe(false);

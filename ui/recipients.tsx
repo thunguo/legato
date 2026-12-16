@@ -1,5 +1,5 @@
 import { View, Text, Scroll, Overlay, signal, computed, effect, windowSize, type ViewRef } from "nsh";
-import { type Client, type Harness, type Instance, letter, nameOf } from "./client";
+import { type Client, type Harness, type Instance, letter, nameOf, accessName } from "./client";
 import { Icon, IconButton, flyout, row, center, text, muted, theme as t } from "./common";
 import { levelName, modelFor } from "./workbench";
 
@@ -23,7 +23,7 @@ export function Target(p:{c:Client;focus:()=>void}){
     if(open()){dismiss();return}
     origin=c.sid();
     picked.set(c.recipients());multiple.set(c.multi());open.set(true);
-    void c.refresh(true);void c.choicesForProject();
+    void c.choicesForProject();
   }
   effect(()=>{if(open()&&origin!==c.sid())open.set(false)});
   const selected=(h:Harness)=>picked().some(m=>m.harness===h);
@@ -47,7 +47,7 @@ export function Target(p:{c:Client;focus:()=>void}){
   }
   const summary=(m:Instance)=>{
     const name=modelFor(m,c.catalog())?.title||m.model||"默认模型";
-    return [m.profile,name,m.effort?levelName(m.effort):""].filter(Boolean).join(" · ");
+    return [m.profile,name,m.effort?levelName(m.effort):"",c.cwd()?(c.mode()==="talk"?"只读":accessName[m.access]):""].filter(Boolean).join(" · ");
   };
   const height=computed(()=>{
     const rows=multiple()?picked().length+available().length:c.choices().length;
@@ -56,7 +56,7 @@ export function Target(p:{c:Client;focus:()=>void}){
   function Participant(q:{h:Harness;at?:number}){
     const on=()=>q.at!==undefined;
     const disabled=()=>!on()&&(full()||!!c.unavailable(q.h));
-    const title=()=>nameOf(q.h);
+    const title=()=>nameOf(q.h)+(on()&&q.at===0&&c.mode()==="talk"?" · 主持":"");
     const detail=()=>c.unavailable(q.h)||(on()&&picked()[q.at!]?summary(picked()[q.at!]):description(q.h));
     return <View style={{...row,height:52,gap:3}}>
       <View role="button" testID={on()?"recipient-"+q.at:"add-"+q.h}
@@ -93,7 +93,7 @@ export function Target(p:{c:Client;focus:()=>void}){
     <If when={open()}>
       <Overlay anchor={anchor} align="start" placement="top" offset={6} margin={12} onCancel={dismiss}
         onPressOutside={()=>open.set(false)}
-        style={flyout(multiple()?310:292)}>
+        style={flyout(310)}>
         <View style={{...row,height:32,paddingLeft:10,paddingRight:3}}>
           <Text style={{...muted(12,520),flex:1}}>{multiple()?"选择接收者":"下一条消息发给"}</Text>
           <View role="button" testID="toggle-multi" accessibilityLabel={multiple()?"单选":"多选"}

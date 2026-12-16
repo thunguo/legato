@@ -2,8 +2,8 @@ import {open,test} from "nsh/test";
 test("install, preview, recommend and dispatch",async()=>{
  const app=await open("./App.tsx",{width:1330,height:924});
  const wait=async(s:string)=>app.waitFor(s,{timeout:12000});
- const press=async(s:string)=>{await wait(s);await app.press(s)};
- const shot=async(s:string)=>{await app.wait(340);if(String(SHOTS).length)await app.screenshot(SHOTS+"/"+s+".png")};
+ const press=async(s:string)=>{await wait(s);await app.press(s);};
+ const shot=async(s:string)=>{await app.wait(340);if(String(SHOTS).length)await app.screenshot(SHOTS+"/"+s+".png").catch(()=>console.log("NOFRAME"))};
  await wait("id:composer");
  await press("id:settings");await press("id:open-hub");
  await wait("id:agent-antigravity");

@@ -1,4 +1,5 @@
 import { Text, View, Scroll, effect, signal, computed, setColorScheme, platform } from "nsh";
+import {Outline} from "./outline";
 import {barHeight,controlsInset} from "./windowBar";
 import {menuTrigger, NavigationMenu, type MenuRow} from "./navigationMenu";
 import {dragReference} from "./references";
@@ -256,6 +257,7 @@ export function Header(p:Props) {
           <Input autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
           <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
         </If>
+        <If when={!naming()&&c.stream().length>=6}><Outline c={c}/></If>
       </View>
     </If>
     <View style={{flex:1}}/>

@@ -47,7 +47,29 @@ pub(crate) fn validate(p: &Value, project: bool) -> Result<()> {
     Ok(())
 }
 
+// A picture belongs to the opening message, never to a reusable profile.
+// Older rounds kept a copy on each participant.
+fn opening_images(g: &Value) -> &Value {
+    g["meta"]
+        .get("images")
+        .unwrap_or(&g["meta"]["team"][0]["images"])
+}
+fn strip_images(p: &mut Value) {
+    if let Some(obj) = p.as_object_mut() {
+        obj.remove("images");
+    }
+}
 pub(crate) fn enqueue(db: &Connection, sid: i64, p: &Value, prompt: &str) -> Result<i64> {
+    enqueue_with_images(db, sid, p, prompt, &Value::Null)
+}
+fn enqueue_with_images(
+    db: &Connection,
+    sid: i64,
+    p: &Value,
+    prompt: &str,
+    images: &Value,
+) -> Result<i64> {
+    crate::media::validate(db, text(&p["harness"]), images)?;
     ensure!(
         !prompt.trim().is_empty() && prompt.len() <= 4 * 1024 * 1024,
         "消息为空或材料超过 4 MiB"
@@ -61,7 +83,7 @@ pub(crate) fn enqueue(db: &Connection, sid: i64, p: &Value, prompt: &str) -> Res
         "INSERT INTO run_options VALUES(?,?)",
         params![
             tid,
-            json!({"profile":p["profile"],"model":p["model"],"effort":p["effort"],"access":access(p)})
+            json!({"images":images,"profile":p["profile"],"model":p["model"],"effort":p["effort"],"access":access(p)})
         ],
     )?;
     Ok(tid)
@@ -145,6 +167,17 @@ pub(crate) fn view(db: &Connection, anchor: i64) -> Result<Option<Value>> {
         Err(e) => return Err(e),
     };
     g["members"] = json!(participants(db, anchor)?);
+    g["meta"]["images"] = opening_images(&g).clone();
+    if let Some(team) = g["meta"]["team"].as_array_mut() {
+        for p in team {
+            strip_images(p);
+        }
+    }
+    if let Some(members) = g["members"].as_array_mut() {
+        for m in members {
+            strip_images(&mut m["prefs"]);
+        }
+    }
     g["lines"] = json!(transcript(db, anchor)?);
     g.as_object_mut().unwrap().remove("token");
     Ok(Some(g))
@@ -155,20 +188,34 @@ pub(crate) fn context(db: &Connection, sid: i64, partial: bool, exclude: &Value)
     if partial {
         let activity = rows(
             db,
-            "SELECT json_object('prompt',t.prompt,'harness',t.harness,'turn',t.id) FROM turns t LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor WHERE coalesce(g.parent,t.session)=? AND t.state IN ('running','waiting') ORDER BY t.id",
+            "SELECT json_object('prompt',t.prompt,'harness',t.harness,'turn',t.id,'images',json((SELECT json_extract(settings,'$.images') FROM run_options WHERE turn=t.id))) FROM turns t LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor WHERE coalesce(g.parent,t.session)=? AND t.state IN ('running','waiting') ORDER BY t.id",
             [sid],
         )?;
         for a in activity {
+            let key = format!("t:{}", id(&a["turn"]));
+            if crate::hub::list(exclude).iter().any(|item| item == &key) {
+                continue;
+            }
+            let accepted = rows(
+                db,
+                "SELECT json_object('piece',body) FROM guidance WHERE turn=? AND state='accepted' ORDER BY id",
+                [id(&a["turn"])],
+            )?;
             let records = rows(
                 db,
                 "SELECT json_object('piece',CASE WHEN kind='delta' THEN json_extract(data,'$') ELSE json_extract(data,'$.body') END) FROM events WHERE turn=? AND kind IN ('delta','diff','tool') ORDER BY id",
                 [id(&a["turn"])],
             )?;
-            let chunks = records
-                .iter()
-                .map(|x| text(&x["piece"]))
-                .collect::<String>();
-            seed.push(json!({"seq":0,"harness":a["harness"],"role":"progress","body":format!("进行中的任务快照，未完成，不代表最终结论。\n{}\n{}",text(&a["prompt"]),chunks)}));
+            let mut chunks = String::new();
+            for entry in accepted {
+                chunks.push_str("用户补充 · ");
+                chunks.push_str(text(&entry["piece"]));
+                chunks.push('\n');
+            }
+            for entry in records {
+                chunks.push_str(text(&entry["piece"]));
+            }
+            seed.push(json!({"seq":0,"harness":a["harness"],"role":"progress","images":a["images"],"body":format!("进行中的任务快照，未完成，不代表最终结论。\n{}\n{}",text(&a["prompt"]),chunks)}));
         }
     }
     Ok(json!(seed))
@@ -216,7 +263,7 @@ pub(crate) fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
     for (i, p) in g["meta"]["team"].as_array().unwrap().iter().enumerate() {
         let member_id = member(db, home, g, p, "original", i)?;
         if !talk {
-            enqueue(db, member_id, p, text(&g["prompt"]))?;
+            enqueue_with_images(db, member_id, p, text(&g["prompt"]), opening_images(g))?;
         }
     }
     if talk {
@@ -264,7 +311,18 @@ fn speaker(db: &Connection, g: &Value, index: usize) -> Result<()> {
         letter(index),
         talk_text(db, anchor)?
     );
-    enqueue(db, id(&person["session"]), &person["prefs"], &prompt)?;
+    let images = if id(&person["turn"]) == 0 {
+        opening_images(g)
+    } else {
+        &Value::Null
+    };
+    enqueue_with_images(
+        db,
+        id(&person["session"]),
+        &person["prefs"],
+        &prompt,
+        images,
+    )?;
     db.execute("UPDATE rounds SET meta=json_set(meta,'$.steps',coalesce(json_extract(meta,'$.steps'),0)+1,'$.next',null,'$.pending',0) WHERE anchor=?",[anchor])?;
     Ok(())
 }
@@ -272,6 +330,15 @@ fn speaker(db: &Connection, g: &Value, index: usize) -> Result<()> {
 fn finish_talk(db: &Connection, g: &Value) -> Result<()> {
     let anchor = id(&g["anchor"]);
     let result = talk_text(db, anchor)?;
+    let images = opening_images(g);
+    let mut prefs = g["meta"]["team"][0].clone();
+    prefs["images"] = images.clone();
+    prefs["access"] = json!("read");
+    prefs["exclude"] = g["meta"]["exclude"].clone();
+    db.execute(
+        "INSERT INTO run_options(turn,settings) VALUES(?,?)",
+        params![anchor, prefs],
+    )?;
     db.execute(
         "INSERT INTO messages(turn,role,body) VALUES(?1,'user',?2),(?1,'assistant',?3)",
         params![anchor, text(&g["prompt"]), result],
@@ -353,6 +420,8 @@ impl Store {
         )?;
         for p in &mut team {
             ensure!(p.is_object(), "实例配置无效");
+            crate::media::validate(&tx, text(&p["harness"]), &v["images"])?;
+            strip_images(p);
             if mode == "talk" {
                 p["access"] = json!("read");
             }
@@ -363,13 +432,14 @@ impl Store {
             !busy || immediately || v["queue"] == true,
             "会话仍有任务，请选择排队或立即并行"
         );
+        crate::media::persist_all(&tx, &v["images"])?;
         let h = text(&team[0]["harness"]);
         tx.execute(
             "INSERT INTO turns(session,client_key,harness,prompt,state) VALUES(?,?,?,?,'done')",
             params![sid, Uuid::new_v4().to_string(), h, ask],
         )?;
         let anchor = tx.last_insert_rowid();
-        let meta = json!({"team":team,"refs":v["refs"],"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
+        let meta = json!({"team":team,"images":v["images"],"refs":v["refs"],"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
         tx.execute(
             "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
             params![anchor, sid, mode, Uuid::new_v4().to_string(), meta],
@@ -526,8 +596,10 @@ impl Store {
                     if op == "invite" {
                         ensure!(team.len() < 4, "最多四位参与者");
                         let mut p = v["prefs"].clone();
+                        strip_images(&mut p);
                         ensure!(p.is_object(), "请选择实例");
                         p["access"] = json!("read");
+                        crate::media::validate(&tx, text(&p["harness"]), opening_images(&g))?;
                         member(&tx, &self.home, &g, &p, "guest", team.len())?;
                         meta["team"].as_array_mut().unwrap().push(p);
                         meta["next"] = json!(team.len());
@@ -607,7 +679,12 @@ impl Store {
                     )?;
                     tx.execute(
                         "INSERT INTO run_options(turn,settings) VALUES(?,?)",
-                        params![anchor, m["prefs"]],
+                        params![anchor, {
+                            let mut settings = m["prefs"].clone();
+                            settings["images"] = opening_images(&g).clone();
+                            settings["exclude"] = g["meta"]["exclude"].clone();
+                            settings
+                        }],
                     )?;
                     tx.execute(
                         "INSERT INTO messages(turn,role,body) VALUES(?,'user',?)",
@@ -709,6 +786,7 @@ impl Store {
                     }
                     crate::review::begin(&tx, anchor, sid, text(&g["cwd"]))?;
                     result["selected"] = m["prefs"].clone();
+                    strip_images(&mut result["selected"]);
                 }
                 "follow" => {
                     ensure!(!ask.is_empty(), "请输入追问");
@@ -737,6 +815,7 @@ impl Store {
                 "fuse" | "review" => {
                     ensure!(team.len() < 12, "本组候选已满，请另开一轮");
                     let mut p = v["prefs"].clone();
+                    strip_images(&mut p);
                     ensure!(p.is_object(), "请选择处理工具");
                     let review = op == "review";
                     if review {
@@ -791,7 +870,7 @@ impl Store {
                             .join("、")
                     ));
                     let child = member(&tx, &self.home, &g, &p, op, team.len())?;
-                    enqueue(&tx, child, &p, &prompt)?;
+                    enqueue_with_images(&tx, child, &p, &prompt, opening_images(&g))?;
                     state(&tx, anchor, "running")?;
                     result["member"] = json!(child);
                 }

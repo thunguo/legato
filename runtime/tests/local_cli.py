@@ -101,11 +101,13 @@ def desktop():
     from uuid import uuid4
     import shlex
     marker="Fixture-"+uuid4().hex[:10]
+    steer="--steer-ui" in sys.argv
+    daily='--daily-ui' in sys.argv
     team='--team-ui' in sys.argv
     flow='--flow-ui' in sys.argv
     memory='--memory-ui' in sys.argv
     auto='--auto-ui' in sys.argv
-    project='--project-ui' in sys.argv or team or flow or memory or auto
+    project=daily or '--project-ui' in sys.argv or team or flow or memory or auto
     file=home/'workspace/compat.ts'
     if project:file.write_text('export function first<T>(items: T[]): T | undefined {\n  return items[0];\n}\n')
     session=cli('new',marker,*([home/'workspace'] if project else []))['session']
@@ -134,6 +136,20 @@ def desktop():
     try:
         assert not cli('status')['worker']
         case=(root/('tests/mac-auto.tsx.in' if auto else 'tests/mac-memory.tsx.in' if memory else 'tests/mac-flow.tsx.in' if flow else 'tests/mac-team.tsx.in' if team else 'tests/mac-project.tsx.in' if project else 'tests/mac-session.tsx.in')).read_text().replace('MARKER',marker)
+        if steer:
+            case=(root/'tests/mac-steer.tsx.in').read_text().replace('MARKER',marker).replace('SHOTS',json.dumps(os.environ.get('LEGATO_TEST_SHOTS','')))
+        if daily:
+            import base64
+            picture=home/'fixture.png'
+            picture.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))
+            note=home/'note.txt'
+            note.write_text('只读合成输入')
+            second=home/'workspace/note.txt'
+            second.write_text('同名文件内容')
+            shots=json.dumps(os.environ.get('LEGATO_TEST_SHOTS',''))
+            def daily_case(name):
+                return (root/('tests/mac-'+name+'.tsx.in')).read_text().replace('MARKER',marker).replace('SHOTS',shots).replace('PICTURE',json.dumps(str(picture))).replace('TEXTFILE',json.dumps(note.as_uri())).replace('DUPLICATE',json.dumps(second.as_uri()))
+            case=daily_case('daily')
         if os.environ.get('LEGATO_TEST_SHOTS'):
             for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
@@ -155,9 +171,43 @@ def desktop():
             srv.fix=False;srv.memory=True;srv.tool=None;srv.guard_prompt=""
         if auto:
             srv.fix=False;srv.auto=True;srv.tool=None;srv.guard_prompt=''
+        if steer:
+            import threading
+            srv.delay=True
+            def release_after_steer():
+                if srv.started.wait(20):
+                    time.sleep(5)
+                srv.release.set()
+            threading.Thread(target=release_after_steer,daemon=True).start()
         child_env=dict(os.environ, LEGATO_HOME=env['LEGATO_HOME'], LEGATO_RUNTIME=str(launcher))
         child_env.update({k:env[k] for k in ('LEGATO_NODE','LEGATO_CLAUDE','LEGATO_CODEX','LEGATO_BRIDGE')})
         run=subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env)
+        if steer:
+            assert run.returncode==0
+            show=cli('show',2)
+            assert len(show['turns'])==1 and show['turns'][0]['state']=='done'
+            assert [g['state'] for g in show['guidance']]==['accepted']
+            assert [m['role'] for m in show['messages']]==['user','guidance','assistant']
+            print("Live steering in one native turn OK")
+            return
+        if daily:
+            assert run.returncode==0
+            assert cli('show',1)['kept']==[1]
+            revision=cli('show',2)['turns'][0]
+            assert revision['options']['access']=='read' and revision['plan_mode']==1,revision
+            assert [m['body'] for m in cli('show',1)['messages'] if m['role']=='user']==['核对合成数据']
+            assert [m['body'] for m in cli('show',2)['messages'] if m['role']=='user']==['改为核对第二版']
+            import sqlite3
+            def saved_images():
+                with sqlite3.connect(home/'runtime/legato.sqlite3') as db:
+                    return db.execute("SELECT id FROM media").fetchall()
+            assert len(saved_images())==1, "missing draft or abandoned imports"
+            tmp.write_text(daily_case('reopen'))
+            subprocess.run(['nsh','-v','test','--target','macos',tmp.name],cwd=root.parent,env=child_env,check=True)
+            assert saved_images()==[], "unlinked draft bytes survived removal"
+            assert picture.is_file(), "the original file must survive"
+            print('Versions, context, keyboard, clipboard, file drop, reopen and last image removal OK')
+            return
         if auto:
             assert run.returncode==0
             rules=cli('auto',encode(dict(action='list')))

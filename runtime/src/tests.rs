@@ -151,6 +151,7 @@ fn v1_migration_requires_idle_runtime_and_keeps_original() {
     let lock = crate::service::lock(tmp.path()).unwrap();
     lock.lock().unwrap();
     assert!(Store::open(tmp.path()).is_err());
+    lock.unlock().unwrap();
     drop(lock);
     let db = Store::open(tmp.path()).unwrap();
     assert_eq!(db.show(1).unwrap()["messages"][0]["body"], "原文");

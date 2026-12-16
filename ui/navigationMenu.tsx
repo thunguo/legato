@@ -12,7 +12,7 @@ export function menuTrigger(){
 
 export type MenuRow={
   id:string; label:string; icon?:string; hint?:string; tooltip?:string;
-  selected?:boolean; disabled?:boolean; divider?:boolean; action?:()=>void;
+  stay?:boolean;selected?:boolean; disabled?:boolean; divider?:boolean; action?:()=>void;
 };
 type Props={
   trigger:ReturnType<typeof menuTrigger>; title?:string; items:MenuRow[]; footer?:MenuRow;
@@ -29,7 +29,7 @@ export function NavigationMenu(p:Props){
 
   function press(item?:MenuRow){
     if(!item?.action||item.disabled)return;
-    trigger.close();
+    if(!item.stay)trigger.close();
     item.action();
   }
   function focus(item:MenuRow){
@@ -65,7 +65,7 @@ export function NavigationMenu(p:Props){
       ref={v=>refs.set(q.item.id,v)} disabled={q.item.disabled||!q.item.action}
       accessibilityLabel={[q.item.label,q.item.hint].filter(Boolean).join(" · ")}
       accessibilityState={{selected:q.item.selected}} tooltip={q.item.tooltip}
-      onFocus={()=>active.set(q.item.id)} onPress={()=>press(q.item)}
+      onPress={()=>press(q.item)}
       style={{...row,height:rowHeight,gap:9,paddingHorizontal:10,borderRadius:9,
         backgroundColor:current()?t().faint:q.item.selected?t().fill:"transparent",opacity:q.item.disabled?0.48:1}}
       hoverStyle={{backgroundColor:q.item.action?t().hover:"transparent"}}>
@@ -91,4 +91,46 @@ export function NavigationMenu(p:Props){
     </Scroll>
     <If when={p.footer}>{item=><View><Divider/><Item item={item()}/></View>}</If>
   </Overlay>;
+}
+
+type Option={label:string;hint?:string;checked?:boolean;onSelect:()=>void;tooltip?:string};
+type SelectorProps={
+  id:string;label:string;options:()=>Option[];icon?:string;title?:string;plain?:boolean;wide?:boolean;
+  width?:number;empty?:()=>void;
+};
+export function Selector(p:SelectorProps){
+  const trigger=menuTrigger(),options=signal<Option[]>([]),page=signal(0);
+  const size=36;
+  function toggle(){
+    if(trigger.open()){trigger.close();return}
+    const list=p.options();
+    if(!list.length){p.empty?.();return}
+    page.set(Math.max(0,Math.floor(list.findIndex(v=>v.checked)/size)));
+    options.set(list);trigger.toggle();
+  }
+  function rows():MenuRow[]{
+    const base=page()*size,list=options();
+    const entries:MenuRow[]=list.slice(base,base+size).map((item,i)=>({
+      id:p.id+"-option-"+(base+i),label:item.label,hint:item.hint,tooltip:item.tooltip||item.label,selected:item.checked,action:item.onSelect
+    }));
+    if(base>0)entries.unshift({id:p.id+"-prev",label:"上一页",icon:"chevron_left",stay:true,action:()=>page.update(v=>v-1)});
+    if(base+size<list.length)entries.push({id:p.id+"-next",label:"下一页",icon:"chevron_right",stay:true,action:()=>page.update(v=>v+1)});
+    return entries;
+  }
+  return <View ref={trigger.ref} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{expanded:trigger.open()}}
+    style={{...row,flexShrink:1,flex:p.wide?1:undefined,height:30,paddingHorizontal:p.plain?5:10,borderRadius:9,gap:6,
+      backgroundColor:trigger.open()?t().faint:p.plain?"transparent":t().fill}} onPress={toggle} hoverStyle={{backgroundColor:t().hover}}>
+    <If when={p.icon}><Icon name={p.icon!} size={14}/></If>
+    <Text style={{...text(13,500),flexShrink:1,numberOfLines:1}}>{p.label}</Text>
+    <Icon name="chevron_down" size={12}/>
+    <If when={trigger.open()}><Each of={[page()]} key={v=>v}>{_=>
+      <NavigationMenu trigger={trigger} title={p.title} width={Math.min(p.width||258,windowSize().width-30)} items={rows()}/>
+    }</Each></If>
+  </View>
+}
+export function projectOptions(paths:string[],selected:string,choose:(p:string)=>void):Option[]{
+  const name=(path:string)=>path.split("/").filter(Boolean).at(-1)||path;
+  return paths.map(path=>({label:name(path),tooltip:path,checked:path===selected,
+    hint:paths.some(p=>p!==path&&name(p)===name(path))?name(path.slice(0,-name(path).length)):undefined,
+    onSelect:()=>choose(path)}));
 }
