@@ -1,5 +1,5 @@
 import {runningTotal,revisionPrefs,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
-import { windowSize, effect, batch, cleanup, computed, signal, untracked } from "nsh";
+import { windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import { Runtime } from "legato-native";
@@ -78,6 +78,15 @@ export const epoch=signal(0);
 let landing:Page="chat";
 export function client() {
   const data = signal(initial), ready = signal(false), error = signal(""), pending = signal(false);
+  const calloutKey = "home.harnessCallout.dismissed";
+  const showHarnessCallout = signal<boolean | undefined>(undefined);
+  void Storage.getItem(calloutKey).catch(()=>null).then(value=>{
+    if(showHarnessCallout()===undefined) showHarnessCallout.set(!value);
+  });
+  function dismissHarnessCallout() {
+    showHarnessCallout.set(false);
+    void Storage.setItem(calloutKey,"1").catch(e=>console.warn("无法保存引导状态",e));
+  }
   const deskTab=signal("项目"),cut=signal(0),point=signal(0);
   const desk=computed(()=>data().desk);
   const here=computed(()=>desk().places.find(p=>p.id===desk().id)?.name||"个人");
@@ -881,7 +890,7 @@ export function client() {
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
-    refresh, switchTo,select,go,act,send,pick};
+    showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,go,act,send,pick};
 }
 export type Client = ReturnType<typeof client>;
 

@@ -32,7 +32,9 @@ function Agents(p:Props){
  const {c}=p,active=signal(""),inspect=signal(false),title=signal(""),path=signal(""),args=signal(""),remove=signal(""),working=signal("");
  function probe(id:string){
   working.set(id);
-  void c.act("hub",{action:"probe",id},()=>working.set("")).finally(()=>working.set(""));
+  void c.act("hub",{action:"probe",id},result=>{
+   if(result.state==="ready") c.dismissHarnessCallout();
+  }).finally(()=>working.set(""));
  }
  function add(){
   void c.act("hub",{action:"add",title:title(),path:path().trim(),args:args().split("\n").filter(Boolean)},v=>{active.set(v.id);inspect.set(false);title.set("");path.set("");args.set("");});
