@@ -1,3 +1,4 @@
+import {executionIndex} from "./execution";
 import {fadeOut,reflow} from "./common";
 import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
 import { windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
@@ -26,7 +27,7 @@ export const stateNames:Record<string,string>={ready:"已连接",missing:"未安
 export type Access="read"|"ask"|"auto"|"full";
 export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;releaseDate?:string|null};
 export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
-export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
+export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
 type Page = "desk" | "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
 export type Scope="workspace"|"user"|"project"|"session"|"instruction";
@@ -204,11 +205,9 @@ export function client() {
   const visibleSide=computed(()=>side()&&(!visiblePanel()||forceSide()||windowSize().width>=1192)&&!(visiblePanel()&&maximized()));
   const compactPanel=computed(()=>visiblePanel()&&(maximized()||windowSize().width-(visibleSide()?244:0)<794));
   const changes=computed(()=>current()?.activity.filter((a):a is Activity=>a.kind==="diff")??[]);
-  const events=computed(()=>{
-    const a=current()?.activity.filter((v):v is Activity=>v.kind!=="interaction")||[];
-    const done=new Set(a.filter(v=>v.kind!=="action").map(v=>v.turn+":"+v.data.key));
-    return a.filter(v=>v.kind!=="action"||!done.has(v.turn+":"+v.data.key));
-  });
+  const execution=computed(()=>executionIndex(current()?.activity||[],current()?.turns||[]));
+  const events=()=>execution().events;
+  const feedback=(turn:number)=>execution().byTurn.get(turn);
   const repoPage=signal("变更"),consoleOpen=signal(false),launcher=signal(""),panelWidth=signal(0);
   const dockLeft=signal(false),dockHeight=signal(248),commitJump=signal("");
   const layouts=signal<Record<string,{left:boolean;width:number;height:number;tab:Tab;repo:string}>>({});
@@ -1030,7 +1029,7 @@ export function client() {
   }
   return {capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
-    materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
+    materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,go,act,send,pick};
 }

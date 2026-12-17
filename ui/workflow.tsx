@@ -1,3 +1,5 @@
+import {Evidence as ExecutionEvidence,FailureDetail} from "./executionView";
+import {commandRetries,progressLabel} from "./execution";
 import {StateLine} from "./surfaces";
 import {Pin} from "./references";
 import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
@@ -64,7 +66,7 @@ export function FlowCards(p:Props&{after:number}){
            </View>
          }</Each>
        </View>
-       <If when={f().error}><Body value={f().error||""}/></If>
+       <If when={f().error}><FailureDetail error={f().error||""}/></If>
        <If when={latest()?.output&&r()?.state==="done"}><Body value={latest()?.output||""} lines={5}/></If>
        <View style={{...row,gap:6}}>
          <Text style={{...muted(11),flex:1}}>{r()?"第 "+r()?.version+" 版 · 第 "+r()?.id+" 次运行":f().planning?"由所选 Harness 规划":"工作流"}</Text>
@@ -214,6 +216,7 @@ function Inspector(p:Props&{n:Node}){
 function Evidence(p:Props&{st:Step}){
  const {c}=p,w=c.wf;
  const full=signal(false);
+ const retried=computed(()=>commandRetries(p.st.evidence||[],p.st.state==="done"));
  return <View style={{gap:8}}>
    <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <Text style={text(12,550,tone(p.st))}>{phase(p.st)} · 第 {p.st.version} 版</Text>
@@ -228,15 +231,22 @@ function Evidence(p:Props&{st:Step}){
    </View>
    <If when={full()}><Body value={p.st.input||""}/></If>
    <If when={p.st.queue}><Body value={"正在等候写入 · "+p.st.queue}/></If>
-   <If when={p.st.progress?.label}><Text style={muted(12)}>{p.st.progress?.label}</Text></If>
+   <If when={p.st.progress?.label}><ExecutionEvidence label={p.st.progress?.label||""} summary={progressLabel(p.st.progress?.label||"")}/></If>
    <If when={p.st.progress?.text}><Body value={p.st.progress?.text||""} lines={8}/></If>
-   <If when={p.st.output}><Body value={p.st.output||""}/></If>
+   <If when={p.st.output}>
+     <If when={p.st.state==="failed"} else={<Body value={p.st.output||""}/>}><FailureDetail error={p.st.output||""}/></If>
+   </If>
    <Each of={p.st.evidence||[]} key="index">{(e,i)=>
      <View style={{padding:9,gap:6,borderRadius:8,backgroundColor:t().fill}}>
-       <View style={{...row}}><Text style={{...muted(12,550),flex:1}}>{e().label}</Text><Tool label="引用" action={()=>c.attach(e().label,e().body)}/></View>
-       <If when={e().kind==="diff"} else={<Body value={e().body}/>}>
-         <Button id={"node-diff-"+i()} label="查看差异" icon="file_diff" action={()=>c.openPatch(i())}/>
-       </If>
+       <View style={{...row,gap:6}}>
+         <View style={{flex:1}}>
+           <If when={e().kind==="diff"} else={<ExecutionEvidence label={e().label} body={e().body} retried={retried().has(i())} ok={!!e().ok} status={e().ok?"已完成":"未成功"}/>}>
+             <Text style={{...muted(12,550),numberOfLines:1}}>{e().label}</Text>
+           </If>
+         </View>
+         <Tool label="引用" action={()=>c.attach(e().label,e().body)}/>
+       </View>
+       <If when={e().kind==="diff"}><Button id={"node-diff-"+i()} label="查看差异" icon="file_diff" action={()=>c.openPatch(i())}/></If>
      </View>
    }</Each>
    <If when={p.st.group}>{g=><RoundView c={c} g={g()} inbox/>}</If>
@@ -352,7 +362,7 @@ function Controls(p:Props){
         <Tool label="停止拟图" action={()=>c.workflow("cancelPlan",{turn:w.current()?.planning?.turn})}/>
       </If>
     </View>
-    <If when={w.current()?.error}><Body value={w.current()?.error||""} lines={4}/></If>
+    <If when={w.current()?.error}><FailureDetail error={w.current()?.error||""}/></If>
     <If when={w.current()?.proposal}><Button id="see-proposal" label="查看拟议修改" action={()=>w.tab.set("proposal")}/></If>
     <If when={w.draft()}>
       <If when={live(r())}><StateLine tone="active" icon="workflow" title={"运行中 · V"+r()?.version+"　正在编辑下一版"} detail="保存后当前运行继续使用原版本，可再预览并应用变更。"/></If>

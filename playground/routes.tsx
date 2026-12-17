@@ -1,6 +1,82 @@
 import {open,test,expect} from "nsh/test";
 async function capture(app:Awaited<ReturnType<typeof open>>,tag:string){await app.wait(270);await app.screenshot("../"+tag+".png")}
 
+async function executionExample(activity:object[],harness="codex",state="done",error=""){
+  const fixture={activity,turns:[{turn:8,harness,state,options:{access:"read"},prompt:"检查本机工具，告诉我结果。",error}],
+    messages:state==="done"?[{turn:8,seq:1,role:"assistant",body:"已检查完毕。可以继续下一步。"}]:[]};
+  const app=await open("./App.tsx",{width:1160,height:785,storage:{"demo-execution":JSON.stringify(fixture)}});
+  const tap=async(id:string)=>{await app.waitFor("id:"+id);await app.press("id:"+id);await app.wait(180)};
+  await tap("session-1");await app.waitFor("id:turn-8");
+  return {app,tap};
+}
+
+test("P13 · a repaired shell command stays in details and its original output is reachable",async()=>{
+  const command="/bin/zsh -lc \"check-tool --version; /bin/zsh -fc '\\nset -o pipefail\\nprintf sample-raw-command\\n'\"".replaceAll("\\n","\n");
+  const fixed=command.replace("/bin/zsh -fc '","").replace("'\"","\"");
+  const make=(id:number,key:string,label:string,ok:boolean,body:string)=>({id,turn:8,kind:"tool",data:{key,label,ok,via:"Codex 原生",body:label+"\n"+body}});
+  const {app,tap}=await executionExample([
+    {id:1,turn:8,kind:"action",data:{key:"a",label:command,tail:"sample-tail"}},
+    make(2,"a",command,false,"zsh:4: unmatched '"),
+    make(3,"b",fixed,true,"通过"),make(4,"c","other",true,"ok")
+  ]);
+  await app.waitFor("已完成 2 项操作");
+  expect(app.texts().some(t=>/sample-raw|sample-tail|未成功|unmatched/.test(t))).toBe(false);
+  await capture(app,"execution-clean");
+  await tap("details-8");await app.waitFor("后续重试成功");
+  await tap("operation-2");await app.waitFor("text:zsh:4: unmatched '");
+  expect(app.texts().filter(t=>t.includes("sample-raw-command")).length).toBe(1);
+  await capture(app,"execution-log");
+},45000);
+
+test("P13 · an unrelated success cannot hide a failed tool in another adapter",async()=>{
+  const {app,tap}=await executionExample([
+    {id:1,turn:8,kind:"tool",data:{key:"a",label:"运行 pnpm test · .",ok:false,body:"运行 pnpm test · . · 未完成\n测试未通过"}},
+    {id:2,turn:8,kind:"tool",data:{key:"b",label:"读取 notes",ok:true,body:"notes"}}
+  ],"claude");
+  await app.waitFor("1 项操作未成功");
+  expect(app.texts().some(t=>t.includes("pnpm test"))).toBe(false);
+  await capture(app,"execution-warning");
+  await tap("details-8");await tap("operation-1");
+  await app.waitFor("测试未通过");
+},35000);
+
+test("P13 · an active long command never spills its tail into chat",async()=>{
+  const {app,tap}=await executionExample([{id:1,turn:8,kind:"action",data:{label:"/bin/zsh -lc 'do-not-show'",key:"s",tail:"raw-terminal-output"}}],"codex","running");
+  await app.waitFor("正在运行命令");await capture(app,"execution-running");
+  expect(app.texts().some(t=>/do-not-show|raw-terminal-output/.test(t))).toBe(false);
+  await tap("details-8");await tap("operation-1");await app.waitFor("raw-terminal-output");
+},35000);
+
+test("P13 · ACP completion updates a single pending action, turn failures keep recovery",async()=>{
+  const {app,tap}=await executionExample([
+    {id:1,turn:8,kind:"action",data:{key:"a",label:"扫描文件",status:"in_progress"}},
+    {id:2,turn:8,kind:"action",data:{key:"a",label:"原生工具",status:"completed"}},
+  ],"opencode","failed","连接中断\nprivate-error-diagnostic");
+  await app.waitFor("执行失败");await app.waitFor("连接中断");await app.waitFor("放回输入框");
+  expect(app.texts().some(t=>t.includes("private-error-diagnostic"))).toBe(false);
+  await app.press("连接中断");await app.waitUntil(()=>app.texts().some(t=>t.includes("private-error-diagnostic")));
+  await tap("details-8");await app.waitFor("扫描文件");
+  expect(app.shows("id:operation-2")).toBe(false);
+},35000);
+
+test("P13 · parallel check summaries can reveal a repaired check without dumping logs",async()=>{
+  const {app,tap}=await project(4,1340);
+  await tap("candidate-tab-1");await app.waitFor("后续重试成功");
+  expect(app.texts().some(t=>t.includes("示例检查失败"))).toBe(false);
+  await capture(app,"execution-parallel");
+  await tap("candidate-check-1-0");await app.waitFor("示例检查失败");await app.waitFor("pnpm test");
+  await capture(app,"execution-parallel-detail");
+  await app.press("后续重试成功");await app.waitUntil(()=>!app.shows("示例检查失败"));
+},35000);
+
+test("P13 · workflow evidence keeps the failure visible and output folded",async()=>{
+  const {app,tap}=await project(1,1360);
+  await tap("flow-panel");await tap("history-flow");await app.press("查看运行");
+  await tap("node-n2");await app.waitFor("运行 pnpm");
+  expect(app.texts().some(t=>t.includes("示例检查失败"))).toBe(false);
+  await app.press("未成功");await app.waitFor("示例检查失败");
+},35000);
+
 test("P03–05 · draft, instance identity, model scope, cancellation and first message",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790});
   const tap=async(id:string)=>{await app.waitFor("id:"+id);await app.press("id:"+id);await app.wait(175)};

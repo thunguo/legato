@@ -1,3 +1,5 @@
+import {ExecutionToggle,FailureDetail,StatusIcon} from "./executionView";
+import {operationTitle,progressLabel,resultLabel} from "./execution";
 import {composerSurface,StateLine} from "./surfaces";
 import { Request, pendingLabel } from "./interaction";
 import {Organizer,Recovery} from "./continuity";
@@ -257,6 +259,11 @@ function InProgress(p:{c:Client;turn:Turn}){
     if(p.turn.cancel_requested&&!ended())return "正在停止";
     if(p.turn.state==="waiting")return pendingLabel(c.data().inbox,p.turn.turn).state;
     const info=p.turn.codex;
+    const active=c.feedback(p.turn.turn)?.active;
+    if(p.turn.state==="running"&&active?.length&&info?.phase!=="retrying"){
+      const latest=active[active.length-1].data;
+      return active.length>1?"正在执行 "+active.length+" 项操作":progressLabel(latest.label,latest.via);
+    }
     if(p.turn.state!=="running"||!info)return states[p.turn.state];
     const suffix=info.phase==="retrying"?" · 第 "+info.retries+" 次":"";
     return (stages[info.phase]??states.running)+suffix;
@@ -271,7 +278,8 @@ function InProgress(p:{c:Client;turn:Turn}){
       <View style={{flex:1,minWidth:168}}>
         <StateLine id={"progress-"+p.turn.turn} icon={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"}
           tone={p.turn.state==="failed"?"failed":p.turn.state==="cancelled"?"normal":p.turn.state==="running"?"active":"waiting"}
-          title={status()} detail={[p.turn.error,p.turn.state==="unknown"?"未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。":""].filter(Boolean).join("\n")}/>
+          title={status()} detail={p.turn.state==="unknown"?"未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。":undefined}/>
+        <If when={p.turn.error}><FailureDetail error={p.turn.error||""}/></If>
       </View>
       <If when={p.turn.state==="waiting"}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
       <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
@@ -402,21 +410,10 @@ function Conversation(p:Props) {
                 </View>
                }</Each>
               </If>
-              <If when={turn().state==="running"||turn().state==="waiting"}>
-               <Each of={c.events().filter(e=>e.turn===turn().turn&&e.kind==="action"&&!!e.data.tail)}>{ev=>
-                 <View selectable style={{backgroundColor:t().fill,borderRadius:9,padding:9}}><Text style={{...muted(11),fontFamily:"Menlo",lineHeight:17}}>{ev().data.tail?.trimEnd().split("\n").slice(-4).join("\n").slice(-560)}</Text></View>
-               }</Each>
-              </If>
-              <Each of={c.events().filter(e=>e.turn===turn().turn&&(e.kind==="action"||e.kind==="tool"&&!e.data.ok))} key={e=>e.id}>{e=>
-                <View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.show("log",e().id)} style={{...row,gap:6}}>
-                  <Icon name={e().kind==="action"?"activity":"circle_alert"} size={14} color={e().kind==="action"?t().blue:t().orange}/>
-                  <Text style={{...text(12,500,e().kind==="action"?t().copy:t().orange),flex:1}}>{e().data.label} · {e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未收到结果"):"未执行成功"}</Text>
-                </View>
-              }</Each>
               <Each of={c.current()?.activity.filter((e):e is InteractionActivity=>e.kind==="interaction"&&e.turn===turn().turn)} key={e=>e.id}>{e=>
                 <View style={{...row,gap:7}}>
                   <Icon name={e().data.phase==="started"?"activity":["allowed","resolved","window"].includes(e().data.phase)?"check":"circle_help"} size={14}/>
-                  <Text style={{...muted(12,500),flex:1,color:["failed","unsupported","unknown","denied"].includes(e().data.phase)?t().orange:e().data.phase==="window"?t().green:t().muted}}>{e().data.label}</Text>
+                  <Text style={{...muted(12,500),flex:1,numberOfLines:2,color:["failed","unsupported","unknown","denied"].includes(e().data.phase)?t().orange:e().data.phase==="window"?t().green:t().muted}}>{e().data.label}</Text>
                 </View>
               }</Each>
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
@@ -439,10 +436,7 @@ function Conversation(p:Props) {
                     <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
 
               </View>}</If>
-              <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel="执行详情" accessibilityState={{expanded:!!c.expanded()[turn().turn]}} testID={"details-"+turn().turn} onPress={()=>c.expanded.update(all=>({...all,[turn().turn]:!all[turn().turn]}))} style={{...row,alignSelf:"flex-start",gap:5,paddingVertical:3}}>
-                <Icon name={c.expanded()[turn().turn]?"chevron_down":"chevron_right"} size={12}/>
-                <Text style={muted(12,500)}>执行详情</Text>
-              </View>
+              <ExecutionToggle c={c} turn={turn()}/>
               <If when={turn().options.access&&turn().options.access!=="read"}><Text style={text(11,500,t().orange)}>{accessName[turn().options.access!]}</Text></If>
               </View>
               </TurnActions>
@@ -453,7 +447,7 @@ function Conversation(p:Props) {
               <If when={c.cwd()&&turn().state==="done"&&!turn().written&&!turn().checks&&!turn().assessment}>
                   <Button label="设定验收标准" id={"criteria-"+turn().turn} action={()=>c.openResult(turn().turn,"验收")}/>
                 </If>
-                <Each of={activityGroups(c.events().filter(e=>e.turn===turn().turn))} key={group=>group.key}>{group=>{
+                <Each of={activityGroups(c.feedback(turn().turn)?.items||[])} key={group=>group.key}>{group=>{
                const open=signal(false);
                return <View style={{gap:5}}>
                 <If when={group().items.length>1}>
@@ -463,13 +457,13 @@ function Conversation(p:Props) {
                  </View>
                 </If>
                 <Each of={open()||group().items.length===1?group().items:[]} key={e=>e.id}>{e=>
-                <View focusVisibleStyle={ring(true)} role="button" onPress={()=>{c.show(e().kind==="diff"?"diff":"log",e().id)}} style={{...row,gap:7,borderRadius:7,paddingVertical:3}}>
-                  <Icon name={e().kind==="action"?"activity":e().kind==="diff"?"file_diff":e().data.ok?"check":"circle_alert"} size={14}
-                    color={e().kind==="action"?t().blue:e().data.ok?t().green:t().orange}/>
-                  <Text style={{...muted(12,500),numberOfLines:1,flexShrink:1}}>{e().data.label}</Text>
+                <View focusVisibleStyle={ring(true)} role="button" testID={"operation-"+e().id} onPress={()=>c.show(e().kind==="diff"?"diff":"log",e().id)}
+                  style={{...row,...motion(90),gap:7,borderRadius:7,padding:5}} hoverStyle={{backgroundColor:t().hover}}>
+                  <StatusIcon op={e()}/>
+                  <Text style={{...muted(12,500),numberOfLines:1,flex:1}}>{operationTitle(e())}</Text>
                   <If when={e().data.via}><Text style={muted(11)}>{e().data.via}</Text></If>
                   <If when={e().kind==="diff"}><Pin c={c} source={{kind:"diff",session:c.sid(),id:e().id}}/><Source c={c} label={"Diff · "+e().data.label} value={e().data.body}/></If>
-                  <Text style={muted(11)}>{e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未完成"):e().kind==="diff"?"查看 Diff":e().data.ok?"":"未执行成功"}</Text>
+                  <Text style={muted(11)}>{e().kind==="diff"?"查看 Diff":e().result==="active"&&turn().state==="waiting"?"等待审批":resultLabel[e().result]}</Text>
                   <Icon name="chevron_right" size={12}/>
                 </View>
                 }</Each>

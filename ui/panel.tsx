@@ -1,3 +1,4 @@
+import {ExecutionLog} from "./executionView";
 import {reveal} from "./surfaces";
 import {ring,motion} from "./common";
 import {Results} from "./results";
@@ -71,26 +72,12 @@ function Changes(props:Props){
 
 function Log(props:Props){
   const {c}=props;
-  const opened=c.focusEvent;
   return <View style={{flex:1}}>
     <View style={{...row,padding:14}}>
-      <Text style={{...muted(12,550),flex:1}}>执行记录</Text>
+      <Text style={{...muted(12,500),flex:1}}>本会话 · {c.events().length} 条记录</Text>
       <Button icon="terminal" label="打开系统终端" action={()=>void c.act("terminal",{session:c.sid(),cwd:c.cwd()})}/>
     </View>
-    <Scroll style={{flex:1}} contentStyle={{padding:12,gap:8}}>
-      <Each of={c.events().slice().reverse()} key={e=>e.id}>{e=>
-        <View style={{backgroundColor:t().fill,borderRadius:10,padding:12,gap:10}}>
-          <View focusVisibleStyle={ring(true)} role="button" onPress={()=>opened.set(opened()===e().id?0:e().id)} style={{...row,gap:8}}>
-            <Icon name={e().kind==="action"?"activity":e().data.ok?"check":"circle_alert"} color={e().data.ok?t().green:t().orange} size={14}/>
-            <Text style={{...text(12,500),flex:1}}>{e().data.label}</Text><Text style={muted(11)}>#{e().turn}</Text>
-            <Icon name={opened()===e().id?"chevron_down":"chevron_right"} size={13}/>
-          </View>
-          <If when={opened()===e().id&&(e().data.body||e().data.tail)}>
-            <View selectable><Text style={{...text(12,400,t().copy),fontFamily:"Menlo",lineHeight:19}}>{e().data.body||e().data.tail}</Text></View>
-          </If>
-        </View>
-      }</Each>
-    </Scroll>
+    <ExecutionLog c={c}/>
   </View>;
 }
 import {Git} from "./repository";

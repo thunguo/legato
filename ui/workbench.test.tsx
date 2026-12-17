@@ -120,6 +120,64 @@ test("activity counts execution only, grouped by workflow and gated on a live wo
 });
 
 import {activityGroups} from "./workbench";
+import {executionIndex,feedbackTitle,outputText,progressLabel,shortTitle} from "./execution";
+import type {Activity} from "./client";
+
+function event(id:number,label:string,ok:boolean,turn=1,kind:Activity["kind"]="tool",key="",status?:string):Activity{
+  return {id,turn,kind,data:{key,label,ok,status,path:"",body:""}};
+}
+
+test("execution · retry attribution stays inside the same successful turn, project and adapter",()=>{
+  const batch=[event(1,"运行 cargo test",false),event(2,"运行 cargo test",true)];
+  const show=()=>executionIndex(batch,[{turn:1,state:"done"},{turn:2,state:"done"}]).byTurn.get(1)!;
+  expect(feedbackTitle(show())).toBe("已完成 1 项操作");
+  expect(show().items[0].result).toBe("retried");
+  expect(batch[0].data.ok).toBe(false);
+  expect(executionIndex(batch,[{turn:1,state:"failed"}]).byTurn.get(1)?.failed).toBe(1);
+  batch[1].data.via="other";
+  expect(show().failed).toBe(1);
+  batch[1].data.via="";
+  batch[1].data.root="/other";
+  expect(show().failed).toBe(1);
+  batch[1].data.root="";
+  batch[1].turn=2;
+  expect(show().failed).toBe(1);
+});
+
+test("execution · different arguments, a failed read and a later success are independent",()=>{
+  const batch=[event(1,"/bin/bash -c 'check alpha'",false),event(2,"/bin/bash -c 'check beta'",true),
+    event(3,"原生读取 a",false),event(4,"原生读取 a",true)];
+  batch[0].data.body="bash: syntax error";
+  const report=executionIndex(batch,[{turn:1,state:"done"}]).byTurn.get(1)!;
+  expect(feedbackTitle(report)).toBe("2 项操作未成功");
+  expect(report.success).toBe(2);
+  expect(shortTitle("/bin/zsh -lc '/opt/bin/git status --short'")).toBe("运行 git");
+  expect(shortTitle("运行 pnpm test · .")).toBe("运行 pnpm");
+  expect(progressLabel(batch[2].data.label)).toBe("正在读取文件");
+  expect(outputText("运行 test","运行 test · 未完成\n失败")).toBe("失败");
+});
+
+test("execution · a late ACP update cannot reopen a closed call or consume the next turn",()=>{
+  const batch=[event(1,"读取 a",false,1,"action","x","in_progress"),
+    event(2,"原生工具",false,1,"action","x","completed"),event(3,"原生工具",false,1,"action","x","in_progress"),
+    event(4,"检查",false,2,"action","x","failed"),event(5,"读取 b",false,2,"action")];
+  const {events,byTurn}=executionIndex(batch,[{turn:1,state:"done"},{turn:2,state:"running"}]);
+  expect(events.length).toBe(3);
+  expect(events[0].data.label).toBe("读取 a");
+  expect(byTurn.get(1)?.success).toBe(1);
+  expect(byTurn.get(2)?.failed).toBe(1);
+  expect(byTurn.get(2)?.active.length).toBe(1);
+});
+
+test("execution · disjoint actions without a result stay unknown, diffs and interaction requests stay separate",()=>{
+  const batch=[event(1,"原生写入 a",false,1,"action","x"),event(2,"修改 a",true,1,"diff","x"),
+    event(3,"未回执",false,1,"action"),event(4,"未回执",false,1,"action")];
+  const {events,byTurn}=executionIndex([...batch,{kind:"interaction",turn:1,id:5,data:{label:"询问",request:1,phase:"waiting"}}],[{turn:1,state:"done"}]);
+  expect(events[0].kind).toBe("diff");
+  expect(events.length).toBe(3);
+  expect(feedbackTitle(byTurn.get(1))).toBe("2 项未收到结果");
+});
+
 test("adjacent tool calls group only across confirmed successes",()=>{
   const events=["读取 a","搜索 b","读取失败","读取 c","读取 d","运行 test","运行 build"].map((label,id)=>({
     id,kind:id===4?"action":"tool",data:{label,ok:id!==2},

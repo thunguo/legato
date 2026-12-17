@@ -6,24 +6,27 @@ const session={session:1,title:"兼容旧客户端",cwd:"/sample/Legato",updated
 const current={...session,turns:[] as object[],messages:[] as object[],guidance:[],kept:[],capacities:[],bindings:[],activity:[],versions:[],queue:{entries:[],token:""},tasks:{items:[],rev:1},policy:{mode:"manual",target:"",rev:1}};
 const sessions=[session,...["历史与进度","对照两个回答","运行中的任务"].map((title,i)=>({...session,title,session:i+3}))];
 const team=hub.map(h=>({harness:h.id,model:"",effort:"",access:"read"}));
+const evidence=(ok:number)=>({kind:"tool",label:"运行 pnpm test · .",body:"运行 pnpm test · . · "+(ok?"完成\n通过":"未完成\n示例检查失败"),ok});
 const members=team.map((prefs,slot)=>({slot,prefs,session:10+slot,kind:"original",turn:10+slot,state:"done",
   reply:(slot?"建议保留旧响应，并在新协议下切换。":"建议独立维护两个版本。")+"\n\n```ts\nconst version = "+(slot+1)+"\n```",
-  patches:[{path:"client.ts",patch:"--- a/client.ts\n+++ b/client.ts\n@@ -1 +1 @@\n-old\n+v"+(slot+1)}],checks:[]}));
+  patches:[{path:"client.ts",patch:"--- a/client.ts\n+++ b/client.ts\n@@ -1 +1 @@\n-old\n+v"+(slot+1)}],checks:slot?[evidence(0),evidence(1)]:[]}));
 const round={anchor:9,session:4,mode:"compare",state:"choice",prompt:"对照两个方案",meta:{team,limit:1,steps:1},members,lines:[]};
 const read={access:"read",model:"",effort:"",profile:""};
 const task=(turn:number,state="done")=>({turn,state,harness:"codex",prompt:"第 "+turn+" 轮 · 校验兼容性",options:read});
 const nodes=["梳理调用方","更新接口","复核兼容性"].map((title,i)=>({id:"n"+(i+1),kind:i===1?"write":"read",harness:hub[i%2].id,title,deps:i?["n"+i]:[],prompt:title}));
 const graph={title:"接口兼容",nodes};
-const flow={id:7,session:1,rev:2,after:0,title:graph.title,versions:[graph,{...graph,title:"兼容性检查"}],requests:[],events:[],runs:[{id:1,version:1,steps:{n1:{state:"done",pass:true},n2:{state:"done",pass:true},n3:{state:"active"}},state:"running"}]};
+const flow={id:7,session:1,rev:2,after:0,title:graph.title,versions:[graph,{...graph,title:"兼容性检查"}],requests:[],events:[],runs:[{id:1,version:1,steps:{n1:{state:"done",pass:true},n2:{state:"done",pass:true,version:1,evidence:[evidence(0)]},n3:{state:"active"}},state:"running"}]};
 const spec={name:"每日兼容性检查",trigger:"daily",time:"09:00",access:"read",harness:"codex",team:[],cwd:session.cwd,prompt:"检查客户端",dirs:[],commands:[],policy:"merge"};
 const terminalCommand="pnpm run test --filter compatibility --filter sdk-legacy --filter service-client --filter tests-last-argument";
 let fileAttempt=0,held=false,loseOnce=false,submitted="",actions=0;
 const history=Array.from({length:1000},(_,i)=>task(i+1));
 const messages=history.map(({turn})=>({turn,seq:turn,role:"assistant",body:"已核对历史记录 "+turn+"。"}));
 let ticks=0;
+let executionFixture:Partial<typeof current>|null=null;
 function snapshot(id:number){
   const active=id===3?hub.map((h,i)=>({session:3,turn:1001+i,harness:h.id,state:"running"})):id===5?[{session:5,turn:5,harness:"codex",state:"running"}]:[];
   const detail={...current,session:id};
+  if(executionFixture&&id===1)return {...initial,work:{...initial.work,items:[]},inbox:[],sessions,current:{...detail,...executionFixture}};
   if(id===3){
     const progress=++ticks;
     detail.turns=[...history,{...task(1001,"running"),streamCursor:progress,partial:"执行中 · "+progress},{...task(1002,"running"),harness:"claude",partial:"另一条进度 · "+progress}];
@@ -110,6 +113,7 @@ export const Runtime={request:async(raw:string)=>{
   const q=JSON.parse(raw);
   if(q.op==="media"&&q.name==="slow.txt")await new Promise(resolve=>setTimeout(resolve,1750));
   if(q.op==="desk"&&q.action==="loadUI"){
+    executionFixture=JSON.parse(await Storage.getItem("demo-execution")||"null");
     const state=await Storage.getItem("demo-restore");
     if(state)return JSON.stringify({data:JSON.parse(state)});
   }

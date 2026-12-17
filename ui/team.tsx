@@ -1,3 +1,5 @@
+import {Evidence,FailureDetail} from "./executionView";
+import {commandRetries,progressLabel} from "./execution";
 import {Segments} from "./controls";
 import {Pin} from "./references";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
@@ -153,8 +155,9 @@ function Compare(p:GroupProps){
     </If>
     <If when={!short()&&main()}><Tabs anchor={p.g.anchor} members={p.g.members} selected={main()!.session} choose={selectMember}/></If>
     <View style={{flexDirection:short()?"row":"column",gap:10}}>
-      <Each of={short()?p.g.members:p.g.members.filter(m=>m.session===main()?.session)} key={m=>m.session}>{m=>
-        <View style={{...card(),padding:14,gap:9,borderRadius:14,minWidth:0,flex:short()?1:undefined,
+      <Each of={short()?p.g.members:p.g.members.filter(m=>m.session===main()?.session)} key={m=>m.session}>{m=>{
+        const retried=computed(()=>commandRetries(m().checks,m().state==="done"));
+        return <View style={{...card(),padding:14,gap:9,borderRadius:14,minWidth:0,flex:short()?1:undefined,
           borderColor:p.g.picked===m().session?t().blue:t().border}}>
           <View style={{...row,gap:6}}>
             <Icon name={m().prefs.harness} size={18}/>
@@ -165,18 +168,15 @@ function Compare(p:GroupProps){
             <Text style={{...muted(11),numberOfLines:1}}>{[m().kind==="fuse"?"融合方案":m().kind==="review"?"交叉审查":"",m().prefs.model,m().prefs.effort].filter(Boolean).join(" · ")}</Text>
           </If>
           <If when={m().reply}><Answer body={m().reply}/></If>
-          <If when={m().error}><Text style={text(12,400,t().orange)}>{m().error}</Text></If>
-          <If when={m().state!=="done"&&m().activity}><Text style={muted(12)}>{m().activity}</Text></If>
+          <If when={m().error}><FailureDetail error={m().error||""}/></If>
+          <If when={m().state==="running"&&m().activity}><Evidence label={m().activity||""} summary={progressLabel(m().activity||"")}/></If>
           <If when={p.g.state==="running"&&["waiting","running","queued"].includes(m().state)}>
             <Link label={"停止 "+letter(m().slot)} action={()=>void c.act("cancel",{id:m().turn})}/>
           </If>
           <If when={m().state==="waiting"}><Link label="前往收件箱" accent action={()=>c.openInbox({turn:m().turn})}/></If>
           <If when={m().checks.length}>
-            <Each of={m().checks}>{check=>
-              <View style={{gap:4}}>
-                <Text style={text(12,500,check().ok?t().green:t().orange)}>{check().label} · {check().ok?"通过":"未通过"}</Text>
-                <If when={p.g.flow&&check().body}><Answer body={check().body}/></If>
-              </View>
+            <Each of={m().checks} key="index">{(check,i)=>
+              <Evidence id={"candidate-check-"+m().slot+"-"+i()} label={check().label} body={check().body} retried={retried().has(i())} ok={!!check().ok} status={check().ok?"通过":"未通过"}/>
             }</Each>
           </If>
           <If when={m().patches.length}>
@@ -203,7 +203,7 @@ function Compare(p:GroupProps){
             </View>
           </If>
         </View>
-      }</Each>
+      }}</Each>
     </View>
     <If when={p.g.meta.mix?.length}><Text style={muted(12)}>已组合 · {p.g.meta.mix?.join(" / ")}</Text></If>
     <If when={p.g.state==="choice"}>

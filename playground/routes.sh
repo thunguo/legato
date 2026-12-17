@@ -26,6 +26,7 @@ cd "$stage"
 "$nsh" check
 case "${1:-test}" in
   check) ;;
+  unit) "$nsh" test ui/workbench.test.tsx "${@:2}" ;;
   test) "$nsh" test Routes.test.tsx "${@:2}" ;;
   native) "$nsh" test --target macos Routes.test.tsx "${@:2}" ;;
   perf) "$nsh" test --target macos --fps -v Routes.test.tsx "${@:2}" ;;
