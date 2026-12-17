@@ -25,7 +25,7 @@ export type Route={id:string;reason:string;by?:string;eligible:string[];classifi
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
-export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;releaseDate?:string|null};
+export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;defaultEffort?:string;releaseDate?:string|null};
 export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
@@ -312,6 +312,7 @@ export function client() {
     });
   };
   const configs=signal<Record<string,{model:string;effort:string}>>({});
+  const previousModel=(h:Harness)=>configs()[[sid(),cwd(),h].join(":")]??{model:"",effort:""};
   const config=computed(()=>({model:instance()?.model??configs()[key()]?.model??"",effort:instance()?.effort??configs()[key()]?.effort??""}));
   const configure=(model:string,effort="")=>multi()?tune({model,effort}):configs.set({...configs(),[key()]:{model,effort}});
   function tune(changes:Partial<Instance>){
@@ -321,14 +322,14 @@ export function client() {
     const p=team()[i];if(!p||pending())return;
     index.set(i);choice.set({harness:p.harness,plan:false});queue.set(false);
   }
-  // The picker edits a private list. Nothing here changes the active recipients until Done.
+  // Membership is edited locally and applied when the picker closes outside.
   function recipients():Instance[]{
     if(multi())return team().slice();
     if(target()==="auto")return [];
     return [{...config(),profile:profile(),harness:target(),access:access()}];
   }
   function newRecipient(h:Harness):Instance{
-    return {harness:h,model:"",effort:"",access:cwd()&&h!=="pi"&&access()==="ask"?"ask":"read"};
+    return {harness:h,...previousModel(h),access:cwd()&&h!=="pi"&&access()==="ask"?"ask":"read"};
   }
   function applyRecipients(next:Instance[]){
     if(pending()||!next.length||next.length>4||next.some(m=>m.harness==="auto"))return;
@@ -378,24 +379,55 @@ export function client() {
   }
   const catalog=signal<Partial<Record<Harness,Model[]>>>({}),loading=signal(false);
   const catalogErrors=signal<Record<string,string>>({});
-  const loadingIds=new Set<string>();
-  let modelSpace=desk().id,modelGeneration=0;
-  effect(()=>{
-    const space=desk().id;
-    if(space===modelSpace)return;
-    modelSpace=space;modelGeneration++;
-    loadingIds.clear();loading.set(false);catalog.set({});catalogErrors.set({});modelOpen.set(false);
-  });
-  async function loadModels(h=target(),force=false){
-    if(h==="auto"||loadingIds.has(h)||(!force&&catalog()[h]))return;
-    const generation=modelGeneration,space=desk().id;
-    loadingIds.add(h);loading.set(true);catalogErrors.set({...catalogErrors(),[h]:""});
-    try{
-      const rows=await request<Model[]>("models",{harness:h,_space:desk().id});
-      if(!stopped&&generation===modelGeneration&&space===desk().id)catalog.set({...catalog(),[h]:(rows||[]).filter(x=>x.id&&x.title).map(m=>({...m,levels:m.levels||[]}))});
-    }catch(e){if(!stopped&&generation===modelGeneration&&space===desk().id)catalogErrors.set({...catalogErrors(),[h]:(e as Error).message})}
-    finally{if(generation===modelGeneration){loadingIds.delete(h);loading.set(loadingIds.size>0)}}
+  const loadingIds=new Map<string,object>(),loadedAt=new Map<string,number>();
+  const sources=new Map<string,string>();
+  // Connection checks already persist a catalog. Reuse it on the first frame,
+  // but don't replace a more recent native read on every chat snapshot.
+  function syncCatalog(agents:Agent[],space:string){
+    // Drop pending request tokens before seeding the new workspace. This also
+    // invalidates old replies if we return to the original workspace quickly.
+    if(space!==desk().id){
+      sources.clear();loadedAt.clear();loadingIds.clear();
+      catalog.set({});catalogErrors.set({});modelOpen.set(false);
+    }
+    const present=new Set(agents.map(a=>a.id));
+    for(const h of sources.keys())if(!present.has(h)){
+      sources.delete(h);loadedAt.delete(h);loadingIds.delete(h);
+      catalog.set({...catalog(),[h]:undefined});
+    }
+    for(const a of agents){
+      const h=a.id,stamp=JSON.stringify([a.path,a.args,a.usable,a.cap?.version,a.cap?.checked]);
+      if(sources.get(h)===stamp)continue;
+      sources.set(h,stamp);loadingIds.delete(h);loadedAt.delete(h);
+      const saved=a.usable?a.cap?.models:undefined;
+      catalog.set({...catalog(),[h]:saved});
+      catalogErrors.set({...catalogErrors(),[h]:""});
+      if(saved)loadedAt.set(h,(a.cap?.checked||0)*1000);
+    }
+    loading.set(loadingIds.size>0);
   }
+  async function loadModels(h=target(),force=false){
+    if(h==="auto"||loadingIds.has(h)||unavailable(h))return;
+    const native=h==="codex"||h==="claude";
+    if(!force&&catalog()[h]&&(!native||Date.now()-(loadedAt.get(h)||0)<180000))return;
+    const token={},space=desk().id;
+    loadingIds.set(h,token);loading.set(true);catalogErrors.set({...catalogErrors(),[h]:""});
+    try{
+      const rows=await request<Model[]>("models",{harness:h,_space:space});
+      if(stopped||space!==desk().id||loadingIds.get(h)!==token)return;
+      loadedAt.set(h,Date.now());
+      catalog.set({...catalog(),[h]:(rows||[]).filter(x=>x.id&&x.title).map(m=>({...m,levels:m.levels||[]}))});
+    }catch(e){if(!stopped&&space===desk().id&&loadingIds.get(h)===token)catalogErrors.set({...catalogErrors(),[h]:(e as Error).message})}
+    finally{if(loadingIds.get(h)===token){loadingIds.delete(h);loading.set(loadingIds.size>0)}}
+  }
+  const modelSpace=computed(()=>desk().id);
+  effect(()=>{
+    if(!ready()||page()!=="chat")return;
+    modelSpace();
+    const ids=multi()?team().map(v=>v.harness):[target()];
+    // Read only the current recipients. Switching the target never waits for this.
+    untracked(()=>{for(const h of new Set(ids))void loadModels(h)});
+  });
   function openModels(force=false){
     if(page()!=="chat"||target()==="auto"||pending())return;
     modelOpen.set(true);
@@ -544,6 +576,7 @@ export function client() {
             f.after=ordered.findLast(t=>t.turn<f.after)?.turn||0;
           }
         }
+        syncCatalog(snapshot.hub,snapshot.desk.id);
         data.set(snapshot);
         if(snapshot.opened){
           const [place,num,source="default"]=snapshot.opened.split(":");
@@ -715,6 +748,13 @@ export function client() {
     teams.set({...teams(),[sid()]:[]});index.set(0);mode.set("compare");targets.set(sid(),{harness,plan});
     choice.set({harness,plan});
     error.set(""); queue.set(false);
+  }
+  function togglePlan(){
+    if(pending())return;
+    if(multi()||target()!=="codex"){select("codex",true);return}
+    if(access()==="full")permission("ask");
+    const next={harness:"codex",plan:!choice().plan};
+    targets.set(sid(),next);choice.set(next);queue.set(false);
   }
   let readSerial=0;
   function loc(){
@@ -1031,7 +1071,7 @@ export function client() {
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
-    showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,go,act,send,pick};
+    showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,togglePlan,go,act,send,pick};
 }
 export type Client = ReturnType<typeof client>;
 

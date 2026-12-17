@@ -28,7 +28,7 @@ test("desktop session sends, switches and answers", async () => {
   await app.press("新会话");await app.wait(850);
   await app.press("id:target");await app.waitFor("id:toggle-multi");
   await app.press("id:pick-codex");
-  await app.press("id:target");await app.waitFor("id:toggle-multi");
+  await app.press("id:references");await app.waitFor("id:plan");
   await app.press("id:plan");
   await app.type("id:composer","第四轮 · 确认需要兼容的版本");
   await app.press("id:send");

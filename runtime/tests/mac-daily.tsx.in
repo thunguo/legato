@@ -16,7 +16,7 @@ test("daily use with a real isolated worker", async()=>{
  await press("send");await wait("id:edit-turn-1");
  await press("context");await press("keep-1");await wait("取消固定");await snap("USAGE");
  await press("close-panel");
- await press("target");await app.wait(250);await press("plan");
+ await press("references");await app.wait(250);await press("plan");
  await type("尚未发送的草稿");
  await press("edit-turn-1");await app.clear("id:edit-text");
  await app.type("id:edit-text","改为核对第二版");
@@ -34,7 +34,6 @@ test("daily use with a real isolated worker", async()=>{
  expect(app.shows("note.txt (2)")).toBe(false);await wait("note.txt");
  await app.press("image.png");await snap("ATTACH");
  await type("留待下次继续");
- await press("target");await app.wait(260);await press("toggle-multi");await press("duplicate-0");await press("apply-team");
- await press("team-mode");await press("mode-talk");
+ await press("target");await app.wait(260);await press("toggle-multi");await press("duplicate-0");await app.hover("id:team-mode");await press("mode-talk");await app.press("id:sheet-shield",{position:{x:8,y:30}});
  await app.wait(750);
 },100000);

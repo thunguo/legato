@@ -2,13 +2,17 @@ import {View,Text,Overlay,Canvas,Scroll,signal,cleanup,windowSize,type JSX,type 
 import {row,Icon,text,muted,theme as t,flyout,motion,quiet} from "./common";
 
 // Capture the outside press before it reaches the composer, including its Send button.
+export function SheetShield(p:{close:()=>void}){
+  return <Overlay testID="sheet-shield" focusable={false} onPress={p.close} style={{position:"absolute",top:0,bottom:0,left:0,right:0}}/>;
+}
+
 export function Sheet(p:{anchor:ViewRef;close:()=>void;back?:()=>void;top?:boolean;end?:boolean;width:number;children:JSX.Element}){
   const shown=signal(false),above=signal(!!p.top),height=signal(windowSize().height);
   const frame=requestAnimationFrame(()=>shown.set(true));
   cleanup(()=>cancelAnimationFrame(frame));
   const ready=()=>shown()||quiet();
   return <>
-    <Overlay testID="sheet-shield" focusable={false} onPress={p.close} style={{position:"absolute",top:0,bottom:0,left:0,right:0}}/>
+    <SheetShield close={p.close}/>
     <Overlay anchor={p.anchor} testID="sheet-surface" placement={p.top?"top":"bottom"} offset={6} margin={12} align={p.end?"end":"start"}
       onPosition={e=>{above.set(e.placement==="top");height.set(e.available.height)}}
       onCancel={()=>p.back?p.back():p.close()}

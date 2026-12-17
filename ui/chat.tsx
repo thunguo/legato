@@ -9,7 +9,7 @@ import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
 import {List,type ListRef} from "nsh";
 import {ContextButton} from "./budget";
-import {Target} from "./recipients";
+import {composerPicker} from "./recipients";
 import {activityGroups,levelName,terminalReply} from "./workbench";
 import {letter,accessName} from "./client";
 import {ReviewCard} from "./review";
@@ -18,7 +18,7 @@ import { View, Text, Image, Scroll, Clipboard, signal, computed, effect, cleanup
 import { Attachments,Pin,References,SentImages } from "./references";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
-import { Permission, Models, TeamMode } from "./options";
+import { Permission } from "./options";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { Input, TextView } from "nsh/base";
 import { type Client, type InteractionActivity, type Harness, type Turn, type CodexStatus, nameOf, states,folderName } from "./client";
@@ -35,6 +35,7 @@ function Composer(p:Props) {
   let input:InputRef|undefined;
   const focused=signal(false),height=signal(48);
   const focus=()=>input?.focus();
+  const Picker=composerPicker(c,focus);
   const suggest=suggestions(c,()=>input,focused);
   const Choices=suggest.Choices;
   effect(()=>{
@@ -165,9 +166,7 @@ function Composer(p:Props) {
             borderWidth:0,padding:0,placeholderColor:t().muted,caretColor:t().blue}}/>
         <View style={{...row,gap:c.chatWidth()<510?1:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus}/>
-          <Target c={c} focus={focus}/>
-          <If when={c.multi()&&!c.inDiscussion()}><TeamMode c={c} focus={focus}/></If>
-          <If when={c.target()!=="auto"} else={<Text style={muted(12)}>跟随路由</Text>}><Models c={c}/></If>
+          <Picker/>
           <View style={{flex:1}}/>
           <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <If when={!c.sid()&&!c.planning()}>

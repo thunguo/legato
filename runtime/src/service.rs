@@ -58,7 +58,9 @@ fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
             return db.end(job.id, "failed", "执行者配置已变更，请重新选择", false);
         };
         for k in ["model", "effort"] {
-            if crate::hub::s(&job.options[k]).is_empty() {
+            // The composer resolves a profile when it is selected. An explicit
+            // empty value means the user switched back to the tool default.
+            if job.options["modelSelected"] != true && crate::hub::s(&job.options[k]).is_empty() {
                 job.options[k] = p[k].clone();
             }
         }

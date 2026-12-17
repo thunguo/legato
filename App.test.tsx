@@ -80,6 +80,12 @@ test("home callout leaves room for the composer in a narrow split",async()=>{
 // window finishes closing. Let it detach before opening the next one.
 function composerControls(app:Awaited<ReturnType<typeof open>>){
   return async(name:string)=>{
+    if(name==="close-picker"){
+      const send=app.layout("id:send")!;
+      await app.press("id:sheet-shield",{position:{x:send.x+send.width/2,y:send.y+send.height/2}});
+      await app.waitUntil(()=>!app.shows("id:model-picker"));
+      return;
+    }
     if(name==="target"){
       await app.waitUntil(()=>!app.shows("id:toggle-multi"));
       await app.wait(250);
@@ -87,12 +93,12 @@ function composerControls(app:Awaited<ReturnType<typeof open>>){
     await app.waitFor("id:"+name);
     const wasSingle=name==="toggle-multi"&&app.shows("id:pick-codex");
     await app.press("id:"+name);
-    if(name.startsWith("pick-")||name==="apply-team"){
+    if(name.startsWith("pick-")){
       await app.waitUntil(()=>!app.shows("id:toggle-multi"));
     }
     if(name==="target"||name==="toggle-multi"){
       await app.waitFor("id:toggle-multi");
-      if(name==="toggle-multi")await app.waitFor(wasSingle?"id:apply-team":"id:pick-codex");
+      if(name==="toggle-multi")await app.waitFor(wasSingle?"id:uniform":"id:pick-codex");
       await app.wait(250);
     }
   };
@@ -113,9 +119,12 @@ test("draft survives switching harness and checking the inbox",async()=>{
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
   await id("target");
   if(app.shows("id:recipient-0"))await id("toggle-multi");
-  await id("pick-codex");
-  await id("target");
+  await id("pick-auto");
+  await id("references");
   await id("plan");
+  await app.waitFor("id:exit-plan");
+  expect(app.texts()).toContain("Codex");
+  await id("exit-plan");
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
 },15000);
 
@@ -187,7 +196,7 @@ test("a narrow split keeps the model control and composer inside the conversatio
   expect(app.value("id:composer")).toBe("未发送的分工草稿");
 },45000);
 
-test("recipient changes are staged, copies are independent and Escape cancels",async()=>{
+test("recipient changes save on outside click, copies are independent and Escape cancels",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
   await app.waitFor("id:composer");await app.press("新会话");
   const id=composerControls(app);
@@ -199,17 +208,17 @@ test("recipient changes are staged, copies are independent and Escape cancels",a
   expect(has("add-codex")).toBe(false);
   await id("toggle-multi");
   expect(has("pick-auto")).toBe(false);
-  await id("recipient-0");expect(app.enabled("id:apply-team")).toBe(false);
+  await id("remove-0");expect(has("recipient-0")).toBe(false);
   await app.keyboard.press("escape");expect(has("toggle-multi")).toBe(false);
   await id("target");await id("toggle-multi");await id("duplicate-0");
-  expect(has("recipient-1")).toBe(true);expect(has("team-mode")).toBe(false);
-  await id("apply-team");expect(has("team-mode")).toBe(true);
+  expect(has("recipient-1")).toBe(true);expect(has("team-mode")).toBe(true);
+  await id("close-picker");expect(has("team-summary")).toBe(true);
   await id("target");await id("duplicate-1");await id("duplicate-0");
   expect(has("recipient-3")).toBe(true);expect(has("duplicate-0")).toBe(false);
   await app.keyboard.press("escape");await id("target");
   expect(has("recipient-1")).toBe(true);expect(has("recipient-2")).toBe(false);
-  await id("recipient-0");await id("apply-team");
-  expect(has("team-mode")).toBe(false);
+  await id("remove-0");await id("close-picker");
+  expect(has("team-summary")).toBe(false);
   expect(app.value("id:composer")).toBe("保留这个草稿");
 },45000);
 
@@ -222,14 +231,21 @@ test("composer popovers keep the team and draft when dismissed or changed",async
   await id("target");
   if(has("recipient-0"))await id("toggle-multi");
   await id("pick-codex");await id("target");await id("toggle-multi");
-  await id("duplicate-0");await id("apply-team");
-  await id("team-mode");expect(has("mode-compare")).toBe(true);
-  await app.keyboard.press("escape");expect(has("mode-talk")).toBe(false);
-  await id("team-mode");await id("mode-talk");
-  expect(app.texts()).toContain("讨论");
-  await id("team-mode");await id("mode-compare");
-  expect(app.texts()).toContain("并行");
-  await id("target");expect(has("recipient-1")).toBe(true);
+  await id("duplicate-0");
+  expect(has("mode-talk")).toBe(false);
+  await app.hover("id:team-mode");await app.waitFor("id:mode-talk");
+  expect(app.texts().some(t=>t.includes("轮流发言"))).toBe(true);
+  await id("mode-talk");await id("close-picker");
+  const discussing=()=>app.texts().some(t=>t.startsWith("只读讨论 · A · "));
+  expect(discussing()).toBe(true);
+  await id("target");await id("team-mode");await id("mode-compare");
+  await app.keyboard.press("escape");expect(discussing()).toBe(true);
+  await id("target");await id("team-mode");await id("mode-compare");await id("close-picker");
+  expect(discussing()).toBe(false);
+  await app.hover("id:models");
+  await app.waitFor("id:recipient-1");
+  await app.hover("id:recipient-0");
+  await app.waitFor("id:model-default");
   await app.keyboard.press("escape");
   await id("references");expect(app.texts()).toContain("引用会话或结果");
   await app.keyboard.press("escape");

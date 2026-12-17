@@ -19,6 +19,23 @@ fn setup() -> (TempDir, Store) {
 fn group(mode: &str) -> Value {
     json!({"text":"inspect","mode":mode,"team":[{"harness":"codex","model":"one","access":"ask"},{"harness":"codex","model":"two","access":"ask"}]})
 }
+#[test]
+fn only_composer_members_override_profile_defaults_with_empty_strings() {
+    let (_tmp, mut db) = setup();
+    let prefs = json!({"harness":"codex","profile":"review","model":"","effort":""});
+    super::rounds::enqueue(&db.db, 1, &prefs, "workflow").unwrap();
+    let job = db.claim().unwrap().unwrap();
+    assert_ne!(job.options["modelSelected"], true);
+    complete(&mut db, &job, "ok");
+
+    let mut request = group("compare");
+    request["team"][0] = prefs;
+    db.launch_round(1, &request).unwrap();
+    db.advance().unwrap();
+    let job = db.claim().unwrap().unwrap();
+    assert_eq!(job.options["profile"], "review");
+    assert_eq!(job.options["modelSelected"], true);
+}
 fn complete(db: &mut Store, job: &Job, answer: &str) {
     db.commit(job, "source", &format!("thread-{}", job.sid), answer)
         .unwrap();

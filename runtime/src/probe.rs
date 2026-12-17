@@ -3,7 +3,7 @@
 use crate::{
     catalog, connectors,
     db::Store,
-    hub::{agent, fingerprint, s},
+    hub::{agent, fingerprint, list, s},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -197,8 +197,28 @@ pub(crate) fn model(raw: &Value, id: Value, title: &Value, levels: Value) -> Val
     let date = ["releaseDate", "release_date", "releasedAt", "released_at"]
         .iter()
         .find_map(|key| raw[*key].as_str().filter(|v| v.len() <= 40));
-    let mut row = json!({"id":id,"title":title,"levels":levels,"releaseDate":date,
+    // Only publish values accepted by both the single and team dispatch paths.
+    let mut supported = Vec::new();
+    for level in list(&levels) {
+        let value = level
+            .as_str()
+            .unwrap_or_else(|| s(&level["reasoningEffort"]));
+        if matches!(
+            value,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) && !supported.contains(&value)
+        {
+            supported.push(value);
+        }
+    }
+    let mut row = json!({"id":id,"title":title,"levels":supported,"releaseDate":date,
         "isDefault":raw["isDefault"].as_bool().unwrap_or(false)});
+    if let Some(level) = ["defaultReasoningEffort", "defaultEffort"]
+        .iter()
+        .find_map(|key| raw[*key].as_str().filter(|v| supported.contains(v)))
+    {
+        row["defaultEffort"] = json!(level);
+    }
     if let Some(window) = raw["contextWindow"].as_u64() {
         row["window"] = json!(window);
     }
@@ -233,8 +253,15 @@ mod tests {
     #[test]
     fn catalog_keeps_default_model_context_and_image_capabilities() {
         let raw = json!({"model":"a","displayName":"A","contextWindow":192000,
-            "isDefault":true,"inputModalities":["text","image"],"releaseDate":"2026-12-03"});
-        let row = model(&raw, raw["model"].clone(), &raw["displayName"], json!([]));
+            "isDefault":true,"defaultReasoningEffort":"high","inputModalities":["text","image"],"releaseDate":"2026-12-03"});
+        let row = model(
+            &raw,
+            raw["model"].clone(),
+            &raw["displayName"],
+            json!([{"reasoningEffort":"high"},"high","other"]),
+        );
+        assert_eq!(row["levels"], json!(["high"]));
+        assert_eq!(row["defaultEffort"], "high");
         assert_eq!(row["isDefault"], true);
         assert_eq!(row["window"], 192000);
         assert_eq!(row["modalities"], json!(["text", "image"]));

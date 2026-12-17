@@ -172,6 +172,142 @@ fn pi_cmd(p: &mut Process, cmd: &str, mut v: Value) -> Result<Value> {
         ensure!(Instant::now() < end, "Pi RPC 超时");
     }
 }
+fn model_option(source: &Value) -> Option<&Value> {
+    list(&source["configOptions"])
+        .iter()
+        .find(|v| v["category"] == "model" || v["id"] == "model")
+}
+
+fn effort_option(source: &Value) -> Option<&Value> {
+    list(&source["configOptions"]).iter().find(|v| {
+        !s(&v["id"]).is_empty()
+            && (v["category"] == "thought_level"
+                || matches!(s(&v["id"]), "thought_level" | "reasoning_effort" | "effort"))
+    })
+}
+
+fn options(option: &Value) -> impl Iterator<Item = &Value> {
+    list(&option["options"]).iter().flat_map(|g| {
+        if g["options"].is_array() {
+            list(&g["options"])
+        } else {
+            std::slice::from_ref(g)
+        }
+    })
+}
+
+fn current_model(session: &Value) -> &str {
+    model_option(session)
+        .and_then(|opt| opt["currentValue"].as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| s(&session["models"]["currentModelId"]))
+}
+
+fn declared_levels(model: &Value) -> Option<&Vec<Value>> {
+    model["supportedReasoningEfforts"]
+        .as_array()
+        .or_else(|| model["supportedEffortLevels"].as_array())
+}
+
+fn allows_level(model: &Value, level: &str) -> bool {
+    declared_levels(model).is_none_or(|levels| {
+        levels
+            .iter()
+            .any(|v| v == level || v["reasoningEffort"] == level)
+    })
+}
+
+fn acp_models(session: &Value) -> Vec<Value> {
+    let opt = model_option(session).unwrap_or(&Value::Null);
+    let current = current_model(session);
+    let available = list(&session["models"]["availableModels"]);
+    let mut rows = Vec::new();
+    // Some servers return the same model in both representations. Keep its
+    // metadata and associate only the active model with session-wide levels.
+    for (raw, id) in available
+        .iter()
+        .map(|v| (v, &v["modelId"]))
+        .chain(options(opt).map(|v| (v, &v["value"])))
+    {
+        if s(id).is_empty() || rows.iter().any(|v: &Value| v["id"] == *id) {
+            continue;
+        }
+        let variant = options(opt).find(|v| v["value"] == *id).unwrap_or(raw);
+        let active = if current.is_empty() {
+            raw["isDefault"] == true
+        } else {
+            id == current
+        };
+        let per_model = effort_option(variant).or_else(|| effort_option(raw));
+        let session_effort = effort_option(session).filter(|_| active);
+        let option = per_model.or(session_effort);
+        // A session-wide control may list more choices than this model accepts.
+        // A model switch can also return a new control with different choices.
+        let levels = if let Some(opt) = option {
+            json!(
+                options(opt)
+                    .map(|v| s(&v["value"]))
+                    .filter(|v| allows_level(variant, v) && allows_level(raw, v))
+                    .collect::<Vec<_>>()
+            )
+        } else if !active
+            && !opt.is_null()
+            && let Some(levels) = declared_levels(variant).or_else(|| declared_levels(raw))
+        {
+            json!(levels)
+        } else {
+            json!([])
+        };
+        let title = if raw["name"].is_string() {
+            &raw["name"]
+        } else {
+            &variant["name"]
+        };
+        let mut row = model(raw, id.clone(), title, levels);
+        row["isDefault"] = json!(active);
+        if let Some(opt) = option
+            && list(&row["levels"]).contains(&opt["currentValue"])
+        {
+            row["defaultEffort"] = opt["currentValue"].clone();
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn effort_config<'a>(
+    session: &'a Value,
+    updated: &'a Value,
+    model: &str,
+    level: &str,
+) -> Result<&'a str> {
+    let id = if model.is_empty() {
+        current_model(session)
+    } else {
+        model
+    };
+    let variant = model_option(session).and_then(|o| options(o).find(|v| v["value"] == id));
+    let raw = list(&session["models"]["availableModels"])
+        .iter()
+        .find(|m| m["modelId"] == id);
+    let opt = if updated["configOptions"].is_array() {
+        effort_option(updated)
+    } else {
+        variant
+            .and_then(effort_option)
+            .or_else(|| raw.and_then(effort_option))
+            .or_else(|| effort_option(session))
+    }
+    .context("执行者没有提供推理强度设置，请重新检查连接")?;
+    ensure!(
+        options(opt).any(|v| v["value"] == level)
+            && variant.is_none_or(|v| allows_level(v, level))
+            && raw.is_none_or(|v| allows_level(v, level)),
+        "当前模型不支持所选推理强度，请重新选择"
+    );
+    Ok(s(&opt["id"]))
+}
+
 pub(crate) fn probe(entry: &Value, report: &mut Report) -> Result<Value> {
     let pi = entry["protocol"] == "rpc";
     let command = if entry["custom"] == true {
@@ -223,12 +359,16 @@ pub(crate) fn probe(entry: &Value, report: &mut Report) -> Result<Value> {
             .iter()
             .filter(|m| !s(&m["id"]).is_empty() && !s(&m["provider"]).is_empty())
             .map(|m| {
-                model(
+                let mut row = model(
                     m,
                     json!(format!("{}/{}", s(&m["provider"]), s(&m["id"]))),
                     &m["name"],
                     json!([]),
-                )
+                );
+                row["isDefault"] = json!(
+                    m["provider"] == state["model"]["provider"] && m["id"] == state["model"]["id"]
+                );
+                row
             })
             .collect();
         report.catalog(&mut models, false)?;
@@ -261,26 +401,10 @@ pub(crate) fn probe(entry: &Value, report: &mut Report) -> Result<Value> {
         "已创建空白会话，已收到会话编号",
     );
     report.begin("models", "session/new → availableModels / configOptions");
-    let mut models: Vec<_> = list(&sess["models"]["availableModels"])
-        .iter()
-        .map(|m| model(m, m["modelId"].clone(), &m["name"], json!([])))
-        .collect();
-    if let Some(option) = list(&sess["configOptions"])
-        .iter()
-        .find(|m| m["category"] == "model" || m["id"] == "model")
-    {
+    if let Some(option) = model_option(&sess) {
         cap["modelOption"] = option["id"].clone();
-        for group in list(&option["options"]) {
-            let options = if group["options"].is_array() {
-                list(&group["options"])
-            } else {
-                std::slice::from_ref(group)
-            };
-            for val in options {
-                models.push(model(val, val["value"].clone(), &val["name"], json!([])));
-            }
-        }
     }
+    let mut models = acp_models(&sess);
     // ACP permits a server to offer a single default without publishing a catalog.
     report.catalog(&mut models, true)?;
     cap["models"] = json!(models);
@@ -318,25 +442,33 @@ impl Adapter for External {
         let servers = crate::resources::servers(ctx)?;
         let session = new_session(p, root, &servers)?;
         let sid = &session["sessionId"];
-        if !model.is_empty() {
-            if let Some(option) = list(&session["configOptions"])
-                .iter()
-                .find(|v| v["category"] == "model" || v["id"] == "model")
-            {
-                rpc(
-                    p,
-                    3,
-                    "session/set_config_option",
-                    json!({"sessionId":sid,"configId":option["id"],"value":model}),
-                )?;
-            } else {
-                rpc(
-                    p,
-                    3,
-                    "session/set_model",
-                    json!({"sessionId":sid,"modelId":model}),
-                )?;
-            }
+        let updated = if model.is_empty() {
+            Value::Null
+        } else if let Some(option) = model_option(&session) {
+            rpc(
+                p,
+                3,
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":option["id"],"value":model}),
+            )?
+        } else {
+            rpc(
+                p,
+                3,
+                "session/set_model",
+                json!({"sessionId":sid,"modelId":model}),
+            )?
+        };
+        let effort = s(&ctx.job.options["effort"]);
+        if !effort.is_empty() {
+            // Model switches may replace the entire set of configuration options.
+            let option = effort_config(&session, &updated, model, effort)?;
+            rpc(
+                p,
+                5,
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":option,"value":effort}),
+            )?;
         }
         ctx.check()?;
         ctx.event("native", sid)?;
@@ -517,5 +649,56 @@ fn pi(p: &mut Process, ctx: &mut ContextRun<'_>, text: &str, model: &str) -> Res
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_session_levels_cannot_widen_an_inherited_models_capabilities() {
+        let mut session = json!({
+            "models":{"currentModelId":"a","availableModels":[
+                {"modelId":"a","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
+                {"modelId":"b","supportedEffortLevels":[]}
+            ]},
+            "configOptions":[{"id":"effort","options":[{"value":"high"},{"value":"xhigh"}]}]
+        });
+        assert_eq!(acp_models(&session)[0]["levels"], json!(["high"]));
+        assert!(effort_config(&session, &Value::Null, "", "xhigh").is_err());
+        assert!(effort_config(&session, &session, "b", "high").is_err());
+        assert_eq!(
+            effort_config(&session, &Value::Null, "", "high").unwrap(),
+            "effort"
+        );
+        session["configOptions"] = json!([]);
+        assert_eq!(acp_models(&session)[0]["levels"], json!([]));
+    }
+
+    #[test]
+    fn acp_effort_is_scoped_to_the_model_and_checked_after_switching() {
+        let session = json!({
+            "models":{"availableModels":[{"modelId":"a","name":"A"},{"modelId":"b","name":"B"}]},
+            "configOptions":[
+                {"category":"model","id":"engine","currentValue":"a","options":[
+                    {"options":[{"value":"a"},{"value":"b","supportedEffortLevels":["high","xhigh"]},{"value":"c"}]}
+                ]},
+                {"category":"thought_level","id":"thinking","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}
+            ]
+        });
+        let rows = acp_models(&session);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["defaultEffort"], "high");
+        assert_eq!(rows[0]["levels"], json!(["low", "high"]));
+        assert_eq!(rows[1]["levels"], json!(["high", "xhigh"]));
+        assert_eq!(rows[2]["levels"], json!([]));
+        let updated = json!({"configOptions":[{"id":"effort","options":[{"value":"xhigh"}]}]});
+        assert_eq!(
+            effort_config(&session, &updated, "b", "xhigh").unwrap(),
+            "effort"
+        );
+        assert!(effort_config(&session, &updated, "b", "high").is_err());
+        assert!(effort_config(&session, &Value::Null, "a", "xhigh").is_err());
     }
 }
