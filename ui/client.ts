@@ -1,3 +1,4 @@
+import {type Policy,type Coordination,needsAction} from "./coordination";
 import {executionIndex} from "./execution";
 import {fadeOut,reflow} from "./common";
 import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
@@ -49,11 +50,11 @@ export type CodexStatus = {
   readyMs:number|null; firstMs:number|null; elapsedMs:number; retries:number;
 };
 export type Todo={id:string;step:string;status:string;source:string;turn?:number;suggestion?:{source:string;status:string;turn:number}};
-export type QueueItem={turn:number;prompt:string;harness:string;state:State;pos:number;plan:number;options:Turn["options"]};
+export type QueueItem={mission?:number;turn:number;prompt:string;harness:string;state:State;pos:number;plan:number;options:Turn["options"]};
 export type Rescue={session:number;turn:number;prompt:string;title:string;harness:string;target:string;state:State;reason:string;access?:Access;model?:string};
 export type Turn = Omit<Job, "session"> & {
   assessment?:number;criteria?:number;dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
-  elapsed?:number; usage?:number; options:{terminal?:string;staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  elapsed?:number; usage?:number; options:{policy?:Policy;mission?:number;terminal?:string;staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
@@ -74,7 +75,7 @@ export type Field = {
 export type Question = Job & {goalTitle?:string; id: number; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
 type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
-type Snapshot = {rescues:Rescue[];reviews:Review[];desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
+type Snapshot = {coordination?:Coordination;rescues:Rescue[];reviews:Review[];desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
   sessions: Session[]; active: Job[]; current: Detail | null; inbox: Question[];
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
@@ -105,6 +106,20 @@ export const epoch=signal(0);
 let landing:Page="chat";
 export function client() {
   const data = signal(initial), ready = signal(false), error = signal(""), pending = signal(false);
+  const coordination=computed<Coordination>(()=>data().coordination||{runs:[],records:[],pending:[]});
+  const attention=computed(()=>coordination().runs.filter(needsAction));
+  const missionOpen=signal(false),policy=signal<Policy|null>(null);
+  function mission(action:string,args:object={},done?:()=>void){
+    void act("mission",{action,session:sid(),goal:goalId(),...args},()=>{
+      if(page()==="inbox")inboxResult.set(action==="clarify"?"已发出追问，收到解释后可继续处理":"已处理");
+      done?.();
+    });
+  }
+  function clearPolicy(){missionOpen.set(false);policy.set(null)}
+  function executionPolicy(){
+    const p=policy();
+    return p?{...p,access:access()}:undefined;
+  }
   const organizer=signal(""),staging=signal(false);
   const calloutKey = "home.harnessCallout.dismissed";
   const showHarnessCallout = signal<boolean | undefined>(undefined);
@@ -130,7 +145,7 @@ export function client() {
   const wf=flowState(()=>data().work,()=>sid());
   const decisions=computed(()=>data().reviews.filter(r=>r.state==="decision"));
   function asking(id:number){return desk().advice.some(a=>a.question===id&&activeAdvice(a.state))}
-  const badge=computed(()=>(data().rescues||[]).length+decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+
+  const badge=computed(()=>attention().length+coordination().pending.length+(data().rescues||[]).length+decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+
     data().decisions.length+new Set([...data().inbox.filter(q=>!asking(q.id)).map(requestKey),
     ...data().work.inbox.filter(q=>!q.step.consult).map(flowKey)]).size);
   const hasRequests=computed(()=>badge()>0||data().inbox.length>0||data().work.inbox.length>0);
@@ -564,9 +579,14 @@ export function client() {
   // Keep at most one read outstanding. A slow snapshot must never replace the
   // newly selected session, even when selection changes during a native call.
   let cross=0,stopped=false, reading=false, refreshAgain=false, timer:number|undefined;
+  let pulseAt=0;
   async function refresh(force=false) {
     if (stopped) return;
     if (reading) { refreshAgain=true; return; }
+    if(ready()&&Date.now()-pulseAt>=4000&&coordination().runs.some(r=>r.state==="working"&&!r.policy.background)){
+      pulseAt=Date.now();
+      void request("mission",{action:"pulse",_space:desk().id}).catch(()=>{pulseAt=0});
+    }
     reading=true;
     clearTimeout(timer);
     const session=sid();
@@ -618,7 +638,7 @@ export function client() {
         if (!ready() && !snapshot.tools.codex && snapshot.tools.claude && !targets.has(session))
           choice.set({harness:"claude",plan:false});
         if (session && !targets.has(session)) {
-          const last=snapshot.current?.turns.at(-1);
+          const last=snapshot.current?.turns.findLast(t=>!t.options?.mission);
           if(last){
             const g=last.round;
             if(g&&g.mode!=="side"&&["queued","running","choice","paused"].includes(g.state)){
@@ -679,6 +699,7 @@ export function client() {
   }
   function enterGoal(id:number){
     if(goalId()===id)return;
+    clearPolicy();
     book.set(scopeKey(),capture());
     batch(()=>{
       goalMap.set({...goalMap(),[sid()]:id});
@@ -780,7 +801,7 @@ export function client() {
   function deskAction(action:string,args:object={},done?:(result:any)=>void){
     void act("desk",{session:sid(),action,...args},v=>{
       if(["link","primary","unlink"].includes(action)){
-        teams.set({...teams(),[sid()]:[]});excluded.set([]);materials.set([]);overrides.set({});panel.set(false);
+        clearPolicy();teams.set({...teams(),[sid()]:[]});excluded.set([]);materials.set([]);overrides.set({});panel.set(false);
       }
       if(done)setTimeout(()=>{if(!stopped)done(v)},0);
     });
@@ -796,6 +817,7 @@ export function client() {
     if(from!=="chat")pages.set([...pages().filter(p=>p!=="chat"&&p!==from),from]);
     else pages.set([]);
     if(id===sid()&&(id||cwd===undefined||project()===cwd)){page.set("chat");return}
+    clearPolicy();
     restoreLine();
     book.set(scopeKey(),capture());clearMatch();
     staging.set(false);
@@ -938,13 +960,15 @@ export function client() {
   }
   function workflow(action:string,args:Record<string,unknown>={},done?:(r:any)=>void){
     const f=wf.current(),source=sid(),sourceKey=scopeKey();
-    void act("flow",{action,flow:wf.fid(),session:sid(),rev:f?.rev??0,cwd:cwd(),base:wf.base(),run:wf.run()?.id,node:wf.selection(),...args},r=>{
+    if(action==="run"&&policy()&&!policy()?.continuous){error.set("请先开启自主执行或移除本次配置");return}
+    void act("flow",{action,lead:target(),policy:action==="run"?executionPolicy():undefined,flow:wf.fid(),session:sid(),rev:f?.rev??0,cwd:cwd(),base:wf.base(),run:wf.run()?.id,node:wf.selection(),...args},r=>{
       if(action==="save"||action==="plan"){
         if(action==="save")wf.clear();
         if(!sid()){targets.set(r.session,choice());sid.set(r.session);project.set(null);}
         if(action==="plan"){book.delete(sourceKey);excluded.set([]);draft.set("");materials.set([]);drafts.delete(source);savedFiles.delete(source);}
         wf.intent.set(-1);openFlow(r.flow);
       }
+      if(action==="run")clearPolicy();
       if(action==="run"||action==="restart"){wf.runId.set(0);wf.version.set(0);wf.tab.set("map");wf.selection.set("");}
       done?.(r);
     });
@@ -1099,6 +1123,9 @@ export function client() {
         chooseSpeaker(g,0);draft.set("");
       });return
     }
+    if(policy()&&!planning()&&(stage||immediate||lineDraft()||multi()||choice().plan||!["codex","claude"].includes(target())||!["read","ask"].includes(access()))){
+      error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return;
+    }
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
     if(!stage&&autoIntent()&&!wf.open()&&!materials().length){createRule();return;}
@@ -1135,8 +1162,8 @@ export function client() {
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
     const batchTeam=multi()?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:target(),model:prefs.model}),profile:profile(),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
-      clearMatch();
+    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+      clearMatch();clearPolicy();
       if(stage){organizer.set("queue");queue.set(false)}
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
       book.delete(scopeKey());drafts.delete(session);savedFiles.delete(session);materials.set([]);
@@ -1176,7 +1203,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {goalTitle,goalId,activeGoal,owner,goalOpen,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
+  return {missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,goalOpen,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,

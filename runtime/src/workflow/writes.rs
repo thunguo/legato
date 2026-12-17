@@ -99,6 +99,16 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
     let field = json!({"kind":"command","id":"decision","question":format!("是否运行 {line}？"),"cwd":ctx.job.cwd,"patch":if candidate.is_some(){"在候选副本检查，可能执行项目脚本。"}else{"在当前目录执行可信项目脚本，可能修改文件或使用网络。"},"options":[{"label":"批准"},{"label":"拒绝"}],"free":false,"multi":false});
     let t = ctx.job.id;
     let pre = crate::automation::grants::granted(&ctx.db.db, t, "command", &line)?;
+    let managed: bool = ctx.db.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mission_steps WHERE turn=?)",
+        [t],
+        |r| r.get(0),
+    )?;
+    let stamp = || -> Result<String> {
+        let root = Path::new(&ctx.job.cwd);
+        crate::execution::digest(root, root, &workspace::program(&line)?)
+    };
+    let before = if managed { Some(stamp()?) } else { None };
     let approved = if pre {
         true
     } else {
@@ -113,6 +123,10 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
         }
     };
     let (ok, output) = if approved {
+        if let Some(previous) = before {
+            ensure!(stamp()? == previous, "检查脚本或命令已变化，请重新授权");
+            crate::mission::guard(&ctx.db.db, t)?;
+        }
         let run = exclusive(ctx, "*", |ctx| {
             let root = Path::new(&ctx.job.cwd);
             crate::outcomes::guard(&ctx.db.db, t)?;

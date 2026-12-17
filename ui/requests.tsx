@@ -1,3 +1,4 @@
+import {MissionCard,DecisionCard} from "./mission";
 import {StateLine,reveal} from "./surfaces";
 import {Recovery} from "./continuity";
 import {requestKey,flowKey} from "./workbench";
@@ -20,6 +21,8 @@ export function Inbox(p:Props){
       const old=list.get(key);
       list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,pending:(old?.pending||0)+(waiting?0:1),waiting:waiting&&(old?.waiting??true)});
     }
+    for(const m of c.attention())append("mission-"+m.id,m.title,m.reason);
+    for(const d of c.coordination().pending)append("decision-"+d.id,d.topic,"确认决定 · "+d.body);
     for(const r of c.data().rescues||[])append("rescue-"+r.turn,r.title,"待接管 · "+nameOf(r.harness)+" → "+nameOf(r.target));
     for(const q of c.data().inbox)append(requestKey(q),
       q.outcome==="check"?q.prompt:q.fields[0]?.question||q.title,
@@ -83,6 +86,8 @@ export function Inbox(p:Props){
          </View>
         }</Each>
         <If when={(items().find(i=>i.key===key())?.count||0)>1}><StateLine icon="inbox" tone="waiting" title={"同组 "+items().find(i=>i.key===key())?.count+" 项请求"} detail="可逐项处理。追问会保留原请求，等待你的决定。"/></If>
+        <Each of={c.attention().filter(r=>key()==="mission-"+r.id)} key={r=>r.id}>{r=><MissionCard c={c} run={r()} inbox/>}</Each>
+        <Each of={c.coordination().pending.filter(d=>key()==="decision-"+d.id)} key={d=>d.id}>{d=><DecisionCard c={c} item={d()} inbox/>}</Each>
         <Each of={(c.data().rescues||[]).filter(r=>key()==="rescue-"+r.turn)} key={r=>r.turn}>{r=>
           <View style={{...card(),gap:10}}>
             <Text style={text(15,550)}>{r().prompt}</Text>

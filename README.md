@@ -55,7 +55,9 @@ open .nsh/out/Legato.app
 
 In conversations you start in Legato, the next agent receives completed messages and relevant tool results. Press <kbd>⇧ ⌘ I</kbd> to inspect the context or leave something out for one turn.
 
-[Legato 0.17](docs/product/v0.17.md) keeps multiple tasks in one conversation. Open **＋ → 会话任务…** to group finished turns or workflows. Each task has its own draft. Codex and Claude Code can retrieve permitted originals after compression. Before upgrading, finish any running work and stop the older Runtime. Opening a workspace upgrades its local database to schema 16 and saves a backup.
+[Legato 0.18.1](docs/product/v0.18.md) lets Codex and Claude Code request a read-only consultation or independent review. Choose **＋ → 调度与自主执行…** before sending or **运行设置** on a workflow. Delegation needs confirmation by default. To inspect, replace or withdraw a decision, open the context inspector. Before upgrading, finish your work and stop the previous Runtime. The first open backs up each older workspace and upgrades its database to schema 17.
+
+[Legato 0.17](docs/product/v0.17.md) keeps multiple tasks in one conversation. Open **＋ → 会话任务…** to group finished turns or workflows. Each task has its own draft. Codex and Claude Code can retrieve permitted originals after compression.
 
 [Legato 0.16](docs/product/v0.16.md) brings model and effort controls into the composer, shows context usage for each recipient and keeps approval decisions separate. The [native Playground](docs/design/v0.16/playground.md) runs on synthetic data in a separate app.
 

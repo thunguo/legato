@@ -631,7 +631,8 @@ def long_handoff():
     import sqlite3
     if Path(binary).parent.name == 'MacOS':
         env.pop('LEGATO_BRIDGE', None)
-    for size, target in [(500, 'codex'), (1000, 'claude')]:
+    cases = [(1000, 'claude'), (10000, 'codex')] if '--decision-handoff' in sys.argv else [(500, 'codex'), (1000, 'claude')]
+    for size, target in cases:
         sid = cli('new', 'Long session', home/'workspace')['session']
         source = 'codex' if target == 'claude' else 'claude'
         database = home/'runtime/legato.sqlite3'
@@ -646,6 +647,11 @@ def long_handoff():
                 if i == 2:
                     db.execute('INSERT INTO kept VALUES(?)', (t,))
         cli('continuity', encode(dict(session=sid, action='add', title='preserve V1', revision=0)))
+        def decision(action, **kwargs):
+            return cli('mission',encode(dict(action=action,session=sid,**kwargs)))
+        if '--decision-handoff' in sys.argv:
+            previous = decision('record', topic='login', body='SUPERSEDED-TOKEN')
+            decision('edit', id=previous['id'], body='ACTIVE-ONLY-728')
         turn = cli('send', sid, target, 'Read the handoff')['turn']
         started = time.monotonic()
         doc = cli('once')
@@ -655,6 +661,9 @@ def long_handoff():
         assert receipt['compressed']
         recent = [r for r in receipt['sent'] if r['role'] == 'assistant']
         wire = encode(srv.requests[-1])
+        if '--decision-handoff' in sys.argv:
+            assert 'ACTIVE-ONLY-728' in wire and 'SUPERSEDED-TOKEN' not in wire
+            assert any(m.get("role")=="decision" and "ACTIVE-ONLY-728" in m["body"] for m in receipt["sent"])
         assert 'RESULT-2-END' in wire and f'RESULT-{size}-END' in wire and 'preserve V1' in wire
         assert 'RESULT-10-END' not in wire and 'Probe data 10' in wire
         with sqlite3.connect(database) as db:
@@ -1247,7 +1256,7 @@ def workflow():
 try:
     if '--lost-exit' in sys.argv[2:]:
         lost_exit()
-    elif '--long-handoff' in sys.argv[2:]:
+    elif '--long-handoff' in sys.argv[2:] or '--decision-handoff' in sys.argv[2:]:
         long_handoff()
     elif '--handoff' in sys.argv[2:]:
         handoff()

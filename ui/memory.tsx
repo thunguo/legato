@@ -1,3 +1,4 @@
+import {DecisionPanel} from "./mission";
 import {PageHeading,StateLine} from "./surfaces";
 import {Budget} from "./budget";
 import {Settings} from "./settings";
@@ -245,6 +246,7 @@ function Inputs(p:Props){
       <Icon name={c.target()} size={18}/><Text style={text(13,550)}>{c.multi()?"各实例共享材料":nameOf(c.target())}</Text>
       <View style={{flex:1}}/><Text style={muted(11)}>可用历史约 {size(c.library().bytes)}</Text>
     </View>
+    <DecisionPanel c={c}/>
     <Budget c={c}/>
     <CopyText small body={c.library().compressed?"完整重建时将摘录早期内容，原文仍可回看。":"预览按当前记录计算。已有线程只补发缺少的材料，排队任务会在执行时重新核对。"}/>
     <If when={c.excluded().length}>

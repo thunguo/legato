@@ -158,6 +158,19 @@ pub fn extras(db: &Connection, sid: i64, root: &str) -> Result<Vec<Value>> {
 // Match the inbox grouping in ui/workbench.ts. A request waiting for a
 // consultation stays visible, but is not a pending human decision.
 fn decision_count(db: &Connection) -> rusqlite::Result<i64> {
+    // Inactive workspaces are read-only here and can predate these tables.
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let mut extra = 0_i64;
+    if version >= 13 {
+        extra += db.query_row(
+            "SELECT count(*) FROM interruptions WHERE resolved=0 AND suggested<>''",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+    }
+    if version >= 17 {
+        extra+=db.query_row("SELECT (SELECT count(*) FROM mandates WHERE state='pending')+(SELECT count(*) FROM missions WHERE state IN ('ask','triage','limited','blocked','paused','changed'))",[],|r|r.get::<_,i64>(0))?;
+    }
     db.query_row(
         "WITH requests(key) AS (
            SELECT CASE WHEN j.flow IS NOT NULL THEN 'workflow-'||j.flow||'-'||j.run
@@ -181,7 +194,7 @@ fn decision_count(db: &Connection) -> rusqlite::Result<i64> {
               + (SELECT count(*) FROM rounds WHERE state IN ('choice','paused'))
               + (SELECT count(*) FROM reviews WHERE state='decision')",
         [],
-        |r| r.get(0),
+        |r| Ok(r.get::<_,i64>(0)?+extra),
     )
 }
 

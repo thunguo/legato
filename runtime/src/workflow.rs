@@ -207,6 +207,17 @@ fn current(db: &Connection, fid: i64) -> Result<Value> {
     db.query_row("SELECT doc FROM workflows WHERE id=?", [fid], |r| r.get(0))
         .context("工作流不存在")
 }
+pub(crate) fn mission_control(db: &Connection, fid: i64, run: i64, op: &str) -> Result<()> {
+    let mut f = current(db, fid)?;
+    let i = ix(&json!(run))?;
+    let mut r = f["runs"][i].clone();
+    if matches!(s(&r["state"]), "running" | "paused") {
+        schedule::control(db, &f, &mut r, &json!({"action":op}))?;
+        f["runs"][i] = r;
+        save(db, &mut f)?;
+    }
+    Ok(())
+}
 fn revision(f: &Value, v: &Value) -> Result<()> {
     ensure!(
         v["rev"] == f["rev"],
@@ -387,6 +398,7 @@ impl Store {
                 graph::validate(head(&f), project)?;
                 graph::available(&db, head(&f))?;
                 start_run(&db, &mut f, None)?;
+                crate::mission::attach_flow(&db, &f, v)?;
             }
             "restart" => {
                 revision(&f, v)?;
@@ -414,6 +426,7 @@ impl Store {
                 if op == "apply" {
                     graph::available(&db, head(&f))?;
                 }
+                crate::mission::flow_control(&db, fid, id(&v["run"]), op)?;
                 schedule::control(&db, &f, &mut r, v)?;
                 log(
                     &db,

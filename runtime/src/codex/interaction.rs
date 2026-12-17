@@ -316,6 +316,19 @@ impl Dispatch {
             }
             MCP => elicitation::mcp(a),
             INPUT => elicitation::input(a),
+            TOOL if matches!(
+                a["tool"].as_str(),
+                Some("legato_delegate" | "legato_decision" | "legato_progress")
+            ) =>
+            {
+                let value = crate::mission::tool(
+                    ctx,
+                    &dbkey,
+                    a["tool"].as_str().unwrap(),
+                    &a["arguments"],
+                )?;
+                return p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":tool_result(value)}));
+            }
             TOOL if a["tool"] == "legato_history" => {
                 let value = crate::recall::query(ctx, &a["arguments"])?;
                 return p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":tool_result(value)}));

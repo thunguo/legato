@@ -154,7 +154,7 @@ fn view(db: &Connection, root: &str, sid: i64, v: &Value) -> Result<Value> {
     skip.as_array_mut()
         .unwrap()
         .extend(v["exclude"].as_array().into_iter().flatten().cloned());
-    let mut items = context::materials(db, sid, root, &skip)?;
+    let mut items = context::materials(db, sid, root, &skip, crate::objectives::focus(db, sid)?.0)?;
     items.retain(|m| !foreign.as_array().unwrap().contains(&m["key"]));
     let preview = context::combine(context::history(db, sid, 0)?, items.clone(), &skip);
     let (input, compressed) = crate::db::compact(preview);

@@ -1,3 +1,4 @@
+import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,StatusIcon} from "./executionView";
 import {operationTitle,progressLabel,resultLabel} from "./execution";
 import {composerSurface,StateLine} from "./surfaces";
@@ -62,6 +63,7 @@ function Composer(p:Props) {
   });
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
+    <MissionBar c={c}/>
     <Goals c={c}/>
     <Organizer c={c}/>
     <Choices/>

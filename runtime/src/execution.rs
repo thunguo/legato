@@ -75,7 +75,7 @@ fn feed(h: &mut Sha256, b: &[u8]) {
 }
 // Bind common project runners to their actual scripts and manifests, including
 // subpackages. Fail closed on an unreadable or unbounded input set.
-fn digest(root: &Path, dir: &Path, cmd: &Command) -> Result<String> {
+pub(crate) fn digest(root: &Path, dir: &Path, cmd: &Command) -> Result<String> {
     let mut h = Sha256::new();
     for p in [root, dir, Path::new(cmd.get_program())] {
         let real = p.canonicalize()?;

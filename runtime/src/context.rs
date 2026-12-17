@@ -118,7 +118,13 @@ pub(crate) fn public(db: &Connection, sid: i64) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM classifiers UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts UNION SELECT session FROM consultations))",[sid],|r|r.get(0))?)
 }
 
-pub(crate) fn materials(db: &Connection, sid: i64, root: &str, skip: &Value) -> Result<Vec<Value>> {
+pub(crate) fn materials(
+    db: &Connection,
+    sid: i64,
+    root: &str,
+    skip: &Value,
+    goal: i64,
+) -> Result<Vec<Value>> {
     if sid > 0 && !public(db, sid)? {
         return Ok(vec![]);
     }
@@ -130,13 +136,14 @@ pub(crate) fn materials(db: &Connection, sid: i64, root: &str, skip: &Value) -> 
     if let Some(m) = crate::tasks::material(db, sid, skip)? {
         items.push(m)
     }
+    items.extend(crate::mandates::materials(db, sid, goal, skip)?);
     items.extend(crate::spaces::extras(db, sid, root)?);
     items.extend(rows(db,"SELECT json_object('key','a:'||session,'seq',0,'rev',rev,'role','automation','title','自动化 · 规则记忆与上次结果','harness','Legato','body',context) FROM auto_runs WHERE session=? AND context<>''",[sid])?);
     items.extend(rows(db,"SELECT json_object('key','w:'||id,'rev',version,'seq',0,'role','workflow','harness',origin,'body',body,'title',title,'flow',flow,'run',run,'node',node,'after',after_seq) FROM flow_context WHERE owner=? ORDER BY id",[sid])?);
     Ok(items)
 }
 pub(crate) fn standing(m: &Value) -> bool {
-    s(&m["key"]).starts_with("m:")
+    s(&m["key"]).starts_with("m:") || s(&m["key"]).starts_with("decision:")
 }
 pub(crate) fn label(m: &Value) -> String {
     if standing(m) {
@@ -181,13 +188,18 @@ pub(crate) fn history(db: &Connection, sid: i64, cursor: i64) -> Result<Vec<Valu
 #[cfg(test)]
 pub(crate) fn seed(db: &Connection, sid: i64, exclude: &Value) -> Result<Vec<Value>> {
     let (_, _, scope) = crate::objectives::scope(db, sid, 0, exclude)?;
-    seed_scoped(db, sid, &scope)
+    seed_scoped(db, sid, &scope, crate::objectives::focus(db, sid)?.0)
 }
-pub(crate) fn seed_scoped(db: &Connection, sid: i64, exclude: &Value) -> Result<Vec<Value>> {
+pub(crate) fn seed_scoped(
+    db: &Connection,
+    sid: i64,
+    exclude: &Value,
+    goal: i64,
+) -> Result<Vec<Value>> {
     let root: String = db.query_row("SELECT cwd FROM sessions WHERE id=?", [sid], |r| r.get(0))?;
     Ok(combine(
         history(db, sid, 0)?,
-        materials(db, sid, &root, exclude)?,
+        materials(db, sid, &root, exclude, goal)?,
         exclude,
     ))
 }
@@ -224,7 +236,7 @@ fn build(
     let mut items = if j.options["classify"] == true {
         vec![]
     } else {
-        materials(db, j.sid, &j.cwd, excludes)?
+        materials(db, j.sid, &j.cwd, excludes, goal)?
     };
     if j.options["classify"] != true && j.options["extract"] != true {
         items.extend(crate::resources::instructions(db, j)?);
@@ -254,9 +266,12 @@ fn build(
     let public =
         public(db, j.sid)? && j.options["classify"] != true && j.options["extract"] != true;
     let needs_registration = (checklist && !old.iter().any(|k| k == TASK_TOOL))
-        || (public && !old.iter().any(|k| k == "tool:legato_history"));
+        || (public && !old.iter().any(|k| k == "tool:legato_mission"));
     if public {
         selected.insert("tool:legato_history".into());
+        if j.options["mission"].is_null() {
+            selected.insert("tool:legato_mission".into());
+        }
     }
 
     if checklist {
@@ -278,6 +293,7 @@ fn build(
         .is_some_and(|a| a != access && (j.harness == "claude" || a == "full" || access == "full"));
     let rebuild = cursor > 0
         && (changed
+            || j.options["policy"]["continuous"] == true
             || needs_registration
             || limited
             || newly_pinned
@@ -301,6 +317,11 @@ fn build(
         values.append(&mut regular);
         regular = std::mem::take(values);
     }
+    let decisions: Vec<_> = items
+        .iter()
+        .filter(|v| v["role"] == "decision" && !excluded(excludes, s(&v["key"])))
+        .filter_map(|v| v["rev"].as_i64())
+        .collect();
     let extra = items
         .into_iter()
         .filter(|m| prior == 0 || !old.contains(&key(m)))
@@ -321,6 +342,10 @@ fn build(
         .optional()?
     {
         input.push(json!({"role":"tool","harness":"Legato","seq":0,"key":"queue-release","kept":true,"body":format!("队列由用户选择继续。前序工作未确认成功，缺少的测试结论不得视为通过。记录 {details}")}));
+    }
+    if j.options["mission"].is_number() {
+        input.clear();
+        selected.clear();
     }
     let model = s(&j.options["model"]);
     let reported:Option<usize>=db.query_row("SELECT json_extract(data,'$.window') FROM events e JOIN turns t ON e.turn=t.id LEFT JOIN run_options o ON o.turn=t.id WHERE t.session=? AND t.harness=? AND coalesce(json_extract(o.settings,'$.model'),'')=? AND e.kind='usage' AND json_extract(data,'$.window')>0 ORDER BY e.id DESC LIMIT 1",params![j.sid,j.harness,model],|r|r.get(0)).optional()?;
@@ -367,7 +392,7 @@ fn build(
         size + j.prompt.len() <= 4 * 1024 * 1024,
         "上下文超过 4 MiB，请从检查器减少材料后重试"
     );
-    if public {
+    if public && j.options["mission"].is_null() {
         db.execute(
             "INSERT OR REPLACE INTO history_scope VALUES(?,?,?,?,?)",
             params![
@@ -390,6 +415,16 @@ fn build(
             prior > 0
         ],
     )?;
+    db.execute("DELETE FROM mandate_inputs WHERE turn=?", [j.id])?;
+    if public && j.options["mission"].is_null() {
+        // Include decisions still present in a resumed native session.
+        for decision in decisions {
+            db.execute(
+                "INSERT OR IGNORE INTO mandate_inputs VALUES(?,?)",
+                params![decision, j.id],
+            )?;
+        }
+    }
     Ok((sent, rebuild, compressed))
 }
 impl Store {

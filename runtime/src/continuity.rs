@@ -35,6 +35,9 @@ pub fn claimed(db: &Connection, j: &Job) -> Result<()> {
 }
 pub fn fallback(db: &Connection, j: &Job) -> Result<Option<String>> {
     let p = policy(db, j.sid)?;
+    if crate::mission::bound(db, j.id)? {
+        return Ok(None);
+    }
     if p["mode"] != "auto" || p["target"] == j.harness || j.options["resumeFrom"].is_i64() {
         return Ok(None);
     }
@@ -51,7 +54,12 @@ pub fn interrupted(db: &Connection, t: i64, state: &str, why: &str) -> Result<()
         return Ok(());
     }
     let p = policy(db, sid)?;
-    let suggested = if !stop && state != "cancelled" && p["mode"] != "manual" && p["target"] != h {
+    let suggested = if !stop
+        && !crate::mission::bound(db, t)?
+        && state != "cancelled"
+        && p["mode"] != "manual"
+        && p["target"] != h
+    {
         s(&p["target"])
     } else {
         ""
@@ -79,11 +87,19 @@ pub fn finish_pending(store: &mut Store, t: i64) -> Result<bool> {
     Ok(store.commit(&job, &source, &native, &body).is_ok())
 }
 pub(crate) fn queue(db: &Connection, sid: i64) -> Result<Value> {
-    let entries = rows(
+    let mut entries = rows(
         db,
-        "SELECT json_object('turn',t.id,'pos',coalesce(l.pos,t.id),'state',t.state,'prompt',t.prompt,'harness',t.harness,'plan',t.plan_mode,'options',json(coalesce(o.settings,'{}'))) FROM turns t LEFT JOIN run_options o ON o.turn=t.id LEFT JOIN lanes l ON l.turn=t.id WHERE t.session=? AND t.state IN ('queued','blocked','waiting','running') ORDER BY t.state IN ('running','waiting') DESC,coalesce(l.pos,t.id)",
+        "SELECT json_object('turn',t.id,'mission',(SELECT mission FROM mission_steps WHERE turn=t.id),'pos',coalesce(l.pos,t.id),'state',t.state,'prompt',t.prompt,'harness',t.harness,'plan',t.plan_mode,'options',json(coalesce(o.settings,'{}'))) FROM turns t LEFT JOIN run_options o ON o.turn=t.id LEFT JOIN lanes l ON l.turn=t.id WHERE t.session=? AND t.state IN ('queued','blocked','waiting','running') ORDER BY t.state IN ('running','waiting') DESC,coalesce(l.pos,t.id)",
         [sid],
     )?;
+    // Keep the format and revision token of ordinary queues stable across upgrades.
+    for entry in &mut entries {
+        if let Some(fields) = entry.as_object_mut()
+            && fields.get("mission").is_some_and(Value::is_null)
+        {
+            fields.remove("mission");
+        }
+    }
     let token = digest(&json!([sid, entries]));
     Ok(json!({"token":token,"entries":entries}))
 }
@@ -196,7 +212,7 @@ fn recover(db: &Connection, home: &Path, sid: i64, t: i64, v: &Value) -> Result<
         cfg["effort"] = opts["effort"].clone();
     }
     let (_, _, skip) = crate::objectives::scope(db, sid, t, &opts["exclude"])?;
-    let history = context::seed_scoped(db, sid, &skip)?;
+    let history = context::seed_scoped(db, sid, &skip, crate::objectives::assigned(db, t)?)?;
     media::validate(db, target, &media::all(&history, &cfg["images"]))?;
     let instructions = s(&v["note"]).trim();
     let commands: Vec<_> = list(&ev["commands"])
@@ -383,6 +399,20 @@ pub fn control(store: &mut Store, v: &Value) -> Result<Value> {
                 .position(|x| x["turn"] == t)
                 .context("这条消息已开始或已移除")?;
             let item = pending[i];
+            if matches!(a, "edit" | "side") {
+                ensure!(
+                    !crate::mission::bound(&db, t)?,
+                    "已绑定运行和执行者，请从运行记录处理或停止后重新发起"
+                );
+            }
+            if a == "convert" {
+                for entry in &pending {
+                    ensure!(
+                        !crate::mission::bound(&db, id(&entry["turn"]))?,
+                        "队列中有已绑定运行的步骤，不能转入其他工作流"
+                    );
+                }
+            }
             let linked = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM relay WHERE turn=?)",
                 [t],

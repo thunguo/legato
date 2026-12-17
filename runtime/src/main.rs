@@ -16,6 +16,7 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   models codex|claude                    查询本机模型与推理档位
   cite <JSON|->                           引用快照与变化
   review <JSON|->                         持续审查与决策
+  mission <JSON|->                        委派、决定与自主执行
   goal <JSON|->                           会话任务、关联轮次和工作流
   outcome <JSON|->                        多方审查、标准和验证依据
   changes <JSON|->                        本轮文件差异、命令凭据和按块撤销
@@ -25,7 +26,7 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   new <标题> [工作目录]                   创建会话，默认使用独立空目录
   chat <会话ID> codex|claude             交互模式，需先启动 serve
   list | show <会话ID>                   查看会话、逐条原文及原生绑定
-  send <会话ID> <执行者ID|auto> <消息|-> [--profile 配置名] [--key 标识] [--refs JSON] [--image 图片路径] [--queue|--stage] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
+  send <会话ID> <执行者ID|auto> <消息|-> [--policy JSON] [--profile 配置名] [--key 标识] [--refs JSON] [--image 图片路径] [--queue|--stage] [--plan] [--exclude m:1,t:2,w:3] [--access read|ask|auto|full] [--model ID] [--effort 档位]
   steer <会话ID> <轮次ID> <文本|->        向正在执行的 Codex 补充指令
   hub <JSON|->                           管理执行者、扩展与自动路由
   auto <JSON|->                          自动化、规则历史与通知
@@ -86,6 +87,9 @@ fn run() -> Result<Option<Value>> {
         ["chat", id, h] => {
             chat::chat(&mut store, id.parse()?, h)?;
             return Ok(None);
+        }
+        ["mission", raw] => {
+            legato_runtime::mission::action(&mut store, &serde_json::from_str(&payload(raw)?)?)?
         }
         ["goal", raw] => {
             legato_runtime::objectives::action(&mut store, &serde_json::from_str(&payload(raw)?)?)?
@@ -150,6 +154,10 @@ fn run() -> Result<Option<Value>> {
                             .as_array_mut()
                             .unwrap()
                             .push(image);
+                    }
+                    "--policy" => {
+                        options["policy"] =
+                            serde_json::from_str(it.next().context("请提供调度策略")?)?
                     }
                     "--refs" => {
                         let refs: Value =

@@ -380,6 +380,7 @@ function Controls(p:Props){
       <View style={{...row,gap:5,flexWrap:"wrap"}}>
         <Text style={muted(12,550)}>查看 V{w.number()}{r()?"  ·  运行 #"+r()?.id+" / V"+r()?.version+" · "+phases[r()!.state]:""}</Text>
         <View style={{flex:1}}/>
+        <If when={!live(r())}><Button id="flow-policy" label={c.policy()?.continuous?"自主执行":"运行设置"} action={()=>{c.maximized.set(false);c.missionOpen.set(true)}}/></If>
         <If when={live(r())} else={<Button id="flow-start" primary label={r()?"再次运行":"运行"} disabled={c.pending()||w.number()!==next()} action={()=>c.workflow("run")}/>}>
           <If when={next()>(r()?.version||0)}><Button id="flow-preview" label="立即应用…" action={()=>c.workflow("preview",{},v=>{w.preview.set(v);w.tab.set("impact")})}/></If>
           <Button id="flow-pause" label={r()?.state==="paused"?"继续":"暂停"} action={()=>c.workflow(r()?.state==="paused"?"resume":"pause")}/>

@@ -11,6 +11,8 @@ const field=()=>({...text(13),flex:1,minWidth:90,height:31,borderRadius:8,paddin
 const progress=(s:string)=>s==="completed"?"完成":s==="inProgress"?"进行中":"待办";
 const modes=["manual","suggest","auto"];
 const labels=["手动选择","推荐后确认","按规则自动接管"];
+const managed=(entry:QueueItem)=>!!entry.mission||!!entry.options.policy;
+const queueTitle=(entry:QueueItem)=>entry.options.submitted||entry.prompt;
 const pending=(c:Client)=>(c.current()?.queue?.entries||[]).filter(e=>e.state==="blocked"||e.state==="queued");
 const options=(c:Client)=>[...new Set([...c.agents(),"codex","claude"])].filter(h=>h!=="auto");
 type Evidence={token:string;observed?:{count:number;paths:string[]};active:boolean;partial:string;files:{path:string;changed:boolean}[];commands:{command:string;ended:boolean;ok?:boolean}[];checks:{ok:boolean;label:string;stale:boolean}[];last?:{tail?:string;body?:string}};
@@ -155,28 +157,33 @@ function Queue(p:Props){
       <View style={wrap}>
         <Button id="add-to-queue" icon="plus" label="继续安排" action={()=>{c.staging.set(true);c.organizer.set("")}}/>
         <If when={items().length&&!edit()}>
-          <Button id="queue-convert" label="转为工作流" action={()=>preview("convert",items()[0].turn)}/>
+          <If when={!items().some(managed)}><Button id="queue-convert" label="转为工作流" action={()=>preview("convert",items()[0].turn)}/></If>
           <If when={halted().length}><Button id="queue-all" label={(halted().every(x=>x.options.staged)&&!problems().length?"开始执行 · ":"继续全部 · ")+halted().length} primary action={()=>preview("all",halted()[0].turn)}/></If>
         </If>
       </View>
       <Each of={view()?.entries.filter(x=>x.state==="running"||x.state==="waiting")||[]}>{x=>
-        <Text style={{...muted(12),numberOfLines:1}}>{states[x().state]} · {x().prompt}</Text>
+        <Text style={{...muted(12),numberOfLines:1}}>{states[x().state]} · {queueTitle(x())}</Text>
       }</Each>
       <Each of={items()} key={e=>e.turn}>{(x,i)=>
         <If when={edit()===x().turn} else={
           <View style={{gap:4,paddingVertical:5}}>
            <View style={{...row,gap:5}}>
             <Icon name={x().harness} size={16}/>
-            <View role="button" focusVisibleStyle={ring(true)} testID={"edit-queued-"+x().turn} hoverStyle={{backgroundColor:t().hover}} style={{...motion(90),flex:1,gap:2,padding:5,borderRadius:8}} onPress={()=>edit.set(x().turn)}>
+            <If when={managed(x())} else={<View role="button" focusVisibleStyle={ring(true)} testID={"edit-queued-"+x().turn} hoverStyle={{backgroundColor:t().hover}} style={{...motion(90),flex:1,gap:2,padding:5,borderRadius:8}} onPress={()=>edit.set(x().turn)}>
              <Text style={{...text(13,500),numberOfLines:2}}>{x().prompt}</Text>
              <Text style={{...muted(11),numberOfLines:1}}>{nameOf(x().harness)} · {x().options.model||"默认模型"} · {levelName(x().options.effort||"")} · {x().state==="blocked"?"已暂停":"排队中"}</Text>
-            </View>
+            </View>}>
+             <View testID={"bound-step-"+x().turn} style={{flex:1,gap:2,padding:5}}>
+              <Text style={{...text(13,500),numberOfLines:2}}>{queueTitle(x())}</Text>
+              <Text style={muted(11)}>{nameOf(x().harness)} · {x().mission?"绑定运行 #"+x().mission:"已绑定调度设置"} · {x().state==="blocked"?"已暂停":"排队中"}</Text>
+             </View>
+            </If>
             <If when={i()>0}><IconButton id={"move-up-"+x().turn} icon="arrow_up" label="上移消息" action={()=>execute("before",x().turn)}/></If>
             <If when={i()+1<items().length}><IconButton icon="arrow_down" label="下移消息" action={()=>execute("after",x().turn)}/></If>
-            <Selector id={"options-"+x().turn} icon="ellipsis" label="操作" plain options={()=>[
-              {label:"编辑消息与模型",onSelect:()=>edit.set(x().turn)},
+            <Selector id={"options-"+x().turn} icon="ellipsis" label="操作" align="end" width={184} plain options={()=>[
+              ...(managed(x())?[]:[{label:"编辑消息与模型",onSelect:()=>edit.set(x().turn)}]),
               x().state==="blocked"?{label:"只继续这一条",onSelect:()=>preview("one",x().turn)}:{label:"暂停",onSelect:()=>execute("pause",x().turn)},
-              {label:"立即并行",onSelect:()=>preview("side",x().turn)},
+              ...(managed(x())?[]:[{label:"立即并行",onSelect:()=>preview("side",x().turn)}]),
               {label:"取消任务",onSelect:()=>preview("cancel",x().turn)}
             ]}/>
            </View>
@@ -194,7 +201,7 @@ function Queue(p:Props){
           <Each of={c.current()?.turns.filter(x=>x.state==="done").slice(-3)||[]}>{x=><Text style={muted(12)}>已完成 · {x().prompt.slice(0,64)}</Text>}</Each>
         </If>
         <Each of={view()?.entries||[]}>{q=>
-          <Text style={text(12,450)}>{q().state==="waiting"||q().state==="running"?"等待原任务":v().action==="convert"?"转入画布":v().action==="all"?"依次执行":q().turn===v().turn?v().action==="cancel"?"取消":"执行":q().state==="blocked"||v().action==="side"||v().action==="one"||v().action==="cancel"?"保持或转为暂停":"已在队列"} · {nameOf(q().harness)}　{q().prompt}</Text>
+          <Text style={text(12,450)}>{q().state==="waiting"||q().state==="running"?"等待原任务":v().action==="convert"?"转入画布":v().action==="all"?"依次执行":q().turn===v().turn?v().action==="cancel"?"取消":"执行":q().state==="blocked"||v().action==="side"||v().action==="one"||v().action==="cancel"?"保持或转为暂停":"已在队列"} · {nameOf(q().harness)}　{queueTitle(q())}</Text>
         }</Each>
         <View style={wrap}>
           <Button label="返回" action={()=>plan.set(null)}/>

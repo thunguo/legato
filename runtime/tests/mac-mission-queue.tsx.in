@@ -1,0 +1,18 @@
+import {open,test,expect} from "nsh/test";
+test("a queued review cannot be edited or moved to another workflow",async()=>{
+ const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
+ const click=async(s:string)=>{await app.waitFor("id:"+s);await app.press("id:"+s);await app.wait(260)};
+ await app.waitFor("id:session-1"); /* set viewport */
+ await click("session-1");await click("show-queue");
+ await app.waitFor("id:bound-step-3");
+ expect(app.shows("id:edit-queued-3")).toBe(false);
+ expect(app.shows("id:queue-convert")).toBe(false);
+ await click("options-3");
+ await app.waitFor("id:menu-surface");
+ const menu=app.layout("id:menu-surface")!,button=app.layout("id:options-3")!;
+ expect(menu.x>=0&&menu.x+menu.width<=button.x+button.width+1).toBe(true);
+ expect(app.shows("暂停")).toBe(true);
+ expect(app.shows("编辑消息与模型")).toBe(false);
+ expect(app.shows("立即并行")).toBe(false);
+ if(String(SHOTS).length)await app.screenshot(SHOTS+"/BoundQueue.png");
+},25000);

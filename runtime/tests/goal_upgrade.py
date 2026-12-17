@@ -1,4 +1,4 @@
-"""Verify an actual 0.16.1 or 0.17.0 store can upgrade without inventing tasks or dispatches."""
+"""Verify an actual 0.16.1 or 0.17.x store can upgrade without inventing tasks or dispatches."""
 import json, os, sqlite3, subprocess, sys, tempfile
 from pathlib import Path
 from outcome_ui import create
@@ -25,22 +25,23 @@ def test():
         initial=read(source,version)
         if version==16:
             saved=cli('goal',json.dumps(dict(action='create',session=1,title='Login',turns=[1])))
-        before=list(home.glob('before-v017-*.sqlite3'))
+        pattern='before-v017-*.sqlite3' if version==15 else 'before-v018-*.sqlite3'
         def run(*args):
             return json.loads(subprocess.check_output([new,*args],env=env,cwd=project))
         task=run('show','1')['goals']
-        backups=list(home.glob('before-v017-*.sqlite3'))
+        backups=list(home.glob(pattern))
         if version==15:
             assert task['items']==[]
             backup,=backups
-            assert read(backup,15)==read(source,16)==initial
+            assert read(backup,15)==read(source,17)==initial
             task=run('goal',json.dumps(dict(action='create',session=1,title='Login',turns=[1])))
         else:
-            assert task==saved and before==backups
+            backup,=backups
+            assert task==saved and read(backup,16)==initial
         assert task['items'][0]['reviews']==[1]
         assert task==run('show','1')['goals']
-        assert read(source,16)==initial and list(home.glob('before-v017-*.sqlite3'))==backups
-    print(f'schema {version} -> 16 verified backup policy, integrity, turn, messages, reviews, writes, zero replay, persisted task')
+        assert read(source,17)==initial and list(home.glob(pattern))==backups
+    print(f'schema {version} -> 17 verified backup policy, integrity, turn, messages, reviews, writes, zero replay, persisted task')
 
 if __name__=="__main__":
     test()

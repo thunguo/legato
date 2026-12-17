@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 16, "此数据目录需要更高版本的 Runtime");
-        if version < 16 {
+        ensure!(version <= 17, "此数据目录需要更高版本的 Runtime");
+        if version < 17 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -96,7 +96,9 @@ impl Store {
             } else {
                 let backup = home.join(format!(
                     "before-{}-{}.sqlite3",
-                    if version == 15 {
+                    if version == 16 {
+                        "v018"
+                    } else if version == 15 {
                         "v017"
                     } else if version == 14 {
                         "v0151"
@@ -167,7 +169,10 @@ impl Store {
             if version < 15 {
                 db.execute_batch(include_str!("v15.sql"))?;
             }
-            db.execute_batch(include_str!("v16.sql"))?;
+            if version < 16 {
+                db.execute_batch(include_str!("v16.sql"))?;
+            }
+            db.execute_batch(include_str!("v17.sql"))?;
             // Resumed Codex threads retain their original tool schemas.
             if (10..12).contains(&version) {
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
@@ -257,6 +262,10 @@ impl Store {
         ensure!(
             matches!(access, "read" | "ask" | "auto" | "full"),
             "未知权限"
+        );
+        ensure!(
+            !plan_mode || options["policy"].is_null(),
+            "计划模式不能同时启用调度策略"
         );
         ensure!(!plan_mode || access == "read", "计划模式仅允许读取");
         if let Some(model) = options["model"].as_str() {
@@ -359,6 +368,7 @@ impl Store {
             params![id, options],
         )?;
         crate::objectives::bind(tx, sid, id, prompt, &options)?;
+        crate::mission::attach(tx, sid, id, h, prompt, &options)?;
         if options["staged"] == true {
             ensure!(access != "full", "排队任务不能预设完全访问");
             tx.execute("UPDATE turns SET state='blocked' WHERE id=?", [id])?;
@@ -371,10 +381,15 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
-            WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND (u.state IN ('running','waiting') OR u.state='blocked' AND NOT EXISTS(SELECT 1 FROM lanes WHERE turn=t.id AND solo=1) AND coalesce((SELECT pos FROM lanes WHERE turn=u.id),u.id)<coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)))
+            WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM mission_steps ms JOIN missions mm ON mm.id=ms.mission WHERE ms.turn=t.id AND mm.state!='working')
+            AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND (u.state IN ('running','waiting') OR u.state='blocked' AND NOT EXISTS(SELECT 1 FROM lanes WHERE turn=t.id AND solo=1) AND coalesce((SELECT pos FROM lanes WHERE turn=u.id),u.id)<coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)))
             AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND (g.state IN ('queued','running') OR (g.state IN ('paused','choice') AND coalesce((SELECT goal FROM goal_turn WHERE turn=g.anchor),0)=coalesce((SELECT goal FROM goal_turn WHERE turn=t.id),0))))
             ORDER BY coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id) LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
         if let Some(j) = &mut job {
+            if !crate::mission::reserve(&tx, j)? {
+                tx.commit()?;
+                return Ok(None);
+            }
             if !crate::hub::list(&j.options["refs"]).is_empty() {
                 match crate::citations::render(&tx, &j.prompt, &j.options["refs"]) {
                     Ok(text) => {
@@ -421,16 +436,17 @@ impl Store {
                 },
             )
             .optional()?;
-        let (native, cursor) =
-            if let Some((n, c, s)) = binding.filter(|_| crate::hub::native(&j.harness)) {
-                ensure!(
-                    s == source,
-                    "原生入口或配置目录发生变化，核对后用 reset 解除旧绑定"
-                );
-                (Some(n), c)
-            } else {
-                (None, 0)
-            };
+        let (native, cursor) = if let Some((n, c, s)) =
+            binding.filter(|_| crate::hub::native(&j.harness) && j.options["mission"].is_null())
+        {
+            ensure!(
+                s == source,
+                "原生入口或配置目录发生变化，核对后用 reset 解除旧绑定"
+            );
+            (Some(n), c)
+        } else {
+            (None, 0)
+        };
         let (history, rebuild, compressed) = crate::context::select(&self.db, j, cursor)?;
         let (native, cursor) = if rebuild { (None, 0) } else { (native, cursor) };
         let handoff = json!({"mode":if compressed{"compressed"}else if !history.is_empty(){"verbatim"}else if native.is_some(){"resume"}else{"new"},
@@ -452,7 +468,14 @@ impl Store {
         ensure!(tx.execute("UPDATE turns SET state='done',ended=unixepoch(),native=? WHERE id=? AND state='running' AND cancel=0",params![native,j.id])?==1,"任务已被取消或过期");
         tx.execute(
             "INSERT INTO messages(turn,role,body) VALUES(?,'user',?)",
-            params![j.id, j.prompt],
+            params![
+                j.id,
+                if j.options["mission"].is_number() {
+                    j.options["submitted"].as_str().unwrap_or(&j.prompt)
+                } else {
+                    &j.prompt
+                }
+            ],
         )?;
         crate::guidance::close(&tx, j.id)?;
         tx.execute("INSERT INTO messages(turn,role,body) SELECT turn,'guidance',body FROM guidance WHERE turn=? AND state='accepted' ORDER BY id",[j.id])?;
@@ -480,14 +503,20 @@ impl Store {
             params![j.id, text],
         )?;
         let cursor = tx.last_insert_rowid();
-        tx.execute("INSERT OR REPLACE INTO bindings(session,harness,native,cursor,source) VALUES(?,?,?,?,?)",params![j.sid,j.harness,native,cursor,source])?;
+        if j.options["mission"].is_null() {
+            tx.execute("INSERT OR REPLACE INTO bindings(session,harness,native,cursor,source) VALUES(?,?,?,?,?)",params![j.sid,j.harness,native,cursor,source])?;
+        }
         tx.execute(
             "UPDATE questions SET state='closed' WHERE turn=? AND state='forwarded'",
             [j.id],
         )?;
         tx.execute("DELETE FROM final_replies WHERE turn=?", [j.id])?;
-        crate::memory::after_reply(&tx, &self.home, j)?;
-        crate::review::begin(&tx, j.id, j.sid, &j.cwd)?;
+        if j.options["mission"].is_null() {
+            crate::memory::after_reply(&tx, &self.home, j)?;
+        }
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM mission_steps m JOIN missions r ON r.id=m.mission WHERE turn=? AND (kind!='main' OR json_extract(r.doc,'$.policy.continuous')=1 OR json_extract(r.doc,'$.proposal.kind')='review'))",[j.id],|r|r.get::<_,bool>(0))? {
+            crate::review::begin(&tx, j.id, j.sid, &j.cwd)?;
+        }
         tx.commit()?;
         Ok(())
     }

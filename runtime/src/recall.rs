@@ -91,6 +91,16 @@ pub(crate) fn lookup(db: &Connection, j: &Job, args: &Value) -> Result<Value> {
         size += excerpt.len();
         hits.push(json!({"kind":tag,"id":key,"source":source,"body":excerpt,"excerpt":excerpt.len()!=body.len()}));
     };
+    if matches!(kind, "search" | "decisions") {
+        for m in crate::mandates::materials(db, j.sid, goal, &skip)? {
+            push(
+                "decisions",
+                s(&m["key"]).to_owned(),
+                json!({"revision":m["rev"],"state":"active"}),
+                s(&m["body"]),
+            );
+        }
+    }
     if matches!(
         kind,
         "search" | "message" | "decisions" | "changes" | "tests"

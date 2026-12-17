@@ -163,7 +163,7 @@ export function NavigationMenu(p:Props){
 type Option={id?:string;label:string;hint?:string;checked?:boolean;onSelect:()=>void;tooltip?:string};
 type SelectorProps={
   id:string;label:string;options:()=>Option[];icon?:string;title?:string;plain?:boolean;wide?:boolean;
-  width?:number;empty?:()=>void;onOpenChange?:(open:boolean)=>void;
+  width?:number;align?:"start"|"end";empty?:()=>void;onOpenChange?:(open:boolean)=>void;
 };
 export function Selector(p:SelectorProps){
   const trigger=menuTrigger(),options=signal<Option[]>([]),page=signal(0);
@@ -192,7 +192,7 @@ export function Selector(p:SelectorProps){
     <Text style={{...text(13,500),flexShrink:1,numberOfLines:1}}>{p.label}</Text>
     <Icon name="chevron_down" size={12}/>
     <If when={trigger.open()}><Each of={[page()]} key={v=>v}>{_=>
-      <NavigationMenu trigger={trigger} title={p.title} width={Math.min(p.width||258,windowSize().width-30)} items={rows()}/>
+      <NavigationMenu trigger={trigger} title={p.title} align={p.align} width={Math.min(p.width||258,windowSize().width-30)} items={rows()}/>
     }</Each></If>
   </View>
 }

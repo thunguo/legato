@@ -1,6 +1,24 @@
-# Legato Runtime 0.17.1
+# Legato Runtime 0.18.1
 
-[任务接续](../docs/product/v0.17.md)使用结构 16。升级前先等当前任务结束，停止旧 Runtime 并退出旧客户端。从 0.16.1 首次打开时会备份 `before-v017-*.sqlite3`。不要同时运行两个版本。
+[调度与自主执行](../docs/product/v0.18.md)使用结构 17。0.17.x 升级前会保留 `before-v018-*.sqlite3`。升级前先等当前任务结束，停止旧 Runtime 并退出旧客户端。从 0.16.1 首次打开时会备份 `before-v017-*.sqlite3`。不要同时运行两个版本。
+
+## 本次调度
+
+以下示例中的数字是临时会话及运行编号。先用 list 查看最新的 id、session 和 rev，每次操作都要使用对应的版本。CLI 独立运行时，显式选择 background 才允许在没有桌面心跳时新增派发。send 只入队，启动 serve 或 once 会实际调用执行者。
+
+```sh
+legato-runtime send 1 claude '请检查登录兼容性，找另一位执行者独立审查' --access read --policy '{"mode":"suggest","continuous":true,"allowed":["claude","codex"],"independent":true,"access":"read","rounds":4,"minutes":15,"calls":3,"fixes":0,"background":true}'
+legato-runtime mission '{"action":"list","session":1}'
+legato-runtime mission '{"action":"clarify","session":1,"id":1,"rev":4,"text":"会带上哪些测试结果？"}'
+legato-runtime mission '{"action":"approve","session":1,"id":1,"rev":8,"target":"codex"}'
+legato-runtime mission '{"action":"record","session":1,"scope":"project","topic":"包管理器","body":"使用 pnpm"}'
+```
+
+- 传入 `--policy` 时明确指定主执行者，不可同时使用自动路由或计划模式。省略本轮权限时采用只读，省略策略权限时沿用本轮权限。开启持续推进时两处权限必须一致。
+- 受控队列项带有 mission 编号。不要通过队列编辑、并行或转换工作流来修改受控步骤。委派的 shared 列出会共享的决定，确认时使用刚核对过的 rev。原文或范围变动后应先重新读取运行记录。
+- mode 可选 manual、suggest、auto。允许的主执行者与接收者为 codex 和 claude。continuous 单独控制持续推进。调用预算按送达执行者的轮次预留，项目检查只占用轮数。path 限定可申请修改的相对目录，command 只能指定支持的检查。权限与脚本版本仍单独核验。
+- 工作流使用 flow 的 run 操作，额外传入 lead 和同一份 policy。执行期间的图版本固定，可另存下一版。pause、resume、stop 作用于已有运行。extend 接受新的绝对上限。变更授权、目标或文件后，请重新检查，旧批准不可复用。
+- legato_delegate 仅提出咨询或审查。legato_progress 只报告下一步、完成或阻塞。legato_decision 校验用户原文与范围，推断项需确认。确认、拒绝、替代、撤销分别使用 confirm、reject、edit、withdraw 和对应的决定 id。
 
 ## 会话任务与原文查询
 
@@ -23,7 +41,7 @@ Codex 和 Claude Code 的公开主会话可调用 `legato_history`。参数 `kin
 
 ## 修改、审查与验收
 
-数据库结构 16。从 0.15.0 首次升级会保存 `before-v0151-*.sqlite3`。从结构 13 首次升级会在数据目录保存 `before-v015-*.sqlite3`，完整步骤见 [macOS 使用说明](../docs/macos.md)。先等待旧任务结束并停止旧 Runtime。下面使用示例项目会话 1 的第 1 轮。
+数据库结构 17。从 0.15.0 首次升级会保存 `before-v0151-*.sqlite3`。从结构 13 首次升级会在数据目录保存 `before-v015-*.sqlite3`，完整步骤见 [macOS 使用说明](../docs/macos.md)。先等待旧任务结束并停止旧 Runtime。下面使用示例项目会话 1 的第 1 轮。
 
 ```sh
 legato-runtime changes '{"session":1,"turn":1,"action":"index","scope":"turn"}'

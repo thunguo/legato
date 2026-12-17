@@ -51,6 +51,11 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
         <View focusVisibleStyle={ring(true)} role="button" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="paperclip" size={16}/><Text style={text(13,500)}>添加图片或文件…</Text>
         </View>
+        <If when={!p.clear&&!c.lineDraft()}>
+          <View focusVisibleStyle={ring(true)} testID="mission-settings" role="button" onPress={()=>{close();c.missionOpen.set(true)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+            <Icon name="layers" size={16}/><Text style={text(13,500)}>调度与自主执行…</Text>
+          </View>
+        </If>
         <If when={!p.clear&&!c.planning()&&!c.lineDraft()}>
           <View testID="plan" focusVisibleStyle={ring(true)} role="button" accessibilityState={{selected:c.choice().plan}} onPress={()=>{c.togglePlan();close()}}
             style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>

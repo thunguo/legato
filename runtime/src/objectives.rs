@@ -83,7 +83,8 @@ pub(crate) fn flow_seed(db: &Connection, f: &Value, exclude: &Value) -> Result<V
     Ok(json!(context::seed_scoped(
         db,
         sid,
-        &limit(db, sid, goal, exclude)?
+        &limit(db, sid, goal, exclude)?,
+        goal
     )?))
 }
 pub(crate) fn view(db: &Connection, sid: i64) -> Result<Value> {
@@ -181,10 +182,23 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
                 ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=? AND session=? AND state NOT IN ('running','waiting','queued','blocked'))",params![t,sid],|r|r.get::<_,bool>(0))?,"请等待所选轮次结束");
                 let old = assigned(&db, t)?;
                 ensure!(old == from || old == 0 || old == dest, "轮次已属于其他任务");
+                if dest != old {
+                    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM mission_steps s JOIN missions m ON m.id=s.mission WHERE s.turn=? AND m.state NOT IN ('done','failed','stopped','stale'))",[t],|r|r.get::<_,bool>(0))?,"请先处理此轮关联的运行");
+                    db.execute(
+                        "UPDATE mandates SET goal=? WHERE source=? AND root=''",
+                        params![dest, t],
+                    )
+                    .context("目标任务已有同主题决定，请先核对")?;
+                    db.execute(
+                        "UPDATE missions SET goal=?,revision=revision+1 WHERE origin=?",
+                        params![dest, t],
+                    )?;
+                }
                 assign(&db, t, dest)?;
                 db.execute("UPDATE goal_suggestions SET dismissed=1 WHERE turn=?", [t])?;
             }
             for f in list(&v["flows"]) {
+                ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM missions WHERE flow=? AND state NOT IN ('done','failed','stopped','stale'))",[n(f)],|r| r.get::<_,bool>(0))?,"请先结束正在运行的工作流");
                 ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM workflows w LEFT JOIN goal_flow g ON g.flow=w.id WHERE w.owner=? AND w.id=? AND coalesce(g.goal,0) IN (0,?,?))",params![sid,n(f),from,dest],|r|r.get::<_,bool>(0))?,"工作流归属已变化");
                 db.execute(
                     "INSERT OR REPLACE INTO goal_flow VALUES(?,?)",
@@ -193,6 +207,7 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
             }
         }
         "merge" => {
+            ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM missions WHERE owner=? AND goal IN (?,?) AND state NOT IN ('done','failed','stopped','stale'))",params![sid,from,dest],|r|r.get::<_,bool>(0))?,"请先结束要合并的运行，避免沿用旧授权");
             valid(&db, sid, from)?;
             valid(&db, sid, dest)?;
             ensure!(from != dest, "请选择另一任务");
@@ -203,6 +218,15 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
             db.execute(
                 "UPDATE goal_flow SET goal=? WHERE goal=?",
                 params![dest, from],
+            )?;
+            db.execute(
+                "UPDATE mandates SET goal=? WHERE owner=? AND goal=? AND root=''",
+                params![dest, sid, from],
+            )
+            .context("两项任务有同主题的决定，请先核对后合并")?;
+            db.execute(
+                "UPDATE missions SET goal=?,revision=revision+1 WHERE owner=? AND goal=?",
+                params![dest, sid, from],
             )?;
             db.execute("UPDATE goals SET merged=? WHERE id=?", params![dest, from])?;
         }
@@ -224,6 +248,9 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
         "INSERT OR REPLACE INTO goal_focus VALUES(?,nullif(?,0),?)",
         params![sid, dest, epoch + i64::from(changed)],
     )?;
+    if changed {
+        db.execute("UPDATE missions SET goal=coalesce((SELECT goal FROM goal_flow g WHERE g.flow=missions.flow),0),revision=revision+1 WHERE owner=? AND flow IS NOT NULL AND goal<>coalesce((SELECT goal FROM goal_flow g WHERE g.flow=missions.flow),0)",[sid])?;
+    }
     let result = view(&db, sid)?;
     db.commit()?;
     Ok(result)

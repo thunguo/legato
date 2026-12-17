@@ -217,6 +217,9 @@ fn run_turn(
     let image_ids = crate::media::all(&plan.history, &ctx.job.options["images"]);
     input_items.extend(crate::media::inputs(&ctx.db.db, "codex", &image_ids)?);
     let mut start = json!({"threadId":native,"input":input_items});
+    if ctx.job.options["missionKind"] == "review" {
+        start["outputSchema"] = json!({"type":"object","properties":{"pass":{"type":"boolean"},"evidence":{"type":"string"}},"required":["pass","evidence"],"additionalProperties":false});
+    }
     if ctx.job.options["effort"]
         .as_str()
         .is_some_and(|s| !s.is_empty())

@@ -18,6 +18,14 @@ pub(crate) fn lock(home: &Path) -> Result<File> {
 fn worker(db: &mut Store, job: &Job, sessions: &Sessions) -> Result<()> {
     let mut job = job.clone();
     let auto = job.harness == "auto" || job.options["route"].is_object();
+    if auto && crate::mission::bound(&db.db, job.id)? {
+        return db.end(
+            job.id,
+            "failed",
+            "本次运行已绑定执行者，不能自动改派",
+            false,
+        );
+    }
     if auto {
         let route = crate::hub::recommend(
             &db.db,
@@ -99,6 +107,7 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
     };
     let result = (|| -> Result<()> {
         ctx.check()?;
+        crate::mission::guard(&ctx.db.db, job.id)?;
         crate::review::guard(&ctx.db.db, job.id)?;
         crate::outcomes::guard(&ctx.db.db, job.id)?;
         ensure!(Path::new(&job.cwd).is_dir(), "原工作目录不可用");
@@ -148,7 +157,7 @@ fn attempt(db: &mut Store, job: &Job, sessions: &Sessions, auto: bool) -> Result
         // invocation never becomes a speculative second dispatch.
         let explicit = crate::continuity::fallback(&ctx.db.db, job)?;
         let policy = crate::continuity::policy(&ctx.db.db, job.sid)?;
-        let legacy = auto && policy["rev"] == 0;
+        let legacy = auto && policy["rev"] == 0 && !crate::mission::bound(&ctx.db.db, job.id)?;
         if (legacy || explicit.is_some()) && job.options["route"]["from"].is_null() && !ctx.cancelled && !job.plan_mode && job.options["access"].as_str().unwrap_or("read")=="read"
             && (quota || !ctx.sent && crate::hub::ready(&ctx.db.db,&job.harness).is_err())
             && !ctx.db.cancelled(job.id)?

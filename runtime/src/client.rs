@@ -211,7 +211,7 @@ impl Client {
             }
             sessions.as_array_mut().unwrap().push(v);
         }
-        let data = json!({"rescues":crate::continuity::pending(&db.db)?,"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"coordination":crate::mission::view(&db.db,sid)?, "rescues":crate::continuity::pending(&db.db)?,"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
             "worker":stamp.2,"draining":stamp.3,"tools":crate::hub::tools(&db.db)?,"hub":crate::hub::registry(&db.db)?});
         self.previous = Some(stamp);
         Ok(data)
@@ -244,6 +244,28 @@ impl Client {
             let state = job.read();
             self.probes.insert(key, job);
             return Ok(state);
+        }
+        if matches!(op, "send" | "flow" | "mission")
+            && (v["policy"]["continuous"] == true
+                || op == "send"
+                || op == "mission" && v["action"] != "pulse")
+        {
+            self.store.db.execute(
+                "INSERT OR REPLACE INTO mission_clients VALUES('desktop',unixepoch())",
+                [],
+            )?;
+        }
+        if op == "mission" {
+            if matches!(
+                v["action"].as_str(),
+                Some("approve" | "resume" | "retry" | "extend" | "clarify" | "repair")
+            ) {
+                start(&self.store)?;
+            }
+            if v["action"] != "pulse" {
+                self.previous = None;
+            }
+            return crate::mission::action(&mut self.store, v);
         }
         if op == "goal" {
             self.previous = None;
@@ -595,7 +617,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"modelSelected":v["model"].is_string() && v["effort"].is_string(),"goal":v["goal"],"issueRef":v["issueRef"],"staged":v["stage"]==true,"window":v["window"],"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"modelSelected":v["model"].is_string() && v["effort"].is_string(),"goal":v["goal"],"policy":v["policy"],"issueRef":v["issueRef"],"staged":v["stage"]==true,"window":v["window"],"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 if v["edit"].is_object() {
                     return crate::timeline::edit(db, v, sid, &settings);
                 }

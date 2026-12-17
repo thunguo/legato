@@ -156,6 +156,13 @@ fn start(db: &Connection, f: &Value, r: &Value, n: &Value, prior: &[String]) -> 
             paths.len() <= 1 || !s(&n["project"]).is_empty(),
             "请先为节点 {k} 选择目标项目"
         );
+        // An isolated node may receive only the decisions for its own project.
+        if Some(target) == paths.first().map(String::as_str) && paths.len() == 1 {
+            for choice in arr(&r["seed"]).iter().filter(|v| v["role"] == "decision") {
+                prompt.push_str(s(&choice["body"]));
+                prompt.push('\n');
+            }
+        }
         let mut selected = vec![target];
         selected.extend(arr(&n["references"]).iter().map(s));
         for path in selected {
@@ -406,7 +413,9 @@ pub(super) fn tick(db: &Connection, home: &Path, f: &mut Value) -> Result<()> {
                         st["evidence"] = evidence(db, t)?;
                     }
                 }
-            } else if r["state"] == "running" {
+            } else if r["state"] == "running"
+                && crate::mission::can_schedule(db, id(&f["id"]), id(&r["id"]))?
+            {
                 match graph::ready(n, &r["steps"]) {
                     graph::Ready::Wait => continue,
                     graph::Ready::Skip => {

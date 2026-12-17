@@ -29,7 +29,8 @@ pub struct ContextRun<'a> {
 }
 impl ContextRun<'_> {
     pub fn check(&mut self) -> Result<()> {
-        if self.db.cancelled(self.job.id)? {
+        if self.db.cancelled(self.job.id)? || !crate::mission::permitted(&self.db.db, self.job.id)?
+        {
             self.cancelled = true;
             bail!("已撤销本次本地派发，原生进程状态需核实")
         }

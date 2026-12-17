@@ -186,10 +186,22 @@ pub(crate) fn view(db: &Connection, anchor: i64) -> Result<Option<Value>> {
 #[cfg(test)]
 pub(crate) fn context(db: &Connection, sid: i64, partial: bool, exclude: &Value) -> Result<Value> {
     let (_, _, skip) = crate::objectives::scope(db, sid, 0, exclude)?;
-    scoped_context(db, sid, partial, &skip)
+    scoped_context(
+        db,
+        sid,
+        partial,
+        &skip,
+        crate::objectives::focus(db, sid)?.0,
+    )
 }
-fn scoped_context(db: &Connection, sid: i64, partial: bool, exclude: &Value) -> Result<Value> {
-    let mut seed = crate::context::seed_scoped(db, sid, exclude)?;
+fn scoped_context(
+    db: &Connection,
+    sid: i64,
+    partial: bool,
+    exclude: &Value,
+    goal: i64,
+) -> Result<Value> {
+    let mut seed = crate::context::seed_scoped(db, sid, exclude, goal)?;
     if partial {
         let activity = rows(
             db,
@@ -255,7 +267,7 @@ pub(crate) fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
     let base = copies::folder(home, root, text(&g["token"])).join("base");
     copies::snapshot(root, &base, home)?;
     let (goal, _, skip) = crate::objectives::scope(db, sid, anchor, &g["meta"]["exclude"])?;
-    let mut seed = scoped_context(db, sid, g["meta"]["immediate"] == true, &skip)?;
+    let mut seed = scoped_context(db, sid, g["meta"]["immediate"] == true, &skip, goal)?;
     if let Some(m) = crate::objectives::material(db, sid, anchor, goal, &skip)? {
         seed.as_array_mut().unwrap().push(m);
     }
@@ -480,6 +492,7 @@ impl Store {
     // The worker owns scheduling. An IMMEDIATE transaction prevents double
     // dispatch if an inbox decision races with an automatic transition.
     pub fn advance(&mut self) -> Result<()> {
+        crate::mission::advance(self)?;
         self.advance_workflows()?;
         self.advance_memory()?;
         crate::review::advance(&self.db)?;
@@ -812,6 +825,14 @@ impl Store {
                         )?;
                     }
                     crate::review::begin(&tx, anchor, sid, text(&g["cwd"]))?;
+                    if crate::context::public(&tx, sid)? {
+                        let label = if mixed {
+                            format!("已采纳第 {anchor} 轮用户选定的组合修改")
+                        } else {
+                            format!("已采纳第 {anchor} 轮候选会话 #{selected} 的回答")
+                        };
+                        tx.execute("INSERT INTO mandates(owner,goal,root,topic,body,source,quote,confidence,state) SELECT ?1,?2,'',?3,?4,?5,body,'selection','active' FROM messages WHERE turn=?5 AND role='assistant' ORDER BY seq DESC LIMIT 1",params![sid,goal,format!("候选采纳 #{anchor}"),label,anchor])?;
+                    }
                     result["selected"] = m["prefs"].clone();
                     strip_images(&mut result["selected"]);
                 }
