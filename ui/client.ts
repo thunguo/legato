@@ -1007,10 +1007,18 @@ export function client() {
       if(lineDraft())setTimeout(restoreLine,0);
     });
   }
-  function pick() {
-    void act("pickFolder",{},(path:string|null)=>{
-      if (path) chooseProject(path);
-    });
+  async function pick() {
+    if(pending())return;
+    pending.set(true);error.set("");
+    let path:string|null;
+    try{
+      path=await request<string|null>("pickFolder");
+    }catch(e){
+      if(!stopped)error.set((e as Error).message);
+      return;
+    }finally{pending.set(false)}
+    // switchTo ignores navigation while a native request is pending.
+    if(path&&!stopped)chooseProject(path);
   }
   function chooseProject(path:string|null){
     switchTo(0,path);
