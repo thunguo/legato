@@ -278,6 +278,32 @@ fn capacity_changes_the_actual_transfer_without_changing_original_text() -> Resu
 }
 
 #[test]
+fn meter_accounts_for_pinned_files_in_each_targets_budget() -> Result<()> {
+    let (dir, mut db) = setup()?;
+    for i in 0..6 {
+        db.enqueue(1, "codex", "input", &format!("k{i}"), false, false)?;
+        let j = db.claim()?.unwrap();
+        db.commit(&j, "x", "n", &"x".repeat(4000))?;
+    }
+    let root = dir.path().join("project").canonicalize()?;
+    std::fs::write(root.join("notes.md"), "y".repeat(24000))?;
+    let pin = db.cite(&json!({"action":"pin","source":{
+        "kind":"file","session":1,"root":root,"path":"notes.md"
+    }}))?;
+    let mut args = json!({"session":1,"prompt":"review","multi":true,"targets":[
+        {"harness":"codex","window":10000},{"harness":"codex","window":100000}
+    ]});
+    assert_eq!(crate::context::meter(&db, &args)?[0]["compressed"], false);
+    args["refs"] = json!([{"id":pin["id"]}]);
+    let preview = crate::context::meter(&db, &args)?;
+    assert_eq!(preview[0]["compressed"], true);
+    assert_eq!(preview[1]["compressed"], false);
+    assert!(preview[0]["inputTokens"].as_u64().unwrap() > 6000);
+    assert_eq!(preview[0]["inputTokens"], preview[1]["inputTokens"]);
+    Ok(())
+}
+
+#[test]
 fn gap_receipt_compares_bytes_without_claiming_unattributed_changes() -> Result<()> {
     let (dir, mut db) = setup()?;
     db.enqueue(1, "codex", "please check", "start", false, false)?;

@@ -2,7 +2,7 @@ import {View,Text,Scroll,signal,computed,untracked,effect,type ScrollRef} from "
 import {Input,DiffView} from "nsh/base";
 import {Selector,projectOptions} from "./navigationMenu";
 import {type Client,request,folderName} from "./client";
-import {IconButton,Button,Icon,row,text,muted,theme as t} from "./common";
+import {motion,ring,fieldFocus,IconButton,Button,Icon,row,text,muted,theme as t} from "./common";
 import {Forge} from "./forge";
 
 type File={state:string;path:string};
@@ -77,7 +77,7 @@ function Repository(p:{c:Client;root:string}){
  <View style={{...row,gap:3,paddingHorizontal:10,height:42}}>
   <Scroll horizontal style={{flex:1,height:32}} contentStyle={{...row,gap:2}}>
    <Each of={["变更","历史","分支","协作","权限"]}>{item=>
-    <View role="button" testID={"repo-"+item()} onPress={()=>{if(busy())return;page.set(item());plan.set(null);problem.set("");note.set("")}} style={{paddingHorizontal:10,paddingVertical:6,borderRadius:7,backgroundColor:page()===item()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+    <View role="button" focusVisibleStyle={ring(true)} disabled={busy()} accessibilityState={{selected:page()===item()}} testID={"repo-"+item()} onPress={()=>{if(busy())return;page.set(item());plan.set(null);problem.set("");note.set("")}} style={{...motion(95),paddingHorizontal:10,paddingVertical:6,borderRadius:8,backgroundColor:page()===item()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
      <Text style={text(13,500,page()===item()?t().blue:t().muted)}>{item()}</Text>
     </View>}
    </Each>
@@ -139,7 +139,7 @@ function Repository(p:{c:Client;root:string}){
     }</If>
    </View>
   }</If>
-  <Input testID="git-message" placeholder="提交信息" value={msg()} onChange={e=>msg.set(e.value)} style={field()}/>
+  <Input focusStyle={fieldFocus()} testID="git-message" placeholder="提交信息" value={msg()} onChange={e=>msg.set(e.value)} style={field()}/>
   <View style={{...row,flexWrap:"wrap",gap:7}}>
    <Button label={selected().length?"提交选中 "+selected().length+" 项":"提交暂存区"} primary disabled={!msg().trim()} action={()=>selected().length?preview("commit",{paths:selected().join("\n")}):preview("commitIndex")}/>
    <Button label="拆分提交…" action={()=>{if(c.draft().trim())return c.error.set("请先处理会话草稿");c.compose("请通过 legato_git 核对本次修改，保护已有暂存内容，按职责拆分本地提交。推送前等我确认。",c.target());c.permission("ask")}}/>
@@ -156,7 +156,7 @@ function Repository(p:{c:Client;root:string}){
  </If>
  <If when={!plan()&&page()==="分支"}>
   <Each of={r().branches}>{(b,i)=><Selector id={"git-branch-"+i()} plain label={b()+(b()===r().branch?"  · 当前":"")} options={()=>[["switch","切换"],["merge","合并到当前分支"],["delete","删除本地分支…"]].map(([id,label])=>({label,onSelect:()=>preview(id,{branch:b()})}))}/>}</Each>
-  <Input placeholder="新分支或远端目标分支" value={name()} style={field()} onChange={e=>name.set(e.value)}/>
+  <Input focusStyle={fieldFocus()} placeholder="新分支或远端目标分支" value={name()} style={field()} onChange={e=>name.set(e.value)}/>
   <View style={{...row,gap:7,flexWrap:"wrap"}}>
    <Each of={[["branch","新建分支"],["worktree","新建工作树"],["fetch","获取"],["pull","快进拉取"],["push","推送…"]]}>{a=>
     <Button label={a()[1]} action={()=>preview(a()[0],{branch:name().trim()||r().branch})}/>
@@ -164,7 +164,7 @@ function Repository(p:{c:Client;root:string}){
   </View>
   <Selector id="git-advanced" plain label="高级操作" options={()=>[{label:"强制推送…",onSelect:()=>preview("force",{branch:name().trim()||r().branch})}]}/>
   <Text style={muted(12,550)}>工作树</Text><Note body={r().trees} mono/>
-  <Input placeholder="改写最近提交的说明" value={msg()} style={field()} onChange={e=>msg.set(e.value)}/>
+  <Input focusStyle={fieldFocus()} placeholder="改写最近提交的说明" value={msg()} style={field()} onChange={e=>msg.set(e.value)}/>
   <Button label="改写最近提交…" disabled={!msg().trim()} action={()=>preview("amend")}/>
  </If>
  <If when={!plan()&&page()==="权限"}>

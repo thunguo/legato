@@ -2,7 +2,7 @@ import {View,Text,Scroll,computed,signal,type JSX} from "nsh";
 import {DiffView} from "nsh/base";
 import {type Client,type Turn,nameOf,accessName} from "./client";
 import {revisionPrefs} from "./workbench";
-import {Button,Icon,IconButton,muted,text,row,theme as t} from "./common";
+import {motion,ring,Button,Icon,IconButton,muted,text,row,theme as t} from "./common";
 
 type Part={key:string;kept?:boolean;conflict:boolean;diff:string};
 type Change={path:string;manual:string;parts:Part[];linked?:string[]};
@@ -118,7 +118,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
             </View></If>
             <Each of={f().parts}>{part=>
              <View style={{gap:4}}>
-              <View role="button" testID={"part-"+part().key} disabled={part().conflict||mode()!=="undo"} onPress={()=>toggle([part().key])} style={{...row,gap:6,paddingVertical:4}}>
+              <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{selected:chosen().includes(part().key)}} testID={"part-"+part().key} disabled={part().conflict||mode()!=="undo"} onPress={()=>toggle([part().key])} hoverStyle={{backgroundColor:t().hover}} style={{...row,...motion(90),gap:6,padding:5,borderRadius:8}}>
                 <Icon name={part().conflict?"circle_alert":chosen().includes(part().key)?"check":"minus"} color={part().conflict?t().orange:t().blue} size={14}/>
                 <Text style={muted(12)}>{part().conflict?"改动重叠或无法确认归属 · 需手动核对":chosen().includes(part().key)?"将撤销此处":"保留此处"}</Text>
               </View>

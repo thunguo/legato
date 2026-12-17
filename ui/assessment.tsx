@@ -1,9 +1,10 @@
+import {StateLine} from "./surfaces";
 import {View,Text,Scroll,signal,computed,untracked,cleanup,effect,type ScrollRef} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,nameOf,request,states,type State,folderName} from "./client";
 import {Answer} from "./team";
 import {Selector} from "./navigationMenu";
-import {Button,Icon,IconButton,muted,row,text,theme as t} from "./common";
+import {ring,Button,Icon,IconButton,muted,row,text,theme as t} from "./common";
 import {Note,field,Option} from "./deliveryControls";
 
 type Profile={lead:string;rev:number;team:{harness:string;role:string}[]};
@@ -31,7 +32,7 @@ function Raw(p:{job:Evidence}){
  return <View style={{gap:5}}>
    <If when={p.job.error}><Text style={text(12,500,t().orange)}>{p.job.error}</Text></If>
    <If when={p.job.reply}>
-    <View role="button" onPress={()=>open.update(v=>!v)} style={{...row,gap:4,paddingVertical:4}}>
+    <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.update(v=>!v)} style={{...row,gap:4,paddingVertical:4}}>
      <Icon name={open()?"chevron_down":"chevron_right"} size={12}/><Text style={muted(12)}>#{p.job.turn} 原文 · 检查点 {p.job.point}</Text>
     </View>
     <If when={open()}><Note body={p.job.reply||""}/></If>
@@ -133,7 +134,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
  cleanup(()=>{closed=true;serial++;clearInterval(poll)});
  return <View style={{flex:1,minHeight:0}}>
    <View style={{...row,gap:6,paddingHorizontal:13,paddingVertical:9}}>
-     <View role="button" testID="outcome-members" onPress={()=>links.update(v=>!v)} style={{...row,gap:4,flex:1,padding:4}}>
+     <View focusVisibleStyle={ring(true)} role="button" testID="outcome-members" onPress={()=>links.update(v=>!v)} style={{...row,gap:4,flex:1,padding:4}}>
       <Text style={{...muted(12,500),flexShrink:1,numberOfLines:1}}>{folderName(c.cwd()||"")+" · "+activeEntry().length+" 轮材料"}</Text><Icon name="chevron_down" size={12}/>
      </View>
      <If when={p.review}><Button id="review-config" label={config()?"收起配置":"配置审查"} action={()=>configure()}/></If>
@@ -163,13 +164,13 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
       </If>
       <Each of={items()} key={i=>i.id}>{it=>
         <View style={{gap:8,borderBottomWidth:1,borderColor:t().line,paddingBottom:12}}>
-         <View role="button" testID={"standard-"+it().id} onPress={()=>toggle(it().id)} style={{...row,gap:8,paddingVertical:4}}>
+         <View focusVisibleStyle={ring(true)} role="button" testID={"standard-"+it().id} onPress={()=>toggle(it().id)} style={{...row,gap:8,paddingVertical:4}}>
           <Icon name={["passed","manual"].includes(it().status)?"check":"circle_alert"} size={14} color={statusColor(it().status)}/>
           <Text style={{...text(13,500),lineHeight:20,flex:1}}>{it().title}</Text>
           <Text style={text(11,500,statusColor(it().status))}>{label(it())}</Text>
           <Icon name={detail()===it().id?"chevron_down":"chevron_right"} size={12}/>
          </View>
-         <If when={it().status==="stale"}><Text style={text(12,400,t().orange)}>标准或文件已变化，请按当前版本复验。</Text></If>
+         <If when={it().status==="stale"}><StateLine icon="circle_alert" tone="waiting" title="需要复验" detail="标准或文件已变化，请按当前版本重新检查。"/></If>
          <If when={detail()===it().id}>
           <View style={{...row,gap:5,flexWrap:"wrap"}}>
            <Text style={{...muted(11),flex:1}}>V{it().rev} · {it().source?"来自 #"+it().source:"手动维护"}</Text>
@@ -280,7 +281,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
          <Each of={j().issues||[]} key={i=>i.id}>{i=>{
            const flag=()=>report().doc.flags[i().id];
            return <View style={{gap:6,paddingVertical:5}}>
-            <View role="button" testID={"issue-pick-"+i().id} onPress={()=>toggleIssue(i().id)} style={{...row,gap:8,alignItems:"flex-start"}}>
+            <View focusVisibleStyle={ring(true)} role="button" testID={"issue-pick-"+i().id} onPress={()=>toggleIssue(i().id)} style={{...row,gap:8,alignItems:"flex-start"}}>
               <View style={{height:15,width:15,marginTop:2,borderRadius:4,borderWidth:1,borderColor:t().border,backgroundColor:selected().includes(i().id)?t().blue:t().paper}}>
                <If when={selected().includes(i().id)}><Icon name="check" size={13} color={t().paper}/></If>
               </View>
@@ -289,7 +290,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
             <View style={{...row,marginLeft:23,gap:6,flexWrap:"wrap"}}>
               <Text style={text(11,500,t().orange)}>{i().severity||"意见"} · {i().id}</Text>
               <If when={i().version&&i().line}>
-               <View role="button" onPress={()=>c.locate(c.cwd()!,i().path,i().line,i().version,i().message)} style={{flexShrink:1}}>
+               <View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.locate(c.cwd()!,i().path,i().line,i().version,i().message)} style={{flexShrink:1}}>
                 <Text style={{...text(12,500,t().blue),numberOfLines:1}}>{i().path} · L{i().line} ↗</Text>
                </View>
               </If>

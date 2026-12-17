@@ -1,5 +1,5 @@
 import {test,expect} from "nsh/test";
-import {groupTune,modelFor,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
+import {maskExcerpt,groupTune,modelFor,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
 import type {Instance} from "./client";
 import {flowState,emptyWork} from "./flow";
 
@@ -87,13 +87,31 @@ test("same-name files coexist across drops and never replace an image or citatio
   const a={name:"notes",text:"a"},b={name:"notes",text:"b"};
   const single=mergeMaterials([a],[b]);
   expect(single[1].name).toBe("notes (2)");
+  expect(mergeMaterials(single,[b])).toEqual(single);
+  const dirs=mergeMaterials([],[{...a,parent:"first"},{...a,parent:"second"}]);
+  expect(mergeMaterials(dirs,[{...a,parent:"second"}])).toEqual(dirs);
+  expect(mergeMaterials(dirs,[{...a,parent:"third"}])[2].name).toBe("notes (3)");
   const group=mergeMaterials([{...a,image:"image1"},{...a,id:12}],[a,b]);
   expect(group.length).toBe(4);
   expect(new Set(group.slice(2).map(m=>m.name)).size).toBe(2);
   expect(mergeMaterials(group,[{...a,id:12,text:"new"}])[1].text).toBe("new");
 });
 
-import {runningTotal} from "./workbench";
+import {terminalReply,zoomOffset,runningTotal} from "./workbench";
+test("terminal transcript and approval share the original argument string",()=>{
+  const command="pnpm run test  --filter sdk";
+  expect(terminalReply(JSON.stringify({command,reason:"核对兼容性"}))).toEqual({command,reason:"核对兼容性"});
+  expect(terminalReply('{"command":"git status --short"}')?.command).toBe("git status --short");
+  for(const command of ["git push","echo hello; pwd","pnpm run test\\nnext","a".repeat(4097),["pwd"]])
+    expect(terminalReply(JSON.stringify({command}))===undefined).toBe(true);
+});
+test("pinch preserves the cursor position after panning and zooming back",()=>{
+  const offset={x:60,y:-10},anchor={x:90,y:25};
+  const next=zoomOffset(offset,anchor,2);
+  expect(next).toEqual({x:30,y:-45});
+  expect(zoomOffset(next,anchor,.5)).toEqual(offset);
+  expect(zoomOffset(offset,{x:0,y:0},.5)).toEqual({x:30,y:-5});
+});
 test("activity counts execution only, grouped by workflow and gated on a live worker",()=>{
   expect(runningTotal([{state:"waiting"},{flow:4,state:"waiting"},{flow:5,state:"queued"}],true)).toBe(0);
   const running=[{flow:1,state:"running" as const},{flow:1,state:"running" as const},{state:"running" as const}];
@@ -132,4 +150,26 @@ test("queue drafts stay out of recall and started instructions follow execution 
   ];
   expect(conversationOrder(rows).map(t=>t.turn).join(",")).toBe("1,3,2,7");
   expect(rows[1].turn).toBe(2);
+});
+
+test("terminal selection masks only the chosen UTF-16 range",()=>{
+  const excerpt="就绪 🔒 CODE-17 正常";
+  const from=excerpt.indexOf("CODE");
+  expect(maskExcerpt(excerpt,from+7,from)).toBe("就绪 🔒 [已遮盖] 正常");
+  expect(maskExcerpt(excerpt,from,from)).toBe(excerpt);
+});
+
+test("same content with different parent folders stays separately removable",()=>{
+  const a={name:"README",text:"v1",parent:"api"},b={...a,parent:"docs"};
+  expect(mergeMaterials([a],[b]).map(x=>x.parent)).toEqual(["api","docs"]);
+});
+
+import {arrange} from "./graphCanvas";
+test("graph ordering remains stable for fan-out, joins and pinned positions",()=>{
+  const nodes=["a","b","c","d"].map((id,i)=>({id,title:id,kind:"read" as const,prompt:"",harness:"codex",deps:i===3?["b","c"]:i?["a"]:[]}));
+  const layout=arrange({title:"graph",nodes});
+  expect(layout[1].y).toBe(layout[2].y);
+  expect(layout[1].x<layout[2].x).toBe(true);
+  expect(layout[3].y>layout[2].y).toBe(true);
+  expect(arrange({title:"pinned",nodes:[{...nodes[0],x:109,y:12}]})[0].x).toBe(109);
 });

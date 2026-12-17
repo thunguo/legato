@@ -2,7 +2,7 @@ import {View,Text,Scroll,signal,untracked} from "nsh";
 import {Input} from "nsh/base";
 import {Selector} from "./navigationMenu";
 import {type Client,type Review,type ReviewPolicy,nameOf,folderName,request} from "./client";
-import {row,card,theme as t,text,muted,Button,Icon,IconButton} from "./common";
+import {ring,row,card,theme as t,text,muted,Button,Icon,IconButton} from "./common";
 
 const stage=(s:string)=>s==="fix"?"修复":s==="check"?"测试":"审查";
 export function ReviewSettings(p:{c:Client}){
@@ -37,7 +37,7 @@ export function ReviewSettings(p:{c:Client}){
           <Selector id="reviews-command" label={rule().command||"不运行测试"} options={()=>["","cargo test","cargo check","npm test","npm run build","python3 -m unittest"].map(command=>({label:command||"不运行测试",checked:command===rule().command,onSelect:()=>patch({command,approveCheck:false})}))}/>
         </View>
         <If when={rule().command}>
-          <View role="button" testID="reviews-grant" onPress={()=>patch({approveCheck:!rule().approveCheck})} style={{...row,gap:9}}>
+          <View focusVisibleStyle={ring(true)} role="button" testID="reviews-grant" onPress={()=>patch({approveCheck:!rule().approveCheck})} style={{...row,gap:9}}>
             <View style={{height:16,width:16,borderRadius:4,borderColor:t().border,borderWidth:1,backgroundColor:rule().approveCheck?t().blue:t().fill}}><If when={rule().approveCheck}><Icon name="check" color={t().paper} size={14}/></If></View>
             <Text style={{...muted(),flex:1}}>预授权此命令，仅在受限环境执行。</Text>
           </View>
@@ -48,7 +48,7 @@ export function ReviewSettings(p:{c:Client}){
           <Text style={text(13,550)}>{rule().limit} 轮</Text>
           <IconButton id="reviews-more" icon="chevron_right" label="增加一轮" action={()=>patch({limit:Math.min(10,rule().limit+1)})}/>
         </View>
-        <View role="button" testID="reviews-auto-fix" onPress={()=>patch({autoFix:!rule().autoFix})} style={{...row,gap:9}}>
+        <View focusVisibleStyle={ring(true)} role="button" testID="reviews-auto-fix" onPress={()=>patch({autoFix:!rule().autoFix})} style={{...row,gap:9}}>
           <View style={{height:16,width:16,borderRadius:4,borderColor:t().border,borderWidth:1,backgroundColor:rule().autoFix?t().blue:t().fill}}><If when={rule().autoFix}><Icon name="check" color={t().paper} size={14}/></If></View>
           <Text style={{...muted(12),lineHeight:18,flex:1}}>原任务允许自动写入时，允许自动修复原任务修改过的文件。其他修改仍需审批。</Text>
         </View>
@@ -75,7 +75,7 @@ export function ReviewCard(p:{c:Client;r:Review;inbox?:boolean}){
   }
   return <View style={{...card(),gap:10,padding:p.inbox?16:12}}>
     <View style={{...row,gap:6}}>
-      <View role="button" testID={"review-"+r().id} onPress={()=>expand.set(!expand())} style={{...row,gap:7,flex:1}}>
+      <View focusVisibleStyle={ring(true)} role="button" testID={"review-"+r().id} onPress={()=>expand.set(!expand())} style={{...row,gap:7,flex:1}}>
         <Icon name={need()?"circle_alert":r().state==="passed"?"check":"activity"} color={tone()} size={15}/>
         <Text style={text(13,550)}>持续审查</Text>
         <Text style={text(12,500,tone())}>{status()}</Text>
@@ -90,7 +90,7 @@ export function ReviewCard(p:{c:Client;r:Review;inbox?:boolean}){
     <If when={expand()}>
       <Text style={muted(12)}>{nameOf(r().policy.developer)} 修复 · {nameOf(r().policy.reviewer)} 审查</Text>
       <Each of={r().issues}>{issue=>
-        <View role="button" testID={"issue-"+r().id+"-"+issue().line} onPress={()=>{
+        <View focusVisibleStyle={ring(true)} role="button" testID={"issue-"+r().id+"-"+issue().line} onPress={()=>{
           if(c.sid()!==r().owner||p.inbox)c.switchTo(r().owner);
           c.locate(r().root,issue().path,issue().line,issue().version,issue().message)
         }} style={{borderRadius:9,gap:6,backgroundColor:t().fill,padding:11}}>

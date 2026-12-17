@@ -1,0 +1,254 @@
+import {open,test,expect} from "nsh/test";
+async function capture(app:Awaited<ReturnType<typeof open>>,tag:string){await app.wait(270);await app.screenshot("../"+tag+".png")}
+
+test("P03–05 · draft, instance identity, model scope, cancellation and first message",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790});
+  const tap=async(id:string)=>{await app.waitFor("id:"+id);await app.press("id:"+id);await app.wait(175)};
+  const snap=(tag:string)=>capture(app,tag);
+  await app.waitFor("id:composer");
+  await snap("blank");
+  await app.type("id:composer","保留旧客户端兼容性");
+  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("cancel-team");
+  expect(app.shows("id:team-mode")).toBe(false);
+  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("add-claude");
+  await snap("recipients");
+  await tap("apply-team");await tap("models");await tap("bulk-high");
+  await tap("member-model-1");await tap("model-b");
+  await tap("member-effort-1");await tap("effort-low");
+  await snap("models");
+  expect(app.shows("2 / 3 可调 · 各自设置")).toBe(true);
+  await tap("finish-models");await app.waitUntil(()=>!app.shows("id:sheet-shield"));
+  await tap("context");await app.waitFor("C · Claude Code · 模型丙");
+  await capture(app,"budget");await tap("work");await tap("team-mode");await tap("mode-talk");
+  await tap("team-mode");await snap("discussion");await tap("mode-compare");
+  await tap("target");await tap("recipient-2");await tap("recipient-1");await tap("apply-team");
+  expect(app.value("id:composer")).toBe("保留旧客户端兼容性");
+  await tap("send");await app.waitFor("id:turn-1");await snap("thread");
+  await tap("details-1");expect(app.shows("本机默认模型 · 强度 · 高")).toBe(true);
+  expect(app.shows("id:turn-2")).toBe(false);
+},72000);
+
+test("P08 · replying to one question leaves the other draft intact",async()=>{
+  const app=await open("./App.tsx",{width:1240,height:930});
+  const tap=async(id:string)=>{await app.waitFor("id:"+id);await app.press("id:"+id);await app.wait(160)};
+  await app.waitFor("id:composer");await app.press("收件箱");
+  await tap("consult-41");await app.type("id:ask-41","是否影响旧版本？");
+  await tap("send-consult-41");await app.waitFor("等待执行者回复 · 尚未提交决定");
+  await app.type("id:ask-41","待确认的第二个问题");
+  await capture(app,"inbox");
+  await tap("approve-42");await tap("submit-42");
+  await app.waitUntil(()=>!app.shows("id:question-42"));
+  await app.waitFor("旧版本可以继续使用。");
+  expect(app.value("id:ask-41")).toBe("待确认的第二个问题");
+  await tap("reject-41");await tap("submit-41");
+  await app.waitFor("id:next-request");
+  expect(app.shows("id:question-43")).toBe(false);await capture(app,"receipt");
+  await tap("next-request");await app.waitFor("id:question-43");
+  await tap("reject-43");await tap("submit-43");
+  await app.waitFor("没有待处理的请求");
+},45000);
+
+async function project(id:number,width=1230){
+  const app=await open("./App.tsx",{width,height:820});
+  const tap=async(key:string)=>{await app.waitFor("id:"+key);await app.press("id:"+key);await app.wait(210)};
+  await app.waitFor("id:composer");
+  if(id)await tap("session-"+id);
+  return {app,tap};
+}
+test("P04 · isolate failed imports, preserve same-name files and unsupported images",async()=>{
+  const {app,tap}=await project(0);
+  await app.compose("id:composer","cao");expect(app.shows("id:turn-1")).toBe(false);await app.compose("id:composer","");
+  await app.type("id:composer","这是");await app.paste("id:composer",{text:"草稿"});
+  await app.paste("id:composer",{uris:["file:///sample/docs/README","file:///sample/api/README","file:///sample/retry.txt","file:///sample/sample.png"]});
+  await app.waitFor("id:cite-README (2)");
+  await tap("session-1");await app.press("新会话");await app.waitFor("id:retry-import-1");
+  expect(app.enabled("id:send")).toBe(false);
+  await app.paste("id:composer",{uris:["file:///sample/api/README"]});
+  await app.wait(180);expect(app.shows("id:cite-README (3)")).toBe(false);
+  await tap("retry-import-1");await app.waitFor("id:cite-retry.txt");
+  await tap("all-materials");await tap("material-row-1");await app.waitFor("README (2) · 固定原文");
+  await tap("cite-README (2)");
+  await tap("models");await tap("model-b");await tap("finish-models");
+  expect(app.shows("id:remove-image-0")).toBe(true);
+  expect(app.value("id:composer")).toBe("这是草稿");
+  expect(app.enabled("id:send")).toBe(false);
+  await capture(app,"attachments");
+  await tap("remove-image-0");expect(app.shows("id:remove-image-0")).toBe(false);
+},50000);
+test("P04 · do not move a pending import to another chat or send half of an oversized selection",async()=>{
+  const {app,tap}=await project(0);
+  await app.type("id:composer","等待附件");
+  await app.paste("id:composer",{uris:["file:///sample/slow.txt"]});
+  await app.waitFor("读取本机附件…");await app.press("id:session-1");
+  expect(app.enabled("id:send")).toBe(false);
+  await app.waitFor("id:cite-slow.txt");
+  expect(app.value("id:composer")).toBe("等待附件");
+  await app.paste("id:composer",{uris:Array.from({length:9},(_,i)=>"file:///sample/"+i+".txt")});
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("每次最多选择 8 个文件")));
+  expect(app.enabled("id:send")).toBe(false);
+  await app.press("跳过此附件");await tap("session-1");
+  expect(app.shows("id:cite-slow.txt")).toBe(false);
+},35000);
+test("P04 · planning in another session leaves the new chat and attachment intact",async()=>{
+  const {app,tap}=await project(0);
+  await app.type("id:composer","尚未发送的草稿");
+  await app.paste("id:composer",{uris:["file:///sample/docs/README"]});
+  await app.waitFor("id:cite-README");
+  await tap("session-1");
+  await app.type("id:composer","/workflow 生成兼容性检查计划");await tap("send");
+  await app.waitFor("id:node-n2");
+  await app.press("新会话");await app.waitFor("id:cite-README");
+  expect(app.value("id:composer")).toBe("尚未发送的草稿");
+},40000);
+test("P04 · restore checks image capabilities before opening a menu and blocks skipped imports",async()=>{
+  const draft={text:"尚未提交",files:[{image:"sample-image",name:"sample.png",text:"",size:12}],
+    choice:{harness:"codex",plan:false},mode:"compare",team:[],index:0,profile:"",config:{model:"b",effort:""},
+    exclude:[],permission:"read",issues:[{id:0,name:"missing.txt",message:"未导入，请重新选择或移除"}]};
+  const saved={session:1,project:null,side:true,tab:"files",panel:false,graph:null,flow:0,base:0,open:false,texts:{},attachments:{},draftBook:{"1":draft}};
+  const app=await open("./App.tsx",{width:1220,height:790,storage:{"demo-restore":JSON.stringify(saved)}});
+  await app.waitFor("id:remove-image-0");
+  await app.waitUntil(()=>app.texts().some(s=>s.includes("模型乙 暂不支持图片")));
+  expect(app.enabled("id:send")).toBe(false);
+  await app.press("id:remove-image-0");
+  expect(app.enabled("id:send")).toBe(false);
+  await app.press("跳过此附件");await app.waitUntil(()=>app.enabled("id:send"));
+},35000);
+test("P04 · material changes refresh compression and dispatch preserves member windows",async()=>{
+  const {app,tap}=await project(0);
+  await app.type("id:composer","比较容量");
+  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("apply-team");
+  await tap("models");await tap("member-model-1");await tap("model-b");await tap("finish-models");
+  await app.paste("id:composer",{uris:["file:///sample/budget.txt"]});
+  await app.waitFor("id:cite-budget.txt");await tap("context");
+  await app.waitUntil(()=>app.texts().some(s=>s.includes("早期材料将摘录")));
+  await tap("work");await tap("send");await app.waitFor("id:turn-1");
+},50000);
+test("P06 · prompt mid-task, cancel without submitting, guide once",async()=>{
+  const {app,tap}=await project(5);
+  await app.type("id:composer","保留旧接口");await tap("send");
+  await app.waitFor("id:steer");expect(app.shows("id:run-now")).toBe(true);
+  await capture(app,"progress");await tap("cancel-progress");
+  expect(app.value("id:composer")).toBe("保留旧接口");
+  await tap("send");await tap("steer");
+  expect(app.value("id:composer")).toBe("");
+},50000);
+test("P07 · inspect another candidate and its diff, keep both recipients",async()=>{
+  const {app,tap}=await project(4,1340);
+  await tap("candidate-tab-0");await tap("candidate-tab-1");await tap("round-diff-1");
+  await app.waitFor("id:diff-tab-1");await capture(app,"parallel");
+  expect(app.shows("id:team-mode")).toBe(true);
+  expect(app.shows("id:confirm-merge")).toBe(false);
+},50000);
+test("P09 · panel round trip restores graph selection and zoom, preview only",async()=>{
+  const {app,tap}=await project(1,1360);
+  await tap("flow-panel");await tap("zoom-in");await tap("node-n2");
+  await app.wait(230);const width=app.layout("id:node-n2")!.width;
+  await tap("tool-switch");await tap("tab-files");await app.waitFor("id:file-README.md");
+  await tap("tool-back");await app.waitFor("id:node-n2");
+  await capture(app,"workflow");
+  expect(Math.round(app.layout("id:node-n2")!.width)).toBe(Math.round(width));
+  expect(app.shows("id:edit-node")).toBe(true);
+  await tap("flow-preview");await app.waitFor("id:flow-apply");await capture(app,"impact");
+},60000);
+test("P09 · following execution centres the active node until manual zoom",async()=>{
+  const {app,tap}=await project(1,1360);
+  await tap("flow-panel");await tap("history-flow");await app.press("查看运行");
+  await tap("follow-active");await app.waitFor("停止跟随");await capture(app,"follow");
+  const canvas=app.layout("id:graph-canvas")!,node=app.layout("id:node-n3")!;
+  expect(Math.abs(node.y+node.height/2-canvas.y-(canvas.height-44)/2)<2).toBe(true);
+  await tap("zoom-out");await app.waitFor("跟随执行");
+},40000);
+test("P11 · automation pause does not create recent sessions",async()=>{
+  const {app,tap}=await project(0);
+  await tap("automation");await tap("pause-all");await app.waitFor("暂停期间不补跑");
+  await capture(app,"automation");await tap("pause-all");await app.waitFor("全部规则");
+  await tap("rule-1");await tap("run-6");await app.waitFor("id:continue-6");
+  expect(app.shows("id:session-6")).toBe(false);
+},40000);
+test("P12 · share explicit terminal text, hand off and reclaim",async()=>{
+  const {app,tap}=await project(1);
+  await tap("dock");await tap("start-pty");await tap("pty-share-1");
+  await app.type("id:pty-share-text","DEMO-PRIVATE");
+  await app.keyboard.press("mod+a");await tap("pty-mask");
+  expect(app.value("id:pty-share-text")).toBe("[已遮盖]");
+  await app.press("发送给 Codex 并交接");await app.waitFor("收回控制");
+  await app.waitFor("id:pty-approve");await app.waitFor("建议先执行兼容性测试，确认旧版 SDK 仍可使用。");
+  await app.waitUntil(()=>app.texts().some(t=>t.endsWith("tests-last-argument")));
+  expect(app.texts().some(t=>t.includes('"command":'))).toBe(false);
+  await capture(app,"terminal");await app.press("收回控制");await app.waitFor("id:pty-retry");await tap("pty-retry");
+  await app.waitFor("id:pty-share-1");expect(app.shows("收回控制")).toBe(false);
+},50000);
+test("S7 · 1000 turns and two active streams, preserve a draft",async()=>{
+  const {app}=await project(3);
+  await app.waitFor("id:turn-1002");await app.type("id:composer","长记录里的草稿");
+  const latest=()=>app.texts().find(t=>t.startsWith("另一条进度 · "));
+  const first=latest();
+  await app.waitUntil(()=>app.texts().some(t=>/^执行中 · \d+·/.test(t)));
+  await app.waitUntil(()=>!!latest()&&latest()!==first);
+  await app.scroll("id:history",-2050);await app.waitFor("id:jump-latest");await app.wait(350);
+  const anchor=app.texts().map(t=>/^第 (\d+) 轮 · 校验兼容性$/.exec(t)?.[1]).find(id=>{
+    if(!id)return false;
+    const box=app.layout("id:turn-"+id);
+    return !!box&&!box.clipped&&box.y>60&&box.y<480;
+  });
+  expect(!!anchor).toBe(true);
+  const y=app.layout("id:turn-"+anchor)!.y;
+  await app.wait(1200);expect(app.shows("id:jump-latest")).toBe(true);
+  expect(Math.abs(app.layout("id:turn-"+anchor)!.y-y)<1).toBe(true);
+  await capture(app,"history");
+  expect(app.value("id:composer")).toBe("长记录里的草稿");
+  expect(app.shows("id:turn-1")).toBe(false);
+},40000);
+
+test("P10 · ask about a line then restore the original composer",async()=>{
+  const {app,tap}=await project(1,1340);
+  await app.type("id:composer","待恢复的草稿");
+  await tap("work");
+  if(!app.shows("id:file-README.md")){await tap("tool-switch");await tap("tab-files")}
+  await tap("file-README.md");await app.waitFor("id:code");await tap("line-ai");
+  await capture(app,"editor");await tap("editor-tools-1");
+  await app.waitFor("返回草稿");await app.press("返回草稿");
+  expect(app.value("id:composer")).toBe("待恢复的草稿");
+},45000);
+test("P05 · desktop light appearance and compact width",async()=>{
+  const {app,tap}=await project(0,1160);
+  await tap("settings");await tap("settings-theme");await tap("appearance-light");
+  await tap("back");await app.waitFor("id:composer");
+  await capture(app,"light");await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("apply-team");await capture(app,"light-multi");await app.setViewport(838,580);await app.wait(320);
+  await capture(app,"compact");expect(app.layout("id:send")!.clipped).toBe(false);
+},45000);
+
+for(const immediate of [false,true]){
+  test("P06 · "+(immediate?"parallel, then unknown receipt":"queue behind existing work"),async()=>{
+    const {app,tap}=await project(5);
+    await app.type("id:composer","补充要求");await tap("send");
+    await tap(immediate?"run-now":"queue-progress");
+    await app.waitFor((immediate?"并行":"排队")+" · 1");
+    expect(app.shows("id:turn-7")).toBe(false);
+    if(immediate){await app.waitFor("结果待核实");await app.wait(450);expect(app.shows("id:turn-7")).toBe(false)}
+  },30000);
+}
+
+test("P03 · keyboard selects an installed recipient and model",async()=>{
+  const {app,tap}=await project(0);
+  await tap("target");await app.keyboard.press("down");await app.keyboard.press("enter");
+  await app.waitUntil(()=>!app.shows("id:toggle-multi"));
+  expect(app.shows("Claude Code")).toBe(true);
+  await tap("target");await tap("pick-codex");
+  await tap("models");await app.waitFor("id:model-a");await app.wait(250);
+  await app.keyboard.press("down");await app.keyboard.press("enter");await tap("finish-models");
+  expect(app.shows("模型甲 · 默认")).toBe(true);
+},35000);
+
+test("P11 · settings search preserves separate memory and conversation drafts",async()=>{
+  const {app,tap}=await project(0);
+  await app.type("id:composer","给执行者的草稿");
+  await tap("settings");await app.waitFor("id:settings-search");
+  await app.type("id:settings-search","个人偏好");await tap("settings-memory");
+  await tap("new-user");await app.type("id:memory-body","保留用词偏好");
+  await tap("settings-general");await capture(app,"settings");
+  await tap("settings-memory");await app.waitFor("id:memory-body");
+  expect(app.value("id:memory-body")).toBe("保留用词偏好");
+  await capture(app,"memory");await tap("back");await app.waitFor("id:composer");
+  expect(app.value("id:composer")).toBe("给执行者的草稿");
+},40000);

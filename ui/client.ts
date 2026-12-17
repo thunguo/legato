@@ -1,3 +1,4 @@
+import {fadeOut,reflow} from "./common";
 import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
 import { windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
@@ -6,7 +7,7 @@ import { Runtime } from "legato-native";
 
 export type Harness = string;
 export type Citation={kind:"session"|"file"|"node"|"answer"|"diff"|"result";session:number;id?:number;root?:string;path?:string;node?:string;run?:number};
-export type Material={image?:string;size?:number;mime?:string;url?:string;name:string;text:string;id?:number;source?:Citation;live?:boolean;rev?:string;patch?:string;latest?:string;changed?:boolean};
+export type Material={originalName?:string;parent?:string;image?:string;size?:number;mime?:string;url?:string;name:string;text:string;id?:number;source?:Citation;live?:boolean;rev?:string;patch?:string;latest?:string;changed?:boolean};
 export type SourceFile={root:string;path:string;value:string;original:string;line?:number;issue?:string};
 export type ReviewPolicy={enabled:boolean;developer:string;reviewer:string;command:string;approveCheck:boolean;autoFix?:boolean;limit:number;rev:number};
 export type Review={id:number;revision:number;owner:number;origin:number;state:string;stage:string;round:number;root:string;policy:ReviewPolicy;summary?:string;reason:string;test?:string;ok?:boolean;waiting?:number;issues:{message:string;path:string;line:number;version:number}[];log:{turn:number;round:number;stage:string;harness:string;reply?:string;error?:string;files:{path:string;version:number}[]}[];changes:{turn?:number;patches:{path:string;body:string}[]}[]};
@@ -51,7 +52,7 @@ export type QueueItem={turn:number;prompt:string;harness:string;state:State;pos:
 export type Rescue={session:number;turn:number;prompt:string;title:string;harness:string;target:string;state:State;reason:string;access?:Access;model?:string};
 export type Turn = Omit<Job, "session"> & {
   assessment?:number;criteria?:number;dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
-  elapsed?:number; usage?:number; options:{staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
+  elapsed?:number; usage?:number; options:{terminal?:string;staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
@@ -165,7 +166,7 @@ export function client() {
   const unavailable = (h: Harness) => !tools()[h] ? stateNames[data().hub.find(a=>a.id===h)?.state||""]||"执行者不可用" :
     h === "claude" && !tools().node ? "缺少 Node.js" :
     h === "claude" && !tools().sdk ? "缺少 Agent SDK" : "";
-  const missing = computed(() => !ready() ? "" : team().map(x=>unavailable(x.harness)).find(Boolean)||unavailable(target()) ||
+  const missing = computed(() => !ready() ? "" : team().map((x,i)=>{const reason=unavailable(x.harness);return reason?letter(i)+" · "+nameOf(x.harness)+" · "+reason:""}).find(Boolean)||unavailable(target()) ||
     (!data().worker && !tools().runtime ? "未找到 Runtime" : ""));
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
   const editorPositions=new Map<string,{line:number;column:number}>();
@@ -255,6 +256,7 @@ export function client() {
     error.set("");
     if(page()!=="chat")go("chat");
     if(["files","git"].includes(next)&&!cwd()){error.set("选择项目后可打开文件和 Git。");return}
+    if(!panel())reflow(dropBox,210);
     const prev=panel()||tab()===next?trail():[],prior=prev.find(p=>p.tab===next);
     trail.set(panel()?pushTrail(prev,position(),next):prev);
     if(prior&&!event)restorePlace(prior);else visit(next);
@@ -271,6 +273,7 @@ export function client() {
     trail.set(trail().slice(0,-1));restorePlace(last);
   }
   function closePanel(){
+    if(panel()){fadeOut(115);reflow(dropBox,190)}
     error.set("");
     maximized.set(false);floating.set(false);forceSide.set(false);panel.set(false);wf.open.set(false);inspect.set(false);
   }
@@ -377,14 +380,22 @@ export function client() {
   const catalog=signal<Partial<Record<Harness,Model[]>>>({}),loading=signal(false);
   const catalogErrors=signal<Record<string,string>>({});
   const loadingIds=new Set<string>();
+  let modelSpace=desk().id,modelGeneration=0;
+  effect(()=>{
+    const space=desk().id;
+    if(space===modelSpace)return;
+    modelSpace=space;modelGeneration++;
+    loadingIds.clear();loading.set(false);catalog.set({});catalogErrors.set({});modelOpen.set(false);
+  });
   async function loadModels(h=target(),force=false){
     if(h==="auto"||loadingIds.has(h)||(!force&&catalog()[h]))return;
+    const generation=modelGeneration,space=desk().id;
     loadingIds.add(h);loading.set(true);catalogErrors.set({...catalogErrors(),[h]:""});
     try{
       const rows=await request<Model[]>("models",{harness:h,_space:desk().id});
-      if(!stopped)catalog.set({...catalog(),[h]:(rows||[]).filter(x=>x.id&&x.title).map(m=>({...m,levels:m.levels||[]}))});
-    }catch(e){catalogErrors.set({...catalogErrors(),[h]:(e as Error).message})}
-    finally{loadingIds.delete(h);loading.set(loadingIds.size>0)}
+      if(!stopped&&generation===modelGeneration&&space===desk().id)catalog.set({...catalog(),[h]:(rows||[]).filter(x=>x.id&&x.title).map(m=>({...m,levels:m.levels||[]}))});
+    }catch(e){if(!stopped&&generation===modelGeneration&&space===desk().id)catalogErrors.set({...catalogErrors(),[h]:(e as Error).message})}
+    finally{if(generation===modelGeneration){loadingIds.delete(h);loading.set(loadingIds.size>0)}}
   }
   function openModels(force=false){
     if(page()!=="chat"||target()==="auto"||pending())return;
@@ -411,6 +422,7 @@ export function client() {
     const pictures=next.filter(m=>m.image);
     if(pictures.length>8||pictures.reduce((n,m)=>n+(m.size||0),0)>8*1024*1024){error.set("最多 8 张图片，总计 8 MiB");return false;}
     if(next.reduce((n,x)=>n+x.text.length,0)>260000){error.set("引用内容过长，请减少文件或修改数量");return false;}
+    if(next.length!==materials().length)reflow(dropBox);
     materials.set(next);error.set("");
     if(items.some(m=>m.image))void flushDraft();
     return true;
@@ -471,18 +483,28 @@ export function client() {
     return data().sessions.filter(s => !s.hidden && !!s.archived===archives());
   });
   const projects = computed(() => {
-    const shown=sessions();
-    const links=desk().links.filter(l=>shown.some(s=>s.session===l.session));
+    const shown=sessions(),ids=new Set(shown.map(s=>s.session));
+    const links=desk().links.filter(l=>ids.has(l.session));
     return [...new Set([...shown.map(s=>s.cwd).filter((s):s is string=>!!s),...links.map(l=>l.path)])];
   });
-  const stream = computed(() => {
+  // Native tail updates replace just the active turn. Keep unchanged rows stable for List.
+  let lastMessages:Message[]|undefined;
+  const byTurn=new Map<number,Message[]>();
+  const rows=new WeakMap<Turn,Turn&{messages:Message[]}>();
+  const stream=computed(()=>{
     const detail=current();
-    const byTurn = new Map<number,Message[]>();
-    for (const m of detail?.messages ?? []) {
-      if (!byTurn.has(m.turn)) byTurn.set(m.turn,[]);
-      byTurn.get(m.turn)!.push(m);
+    if(lastMessages!==detail?.messages){
+      lastMessages=detail?.messages;byTurn.clear();
+      for(const m of lastMessages??[]){
+        if(!byTurn.has(m.turn))byTurn.set(m.turn,[]);
+        byTurn.get(m.turn)!.push(m);
+      }
     }
-    return (detail?.turns||[]).map(t=>({...t,messages:byTurn.get(t.turn)??[]}));
+    return (detail?.turns||[]).map(t=>{
+      const existing=rows.get(t),messages=byTurn.get(t.turn);
+      if(existing&&(existing.messages===messages||!messages&&!existing.messages.length))return existing;
+      const row={...t,messages:messages??[]};rows.set(t,row);return row;
+    });
   });
   // Keep at most one read outstanding. A slow snapshot must never replace the
   // newly selected session, even when selection changes during a native call.
@@ -568,15 +590,20 @@ export function client() {
   }
   // The first read must not subscribe the window factory to the selected ID.
   let saveTimer:number|undefined;
-  type ComposeState={staging?:boolean;text:string;files:Material[];choice:Choice;mode:"compare"|"talk";team:Instance[];index:number;profile:string;config:{model:string;effort:string};exclude:string[];permission:Access};
+  type ImportIssue={id:number;name:string;message:string;retry?:()=>void};
+  const importing=signal(false),importIssues=signal<ImportIssue[]>([]);
+  const importScope=computed(()=>JSON.stringify([desk().id,sid(),cwd()]));
+  let restoredIssue=0;
+  type ComposeState={issues?:ImportIssue[];staging?:boolean;text:string;files:Material[];choice:Choice;mode:"compare"|"talk";team:Instance[];index:number;profile:string;config:{model:string;effort:string};exclude:string[];permission:Access};
   const scopeKey=(id=sid(),root=project())=>id?String(id):JSON.stringify(["new",root]);
   const book=new Map<string,ComposeState>();
   function capture():ComposeState{
-    return {staging:staging(),text:draft(),files:materials(),choice:choice(),mode:mode(),team:team().map(i=>({...i,access:draftAccess(i.access)})),index:index(),profile:profile(),config:config(),exclude:excluded(),permission:draftAccess(access())};
+    return {issues:importIssues(),staging:staging(),text:draft(),files:materials(),choice:choice(),mode:mode(),team:team().map(i=>({...i,access:draftAccess(i.access)})),index:index(),profile:profile(),config:config(),exclude:excluded(),permission:draftAccess(access())};
   }
   function applyDraft(id:number,d:ComposeState){
     const slot=[id,id?data().sessions.find(v=>v.session===id)?.cwd:project(),d.choice.harness].join(":");
     drafts.set(id,d.text);savedFiles.set(id,d.files);targets.set(id,d.choice);modes.set(id,d.mode);
+    importIssues.set(d.issues||[]);
     staging.set(d.staging===true);draft.set(d.text);materials.set(d.files);choice.set(d.choice);mode.set(d.mode);
     teams.set({...teams(),[id]:d.team.map(m=>({...m,access:draftAccess(m.access)}))});index.set(Math.max(0,Math.min(d.index,d.team.length-1)));
     profile.set(d.profile);excluded.set(d.exclude);
@@ -588,6 +615,10 @@ export function client() {
     const texts=Object.fromEntries([...drafts].filter(([id])=>id!==sid()&&id&&!book.has(scopeKey(id))));
     const attachments=Object.fromEntries([...savedFiles].filter(([id])=>id!==sid()&&id&&!book.has(scopeKey(id))));
     const saved=Object.fromEntries(book);saved[scopeKey()]=capture();
+    // Retry handles and file-system errors stay in memory. Restored failures still block send.
+    for(const [key,d] of Object.entries(saved))if(d.issues?.length){
+      saved[key]={...d,issues:d.issues.map(({name})=>({id:0,name,message:"未导入，请重新选择或移除"}))};
+    }
     return {resultPlaces:resultPlaces(),draftBook:saved,showModel:showModel(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
@@ -596,7 +627,7 @@ export function client() {
       const saved=await request<ReturnType<typeof state>|null>("desk",{action:"loadUI"});
       if(saved&&!stopped){
         resultPlaces.set(saved.resultPlaces||{});
-        for(const [k,d] of Object.entries(saved.draftBook||{}))book.set(k,d);
+        for(const [k,d] of Object.entries(saved.draftBook||{}))book.set(k,{...d,issues:d.issues?.map(v=>({...v,id:--restoredIssue}))});
         resumeDraft=book.get(scopeKey(saved.session,saved.project));
         for(const k of Object.keys(saved.texts))drafts.set(Number(k),saved.texts[k]);
         sid.set(saved.session);project.set(saved.project);draft.set(drafts.get(saved.session)||"");const tabs:Record<string,SourceFile>={};
@@ -624,6 +655,7 @@ export function client() {
   }
   async function switchSpace(id:string,next:Page="chat"){
     if(stopped||pending()||!ready())return;
+    if(importing()){error.set("正在读取附件，请稍后再切换工作空间");return}
     pending.set(true);clearTimeout(saveTimer);clearTimeout(timer);
     try{
        await saveUI(state());
@@ -645,6 +677,7 @@ export function client() {
 
   function switchTo(id:number, cwd?:string|null) {
     if (pending()) return;
+    if(importing()){error.set("正在读取附件，请稍后再切换会话");return}
     organizer.set("");
     const from=page();
     if(from!=="chat")pages.set([...pages().filter(p=>p!=="chat"&&p!==from),from]);
@@ -663,7 +696,8 @@ export function client() {
     if(access()==="full") permission("ask");
     targets.set(sid(),choice());
     batch(()=>{
-      panel.set(false);floating.set(false);focusEvent.set(0);
+      importIssues.set([]);modelOpen.set(false);
+    panel.set(false);floating.set(false);focusEvent.set(0);
       materials.set(savedFiles.get(id)??[]);
       sid.set(id);index.set(0);mode.set(modes.get(id)??"compare");compareId.set(0); page.set("chat"); queue.set(false);
       error.set("");
@@ -732,7 +766,8 @@ export function client() {
   }
   function openInbox(ref:{turn?:number;session?:number;key?:string}){
     const q=data().inbox.find(q=>ref.turn?q.turn===ref.turn:ref.session&&q.session===ref.session);
-    inboxKey.set(q?requestKey(q):ref.key||"");
+    if(pending())return;
+    inboxResult.set("");inboxKey.set(q?requestKey(q):ref.key||"");
     go("inbox");
   }
   function go(next:Page,returning=false) {
@@ -741,9 +776,10 @@ export function client() {
     if(returning)pages.set(prev.slice(0,-1));
     else if(next==="chat")pages.set([]);
     else if(next!==page())pages.set(prev.includes(next)?prev.slice(0,prev.indexOf(next)):[...prev,page()]);
+    if(next==="inbox"&&page()!=="inbox")inboxResult.set("");
     if(next==="running"||next==="notifications")activity.set(next);
     if(next==="automation")keepAutomation.set(true);
-    if(page()==="inbox"&&next!=="inbox"&&!hasRequests()){inboxKey.set("");inboxResult.set("")}
+    if(page()==="inbox"&&next!=="inbox"&&(!hasRequests()||inboxResult())){inboxKey.set("");inboxResult.set("")}
     if(next!=="chat"){floating.set(false);terminalWindow.set(false);modelOpen.set(false)}
     page.set(next);queue.set(false);error.set("");
     void refresh(true);
@@ -777,12 +813,12 @@ export function client() {
     wf.intent.set(id);queue.set(false);
   }
   function workflow(action:string,args:Record<string,unknown>={},done?:(r:any)=>void){
-    const f=wf.current();
+    const f=wf.current(),source=sid(),sourceKey=scopeKey();
     void act("flow",{action,flow:wf.fid(),session:sid(),rev:f?.rev??0,cwd:cwd(),base:wf.base(),run:wf.run()?.id,node:wf.selection(),...args},r=>{
       if(action==="save"||action==="plan"){
         if(action==="save")wf.clear();
         if(!sid()){targets.set(r.session,choice());sid.set(r.session);project.set(null);}
-        if(action==="plan"){book.delete(scopeKey(0,project()));excluded.set([]);draft.set("");materials.set([]);drafts.delete(0);savedFiles.delete(0);}
+        if(action==="plan"){book.delete(sourceKey);excluded.set([]);draft.set("");materials.set([]);drafts.delete(source);savedFiles.delete(source);}
         wf.intent.set(-1);openFlow(r.flow);
       }
       if(action==="run"||action==="restart"){wf.runId.set(0);wf.version.set(0);wf.tab.set("map");wf.selection.set("");}
@@ -801,12 +837,16 @@ export function client() {
   const route=computed(()=>target()==="auto"&&routeKey()===inputKey()?rec():null);
   let classification=0;
   function resetRoute(){classification++;rec.set(null);routeKey.set("");classifying.set(false)}
+  let choiceSerial=0,choiceScope="";
   async function choicesForProject(){
-    const path=cwd(),h=target();
+    const path=cwd(),h=target(),space=desk().id,n=++choiceSerial;
+    const scope=JSON.stringify([space,path,h]);
+    if(scope!==choiceScope){choiceScope=scope;profiles.set([]);skills.set([])}
+    const active=()=>!stopped&&n===choiceSerial&&path===cwd()&&h===target()&&space===desk().id;
     try{
-      const v=await request<{profiles:Profile[];skills:string[]}>("hub",{action:"choices",cwd:path,harness:target()});
-      if(path===cwd()&&h===target()){profiles.set(v.profiles);skills.set(v.skills)}
-    }catch(e){error.set((e as Error).message)}
+      const v=await request<{profiles:Profile[];skills:string[]}>("hub",{action:"choices",cwd:path,harness:h,_space:space||undefined});
+      if(active()){profiles.set(v.profiles);skills.set(v.skills)}
+    }catch(e){if(active())error.set((e as Error).message)}
   }
   function useProfile(p:Profile){
     select(p.target);profile.set(p.name);permission(p.access);configure(p.model,p.effort);
@@ -841,13 +881,16 @@ export function client() {
   const speaker=(g:Group)=>g.members.find(m=>m.session===speakers()[g.anchor])??g.members[0];
   function chooseSpeaker(g:Group,session:number){speakers.update(v=>({...v,[g.anchor]:session}))}
   const nextSpeaker=computed(()=>inDiscussion()?speaker(latest()!):undefined);
-  const importing=signal(false);
   const estimated=signal<import("./budget").Estimate[]>([]),budgetError=signal("");
   const budgetTargets=computed<Instance[]>(()=>multi()?team():[{...config(),harness:target()==="auto"?route()?.id||"auto":target(),access:access(),profile:profile()}]);
+  function capacity(p:Pick<Instance,"harness"|"model">){
+    return modelFor(p,catalog())?.window||current()?.capacities?.find(x=>x.harness===p.harness&&x.model===p.model)?.usage.window||undefined;
+  }
   function toggleKeep(turn:number){
     void act("keep",{session:sid(),turn,keep:!current()?.kept?.includes(turn)});
   }
-  const budgetArgs=computed(()=>JSON.stringify({session:sid(),cwd:cwd(),_space:desk().id,targets:budgetTargets().map(m=>({...m,window:modelFor(m,catalog())?.window})),prompt:draft(),images:images(),tasks:current()?.tasks?.rev,multi:multi(),exclude:excluded(),
+  const composePrompt=()=>draft()+plain().map(f=>"\n\n["+(planning()?"引用":"Legato 附件")+" · "+f.name+"]\n"+f.text).join("");
+  const budgetArgs=computed(()=>JSON.stringify({session:sid(),cwd:cwd(),_space:desk().id,targets:budgetTargets().map(m=>({...m,window:capacity(m)})),prompt:composePrompt(),refs:refArgs(),images:images(),tasks:current()?.tasks?.rev,multi:multi(),exclude:excluded(),
     latest:current()?.messages.at(-1)?.seq,bindings:current()?.bindings,kept:current()?.kept,extra:library().materials.map(x=>[x.key,x.rev]),completed:data().work.items?.length}));
   const measured=signal("");
   const estimates=computed(()=>measured()===budgetArgs()?estimated():[]);
@@ -865,16 +908,31 @@ export function client() {
     return ()=>clearTimeout(timer);
   });
 
+  const historicalImages=computed(()=>budgetTargets().some((m,i)=>m.harness===estimates()[i]?.target&&estimates()[i]?.images));
+  effect(()=>{
+    if(!ready()||page()!=="chat")return;
+    const media=images().length>0||historicalImages();
+    for(const {harness:h,model} of budgetTargets()){
+      if((model||media||multi()||inspectVisible())&&h!=="auto"&&!unavailable(h)&&!catalog()[h]&&!catalogErrors()[h])
+        untracked(()=>void loadModels(h));
+    }
+  });
   const imageWarning=computed(()=>{
-    const hasHistory=budgetTargets().some((m,i)=>m.harness===estimates()[i]?.target&&estimates()[i]?.images);
+    const hasHistory=historicalImages();
     if(!images().length&&!hasHistory)return "";
     if(!images().length&&(planning()||inDiscussion()))return "";
     if(planning()||inDiscussion()||target()==="auto")return "图片需要指定执行者，请选择普通对话。";
-    const bad=budgetTargets().filter(i=>{
+    for(const {harness:h} of budgetTargets()){
+      if(["codex","claude"].includes(h)&&!catalog()[h]&&!unavailable(h))
+        return catalogErrors()[h]?nameOf(h)+" 图片能力核对失败，请在模型菜单重试。":"正在核对 "+nameOf(h)+" 的图片能力…";
+    }
+    const bad=budgetTargets().flatMap((i,index)=>{
       const media=modelFor(i,catalog())?.modalities;
-      return !["codex","claude"].includes(i.harness)||!!(media&&media.length&&!media.includes("image"));
+      const incompatible=!["codex","claude"].includes(i.harness)||!!(media&&media.length&&!media.includes("image"));
+      const label=modelFor(i,catalog())?.title||i.model;
+      return incompatible?[(multi()?letter(index)+" · ":"")+nameOf(i.harness)+(label?" / "+label:"")]:[];
     });
-    return bad.length?bad.map(i=>nameOf(i.harness)).join("、")+" 暂不支持图片。请切换执行者、移除图片或排除含图的轮次。":"";
+    return bad.length?bad.join("、")+" 暂不支持图片。请切换执行者、移除图片或排除含图的轮次。":"";
   });
   const steerable=computed(()=>{
     if(multi()||target()!=="codex"||planning()||lineDraft()||materials().length||excluded().length)return undefined;
@@ -885,13 +943,13 @@ export function client() {
   });
   function steer(){
     const active=steerable(),text=draft();
-    if(!active||!text.trim()||pending())return;
+    if(!active||!text.trim()||pending()||importing()||importIssues().length)return;
     void act("steer",{session:sid(),turn:active.turn,text},()=>{queue.set(false);if(draft()===text)draft.set("")});
   }
   function send(confirmed=false,immediate=false) {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
-    if(classifying()||importing())return;
+    if(classifying()||importing()||importIssues().length)return;
     if(imageWarning()){error.set(imageWarning());return;}
     const stage=staging();
     if(stage&&(multi()||inDiscussion()||planning()||target()==="auto"||lineDraft()||access()==="full")){
@@ -911,14 +969,14 @@ export function client() {
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
       if(wf.draft()&&wf.fid()===id){error.set("请先保存或放弃画布上的未保存修改");return;}
-      const text=draft()+plain().map(f=>"\n\n[引用 · "+f.name+"]\n"+f.text).join("");
+      const text=composePrompt();
       workflow("plan",{refs:refArgs(),exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
       return;
     }
     if (!stage&&jobs().some(j=>j.state==="blocked")) {organizer.set("queue");error.set("请先核对队列，或点「继续安排」加入新消息");return;}
     if (!stage && busy() && !confirmed) {queue.set(true);return;}
     const session=sid(),destination=choice(),perm=access(),prefs=config();
-    const text=draft()+plain().map(f=>"\n\n[Legato 附件 · "+f.name+"]\n"+f.text).join("");
+    const text=composePrompt();
     const previous=key();
     queue.set(false);
     const previousGroup=latest();
@@ -929,8 +987,8 @@ export function client() {
     if(!immediate&&!multi()&&current()?.turns.some(t=>t.round?.state==="choice"||t.round?.state==="paused")){
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
-    const batchTeam=multi()?team().map(p=>({...p,access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,profile:profile(),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{session,text,stage,window:modelFor({harness:target(),model:prefs.model},catalog())?.window,images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    const batchTeam=multi()?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:target(),model:prefs.model}),profile:profile(),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
+    void act("send",{session,text,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
       if(stage){organizer.set("queue");queue.set(false)}
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
       book.delete(scopeKey());drafts.delete(session);savedFiles.delete(session);materials.set([]);
@@ -944,6 +1002,7 @@ export function client() {
         overrides.set(next);
         configs.set({...configs(),[[v.session,cwd(),target()].join(":")]:prefs});
       }
+      if(!session){reflow(dropBox,245);fadeOut(115)}
       batch(()=>{sid.set(v.session);autoBypass.set("");draft.set("");if (!session) project.set(null);});
       if(lineDraft())setTimeout(restoreLine,0);
     });
@@ -961,7 +1020,7 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
-  return {openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
+  return {capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,

@@ -1,8 +1,9 @@
+import {PageHeading,StateLine} from "./surfaces";
 import {View,Scroll,Text,signal,computed} from "nsh";
 import {Input,DiffView} from "nsh/base";
 import {Selector} from "./navigationMenu";
 import {type Client,folderName,request} from "./client";
-import {Button,Icon,muted,row,text,theme as t} from "./common";
+import {ring,Button,Icon,muted,row,text,theme as t} from "./common";
 type Props={c:Client};
 type Change={root:string;path:string;diff:string;conflict:boolean;kind:string};
 const wrap={...row,flexWrap:"wrap",gap:7} as const;
@@ -18,7 +19,7 @@ export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
  const name=signal(""),renaming=signal(false);
  function save(){if(!name().trim())return;c.deskAction(renaming()?"renameSpace":"createSpace",{name:name()},()=>{name.set("");renaming.set(false)})}
  return <View style={{gap:9}}>
-  <Text style={text(22,620)}>工作空间</Text>
+  <PageHeading title="工作空间"/>
   <Text style={{...muted(13),lineHeight:20}}>每个空间单独保留会话、记忆、执行者设置和权限。切换时，后台任务仍在原目录运行。</Text>
   <Each of={c.desk().places} key={item=>item.id}>{item=>
    <View style={{...line(),...row,gap:12}}>
@@ -57,7 +58,7 @@ function Projects(p:Props){const c=p.c;
  const branch=computed(()=>c.desk().branches.find(b=>b.session===c.sid()));
  const available=computed(()=>c.projects().filter(p=>!c.desk().projects.includes(p)));
  return <View style={{gap:9}}>
-  <View style={wrap}><Text style={{...text(22,620),flex:1}}>关联项目</Text><Button primary id="link-project" icon="plus" label="添加目录" action={()=>void link()}/></View>
+  <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title="关联项目"/></View><Button primary id="link-project" icon="plus" label="添加目录" action={()=>void link()}/></View>
   <Text style={{...muted(13),lineHeight:20}}>主会话可参考所有关联项目。直接对话在主要项目中执行，工作流按节点选择目录。每个项目保留自己的权限。</Text>
   <If when={branch()}>{b=>
     <View style={wrap}>
@@ -81,7 +82,7 @@ function Projects(p:Props){const c=p.c;
   <If when={available().length>0}>
     <Text style={{...muted(12,550),marginTop:18}}>从当前空间关联</Text>
     <Each of={available()} key={x=>x}>{path=>
-     <View role="button" accessibilityLabel={path()} onPress={()=>void link(path())} style={{...row,gap:10,padding:10,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
+     <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel={path()} onPress={()=>void link(path())} style={{...row,gap:10,padding:10,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
        <Icon name="plus"/><Text style={{...text(13),flex:1}}>{path()}</Text>
      </View>
     }</Each>
@@ -105,12 +106,12 @@ function Branch(p:Props){const c=p.c;
  const branch=computed(()=>c.desk().branches.find(x=>x.session===c.sid()));
  const related=computed(()=>c.desk().branches.filter(x=>x.parent===c.sid()));
  return <View style={{gap:10}}>
-  <View style={wrap}><Text style={{...text(22,620),flex:1}}>从这里继续</Text>
+  <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title="从这里继续"/></View>
     <Selector id="branch-cut" label={seq()?"消息 #"+seq():"会话起点"} width={320} options={()=>messages().map(m=>({label:"#"+m.seq+"   "+m.body.slice(0,46),checked:m.seq===seq(),onSelect:()=>{c.cut.set(m.seq);c.point.set(0);manual.set("")}}))}/>
   </View>
   <Text style={{...muted(13),lineHeight:20,numberOfLines:3}}>{messages().find(m=>m.seq===seq())?.body||"仅带入当前项目，不重放任务和审批。"}</Text>
   <Each of={Object.keys(kinds)}>{k=>
-    <View role="button" testID={"kind-"+k()} onPress={()=>manual.set(k())} style={{...row,gap:12,padding:14,borderRadius:12,backgroundColor:k()===mode()?t().faint:t().fill}}>
+    <View focusVisibleStyle={ring(true)} role="button" testID={"kind-"+k()} onPress={()=>manual.set(k())} style={{...row,gap:12,padding:14,borderRadius:12,backgroundColor:k()===mode()?t().faint:t().fill}}>
       <Icon name={k()==="dialog"?"square_pen":k()==="work"?"git_branch":"rotate_ccw"} color={k()===mode()?t().blue:t().muted}/>
       <View style={{flex:1,gap:4}}>
        <Text style={text(14,570)}>{kinds[k()]}{k()===recommendation()?"  ·  推荐":""}</Text>
@@ -145,10 +146,11 @@ function History(p:Props){const c=p.c;
  const safe=computed(()=>preview().filter(x=>!x.conflict));
  function create(){if(name().trim())c.deskAction("checkpoint",{name:name()},()=>{name.set("");opened.set(0);notice.set("已保存检查点")})}
  function restore(changes:Change[]){
+   if(c.pending()||!opened()||!changes.length||changes.some(x=>x.conflict||!preview().includes(x)))return;
    c.deskAction("restore",{point:opened(),changes},r=>{notice.set("已恢复 "+r.restored+" 个文件，恢复前的版本已保留。");opened.set(0);preview.set([])});
  }
  return <View style={{gap:12}}>
-  <Text style={text(22,620)}>检查点</Text>
+  <PageHeading title="检查点"/>
   <Text style={{...muted(13),lineHeight:20}}>自动记录受管写入前和关键节点完成时的文件。手动记录覆盖所有关联项目的 UTF-8 文本，每份不超过 192 KiB。隐藏项、依赖、链接与二进制文件等会跳过。</Text>
   <View style={{...row,gap:8}}>
     <Field id="point-name" hint="例如，接口定稿" value={name()} set={name.set} submit={create}/>
@@ -171,6 +173,9 @@ function History(p:Props){const c=p.c;
       <If when={opened()===pt().id}>
        <Text style={muted(12)}>{pt().roots.map(folderName).join("、")}</Text>
        <If when={!preview().length}><Text style={muted()}>受管文件与检查点一致。</Text></If>
+       <If when={preview().length>safe().length}><StateLine tone="waiting" icon="circle_alert"
+         title={(preview().length-safe().length)+" 个文件有后续修改，已排除"}
+         detail="可以恢复其余文件，或从检查点创建历史分支进行对照。"/></If>
        <Each of={preview()} key={x=>x.root+"/"+x.path}>{x=>
         <View style={{gap:6,paddingVertical:7}}>
           <Text style={text(13,550)}>{x().kind}   {folderName(x().root)} / {x().path}</Text>
@@ -205,7 +210,7 @@ function Search(p:Props){const c=p.c;
   </View>
   <If when={searched()&&!hits().length}><Text style={muted()}>没有匹配的会话</Text></If>
   <Each of={hits()} key={x=>x.session}>{h=>
-   <View style={line()} role="button" onPress={()=>h().turn?c.jumpTurn(h().session,h().turn!,h().matches,query()):c.switchTo(h().session)}>
+   <View focusVisibleStyle={ring(true)} style={line()} role="button" onPress={()=>h().turn?c.jumpTurn(h().session,h().turn!,h().matches,query()):c.switchTo(h().session)}>
     <Text style={text(14,550)}>{h().title}</Text><Text style={{...muted(13),numberOfLines:3}}>{h().text}</Text>
    </View>
   }</Each>
@@ -217,7 +222,7 @@ export function Desk(p:Props){const c=p.c;
   <View style={{alignSelf:"center",width:"100%",maxWidth:720,gap:24}}>
     <View style={{...wrap,gap:3,borderBottomWidth:1,borderColor:t().line,paddingBottom:11}}>
       <Each of={tabs}>{label=>
-       <View role="button" testID={"desk-"+tabs.indexOf(label())} accessibilityLabel={label()} onPress={()=>c.manage(label())}
+       <View focusVisibleStyle={ring(true)} role="button" testID={"desk-"+tabs.indexOf(label())} accessibilityLabel={label()} onPress={()=>c.manage(label())}
          style={{height:31,borderRadius:8,paddingHorizontal:13,justifyContent:"center",backgroundColor:tab()===label()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
         <Text style={text(13,tab()===label()?600:450,tab()===label()?t().blue:t().copy)}>{label()}</Text>
        </View>

@@ -12,7 +12,7 @@ test("navigate a virtualized session and restore reading position",async()=>{
  await app.waitFor("MARKER");let at=Date.now();
  await press("session-1");await wait("history");await visible(100);
  console.log("OPEN including 420ms settle",Date.now()-at);
- await press("session-2");await press("search");
+ await press("session-2");await press("search");await wait("query");
  await app.type("id:query","SYLVAN-74");await press("palette-0");
  await wait("match-close");await visible(97);
  if(String(SHOTS).length)await app.screenshot(SHOTS+"/HIT.png");

@@ -1,8 +1,9 @@
+import {Segments} from "./controls";
 import {Pin} from "./references";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input,TextView,DiffView} from "nsh/base";
 import {type Client,type Harness,type Group,type Member,nameOf,states,letter} from "./client";
-import {Icon,IconButton,Button,muted,text,theme as t,row,card} from "./common";
+import {Icon,IconButton,Button,muted,text,theme as t,row,card,motion,ring} from "./common";
 
 type Props={c:Client};
 type GroupProps=Props&{g:Group;inbox?:boolean};
@@ -13,27 +14,23 @@ const clean=(s:string)=>s.replace(/\[LEGATO_(END|NEXT:[A-D])\]\s*$/,"").trim();
 const stat=(s:string)=>{const lines=s.split("\n").slice(2);return "+"+lines.filter(l=>l.startsWith("+")).length+"  −"+lines.filter(l=>l.startsWith("-")).length;};
 
 function Link(p:{label:string;action:()=>void;accent?:boolean;id?:string}){
-  return <View testID={p.id} role="button" accessibilityLabel={p.label} onPress={()=>p.action()}
-    style={{paddingVertical:5,paddingHorizontal:6,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+  return <View testID={p.id} focusVisibleStyle={ring()} role="button" accessibilityLabel={p.label} onPress={()=>p.action()}
+    style={{paddingVertical:5,paddingHorizontal:6,borderRadius:7,...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
     <Text style={text(12,500,p.accent?t().blue:t().muted)}>{p.label}</Text>
   </View>;
 }
-function Tabs(p:{prefix?:string;members:Member[];selected:number;choose:(m:Member)=>void}){
-  return <View style={{...row,flexWrap:"wrap",gap:5}}>
-    <Each of={p.members} key={m=>m.session}>{m=>
-      <View role="button" testID={(p.prefix||"candidate-tab-")+m().slot} accessibilityState={{selected:p.selected===m().session}} onPress={()=>p.choose(m())}
-        style={{...row,paddingHorizontal:9,height:29,gap:5,borderRadius:8,backgroundColor:p.selected===m().session?t().faint:t().fill}}>
-        <Icon name={m().prefs.harness} size={14}/>
-        <Text style={text(12,500,p.selected===m().session?t().blue:t().copy)}>{letter(m().slot)} {m().kind==="fuse"?"融合":m().kind==="review"?"审查":nameOf(m().prefs.harness)}</Text>
-      </View>
-    }</Each>
-  </View>;
+function Tabs(p:{anchor:number;prefix?:string;members:Member[];selected:number;choose:(m:Member)=>void}){
+  const prefix=()=>p.prefix||"candidate-tab-";
+  return <Segments id={prefix()+p.anchor} label="查看候选回答" tabs compact
+    options={p.members.map(m=>letter(m.slot)+" · "+(m.kind==="fuse"?"融合":m.kind==="review"?"审查":nameOf(m.prefs.harness)))}
+    selected={p.members.findIndex(m=>m.session===p.selected)} testId={i=>prefix()+p.members[i].slot}
+    change={i=>{if(p.members[i])p.choose(p.members[i])}}/>;
 }
 
 export function Answer(p:{body:string}){
   return <TextView markdown={p.body} selectable links="report" options={{html:false,links:false,images:false,preserveLineBreaks:true}}
     codeBlockLanguageLabel codeBlockScrollbar tableScrollbar
-    styles={{root:{...text(14,400,t().copy),lineHeight:22},paragraph:{...text(14,400,t().copy),lineHeight:22},
+    styles={{root:{...text(14,400,t().copy),lineHeight:23},paragraph:{...text(14,400,t().copy),lineHeight:23},
     heading:{...text(15,600),lineHeight:23},code:{fontFamily:"Menlo",fontSize:12,color:t().blue},
     codeBlock:{backgroundColor:t().fill,padding:10,borderRadius:10},codeBlockCode:{...text(12),fontFamily:"Menlo",lineHeight:19}}}/>;
 }
@@ -154,7 +151,7 @@ function Compare(p:GroupProps){
         }</Each>
       </If>
     </If>
-    <If when={!short()&&main()}><Tabs members={p.g.members} selected={main()!.session} choose={selectMember}/></If>
+    <If when={!short()&&main()}><Tabs anchor={p.g.anchor} members={p.g.members} selected={main()!.session} choose={selectMember}/></If>
     <View style={{flexDirection:short()?"row":"column",gap:10}}>
       <Each of={short()?p.g.members:p.g.members.filter(m=>m.session===main()?.session)} key={m=>m.session}>{m=>
         <View style={{...card(),padding:14,gap:9,borderRadius:14,minWidth:0,flex:short()?1:undefined,
@@ -183,7 +180,7 @@ function Compare(p:GroupProps){
             }</Each>
           </If>
           <If when={m().patches.length}>
-            <View role="button" testID={"round-diff-"+m().slot} style={{...row,gap:5,paddingVertical:5}} onPress={()=>{
+            <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} testID={"round-diff-"+m().slot} style={{...row,...motion(90),gap:5,padding:5,borderRadius:8}} onPress={()=>{
               if(p.inbox)detail.set(detail()===m().session?0:m().session);else {c.compareFiles(p.g,m());}
             }}>
               <Icon name="file_diff" size={14} color={t().blue}/>
@@ -235,8 +232,8 @@ function Compare(p:GroupProps){
           <View style={{...row,gap:6,flexWrap:"wrap"}}>
             <Text style={muted(12)}>{tool()==="follow"?"追问对象":"选择材料"}</Text>
             <Each of={ready()} key={m=>m.session}>{m=>
-              <View role="button" onPress={()=>picked.update(a=>tool()==="follow"?[m().session]:a.includes(m().session)?a.filter(s=>s!==m().session):[...a,m().session])}
-                style={{...row,gap:5,padding:6,borderRadius:7,backgroundColor:picked().includes(m().session)?t().faint:t().fill}}>
+              <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} accessibilityState={{selected:picked().includes(m().session)}} onPress={()=>picked.update(a=>tool()==="follow"?[m().session]:a.includes(m().session)?a.filter(s=>s!==m().session):[...a,m().session])}
+                style={{...row,...motion(90),gap:5,padding:6,borderRadius:8,backgroundColor:picked().includes(m().session)?t().faint:t().fill}}>
                 <If when={picked().includes(m().session)}><Icon name="check" size={13} color={t().blue}/></If>
                 <Text style={text(12,500)}>{letter(m().slot)}</Text>
               </View>
@@ -244,7 +241,7 @@ function Compare(p:GroupProps){
           </View>
           <If when={tool()!=="follow"}>
             <Text style={muted(12)}>执行配置 · {tool()==="review"||!write()?"只读":"写入前询问"}</Text>
-            <Tabs prefix="executor-tab-" members={p.g.members} selected={executor()?0:p.g.members[handler()]?.session} choose={m=>{handler.set(m.slot);executor.set(null)}}/>
+            <Tabs anchor={p.g.anchor} prefix="executor-tab-" members={p.g.members} selected={executor()?0:p.g.members[handler()]?.session} choose={m=>{handler.set(m.slot);executor.set(null)}}/>
             <View style={{...row,flexWrap:"wrap",gap:3}}>
               <Each of={c.agents()}>{h=>
                 <If when={!c.unavailable(h())}><Link label={nameOf(h())+" 默认"} accent={executor()===h()} action={()=>executor.set(h())}/></If>
@@ -307,10 +304,10 @@ export function ComparisonPanel(p:{c:Client;g:Group}){
       <Text style={{...text(13,550),flex:1}}>候选变更 · 同一快照</Text>
       <Link label="已合入的变更" action={()=>c.compareId.set(0)}/>
     </View>
-    <View style={{paddingHorizontal:12}}><Tabs prefix="diff-tab-" members={p.g.members} selected={which().session} choose={m=>c.selectAnswer(p.g,m.session)}/></View>
+    <View style={{paddingHorizontal:12}}><Tabs anchor={p.g.anchor} prefix="diff-tab-" members={p.g.members} selected={which().session} choose={m=>c.selectAnswer(p.g,m.session)}/></View>
     <Scroll style={{maxHeight:130,flexShrink:0}} contentStyle={{paddingHorizontal:10,gap:3}}>
       <Each of={which().patches} key={d=>d.path}>{d=>
-        <View role="button" onPress={()=>file.set(d().path)} style={{...row,borderRadius:7,padding:9,backgroundColor:d().path===diff()?.path?t().fill:"transparent"}}>
+        <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} accessibilityState={{selected:d().path===diff()?.path}} onPress={()=>file.set(d().path)} style={{...row,...motion(90),borderRadius:8,padding:9,backgroundColor:d().path===diff()?.path?t().fill:"transparent"}}>
           <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{d().path}</Text>
           <Text style={text(11,550,t().green)}>{stat(d().patch)}</Text>
         </View>

@@ -57,7 +57,7 @@ export function flowState(work:()=>Work,session:()=>number){
  const step=computed(()=>stateOf(selection()));
  const tab=signal<"map"|"history"|"templates"|"impact"|"proposal"|"details"|"nodes">("map");
  const preview=signal<{preview:Preview;rev:number}|null>(null);
- const viewports=new Map<string,{scale:number;offset:{x:number;y:number}}>();
+ const viewports=new Map<string,{scale:number;follow?:boolean;offset:{x:number;y:number}}>();
  const savedDrafts=new Map<string,{graph:Graph;base:number}>();
  const key=()=>session()+"/"+fid();
  function stash(){

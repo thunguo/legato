@@ -2,7 +2,7 @@ import {View,Text,signal,computed,effect,keymap,type InputRef} from "nsh";
 import {type Client,request,nameOf} from "./client";
 import {matchScore,triggerWord} from "./workbench";
 import {References} from "./references";
-import {muted,text,theme as t,row} from "./common";
+import {motion,ring,muted,text,theme as t,row} from "./common";
 
 type Suggestion={name:string;help:string;run:()=>void;score:number};
 export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>boolean){
@@ -103,8 +103,8 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
     return <If when={open()&&(options().length||word()?.tag==="@")}>
       <View style={{gap:2,padding:5,borderRadius:14,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
         <Each of={options().slice(from(),from()+4)}>{(v,i)=>
-          <View role="button" testID={"suggest-"+(from()+i())} onPress={()=>v().run()} accessibilityState={{selected:from()+i()===current()}}
-            style={{...row,paddingHorizontal:10,height:32,gap:8,borderRadius:9,backgroundColor:current()===from()+i()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+          <View role="button" focusVisibleStyle={ring(true)} testID={"suggest-"+(from()+i())} onPress={()=>v().run()} accessibilityState={{selected:from()+i()===current()}}
+            style={{...row,...motion(90),paddingHorizontal:10,height:32,gap:8,borderRadius:9,backgroundColor:current()===from()+i()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
             <Text style={{...text(13,500),flex:1,numberOfLines:1}}>{v().name}</Text>
             <Text style={muted(12)}>{v().help}{current()===from()+i()?"   ↵":""}</Text>
           </View>

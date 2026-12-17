@@ -1,7 +1,7 @@
 import {View,Text,signal,untracked,cleanup} from "nsh";
 import {Input,DiffView} from "nsh/base";
 import {request,type Client,nameOf} from "./client";
-import {Button,IconButton,text,muted,row,theme as t} from "./common";
+import {motion,ring,fieldFocus,Button,IconButton,text,muted,row,theme as t} from "./common";
 import {Note,field,Option} from "./deliveryControls";
 
 type Connection={provider:string;host:string;repo:string;default:string;account:string;authenticated:boolean};
@@ -82,9 +82,9 @@ export function Forge(p:{c:Client;root:string;branch:string}){
    <View style={{...row,gap:6}}>
     <Each of={["github","gitlab"]}>{x=><Button label={x()==="github"?"GitHub":"GitLab"} primary={provider()===x()} action={()=>{provider.set(x());host.set(x()+".com");token.set("")}}/>}</Each>
    </View>
-   <If when={provider()==="gitlab"}><Input testID="forge-host" placeholder="gitlab.com 或自建实例域名" style={field()} value={host()} onChange={e=>{host.set(e.value);token.set("")}}/></If>
-   <Input testID="forge-repo" value={repo()} placeholder="组织 / 仓库，例如 team/legato" style={field()} onChange={e=>repo.set(e.value)}/>
-   <Input testID="forge-token" masked autoComplete="off" autoCorrect={false} value={token()} placeholder="访问令牌 · 公开只读可留空" style={field()} onChange={e=>token.set(e.value)}/>
+   <If when={provider()==="gitlab"}><Input focusStyle={fieldFocus()} testID="forge-host" placeholder="gitlab.com 或自建实例域名" style={field()} value={host()} onChange={e=>{host.set(e.value);token.set("")}}/></If>
+   <Input focusStyle={fieldFocus()} testID="forge-repo" value={repo()} placeholder="组织 / 仓库，例如 team/legato" style={field()} onChange={e=>repo.set(e.value)}/>
+   <Input focusStyle={fieldFocus()} testID="forge-token" masked autoComplete="off" autoCorrect={false} value={token()} placeholder="访问令牌 · 公开只读可留空" style={field()} onChange={e=>token.set(e.value)}/>
    <Text style={{...muted(12),lineHeight:19}}>仅连接你信任的 HTTPS 实例。令牌只在本次应用进程中使用，退出后需要重新输入。</Text>
    <View style={{...row,gap:8}}>
     <Button id="forge-connect" label="连接" primary disabled={!repo().trim()||busy()} action={()=>void go(async()=>bind(await call<Connection>("connect",{config:{host:host(),repo:repo(),provider:provider()},token:token()})))}/>
@@ -140,17 +140,17 @@ export function Forge(p:{c:Client;root:string;branch:string}){
     <If when={creating()||reply()}>
      <If when={!ready()}>
       <If when={creating()}>
-       <Input placeholder="标题" style={field()} value={title()} onChange={e=>title.set(e.value)}/>
+       <Input focusStyle={fieldFocus()} placeholder="标题" style={field()} value={title()} onChange={e=>title.set(e.value)}/>
        <View style={{...row,gap:5}}>
-        <Input placeholder="远端源分支" value={head()} style={{...field(),flex:1}} onChange={e=>head.set(e.value)}/>
+        <Input focusStyle={fieldFocus()} placeholder="远端源分支" value={head()} style={{...field(),flex:1}} onChange={e=>head.set(e.value)}/>
         <Text style={muted()}>→</Text>
-        <Input placeholder="目标分支" value={base()} style={{...field(),flex:1}} onChange={e=>base.set(e.value)}/>
+        <Input focusStyle={fieldFocus()} placeholder="目标分支" value={base()} style={{...field(),flex:1}} onChange={e=>base.set(e.value)}/>
        </View>
        <Button label={"请 "+nameOf(c.target())+" 拟写描述"} action={generate}/>
        <Button label="填入最近回答" action={()=>body.set(c.stream().at(-1)?.messages.find(x=>x.role==="assistant")?.body||body())}/>
       </If>
       <If when={reply()}>{n=><Note body={n().author+"\n"+n().body}/>}</If>
-      <Input placeholder={creating()?"描述":"回复正文"} multiline style={{...field(),height:125}} value={body()} onChange={e=>body.set(e.value)}/>
+      <Input focusStyle={fieldFocus()} placeholder={creating()?"描述":"回复正文"} multiline style={{...field(),height:125}} value={body()} onChange={e=>body.set(e.value)}/>
       <View style={{...row,gap:8}}>
        <Button label="取消" action={()=>{creating.set(false);reply.set(null)}}/>
        <Button label="核对发送内容" primary disabled={busy()||!body().trim()} action={()=>writing(creating()?"create":"reply")}/>

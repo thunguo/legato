@@ -1,3 +1,4 @@
+import {StateLine} from "./surfaces";
 import {Pin} from "./references";
 import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
@@ -5,15 +6,15 @@ import {Selector,projectOptions} from "./navigationMenu";
 import {GraphCanvas} from "./graphCanvas";
 import {type Client,type Harness,type Instance,nameOf,letter,folderName} from "./client";
 import {type Decision,type Node,type Step,type StepKind,type Graph,cleanGraph,emptyGraph,conditions,kinds,phase,phases,live,pair,diff} from "./flow";
-import {Button,Icon,IconButton,muted,text,row,theme as t,card,center} from "./common";
+import {Button,Icon,IconButton,muted,text,row,theme as t,card,center,ring,motion} from "./common";
 import {RoundView} from "./team";
 type Props={c:Client};
 const actor=(h:string)=>nameOf(h)||"选择执行者";
 const tone=(a?:Step)=>a?.pass===false||a?.state==="failed"||a?.state==="human"||a?.phase==="choice"||a?.phase==="waiting"?t().orange:a?.state==="done"?t().green:a?.state==="active"?t().blue:t().muted;
 
 function Tool(p:{label:string;action:()=>void;on?:boolean;id?:string}){
- return <View role="button" accessibilityLabel={p.label} onPress={()=>p.action()} testID={p.id}
-   style={{...center,borderRadius:8,paddingHorizontal:8,height:28,backgroundColor:p.on?t().faint:"transparent"}}
+ return <View role="button" accessibilityLabel={p.label} accessibilityState={{selected:p.on}} focusVisibleStyle={ring()} onPress={()=>p.action()} testID={p.id}
+   style={{...center,...motion(90),borderRadius:9,paddingHorizontal:9,height:30,backgroundColor:p.on?t().faint:"transparent"}}
    hoverStyle={{backgroundColor:t().hover}}><Text style={text(12,500,p.on?t().blue:t().muted)}>{p.label}</Text></View>;
 }
 function Field(p:{id?:string;value:string;hint:string;set:(x:string)=>void;multi?:boolean}){
@@ -29,7 +30,7 @@ export function Source(p:Props&{label:string;value:string}){
  const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)>5,onPanResponderGrant:()=>dragging.set(true),
    onPanResponderRelease:e=>{dragging.set(false);if(c.flowVisible()&&e.pageX>=windowSize().width-c.paneSize())add();},
    onPanResponderTerminate:()=>dragging.set(false)});
- return <View {...pan.panHandlers} role="button" accessibilityLabel="引用到工作流" tooltip="点击或拖到画布 · 引用到选中节点或创建新步骤" onPress={add}
+ return <View focusVisibleStyle={ring(true)} {...pan.panHandlers} role="button" accessibilityLabel="引用到工作流" tooltip="点击或拖到画布 · 引用到选中节点或创建新步骤" onPress={add}
   style={{...row,padding:6,borderRadius:7,gap:4}} hoverStyle={{backgroundColor:t().hover}}>
    <Icon name="git_branch" color={dragging()?t().blue:t().muted} size={15}/>
    <If when={dragging()}><Text style={muted(11)}>拖至画布</Text></If>
@@ -47,14 +48,14 @@ export function FlowCards(p:Props&{after:number}){
        <Body value={f().requests[0]?.text||""} lines={5}/>
      </View></If>
      <View style={{...card(),gap:10}} testID={"flow-card-"+f().id}>
-       <View role="button" onPress={open} style={{...row,gap:8}}>
+       <View focusVisibleStyle={ring(true)} role="button" onPress={open} style={{...row,gap:8}}>
          <Icon name="git_branch" color={t().blue}/><Text style={{...text(14,600),flex:1,numberOfLines:1}}>{f().title}</Text>
          <Text style={muted(12)}>{f().planning?"正在拟图":f().error?"待调整":r()?phases[r()!.state]:"已保存"}</Text>
          <Icon name="chevron_right" size={13}/>
        </View>
        <View style={{...row,gap:5,flexWrap:"wrap"}}>
          <Each of={nodes()} key={n=>n.id}>{(n,i)=>
-           <View role="button" onPress={()=>{open();c.wf.selection.set(n().id)}} style={{...row,gap:4}}>
+           <View focusVisibleStyle={ring(true)} role="button" onPress={()=>{open();c.wf.selection.set(n().id)}} style={{...row,gap:4}}>
              <If when={i()>0}><Icon name={n().deps.includes(nodes()[i()-1]?.id)?"arrow_right":"git_branch"} size={11}/></If>
              <View style={{...row,gap:5,borderRadius:7,backgroundColor:t().fill,padding:7}}>
                <View style={{width:6,height:6,borderRadius:4,backgroundColor:tone(r()?.steps[n().id])}}/>
@@ -259,7 +260,7 @@ function Timeline(p:Props){
    }</Each>
    <Each of={w.current()?.events||[]} key={v=>v.id}>{v=>
      <View style={{gap:6}}>
-       <View role="button" onPress={()=>open.set(open()===v().id?0:v().id)} style={{...row,gap:6}}>
+       <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.set(open()===v().id?0:v().id)} style={{...row,gap:6}}>
          <Icon name={open()===v().id?"chevron_down":"chevron_right"} size={13}/>
          <Text style={{...muted(12),flex:1}}>运行 {v().run} · V{v().version} · {v().detail.title||v().node||"工作流"} · {actions[v().detail.action||""]||phase(v().detail)}</Text>
          <Text style={muted(11)}>#{v().id}</Text>
@@ -276,7 +277,9 @@ function Impact(p:Props){
  const {c}=p,w=c.wf,info=()=>w.preview()!;
  return <If when={w.preview()}>{data=>
    <View style={{gap:11}}>
-     <Text style={text(15,570)}>第 {data().preview.from} 版 → 第 {data().preview.to} 版</Text>
+     <StateLine icon="workflow" title={"运行计划 · V"+data().preview.from+" → V"+data().preview.to}
+       tone={data().preview.grants.length?"waiting":"active"} detail={data().preview.affected.length+" 个节点受影响 · "+data().preview.writes.length+" 项已有修改 · "+data().preview.grants.length+" 项权限需重审"}/>
+     <If when={data().rev!==w.current()?.rev}><StateLine tone="waiting" icon="circle_alert" title="工作流已更新，请刷新预览后再应用"/></If>
      <Text style={muted(12)}>仅切换本次运行的计划，保留已有文件修改。未受影响的分支继续。</Text>
      <Text style={text(13,550)}>受影响的节点</Text>
      <Each of={data().preview.affected} key="index">{n=><Body value={n().title+" · "+(n().removed?"移除":phases[n().before]||"待开始")}/>}</Each>
@@ -290,7 +293,7 @@ function Impact(p:Props){
      <View style={{...row,gap:6,flexWrap:"wrap"}}>
        <Button label="取消" action={()=>w.tab.set("map")}/>
        <Button label="刷新预览" action={()=>c.workflow("preview",{},r=>w.preview.set(r))}/>
-       <Button label="确认应用" id="flow-apply" primary action={()=>c.workflow("apply",{preview:info().preview,rev:info().rev},()=>{w.version.set(0);w.tab.set("map");w.selection.set("")})}/>
+       <Button label="确认应用" id="flow-apply" disabled={c.pending()||info().rev!==w.current()?.rev} primary action={()=>c.workflow("apply",{preview:info().preview,rev:info().rev},()=>{w.version.set(0);w.tab.set("map");w.selection.set("")})}/>
      </View>
    </View>
  }</If>;
@@ -352,6 +355,7 @@ function Controls(p:Props){
     <If when={w.current()?.error}><Body value={w.current()?.error||""} lines={4}/></If>
     <If when={w.current()?.proposal}><Button id="see-proposal" label="查看拟议修改" action={()=>w.tab.set("proposal")}/></If>
     <If when={w.draft()}>
+      <If when={live(r())}><StateLine tone="active" icon="workflow" title={"运行中 · V"+r()?.version+"　正在编辑下一版"} detail="保存后当前运行继续使用原版本，可再预览并应用变更。"/></If>
       <Field id="flow-title" hint="工作流名称" value={w.graph().title} set={title=>w.change({...w.graph(),title})}/>
       <View style={{...row,gap:4,flexWrap:"wrap"}}>
         <Tool label="放弃修改" action={()=>{w.clear();status.set("")}}/>
@@ -362,7 +366,7 @@ function Controls(p:Props){
     </If>
     <If when={!w.draft()&&next()>0}>
       <View style={{...row,gap:5,flexWrap:"wrap"}}>
-        <Text style={muted(12,550)}>V{w.number()}{r()?"  ·  运行 "+r()?.id+" / V"+r()?.version+" · "+phases[r()!.state]:""}</Text>
+        <Text style={muted(12,550)}>查看 V{w.number()}{r()?"  ·  运行 #"+r()?.id+" / V"+r()?.version+" · "+phases[r()!.state]:""}</Text>
         <View style={{flex:1}}/>
         <If when={live(r())} else={<Button id="flow-start" primary label={r()?"再次运行":"运行"} disabled={c.pending()||w.number()!==next()} action={()=>c.workflow("run")}/>}>
           <If when={next()>(r()?.version||0)}><Button id="flow-preview" label="立即应用…" action={()=>c.workflow("preview",{},v=>{w.preview.set(v);w.tab.set("impact")})}/></If>
@@ -426,7 +430,7 @@ export function FlowPanel(p:Props){
           <If when={w.tab()==="proposal"}><Proposal c={c}/></If>
           <If when={w.tab()==="nodes"}>
             <Each of={w.graph().nodes} key={n=>n.id}>{n=>
-              <View role="button" style={{...row,gap:6,paddingVertical:9}} onPress={()=>{w.selection.set(n().id);w.tab.set("map")}}>
+              <View focusVisibleStyle={ring(true)} role="button" style={{...row,gap:6,paddingVertical:9}} onPress={()=>{w.selection.set(n().id);w.tab.set("map")}}>
                 <Icon name="activity" color={tone(w.stateOf(n().id))}/>
                 <Text style={{...text(13,500),flex:1}}>{n().title} · {kinds[n().kind]}</Text>
                 <Text style={muted(12)}>{phase(w.stateOf(n().id))}</Text><Icon name="chevron_right" size={13}/>

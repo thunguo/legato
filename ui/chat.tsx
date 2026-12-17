@@ -1,3 +1,4 @@
+import {composerSurface,StateLine} from "./surfaces";
 import { Request, pendingLabel } from "./interaction";
 import {Organizer,Recovery} from "./continuity";
 import {receiveFiles} from "./attachments";
@@ -7,7 +8,7 @@ import {Versions} from "./versions";
 import {List,type ListRef} from "nsh";
 import {ContextButton} from "./budget";
 import {Target} from "./recipients";
-import {activityGroups,levelName} from "./workbench";
+import {activityGroups,levelName,terminalReply} from "./workbench";
 import {letter,accessName} from "./client";
 import {ReviewCard} from "./review";
 import { View, Text, Image, Scroll, Clipboard, signal, computed, effect, cleanup,
@@ -19,7 +20,7 @@ import { Permission, Models, TeamMode } from "./options";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { Input, TextView } from "nsh/base";
 import { type Client, type InteractionActivity, type Harness, type Turn, type CodexStatus, nameOf, states,folderName } from "./client";
-import { Button, Icon, IconButton, column, row, center, theme as t, dark, muted, text } from "./common";
+import { Button, Icon, IconButton, Hint, ring, motion, singleAction, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
 import Dark from "../docs/design/reference/Legato-Dark.svg";
 
@@ -42,9 +43,14 @@ function Composer(p:Props) {
     }
   });
   effect(()=>{c.target();c.cwd();c.sid();void c.choicesForProject();});
-  const canSend=()=>!c.importing()&&!c.imageWarning()&&!c.classifying()&&c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
+  const canSend=()=>!suggest.composing()&&!c.importing()&&!c.importIssues().length&&!c.imageWarning()&&!c.classifying()&&c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
   const running=computed(()=>c.jobs().find(j=>!j.anchor&&(j.state==="running"||j.state==="waiting")));
   const stopping=()=>!!running()&&!c.draft().trim();
+  const submit=singleAction(()=>{
+    const job=running();
+    if(stopping()&&job){if(!c.pending())void c.act("cancel",{id:job.turn})}
+    else if(canSend())c.send();
+  });
   effect(()=>{
     c.sid();
     const f=requestAnimationFrame(focus);
@@ -54,11 +60,11 @@ function Composer(p:Props) {
   return <View style={{...column,gap:9}}>
     <Organizer c={c}/>
     <Choices/>
-    <If when={c.desk().projects.length>1}><View role="button" testID="composer-projects" onPress={()=>c.manage()} style={{...row,gap:6,paddingHorizontal:10}}>
+    <If when={c.desk().projects.length>1}><View focusVisibleStyle={ring(true)} role="button" testID="composer-projects" onPress={()=>c.manage()} style={{...row,gap:6,paddingHorizontal:10}}>
      <Icon name="folder" size={14} color={t().blue}/><Text style={text(12,550,t().blue)}>执行于 {folderName(c.desk().projects[0]||"")}</Text>
      <Text style={{...muted(),flex:1,numberOfLines:1}}>参考 {c.desk().projects.slice(1).map(folderName).join("、")}</Text><Icon name="chevron_down" size={12}/>
     </View></If>
-    <If when={c.excluded().length}><View role="button" onPress={c.inspector} style={{...row,paddingHorizontal:9,gap:5}}>
+    <If when={c.excluded().length}><View focusVisibleStyle={ring(true)} role="button" onPress={c.inspector} style={{...row,paddingHorizontal:9,gap:5}}>
       <Icon name="layers" size={13} color={t().blue}/><Text style={text(12,500,t().blue)}>本轮已排除 {c.excluded().length} 项</Text>
     </View></If>
     <If when={c.planning()}>
@@ -70,11 +76,10 @@ function Composer(p:Props) {
     </If>
     <If when={c.multi()&&c.mode()==="talk"}>
       <View style={{...row,paddingHorizontal:8,gap:6}}>
-        <Icon name="activity" size={14}/><Text style={{...muted(),flex:1}}>{c.nextSpeaker()?"插话给当前讨论 · 下一位 "+letter(c.nextSpeaker()!.slot)+" · "+nameOf(c.nextSpeaker()!.prefs.harness):"协作讨论 · "+nameOf(c.team()[0]?.harness)+" 主持"}</Text>
+        <Icon name="activity" size={14}/><Text style={{...muted(),flex:1}}>{c.nextSpeaker()?"插话给当前讨论 · 下一位 "+letter(c.nextSpeaker()!.slot)+" · "+nameOf(c.nextSpeaker()!.prefs.harness):"只读讨论 · A · "+nameOf(c.team()[0]?.harness)+" 主持"}</Text>
         <If when={c.index()>0&&!c.inDiscussion()}><Button label={"由 "+letter(c.index())+" 主持"} action={c.host}/></If>
       </View>
     </If>
-    <If when={c.materials().length}><Attachments c={c}/></If>
     <If when={c.lineDraft()}><View style={row}><Text style={{...muted(),flex:1}}>行级请求 · 已保留原草稿</Text><Button label="返回草稿" action={c.restoreLine}/></View></If>
     <If when={c.transfer()}>
       <View style={{...row,gap:7,paddingHorizontal:10}}>
@@ -106,29 +111,49 @@ function Composer(p:Props) {
     </If>
     <If when={c.missing()}>
       <View style={{...row,gap:6,paddingHorizontal:8}}>
-        <Icon name="circle_alert" color={t().orange}/><Text style={{...muted(),flex:1}}>{nameOf(c.target())} · {c.missing()}</Text>
+        <Icon name="circle_alert" color={t().orange}/><Text style={{...muted(),flex:1}}>{c.multi()?"":nameOf(c.target())+" · "}{c.missing()}</Text>
         <Button label="执行者设置" action={()=>c.go("hub")}/>
         <Button label="重新检测" action={()=>void c.refresh(true)}/>
       </View>
     </If>
     <If when={c.queue()}>
-      <View style={{...row,gap:6,paddingHorizontal:7,flexWrap:"wrap"}}>
-        <Text style={{...muted(),width:"100%"}}>{c.steerable()?"立即引导会补充到当前 Codex 任务。":"当前任务暂不能接收这条引导。"}排队等待结果，并行从当前进度独立执行。</Text>
+      <View style={{gap:9,borderRadius:15,backgroundColor:t().fill,padding:12}}>
+        <StateLine icon="activity" tone="active" title="上一条任务仍在执行"
+          detail={c.steerable()?"引导会补充到当前任务。排队会等待结果，并行会从当前进度独立开始。":c.choice().plan?"计划模式会等当前任务结束后再发送。":"排队会等待结果，并行会从当前进度独立开始。"}/>
+        <View style={{...row,gap:6,flexWrap:"wrap",justifyContent:"flex-end"}}>
         <If when={c.steerable()}><Button id="steer" label="立即引导" action={c.steer}/></If>
         <If when={!c.choice().plan}><Button label="立即并行" id="run-now" action={()=>c.send(true,true)}/></If>
-        <Button label="取消" action={()=>c.queue.set(false)}/>
+        <Button id="cancel-progress" label="取消" action={()=>{c.queue.set(false);focus()}}/>
         <If when={!c.multi()}><Button id="stage-in-flight" label="安排多条" action={()=>{c.queue.set(false);c.staging.set(true)}}/></If>
-        <Button label="排队等结果" primary action={()=>c.send(true)}/>
+        <Button id="queue-progress" label="排队等结果" primary action={()=>c.send(true)}/>
+        </View>
       </View>
     </If>
-    <If when={c.importing()||c.imageWarning()}><Text style={{...muted(12),paddingHorizontal:8}}>{c.importing()?"读取本机附件…":c.imageWarning()}</Text></If>
+    <If when={c.importing()||c.imageWarning()}><Text style={{...text(12,480,c.importing()?t().muted:t().orange),paddingHorizontal:8}}>{c.importing()?"读取本机附件…":c.imageWarning()}</Text></If>
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
-      style={{padding:1,borderRadius:24,backgroundColor:c.into()?t().blue:t().border,backgroundImage:focused()?t().focus:undefined,boxShadow:t().shadow}}>
+      style={composerSurface(focused(),c.into())}>
       <View style={{backgroundColor:t().raised,borderRadius:23,padding:13,gap:9}}>
+        <If when={c.materials().length}><Attachments c={c} focus={focus}/></If>
+        <If when={c.importIssues().length}>
+          <Scroll style={{maxHeight:96}}>
+            <Each of={c.importIssues()} key={v=>v.id}>{v=>
+              <View style={{...row,gap:6,minHeight:38,paddingLeft:8}}>
+                <Icon name="circle_alert" color={t().orange}/>
+                <Text style={{...text(12,480,t().orange),flex:1,numberOfLines:2}}>{v().name} · {v().message}</Text>
+                <If when={v().retry}><Button disabled={c.importing()} id={"retry-import-"+v().id} label="重试" action={()=>v().retry?.()}/></If>
+                <IconButton icon="x" label="跳过此附件" action={()=>{const id=v().id;c.importIssues.update(a=>a.filter(x=>x.id!==id));focus()}}/>
+              </View>
+            }</Each>
+          </Scroll>
+        </If>
         <Input ref={v=>input=v} testID="composer" accessibilityLabel="消息" multiline autoFocus submitBehavior="submit"
           placeholder={c.planning()?(c.wf.intent()>0?"说说要调整哪些步骤…":"描述分工、执行顺序和完成条件…"):c.multi()?(c.inDiscussion()?"补充约束，或向下一位发言者提问…":c.mode()==="talk"?"想一起讨论什么？":c.latest()?.state==="choice"?"继续追问已选实例…":"发送给 "+c.team().length+" 个实例…"):c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？"}
-          pasteMaxSize={4194304} onPaste={e=>receiveFiles(c,e.files,e.uris,!!e.tooLarge.length)}
+          pasteMaxSize={4194304} pasteBehavior="report" onPaste={e=>{
+            // On macOS Finder includes a plain-text list of absolute paths with file URLs.
+            if(e.uris.length||e.files.length||e.tooLarge.length)receiveFiles(c,e.files,e.uris,!!e.tooLarge.length);
+            else if(e.text&&!c.pending())input?.insertText(e.text);
+          }}
           autoCorrect={false} readonly={c.pending()} value={c.draft()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onChange={e=>suggest.change(e.value)} onSelectionChange={e=>suggest.cursor.set(e.end)}
           onCompositionChange={e=>suggest.composing.set(e.composing)}
@@ -136,7 +161,7 @@ function Composer(p:Props) {
           onSubmit={e=>suggest.submit(e.text)}
           style={{...text(16),height:height(),marginTop:9,marginHorizontal:9,backgroundColor:"transparent",
             borderWidth:0,padding:0,placeholderColor:t().muted,caretColor:t().blue}}/>
-        <View style={{...row,gap:c.chatWidth()<510?1:4}}>
+        <View style={{...row,gap:c.chatWidth()<510?1:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus}/>
           <Target c={c} focus={focus}/>
           <If when={c.multi()&&!c.inDiscussion()}><TeamMode c={c} focus={focus}/></If>
@@ -144,15 +169,15 @@ function Composer(p:Props) {
           <View style={{flex:1}}/>
           <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <If when={!c.sid()&&!c.planning()}>
-            <View role="button" testID="compose-workflow" accessibilityLabel="工作流" onPress={()=>c.planWith(0)} style={{...row,gap:5,height:31,paddingHorizontal:5,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+            <View role="button" focusVisibleStyle={ring()} testID="compose-workflow" accessibilityLabel="工作流" onPress={()=>c.planWith(0)} style={{...row,gap:5,height:31,paddingHorizontal:5,borderRadius:7,...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
               <Icon name="workflow" size={16}/><If when={c.chatWidth()>470}><Text style={muted(13,500)}>工作流</Text></If>
             </View>
           </If>
           <If when={c.sid()||c.draft()||c.materials().length||c.planning()}><ContextButton c={c}/></If>
           <View testID={stopping()?"stop":"send"} role="button" accessibilityLabel={stopping()?"停止任务":c.staging()?"加入队列":"发送"}
-            tooltip={stopping()?"停止任务":c.staging()?"加入队列，确认后执行":"回车发送，Shift + 回车换行"} disabled={stopping()?c.pending():!canSend()}
-            onPress={()=>{const job=running(); if(stopping()&&job) void c.act("cancel",{id:job.turn}); else c.send();}}
-            style={{...center,marginLeft:c.chatWidth()<520?1:6,width:32,height:32,borderRadius:17,backgroundColor:stopping()?t().ink:canSend()?t().ink:t().line}}>
+            tooltip={<Hint label={c.importIssues().length&&!stopping()?"请重试或移除未导入的附件":stopping()?"停止任务":c.staging()?"加入队列，确认后执行":"回车发送，Shift + 回车换行"}/>}
+            disabled={stopping()?c.pending():!canSend()} focusVisibleStyle={ring()} {...submit}
+            style={{...center,...motion(100),marginLeft:c.chatWidth()<520?1:6,width:32,height:32,borderRadius:17,backgroundColor:stopping()?t().ink:canSend()?t().ink:t().line}}>
             <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={20} color={canSend()?t().paper:t().muted}/>}>
               <View style={{width:11,height:11,backgroundColor:t().paper,borderRadius:2}}/>
             </If>
@@ -173,9 +198,22 @@ function Copy(p:{value:string}) {
       done.set(true); clearTimeout(timer);timer=setTimeout(()=>done.set(false),1400);
     } catch {done.set(false);}
   }
-  return <IconButton icon={done()?"check":"copy"} label={done()?"已复制":"复制回复"} size={14} action={()=>void copy()}/>;
+  return <IconButton confirmed={done()} color={done()?t().green:undefined} icon={done()?"check":"copy"} label={done()?"已复制":"复制回复"} size={14} action={()=>void copy()}/>;
 }
 
+function TerminalMessage(p:{value:string}){
+  const item=computed(()=>terminalReply(p.value));
+  return <If when={item()} else={<Body value={p.value}/>}>{v=>
+    <View selectable style={{gap:8}}>
+      <Text style={{...text(15,400,t().copy),lineHeight:23}}>{v().reason||(v().command?"建议在终端运行以下命令":"没有建议执行的命令")}</Text>
+      <If when={v().command}>
+        <View style={{backgroundColor:t().fill,borderRadius:10,padding:12}}>
+          <Text style={{...text(13,450),fontFamily:"Menlo",lineHeight:20}}>{v().command}</Text>
+        </View>
+      </If>
+    </View>
+  }</If>
+}
 function Body(p:{value:string}) {
   return <TextView markdown={p.value} selectable links="report" options={{math:true,html:false,images:false,links:false,preserveLineBreaks:true}}
     codeBlockLanguageLabel codeBlockScrollbar tableScrollbar
@@ -228,13 +266,13 @@ function InProgress(p:{c:Client;turn:Turn}){
       <Recovery c={c} session={c.sid()} turn={p.turn.turn} harness={p.turn.harness} target={p.turn.recovery?.target||""} access={p.turn.options.access}/>
     </If>
     <If when={p.turn.recovery?.successor}><Text style={muted(12)}>已从此处继续 · 第 {p.turn.recovery?.successor} 轮</Text></If>
-    <If when={p.turn.state==="unknown"}>
-      <Text style={{...muted(12),lineHeight:18}}>未收到最终回执。请先检查执行详情与文件变更，避免重复执行。放回输入框不会自动发送。</Text>
-    </If>
     <If when={p.turn.partial}><Text style={{...text(15,400,t().copy),lineHeight:24}}>{p.turn.partial}</Text></If>
-    <View style={{...row,gap:8}}>
-      <Icon name={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"} color={ended()?t().orange:t().blue} size={15}/>
-      <Text style={{...muted(13),flex:1}}>{status()}{p.turn.error?" · "+p.turn.error:""}</Text>
+    <View style={{...row,gap:8,flexWrap:"wrap"}}>
+      <View style={{flex:1,minWidth:168}}>
+        <StateLine id={"progress-"+p.turn.turn} icon={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"}
+          tone={p.turn.state==="failed"?"failed":p.turn.state==="cancelled"?"normal":p.turn.state==="running"?"active":"waiting"}
+          title={status()} detail={[p.turn.error,p.turn.state==="unknown"?"未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。":""].filter(Boolean).join("\n")}/>
+      </View>
       <If when={p.turn.state==="waiting"}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
       <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
       <If when={p.turn.state==="queued"||p.turn.state==="blocked"}><Button label="取消任务" action={()=>void c.act("cancel",{id:p.turn.turn})}/></If>
@@ -253,7 +291,7 @@ function matchText(messages:{body:string}[],q:string){
 function Conversation(p:Props) {
   const {c}=p;
   const session=c.sid();
-  let scroll:ListRef|undefined,frame=0,scrollSerial=0;
+  let scroll:ListRef|undefined,frame=0,scrollSerial=0,measure=0;
   let restoring=true,closed=false;
   let lastJump:ReturnType<typeof c.location>=null;
   const hit=computed(()=>c.location()?.session===session?c.location():null);
@@ -264,7 +302,7 @@ function Conversation(p:Props) {
     const idx=c.stream().findIndex(v=>v.turn===turn);
     if(idx>=0)scroll?.scrollToIndex({index:idx,viewPosition:0,viewOffset:-inset,animated:false});
   }
-  cleanup(()=>{closed=true;cancelAnimationFrame(frame)});
+  cleanup(()=>{closed=true;cancelAnimationFrame(frame);cancelAnimationFrame(measure)});
   effect(()=>{
     const items=c.stream(),jump=hit();
     if(!items.length)return;
@@ -296,31 +334,38 @@ function Conversation(p:Props) {
       estimatedItemSize={288} initialScrollAtEnd={!saved&&!hit()} maintainVisibleContentPosition={{autoscrollToBottomThreshold:0.08,animated:false}}
       header={()=><View style={{...column,paddingHorizontal:22,gap:10}}>
         <FlowCards c={c} after={0}/>
-        <Each of={c.data().inbox.filter(q=>q.session===c.sid()&&!c.stream().some(item=>item.turn===q.turn||item.turn===q.anchor))} key={q=>q.id}>{q=>
+        <Each of={c.data().inbox.filter(q=>q.session===c.sid()&&!c.stream().some(item=>item.turn===q.turn||item.turn===q.anchor))} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
           <Request c={c} q={q()} inline/>
         }</Each>
       </View>}
-      contentStyle={{paddingHorizontal:c.visiblePanel()?16:36,paddingTop:20,paddingBottom:22}}
+      contentStyle={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<520?16:36,paddingTop:20,paddingBottom:22}}
       onScroll={e=>{
         if(c.sid()!==session||!c.current()||!e.size.height||restoring)return;
         const id=++scrollSerial;
         const atEnd=e.contentSize.height-e.size.height-e.offset.y<48;
         follow.set(atEnd);
+        cancelAnimationFrame(measure);
         if(atEnd)c.scrollOffsets.delete(session);
-        else void scroll?.measureScrollPosition().then(pos=>{
-           if(!pos||closed||scrollSerial!==id)return;
-           const turn=c.stream()[pos.index]?.turn;
-           if(turn)c.scrollOffsets.set(session,{y:e.offset.y,turn,inset:pos.offset});
-        });
+        else {
+          const y=e.offset.y;
+          measure=requestAnimationFrame(()=>{
+            if(closed||scrollSerial!==id)return;
+            void scroll?.measureScrollPosition().then(pos=>{
+              if(!pos||closed||scrollSerial!==id)return;
+              const turn=c.stream()[pos.index]?.turn;
+              if(turn)c.scrollOffsets.set(session,{y,turn,inset:pos.offset});
+            });
+          });
+        }
       }}>
       {item=><Each of={[item()]} key={v=>v.turn}>{turn=>
           <View testID={"turn-"+turn().turn} style={{...column,gap:13,paddingBottom:28}}>
             <If when={hit()?.turn===turn().turn&&hit()?.query}><View style={{backgroundColor:t().faint,padding:9,borderRadius:9}}>
               <Text style={text(13,500,t().blue)}>{matchText(turn().messages,hit()?.query||"")}</Text>
             </View></If>
-            <View selectable style={{alignSelf:"flex-end",maxWidth:"82%",backgroundColor:t().fill,paddingHorizontal:16,paddingVertical:11,borderRadius:19}}>
+            <View selectable style={{alignSelf:"flex-end",maxWidth:"82%",backgroundColor:t().fill,paddingHorizontal:16,paddingVertical:11,borderRadius:18,gap:4}}>
               <If when={turn().options.images?.length}><SentImages c={c} ids={turn().options.images!}/></If>
-              <Text style={{...text(15),lineHeight:23}}>{(turn().options.submitted||turn().prompt).split("\n\n[Legato 附件 · ")[0]}</Text>
+              <Text style={{...text(15),lineHeight:23}}>{(turn().options.terminal?turn().prompt.replace(/^请分析以下用户选中的终端材料。[^\n]*\n要求：/,""):(turn().options.submitted||turn().prompt)).split("\n\n[Legato 附件 · ")[0]}</Text>
               <Each of={turn().prompt.split("\n\n[Legato 附件 · ").slice(1)}>{part=>
                 <Text style={{...muted(11),marginTop:5,numberOfLines:1}}>↳ {part().split("]")[0]}</Text>
               }</Each>
@@ -333,7 +378,7 @@ function Conversation(p:Props) {
                 <If when={["rejected","expired","unknown"].includes(g().state)}><Button label="放回输入框" action={()=>c.compose(g().body,"codex")}/></If>
               </View>
             }</Each>
-            <If when={turn().options.refs?.length||turn().options.images?.length}><View role="button" onPress={()=>void c.reuse(turn())} style={{alignSelf:"flex-end"}}>
+            <If when={turn().options.refs?.length||turn().options.images?.length}><View focusVisibleStyle={ring(true)} role="button" onPress={()=>void c.reuse(turn())} style={{alignSelf:"flex-end"}}>
               <Text style={text(12,500,t().blue)}>再次引用这组材料</Text>
             </View></If>
             <If when={turn().round}>{g=><View style={{gap:5}}>
@@ -363,7 +408,7 @@ function Conversation(p:Props) {
                }</Each>
               </If>
               <Each of={c.events().filter(e=>e.turn===turn().turn&&(e.kind==="action"||e.kind==="tool"&&!e.data.ok))} key={e=>e.id}>{e=>
-                <View role="button" onPress={()=>c.show("log",e().id)} style={{...row,gap:6}}>
+                <View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.show("log",e().id)} style={{...row,gap:6}}>
                   <Icon name={e().kind==="action"?"activity":"circle_alert"} size={14} color={e().kind==="action"?t().blue:t().orange}/>
                   <Text style={{...text(12,500,e().kind==="action"?t().copy:t().orange),flex:1}}>{e().data.label} · {e().kind==="action"?(turn().state==="waiting"?"等待审批":turn().state==="running"?"执行中":"未收到结果"):"未执行成功"}</Text>
                 </View>
@@ -376,7 +421,9 @@ function Conversation(p:Props) {
               }</Each>
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
                 <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
-                  <Body value={m().body}/>
+                  <If when={turn().options.terminal} else={<Body value={m().body}/>}>
+                    <TerminalMessage value={m().body}/>
+                  </If>
                 </If>
               }</Each>
               <If when={turn().written||turn().checks||turn().assessment||c.changes().some(e=>e.turn===turn().turn)}>
@@ -392,7 +439,7 @@ function Conversation(p:Props) {
                     <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
 
               </View>}</If>
-              <View role="button" accessibilityLabel="执行详情" accessibilityState={{expanded:!!c.expanded()[turn().turn]}} testID={"details-"+turn().turn} onPress={()=>c.expanded.update(all=>({...all,[turn().turn]:!all[turn().turn]}))} style={{...row,alignSelf:"flex-start",gap:5,paddingVertical:3}}>
+              <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel="执行详情" accessibilityState={{expanded:!!c.expanded()[turn().turn]}} testID={"details-"+turn().turn} onPress={()=>c.expanded.update(all=>({...all,[turn().turn]:!all[turn().turn]}))} style={{...row,alignSelf:"flex-start",gap:5,paddingVertical:3}}>
                 <Icon name={c.expanded()[turn().turn]?"chevron_down":"chevron_right"} size={12}/>
                 <Text style={muted(12,500)}>执行详情</Text>
               </View>
@@ -410,13 +457,13 @@ function Conversation(p:Props) {
                const open=signal(false);
                return <View style={{gap:5}}>
                 <If when={group().items.length>1}>
-                 <View role="button" onPress={()=>open.update(v=>!v)} accessibilityState={{expanded:open()}} style={{...row,gap:6,paddingVertical:4}}>
+                 <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.update(v=>!v)} accessibilityState={{expanded:open()}} style={{...row,gap:6,paddingVertical:4}}>
                   <Icon name={open()?"chevron_down":"chevron_right"} size={12}/>
                   <Text style={muted(12,500)}>{group().label} · {group().items.length} 项</Text>
                  </View>
                 </If>
                 <Each of={open()||group().items.length===1?group().items:[]} key={e=>e.id}>{e=>
-                <View role="button" onPress={()=>{c.show(e().kind==="diff"?"diff":"log",e().id)}} style={{...row,gap:7,borderRadius:7,paddingVertical:3}}>
+                <View focusVisibleStyle={ring(true)} role="button" onPress={()=>{c.show(e().kind==="diff"?"diff":"log",e().id)}} style={{...row,gap:7,borderRadius:7,paddingVertical:3}}>
                   <Icon name={e().kind==="action"?"activity":e().kind==="diff"?"file_diff":e().data.ok?"check":"circle_alert"} size={14}
                     color={e().kind==="action"?t().blue:e().data.ok?t().green:t().orange}/>
                   <Text style={{...muted(12,500),numberOfLines:1,flexShrink:1}}>{e().data.label}</Text>
@@ -433,7 +480,7 @@ function Conversation(p:Props) {
               <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>
             </View>
             </If>
-            <Each of={c.data().inbox.filter(q=>q.turn===turn().turn||q.anchor===turn().turn)} key={q=>q.id}>{q=>
+            <Each of={c.data().inbox.filter(q=>q.turn===turn().turn||q.anchor===turn().turn)} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
               <Request c={c} q={q()} inline/>
             }</Each>
             <Each of={c.data().reviews.filter(r=>r.owner===c.sid()&&r.origin===turn().turn)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()}/>}</Each>
@@ -442,7 +489,7 @@ function Conversation(p:Props) {
       }</Each>}
     </List>
     <If when={!follow()}><View style={{position:"absolute",bottom:10,alignSelf:"center",backgroundColor:t().raised,borderRadius:16,boxShadow:t().shadow}}>
-      <IconButton icon="arrow_down" label="回到最新消息" action={()=>{c.location.set(null);follow.set(true);end();}}/>
+      <IconButton id="jump-latest" icon="arrow_down" label="回到最新消息" action={()=>{c.location.set(null);follow.set(true);end();}}/>
     </View></If>
   </View>;
 }
@@ -453,14 +500,14 @@ export function Chat(p:Props) {
   const remaining=()=>height()-form().height;
   const extra=()=>calloutHeight(form().width)+calloutGap;
   const guide=computed(()=>!c.sid()&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
-  const bottom=()=>c.sid()?22:c.consoleOpen()?10:86;
+  const bottom=()=>c.sid()?22:Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16));
   // Keep the composer in its original position while there is room below it.
   const top=()=>guide()?Math.min(extra()-bottom(),remaining()-extra()-16):0;
   return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
     <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
     <View style={{paddingHorizontal:c.visiblePanel()?16:36,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
-      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:30}}>
-        <If when={!c.sid()}><Image src={dark()?Dark:Light} accessibilityLabel="Legato"
+      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:30}}>
+        <If when={!c.sid()&&(!height()||height()>360)}><Image src={dark()?Dark:Light} accessibilityLabel="Legato"
           style={{alignSelf:"center",width:168,height:61,objectFit:"contain"}}/></If>
         <Composer c={c}/>
       </View>

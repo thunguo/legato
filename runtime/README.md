@@ -1,4 +1,6 @@
-# Legato Runtime 0.15.1
+# Legato Runtime 0.16.1
+
+[0.16 的界面更新](../docs/product/v0.16.md)沿用 0.15.1 的本地协议与数据库结构 15。切换到新版前，请等任务结束并在旧客户端停止 Runtime。
 
 ## 修改、审查与验收
 

@@ -1,3 +1,4 @@
+import {Segments} from "./controls";
 import { Text, View, Scroll, effect, signal, computed, setColorScheme, platform } from "nsh";
 import {Outline} from "./outline";
 import {barHeight,controlsInset} from "./windowBar";
@@ -6,7 +7,7 @@ import {dragReference} from "./references";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
-import { theme as t, Icon, IconButton, text, muted, row, dark } from "./common";
+import { theme as t, Icon, IconButton, text, muted, row, dark, ring, motion } from "./common";
 import type { IconName } from "./icons";
 
 export function navigation(c:Client) {
@@ -59,12 +60,12 @@ export function Sidebar(p:Props) {
   const status=()=>c.data().draining?"停止中":c.data().worker?"运行中":"待机";
   const group={...row,height:30,marginTop:22,paddingLeft:12,paddingRight:4,justifyContent:"space-between"} as const;
   const selected=(active:boolean)=>({
-    backgroundColor:active?t().selected:"transparent",
+    ...motion(90),backgroundColor:active?t().selected:"transparent",
     borderColor:active?t().line:"transparent",borderWidth:1,
     boxShadow:active?"0 1px 2px #00000008":"none",
   });
   function NavItem(q:{id?:string;label:string;icon:IconName;action:()=>void;active:boolean;count?:number;keyHint?:string}) {
-    return <View role="button" testID={q.id} onPress={()=>q.action()} accessibilityLabel={q.label} accessibilityState={{selected:q.active}}
+    return <View role="button" focusVisibleStyle={ring(true)} testID={q.id} onPress={()=>q.action()} accessibilityLabel={q.label} accessibilityState={{selected:q.active}}
       style={{...row,...selected(q.active),borderRadius:10,height:37,paddingHorizontal:11,gap:11}}
       hoverStyle={{backgroundColor:q.active?t().selected:t().hover}}>
       <Icon name={q.icon} size={17} color={q.active?t().blue:t().copy}/>
@@ -88,7 +89,7 @@ export function Sidebar(p:Props) {
       const source=()=>({kind:"session" as const,session:s().session});
       const drag=dragReference(c,source);
       return <View {...drag} onContextMenu={()=>void Menu.popup([{label:"引用到当前会话",onSelect:()=>c.pin(source())}])} testID={q.link&&q.link!==s().cwd?"linked-"+q.link+"-"+s().session:"session-"+s().session} role="button" onPress={()=>c.switchTo(s().session)} tooltip={s().title}
-        accessibilityLabel={s().title} style={{...row,...selected(active()),borderRadius:9,paddingLeft:q.inset?38:11,
+        accessibilityLabel={s().title} focusVisibleStyle={ring(true)} accessibilityState={{selected:active()}} style={{...row,...selected(active()),borderRadius:9,paddingLeft:q.inset?38:11,
           paddingRight:10,height:34,gap:6}} hoverStyle={{backgroundColor:active()?t().selected:t().hover}}>
         <Text style={{...text(13,active()?550:400,t().copy),numberOfLines:1,flex:1}}>{s().title}</Text>
         <If when={c.desk().branches.some(b=>b.session===s().session)}><Icon name="git_branch" size={13}/></If>
@@ -103,7 +104,7 @@ export function Sidebar(p:Props) {
       <IconButton id="hide-sidebar" icon="panel_left" label="收起侧栏  ⌘B" action={nav.toggle}/>
     </View>
     <If when={c.desk().places.length>1}>
-      <View testID="switch-space" role="button" accessibilityLabel={"切换工作空间 · "+c.here()}
+      <View focusVisibleStyle={ring(true)} testID="switch-space" role="button" accessibilityLabel={"切换工作空间 · "+c.here()}
         ref={spaces.ref} onPress={spaces.toggle} accessibilityState={{expanded:spaces.open()}}
         style={{...row,height:35,paddingHorizontal:12,borderRadius:9,gap:10,backgroundColor:spaces.open()?t().hover:"transparent"}}
         hoverStyle={{backgroundColor:t().hover}}>
@@ -133,7 +134,7 @@ export function Sidebar(p:Props) {
       <Each of={c.projects()}>{folder=>
         <View>
           <View style={{...row,height:34,paddingLeft:12,paddingRight:4,gap:4,borderRadius:9,backgroundColor:c.page()==="project"&&c.projectRoot()===folder()?t().selected:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
-            <View role="button" testID={"home-"+folderName(folder())} tooltip={folder()} style={{...row,gap:10,flex:1,height:34}} onPress={()=>c.openProject(folder())}>
+            <View focusVisibleStyle={ring(true)} role="button" testID={"home-"+folderName(folder())} tooltip={folder()} style={{...row,gap:10,flex:1,height:34}} onPress={()=>c.openProject(folder())}>
               <Icon name={collapsed(folder())?"folder":"folder_open"}/>
               <Text style={{...text(13,550),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
             </View>
@@ -145,7 +146,7 @@ export function Sidebar(p:Props) {
         </View>
       }</Each>
       <If when={!c.projects().length}>
-        <View style={{...row,gap:10,paddingLeft:12,height:34,borderRadius:9}} role="button" onPress={nav.project} hoverStyle={{backgroundColor:t().hover}}>
+        <View focusVisibleStyle={ring(true)} style={{...row,gap:10,paddingLeft:12,height:34,borderRadius:9}} role="button" onPress={nav.project} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="folder"/><Text style={muted(13)}>打开文件夹</Text>
         </View>
       </If>
@@ -157,12 +158,12 @@ export function Sidebar(p:Props) {
         <Text style={{...muted(12),marginLeft:12,marginTop:7}}>暂无会话</Text>
       </If>
     </Scroll>
-    <View role="button" testID="automation" accessibilityLabel="自动化" onPress={()=>c.go("automation")} style={{...row,gap:11,paddingHorizontal:11,height:35,borderRadius:9,backgroundColor:c.page()==="automation"?t().selected:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+    <View focusVisibleStyle={ring(true)} role="button" testID="automation" accessibilityLabel="自动化" onPress={()=>c.go("automation")} style={{...row,gap:11,paddingHorizontal:11,height:35,borderRadius:9,backgroundColor:c.page()==="automation"?t().selected:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
       <Icon name="clock_3"/><Text style={muted(13,500)}>自动化</Text>
     </View>
     <View style={{height:1,marginVertical:6,backgroundColor:t().line}}/>
     <View style={{...row,marginBottom:12,height:36,gap:6}}>
-      <View role="button" testID="device" ref={device.ref} onPress={device.toggle} accessibilityState={{expanded:device.open()}} hoverStyle={{backgroundColor:t().hover}} style={{...row,flex:1,gap:9,paddingHorizontal:11,height:34,borderRadius:9}}>
+      <View focusVisibleStyle={ring(true)} role="button" testID="device" ref={device.ref} onPress={device.toggle} accessibilityState={{expanded:device.open()}} hoverStyle={{backgroundColor:t().hover}} style={{...row,flex:1,gap:9,paddingHorizontal:11,height:34,borderRadius:9}}>
         <View><Icon name="laptop" size={17} color={t().ink}/><View style={{position:"absolute",bottom:-1,right:-2,width:8,height:8,borderRadius:5,
           backgroundColor:c.data().worker?t().green:t().muted,borderColor:t().paper,borderWidth:1}}/></View>
         <Text style={text(13,500)}>本机</Text><Text style={muted(12)}>{status()}</Text><Icon name="chevron_down" size={12}/>
@@ -235,10 +236,17 @@ export function Header(p:Props) {
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" id="back" label={c.pages().at(-1)&&c.pages().at(-1)!=="chat"?"返回上一页":"返回会话"} action={c.back}/>
       <Text style={text(15,600)}>{c.page()==="desk"?"工作空间":c.page()==="automation"?"自动化":c.page()==="notifications"?"活动":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"活动"}</Text>
-      <If when={c.page()==="running"||c.page()==="notifications"}><View style={{...row,gap:2,backgroundColor:t().fill,borderRadius:9,padding:2}}><Each of={["running","notifications"] as const}>{key=><View role="button" testID={"activity-"+key()} onPress={()=>{c.page.set(key());c.activity.set(key())}} style={{backgroundColor:c.page()===key()?t().raised:"transparent",paddingHorizontal:12,paddingVertical:5,borderRadius:7}}><Text style={text(13,500,c.page()===key()?t().ink:t().muted)}>{key()==="running"?"运行中"+(c.runningCount()?" · "+c.runningCount():""):"通知"+(c.data().automation.notes.some(n=>!n.seen)?" · "+c.data().automation.notes.filter(n=>!n.seen).length:"")}</Text></View>}</Each></View></If>
+      <If when={c.page()==="running"||c.page()==="notifications"}>
+        <View style={{width:196,flexShrink:1}}>
+          <Segments id="activity-type" label="活动分类" tabs compact selected={c.page()==="running"?0:1}
+            testId={i=>i?"activity-notifications":"activity-running"}
+            options={["运行中"+(c.runningCount()?" · "+c.runningCount():""),"通知"+(c.data().automation.notes.some(n=>!n.seen)?" · "+c.data().automation.notes.filter(n=>!n.seen).length:"")]}
+            change={i=>{const key=i?"notifications":"running";c.page.set(key);c.activity.set(key)}}/>
+        </View>
+      </If>
     </If>
     <If when={c.page()==="chat" && !c.sid()}>
-      <View role="button" testID="select-project" ref={projects.ref} accessibilityState={{expanded:projects.open()}} onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}
+      <View focusVisibleStyle={ring(true)} role="button" testID="select-project" ref={projects.ref} accessibilityState={{expanded:projects.open()}} onPress={chooseProject} tooltip={c.project()||"可选择本地目录，也可以直接开始"}
         style={{...row,borderRadius:8,paddingHorizontal:8,height:30,gap:7,flexShrink:1}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name="folder"/><Text style={{...muted(13,500),numberOfLines:1,flexShrink:1}}>{c.project()?folderName(c.project()!):"选择项目"}</Text>
         <Icon name="chevron_down" size={12}/>
@@ -250,9 +258,9 @@ export function Header(p:Props) {
     </If>
     <If when={c.page()==="chat"&&c.sid()}>
       <View style={{...row,gap:9,flexShrink:1}}>
-        <If when={c.chatWidth()>670?c.selected()?.cwd:null}>{cwd=><View role="button" onPress={()=>c.openProject(cwd())} style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
+        <If when={c.chatWidth()>670?c.selected()?.cwd:null}>{cwd=><View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.openProject(cwd())} style={{...row,gap:5}} tooltip={cwd()}><Icon name="folder" size={14}/><Text style={{...muted(),maxWidth:130,numberOfLines:1}}>{folderName(cwd())}</Text>
           <Icon name="chevron_right" size={12}/></View>}</If>
-        <If when={c.desk().projects.length>1}><View role="button" onPress={()=>c.manage()}><Text style={text(12,550,t().blue)}>+{c.desk().projects.length-1}</Text></View></If>
+        <If when={c.desk().projects.length>1}><View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.manage()}><Text style={text(12,550,t().blue)}>+{c.desk().projects.length-1}</Text></View></If>
         <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
           <Input autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
           <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
@@ -262,13 +270,13 @@ export function Header(p:Props) {
     </If>
     <View style={{flex:1}}/>
     <If when={c.page()!=="chat"&&c.pages().length&&c.pages().at(-1)!=="chat"}>
-      <View role="button" accessibilityLabel="返回会话" onPress={()=>c.go("chat")} style={{padding:6,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}><Text style={muted(12,500)}>返回会话</Text></View>
+      <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel="返回会话" onPress={()=>c.go("chat")} style={{padding:6,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}><Text style={muted(12,500)}>返回会话</Text></View>
     </If>
     <If when={c.page()==="chat"&&c.pages().length>0}><IconButton id="previous-page" icon="chevron_left" label="返回上一页" action={c.back}/></If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().blue} action={()=>c.go("inbox")}/></If>
     <View style={{...row,borderRadius:18,borderColor:t().line,borderWidth:1,backgroundColor:t().raised,padding:1,boxShadow:"0 1px 4px #00000008"}}>
       <If when={c.page()==="chat"&&(c.sid()||c.panel()||c.cwd())}>
-        <If when={!c.flowVisible()}><View role="button" testID="flow-panel" accessibilityLabel="工作流画布" tooltip="工作流画布  ⌘⇧W" onPress={c.toggleFlow} style={{...row,borderRadius:15,gap:6,height:30,paddingHorizontal:8}} hoverStyle={{backgroundColor:t().hover}}>
+        <If when={!c.flowVisible()}><View focusVisibleStyle={ring(true)} role="button" testID="flow-panel" accessibilityLabel="工作流画布" tooltip="工作流画布  ⌘⇧W" onPress={c.toggleFlow} style={{...row,borderRadius:15,gap:6,height:30,paddingHorizontal:8}} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="workflow"/><If when={c.chatWidth()>554}><Text style={muted(13,500)}>工作流</Text></If>
         </View></If>
         <If when={c.cwd()}><IconButton id="dock" icon="terminal" label="终端  ⌃`" color={c.consoleOpen()?t().blue:t().muted} action={()=>c.consoleOpen.update(x=>!x)}/></If>

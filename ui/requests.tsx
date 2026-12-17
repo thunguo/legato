@@ -1,3 +1,4 @@
+import {StateLine,reveal} from "./surfaces";
 import {Recovery} from "./continuity";
 import {requestKey,flowKey} from "./workbench";
 import {ReviewCard} from "./review";
@@ -7,17 +8,17 @@ import { PendingMemory } from "./memory";
 import { Human } from "./workflow";
 import { RoundView } from './team';
 import { type Client, jobDestination, jobName, folderName,nameOf, states, letter } from "./client";
-import { Button, Empty, Icon, IconButton, card, column, row, theme as t, muted, text } from "./common";
+import { reflow, Button, Empty, Icon, IconButton, card, column, motion, ring, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client};
 
 export function Inbox(p:Props){
   const {c}=p;
   const items=computed(()=>{
-    const list=new Map<string,{key:string;title:string;source:string;count:number;waiting:boolean}>();
+    const list=new Map<string,{key:string;title:string;source:string;count:number;pending:number;waiting:boolean}>();
     function append(key:string,title:string,source:string,waiting=false){
       const old=list.get(key);
-      list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,waiting:waiting&&(old?.waiting??true)});
+      list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,pending:(old?.pending||0)+(waiting?0:1),waiting:waiting&&(old?.waiting??true)});
     }
     for(const r of c.data().rescues||[])append("rescue-"+r.turn,r.title,"待接管 · "+nameOf(r.harness)+" → "+nameOf(r.target));
     for(const q of c.data().inbox)append(requestKey(q),
@@ -30,34 +31,55 @@ export function Inbox(p:Props){
     for(const place of c.elsewhere())append("space-"+place.id,place.name,"其他工作空间 · "+place.waiting+" 项待处理");
     return [...list.values()].sort((a,b)=>Number(a.waiting)-Number(b.waiting));
   });
-  const active=computed(()=>items().find(i=>i.key===c.inboxKey())?.key||items()[0]?.key);
-  effect(()=>{const next=active()||"";if(c.inboxKey()!==next)c.inboxKey.set(next)});
-  const wide=()=>windowSize().width-(c.visibleSide()?244:0)>=786;
-  return <View style={{flex:1,minHeight:0}}>
-    <If when={c.inboxResult()}><View style={{...row,paddingHorizontal:22,gap:9,marginBottom:6}}>
+  // Choose only on first entry. Never move another decision under the pointer on refresh.
+  const active=computed(()=>c.inboxKey()||items()[0]?.key||"");
+  effect(()=>{if(!c.inboxKey()&&active())c.inboxKey.set(active())});
+  function select(key:string){
+    if(c.pending()||!key)return;
+    c.inboxResult.set("");c.inboxKey.set(key);
+  }
+  function Receipt(){
+    const appear=reveal(140,3);
+    return <View style={{...row,...appear(),paddingHorizontal:22,gap:9,marginBottom:6}}>
       <Icon name="check" color={t().green}/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{c.inboxResult()}</Text>
       <IconButton label="关闭处理结果" icon="x" action={()=>c.inboxResult.set("")}/>
-    </View></If>
+    </View>;
+  }
+  let body:import("nsh").ViewRef|undefined,lastGroup="",lastCount=0;
+  effect(()=>{
+    const key=active(),count=items().find(i=>i.key===key)?.count||0;
+    if(key===lastGroup&&count>0&&count!==lastCount)reflow(body);
+    lastGroup=key;lastCount=count;
+  });
+  const wide=()=>windowSize().width-(c.visibleSide()?244:0)>=786;
+  return <View style={{flex:1,minHeight:0}}>
+    <If when={c.inboxResult()}><Receipt/></If>
     <If when={items().length} else={<Empty title="没有待处理的请求" icon="inbox" detail="需要你回答的问题和审批会出现在这里。"/>}>
     <View style={{flex:1,flexDirection:wide()?"row":"column"}}>
       <Scroll style={{width:wide()?254:"100%",maxHeight:wide()?"100%":123,borderRightWidth:wide()?1:0,borderBottomWidth:wide()?0:1,borderColor:t().line}} contentStyle={{paddingHorizontal:12,paddingVertical:10,gap:4}}>
         <Each of={items()} key={i=>i.key}>{i=>
-          <View role="button" testID={"request-"+i().key} accessibilityState={{selected:active()===i().key}} onPress={()=>{c.inboxKey.set(i().key);c.inboxResult.set("")}}
-            style={{padding:12,gap:6,borderRadius:10,backgroundColor:active()===i().key?t().faint:"transparent"}} hoverStyle={{backgroundColor:active()===i().key?t().faint:t().hover}}>
-            <Text style={{...text(14,530),numberOfLines:wide()?2:1,lineHeight:20}}>{i().count>1?i().count+" 项相关请求":i().title}</Text>
+          <View role="button" testID={"request-"+i().key} focusVisibleStyle={ring(true)} accessibilityState={{selected:active()===i().key}} onPress={()=>select(i().key)}
+            style={{padding:12,gap:5,borderRadius:11,...motion(90),backgroundColor:active()===i().key?t().faint:"transparent"}} hoverStyle={{backgroundColor:active()===i().key?t().faint:t().hover}}>
+            <Text style={{...text(14,530),numberOfLines:wide()?2:1,lineHeight:20}}>{i().count>1?(i().pending<i().count?i().pending+" / "+i().count+" 待答":i().count+" 项")+" · "+i().title:i().title}</Text>
             <Text style={{...muted(12),numberOfLines:1}}>{i().waiting?"等待回复 · ":""}{i().source}</Text>
           </View>
         }</Each>
       </Scroll>
-      <Each of={[active()]} key={key=>key}>{key=>
+      <If when={!items().some(i=>i.key===active())}>
+        <View style={{flex:1,alignItems:"center",justifyContent:"center",gap:14,padding:18}}>
+          <Text style={muted(14)}>{c.inboxResult()?"本组已处理完毕":"原请求已更新或移除"}</Text>
+          <Button id="next-request" label="查看下一项" disabled={c.pending()} action={()=>select(items()[0]?.key||"")}/>
+        </View>
+      </If>
+      <Each of={items().some(i=>i.key===active())?[active()]:[]} key={key=>key}>{key=>
       <Scroll style={{flex:1,minWidth:0}} contentStyle={{padding:wide()?24:14,paddingTop:12}}>
-      <View style={{...column,gap:14}}>
+      <View ref={v=>body=v} style={{...column,gap:14}}>
         <Each of={c.elsewhere().filter(i=>key()==="space-"+i.id)} key={p=>p.id}>{p=>
          <View style={{gap:10}}><View style={{...row,gap:8}}><Icon name="layers"/><Text style={{...text(14,550),flex:1}}>{p().name} · {p().waiting} 项待处理</Text><Button label="进入空间" action={()=>void c.switchSpace(p().id,"inbox")}/></View>
-          <Each of={p().questions||[]} key={q=>q.id}>{q=><Request c={c} q={q()} space={p().id}/>}</Each>
+          <Each of={p().questions||[]} key={q=>[q.session,q.turn,q.id].join("/")}>{q=><Request c={c} q={q()} space={p().id}/>}</Each>
          </View>
         }</Each>
-        <If when={(items().find(i=>i.key===key())?.count||0)>1}><Text style={muted(12,550)}>同组请求 · 可逐项批准或拒绝</Text></If>
+        <If when={(items().find(i=>i.key===key())?.count||0)>1}><StateLine icon="inbox" tone="waiting" title={"同组 "+items().find(i=>i.key===key())?.count+" 项请求"} detail="可逐项处理。追问会保留原请求，等待你的决定。"/></If>
         <Each of={(c.data().rescues||[]).filter(r=>key()==="rescue-"+r.turn)} key={r=>r.turn}>{r=>
           <View style={{...card(),gap:10}}>
             <Text style={text(15,550)}>{r().prompt}</Text>
@@ -65,7 +87,7 @@ export function Inbox(p:Props){
             <Recovery c={c} session={r().session} turn={r().turn} harness={r().harness} target={r().target} access={r().access}/>
           </View>
         }</Each>
-        <Each of={c.data().inbox.filter(q=>requestKey(q)===key())} key={q=>q.id}>{q=><Request c={c} q={q()}/>}</Each>
+        <Each of={c.data().inbox.filter(q=>requestKey(q)===key())} key={q=>[q.session,q.turn,q.id].join("/")}>{q=><Request c={c} q={q()}/>}</Each>
         <Each of={c.data().pendingMemory.filter(m=>key()==="memory-"+m.id)} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
         <Each of={c.data().work.inbox.filter(q=>key()===flowKey(q))} key={q=>q.node}>{q=><Human c={c} q={q()}/>}</Each>
         <Each of={c.decisions().filter(r=>key()==="review-"+r.id)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()} inbox/>}</Each>
@@ -104,7 +126,7 @@ export function Running(p:Props){
         <Each of={c.data().active.filter(j=>!j.flow)} key={j=>j.turn}>{j=>
           <View style={{...card(),...row}}>
             <Icon name={j().outcome==="check"?"terminal":j().harness} size={23}/>
-            <View role="button" onPress={()=>c.openJob(j())} style={{gap:4,flex:1}}>
+            <View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.openJob(j())} style={{gap:4,flex:1}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
               <If when={j().staged&&j().preview}><Text style={{...muted(12),numberOfLines:1}}>{j().preview}</Text></If>
               <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{jobName(j())}{j().task?" · #"+j().task:""} · {!c.data().worker&&j().state==="running"?"本地服务已停止":j().state==="waiting"?pendingLabel(c.data().inbox,j().turn).state:states[j().state]}</Text>

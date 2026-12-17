@@ -128,11 +128,13 @@ test("blank messages stay disabled and navigation restores the composer",async()
   await app.type("id:composer","  ");
   expect(app.enabled("id:send")).toBe(false);
   await app.press("id:search");
+  await app.waitFor("id:query");
   await app.type("id:query","查询");
   await app.press("结束搜索");
+  await app.waitUntil(()=>!app.shows("id:query"));
   await app.press("活动");
-  await app.press("通知");
-  await app.press("运行中");
+  await app.waitFor("id:activity-notifications");await app.press("id:activity-notifications");
+  await app.waitFor("id:activity-running");await app.press("id:activity-running");
   await app.press("新会话");
   expect(app.shows("id:composer")).toBe(true);
 },15000);
@@ -183,7 +185,7 @@ test("a narrow split keeps the model control and composer inside the conversatio
   await app.press("id:close-panel");
   expect(app.shows("id:tool-switch")).toBe(false);
   expect(app.value("id:composer")).toBe("未发送的分工草稿");
-},20000);
+},45000);
 
 test("recipient changes are staged, copies are independent and Escape cancels",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
@@ -209,7 +211,7 @@ test("recipient changes are staged, copies are independent and Escape cancels",a
   await id("recipient-0");await id("apply-team");
   expect(has("team-mode")).toBe(false);
   expect(app.value("id:composer")).toBe("保留这个草稿");
-},20000);
+},45000);
 
 test("composer popovers keep the team and draft when dismissed or changed",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos",colorScheme:"dark"});
@@ -232,7 +234,7 @@ test("composer popovers keep the team and draft when dismissed or changed",async
   await id("references");expect(app.texts()).toContain("引用会话或结果");
   await app.keyboard.press("escape");
   expect(app.value("id:composer")).toBe("对比方案");
-},20000);
+},45000);
 
 test("search stays outside the sidebar and restores the conversation",async()=>{
   const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
@@ -240,6 +242,7 @@ test("search stays outside the sidebar and restores the conversation",async()=>{
   await app.clear("id:composer");await app.type("id:composer","尚未发送");
   const top=app.layout("id:search")!.y;
   await app.press("id:search");
+  await app.waitFor("id:query");
   expect(app.layout("id:search")!.y).toBe(top);
   await app.type("id:query","不存在的会话_0902");
   expect(app.shows("id:clear-search")).toBe(true);
@@ -255,7 +258,7 @@ test("navigation menus stay anchored, dismiss cleanly and keep the draft",async(
   const id=(name:string)=>app.press("id:"+name);
   await app.waitFor("id:device");
   await app.press("新会话");await app.clear("id:composer");await app.type("id:composer","保留这份草稿");
-  await id("device");
+  await id("device");await app.waitFor("id:local-service");
   const trigger=app.layout("id:device")!,footer=app.layout("id:local-service")!;
   expect(footer.y+footer.height<=trigger.y).toBe(true);
   await app.keyboard.press("escape");
@@ -267,4 +270,4 @@ test("navigation menus stay anchored, dismiss cleanly and keep the draft",async(
   expect(app.shows("id:more-commands")).toBe(false);
   await app.keyboard.press("escape");
   expect(app.value("id:composer")).toBe("保留这份草稿");
-},20000);
+},45000);

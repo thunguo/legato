@@ -1,5 +1,5 @@
 import { Text, View, cleanup, computed, createAnimatedValue, reduceMotion, signal, type MouseEvent, type TimingConfig } from "nsh";
-import { center, column, dark, Icon, row, text, theme } from "./common";
+import {ring, center, column, dark, Icon, row, text, theme } from "./common";
 import { AgentMark, type AgentMarkId } from "./agentMark";
 
 // Positions and diameters are relative to the illustration, independent of installed tools.
@@ -58,7 +58,7 @@ export function HarnessCallout(p: { width: number; open: () => void; dismiss: ()
       ? "0 6px 16px #00000024, inset 0 1px 1px #ffffff26, inset 0 0 0 1px #ffffff0c"
       : "0 12px 28px -10px #34446b20, 0 3px 10px -3px #34446b10, 0 0 0 0.5px #33466e18, inset 0 1px 1px #ffffff"
   }}>
-    <View role="button" testID="harness-callout" accessibilityLabel="接入常用 AI" onPress={p.open}
+    <View focusVisibleStyle={ring(true)} role="button" testID="harness-callout" accessibilityLabel="接入常用 AI" onPress={p.open}
       onMouseEnter={e => { hover.set(true); move(e) }} onMouseMove={move} onMouseLeave={leave}
       style={{
         flex: 1, borderRadius: 24, cursor: "pointer", justifyContent: "center",
@@ -93,7 +93,7 @@ export function HarnessCallout(p: { width: number; open: () => void; dismiss: ()
         }}</Each>
       </View>
     </View>
-    <View role="button" testID="dismiss-harness-callout" accessibilityLabel="关闭引导" onPress={p.dismiss}
+    <View focusVisibleStyle={ring(true)} role="button" testID="dismiss-harness-callout" accessibilityLabel="关闭引导" onPress={p.dismiss}
       style={{ ...center, position: "absolute", right: 8, top: 8, height: 30, width: 30, borderRadius: 15, cursor: "pointer" }}
       hoverStyle={{ backgroundColor: theme().hover }}>
       <Icon name="x" size={15} />

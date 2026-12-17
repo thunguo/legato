@@ -83,7 +83,7 @@ fn enqueue_with_images(
         "INSERT INTO run_options VALUES(?,?)",
         params![
             tid,
-            json!({"images":images,"profile":p["profile"],"model":p["model"],"effort":p["effort"],"access":access(p)})
+            json!({"images":images,"profile":p["profile"],"model":p["model"],"window":p["window"],"effort":p["effort"],"access":access(p)})
         ],
     )?;
     Ok(tid)

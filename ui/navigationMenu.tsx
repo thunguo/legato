@@ -1,105 +1,173 @@
-import { View, Scroll, Text, Overlay, signal, computed, keymap, cleanup, windowSize, type ViewRef } from "nsh";
-import { Icon, flyout, muted, row, text, theme as t } from "./common";
+import { View, Scroll, Text, Overlay, signal, computed, effect, keymap, cleanup, windowSize, type ScrollRef, type ViewRef } from "nsh";
+import { fadeOut, Icon, Hint, flyout, muted, row, center, motion, quiet, ring, text, theme as t } from "./common";
 
 export function menuTrigger(){
   const open=signal(false);
   let anchor!:ViewRef;
   return {
     ref:(v:ViewRef)=>{anchor=v},anchor:()=>anchor,open,
-    toggle:()=>open.update(v=>!v),close:()=>open.set(false)
+    toggle:()=>{if(open())fadeOut();open.update(v=>!v)},close:()=>{if(open())fadeOut();open.set(false)}
   };
 }
 
 export type MenuRow={
   id:string; label:string; icon?:string; hint?:string; tooltip?:string;
-  stay?:boolean;selected?:boolean; disabled?:boolean; divider?:boolean; action?:()=>void;
+  detail?:string; children?:MenuRow[]; stay?:boolean;selected?:boolean; disabled?:boolean; divider?:boolean; action?:()=>void;
 };
 type Props={
   trigger:ReturnType<typeof menuTrigger>; title?:string; items:MenuRow[]; footer?:MenuRow;
   width:number; placement?:"top"|"bottom"; align?:"start"|"end";
 };
-const rowHeight=35;
+type Page={row:MenuRow;offset:number};
+const enabled=(v:MenuRow)=>!v.disabled&&!!(v.action||v.children);
+const rowHeight=(v:MenuRow)=>v.detail?52:36;
+
 export function NavigationMenu(p:Props){
   const {trigger}=p;
-  const active=signal("");
+  const keyboard=signal(false),active=signal(""),firstResponder=signal(""), path=signal<Page[]>([]),hot=signal(""),slide=signal(false);
   const refs=new Map<string,ViewRef>();
-  const choices=computed(()=>(p.footer?[...p.items,p.footer]:p.items).filter(v=>!v.disabled&&v.action));
-  const height=computed(()=>Math.min(560,windowSize().height-(p.footer?195:90),
-    p.items.reduce((n,item)=>n+rowHeight+(item.divider?11:0),0)));
-
-  function press(item?:MenuRow){
-    if(!item?.action||item.disabled)return;
-    if(!item.stay)trigger.close();
-    item.action();
-  }
+  const current=()=>path().at(-1)?.row;
+  const items=computed(()=>current()?.children??p.items);
+  const footer=()=>current()?undefined:p.footer;
+  const choices=computed(()=>[...items(),...(footer()?[footer()!]:[])].filter(enabled));
+  const width=()=>Math.min(p.width,windowSize().width-24);
+  const available=signal(Infinity);
+  const height=computed(()=>Math.min(520,Math.max(52,available()-14-(p.title||current()?32:0)-(footer()?47:0)),Math.max(72,windowSize().height-(footer()?195:135)),
+    items().reduce((n,v)=>n+rowHeight(v)+(v.divider?11:0),0)));
+  const shown=signal(false),above=signal(p.placement==="top");
+  let list:ScrollRef|undefined,offset=0,frame=0;
   function focus(item:MenuRow){
-    active.set(item.id);
+    active.set(item.id);firstResponder.set(item.id);
     const node=refs.get(item.id);
     node?.focus();
     node?.reveal({vertical:"nearest",animated:false});
   }
-  // Do not override a key press that arrived during the opening frame.
-  const frame=requestAnimationFrame(()=>{
-    const current=choices().find(v=>v.selected);
-    if(current)focus(current);
-  });
-  cleanup(()=>cancelAnimationFrame(frame));
-  function move(step:number){
+  function settle(target?:Page){
     cancelAnimationFrame(frame);
+    frame=requestAnimationFrame(()=>{
+      if(target)list?.scrollTo({y:target.offset,animated:false});
+      const rows=choices();
+      const item=target?rows.find(v=>v.id===target.row.id):rows.find(v=>v.selected)??(current()?rows[0]:undefined);
+      if(item)focus(item);
+    });
+  }
+  function back(){
+    const last=path().at(-1);
+    if(!last){trigger.close();trigger.anchor().focus();return}
+    active.set("");firstResponder.set("");hot.set("");path.update(a=>a.slice(0,-1));settle(last);
+  }
+  function press(item?:MenuRow){
+    if(!item||!enabled(item))return;
+    if(item.children){
+      path.update(a=>[...a,{row:item,offset}]);
+      hot.set("");active.set("");firstResponder.set("");list?.scrollTo({y:0,animated:false});settle();return;
+    }
+    if(!item.stay){trigger.close();trigger.anchor().focus()}
+    item.action?.();
+  }
+  function move(step:number){
+    cancelAnimationFrame(frame);hot.set("");keyboard.set(true);
     const rows=choices();
     if(!rows.length)return;
-    const index=rows.findIndex(v=>active()?v.id===active():v.selected);
-    const next=rows[index<0?(step>0?0:rows.length-1):(index+step+rows.length)%rows.length];
-    focus(next);
+    const i=rows.findIndex(v=>active()?v.id===active():v.selected);
+    focus(rows[i<0?(step>0?0:rows.length-1):(i+step+rows.length)%rows.length]);
   }
-  function cancel(){trigger.close();trigger.anchor().focus()}
-  // Bind only while this overlay is mounted, even when the composer had focus.
+  // AppKit can focus the first row as the overlay opens. Its initial focus
+  // must not consume a Down press or move the explicit selection by one.
+  const cursor=()=>choices().find(v=>firstResponder()?v.id===firstResponder():active()?v.id===active():v.selected);
+  const entry=requestAnimationFrame(()=>shown.set(true));
+  settle();
+  cleanup(()=>{cancelAnimationFrame(frame);cancelAnimationFrame(entry)});
   keymap.bind({
-    up:()=>move(-1),down:()=>move(1),
-    enter:()=>press(choices().find(v=>active()?v.id===active():v.selected))
+    up:()=>move(-1),down:()=>move(1),left:back,
+    right:()=>{if(cursor()?.children)press(cursor())},
+    enter:()=>press(cursor()),space:()=>press(cursor())
   },{when:"always",forFocus:true});
 
-  function Item(q:{item:MenuRow}){
-    const current=()=>active()===q.item.id;
-    return <View role={q.item.action?"button":undefined} testID={q.item.id}
-      ref={v=>refs.set(q.item.id,v)} disabled={q.item.disabled||!q.item.action}
-      accessibilityLabel={[q.item.label,q.item.hint].filter(Boolean).join(" · ")}
-      accessibilityState={{selected:q.item.selected}} tooltip={q.item.tooltip}
-      onPress={()=>press(q.item)}
-      style={{...row,height:rowHeight,gap:9,paddingHorizontal:10,borderRadius:9,
-        backgroundColor:current()?t().faint:q.item.selected?t().fill:"transparent",opacity:q.item.disabled?0.48:1}}
-      hoverStyle={{backgroundColor:q.item.action?t().hover:"transparent"}}>
-      <If when={q.item.icon}><Icon name={q.item.icon!} size={15} color={q.item.selected?t().blue:t().muted}/></If>
-      <Text style={{...text(13,q.item.selected?550:450),flex:1,numberOfLines:1}}>{q.item.label}</Text>
-      <If when={q.item.hint}><Text style={{...muted(12),maxWidth:100,numberOfLines:1}}>{q.item.hint}</Text></If>
+  // One moving surface per scroll area. A divider or a long jump starts a new highlight.
+  const frames=computed(()=>{
+    let y=0,section=0;
+    return items().map(item=>{
+      if(item.divider){section++;y+=11}
+      const box={id:item.id,y,section,h:rowHeight(item)};
+      y+=box.h;return box;
+    });
+  });
+  const hovered=()=>frames().find(v=>v.id===hot());
+  function hover(item:MenuRow){
+    keyboard.set(false);
+    const from=hovered(),to=frames().find(v=>v.id===item.id);
+    slide.set(!!from&&!!to&&from.section===to.section&&Math.abs(from.y-to.y)<120);
+    hot.set(enabled(item)?item.id:"");
+  }
+  function Item(q:{item:MenuRow;fixed?:boolean}){
+    const focused=()=>keyboard()&&active()===q.item.id;
+    const full=()=>q.item.tooltip||q.item.label;
+    return <View role={enabled(q.item)?"menuitem":undefined} testID={q.item.id}
+      ref={v=>refs.set(q.item.id,v)} disabled={!enabled(q.item)}
+      accessibilityLabel={[q.item.label,q.item.detail,q.item.hint].filter(Boolean).join(" · ")}
+      accessibilityState={{selected:q.item.selected,hasPopup:!!q.item.children}}
+      tooltip={q.item.tooltip||q.item.label.length>14?<Hint label={full()}/>:undefined}
+      onFocus={()=>firstResponder.set(q.item.id)} onMouseEnter={()=>hover(q.item)} onPress={()=>press(q.item)}
+      style={{...row,height:rowHeight(q.item),gap:9,paddingHorizontal:10,borderRadius:9,
+        backgroundColor:q.item.selected?t().blue+"0d":"transparent",opacity:q.item.disabled?0.52:1,
+        outlineWidth:focused()?1.5:0,outlineColor:t().blue,outlineOffset:-1.5}}
+      focusVisibleStyle={{outlineWidth:1.5,outlineColor:t().blue,outlineOffset:-1.5}}
+      hoverStyle={{backgroundColor:q.fixed?t().hover:undefined}} activeStyle={{backgroundColor:t().pressed}}>
+      <If when={q.item.icon}><View style={{...center,width:18}}>
+        <Icon name={q.item.icon!} size={q.item.detail?18:16} color={q.item.selected?t().blue:t().muted}/>
+      </View></If>
+      <View style={{flex:1,minWidth:0,gap:3}}>
+        <Text style={{...text(13,q.item.selected?560:460),numberOfLines:1}}>{q.item.label}</Text>
+        <If when={q.item.detail}><Text style={{...muted(),numberOfLines:1}}>{q.item.detail}</Text></If>
+      </View>
+      <If when={q.item.hint}><Text style={{...muted(12),maxWidth:Math.min(100,width()*0.35),numberOfLines:1}}>{q.item.hint}</Text></If>
       <If when={q.item.selected}><Icon name="check" color={t().blue} size={16}/></If>
+      <If when={q.item.children}><Icon name="chevron_right" size={14}/></If>
     </View>;
   }
   function Divider(){return <View style={{height:1,marginVertical:5,marginHorizontal:7,backgroundColor:t().line}}/>}
-  return <Overlay anchor={trigger.anchor()} align={p.align||"start"} placement={p.placement||"bottom"}
-    offset={5} margin={10} style={flyout(p.width)} onCancel={cancel} onPressOutside={trigger.close}>
-    <If when={p.title}><View style={{...row,paddingHorizontal:10,height:29}}>
-      <Text style={{...muted(12,520),numberOfLines:1,flex:1}}>{p.title}</Text>
-    </View></If>
-    <Scroll style={{height:height()}}>
-      <Each of={p.items} key={item=>item.id}>{item=>
-        <View>
-          <If when={item().divider}><Divider/></If>
-          <Item item={item()}/>
+  return <>
+    <Overlay testID="menu-shield" focusable={false} onPress={back}
+      style={{position:"absolute",top:0,bottom:0,left:0,right:0}}/>
+    <Overlay testID="menu-surface" role="menu" anchor={trigger.anchor()} align={p.align||"start"}
+      placement={p.placement||"bottom"} offset={6} margin={12} onCancel={back}
+      onPosition={e=>{above.set(e.placement==="top");available.set(e.available.height)}}
+      style={{...flyout(width()),opacity:shown()||quiet()?1:0,transformOrigin:above()?"center bottom":"center top",
+        transform:[{translateY:shown()||quiet()?0:above()?4:-4},{scale:shown()||quiet()?1:0.98}],...motion(180,"opacity, transform")}}>
+      <If when={current()} else={<If when={p.title}><View style={{...row,paddingHorizontal:10,height:30}}>
+        <Text style={{...muted(12,520),numberOfLines:1,flex:1}}>{p.title}</Text>
+      </View></If>}>
+        <View role="button" testID="menu-back" onPress={back} accessibilityLabel="返回上一级"
+          style={{...row,height:32,borderRadius:8,gap:6,paddingHorizontal:7}} hoverStyle={{backgroundColor:t().hover}} focusVisibleStyle={ring(true)}>
+          <Icon name="chevron_left" size={14}/><Text style={{...text(13,540),flex:1,numberOfLines:1}}>{current()?.label}</Text>
         </View>
-      }</Each>
-    </Scroll>
-    <If when={p.footer}>{item=><View><Divider/><Item item={item()}/></View>}</If>
-  </Overlay>;
+      </If>
+      <If when={items().length} else={<View style={{padding:12}}><Text style={muted()}>暂无可选项</Text></View>}>
+        <Scroll ref={v=>list=v} onScroll={e=>{offset=e.offset.y;hot.set("")}} style={{height:height()}}>
+          <View onMouseLeave={()=>hot.set("")}>
+            <View testID="menu-highlight" style={{position:"absolute",top:0,left:0,right:0,pointerEvents:"none",
+              height:hovered()?.h??36,transform:[{translateY:hovered()?.y??0}],backgroundColor:t().hover,
+              borderRadius:9,opacity:hovered()?1:0,...motion(slide()?140:90,slide()?"transform, opacity":"opacity")}}/>
+            <Each of={items()} key={item=>item.id}>{item=>
+              <View><If when={item().divider}><Divider/></If><Item item={item()}/></View>
+            }</Each>
+          </View>
+        </Scroll>
+      </If>
+      <If when={footer()}>{item=><View><Divider/><Item fixed item={item()}/></View>}</If>
+    </Overlay>
+  </>;
 }
 
-type Option={label:string;hint?:string;checked?:boolean;onSelect:()=>void;tooltip?:string};
+type Option={id?:string;label:string;hint?:string;checked?:boolean;onSelect:()=>void;tooltip?:string};
 type SelectorProps={
   id:string;label:string;options:()=>Option[];icon?:string;title?:string;plain?:boolean;wide?:boolean;
-  width?:number;empty?:()=>void;
+  width?:number;empty?:()=>void;onOpenChange?:(open:boolean)=>void;
 };
 export function Selector(p:SelectorProps){
   const trigger=menuTrigger(),options=signal<Option[]>([]),page=signal(0);
+  effect(()=>p.onOpenChange?.(trigger.open()));
   const size=36;
   function toggle(){
     if(trigger.open()){trigger.close();return}
@@ -111,7 +179,7 @@ export function Selector(p:SelectorProps){
   function rows():MenuRow[]{
     const base=page()*size,list=options();
     const entries:MenuRow[]=list.slice(base,base+size).map((item,i)=>({
-      id:p.id+"-option-"+(base+i),label:item.label,hint:item.hint,tooltip:item.tooltip||item.label,selected:item.checked,action:item.onSelect
+      id:item.id??p.id+"-option-"+(base+i),label:item.label,hint:item.hint,tooltip:item.tooltip||item.label,selected:item.checked,action:item.onSelect
     }));
     if(base>0)entries.unshift({id:p.id+"-prev",label:"上一页",icon:"chevron_left",stay:true,action:()=>page.update(v=>v-1)});
     if(base+size<list.length)entries.push({id:p.id+"-next",label:"下一页",icon:"chevron_right",stay:true,action:()=>page.update(v=>v+1)});
@@ -119,7 +187,7 @@ export function Selector(p:SelectorProps){
   }
   return <View ref={trigger.ref} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{expanded:trigger.open()}}
     style={{...row,flexShrink:1,flex:p.wide?1:undefined,height:30,paddingHorizontal:p.plain?5:10,borderRadius:9,gap:6,
-      backgroundColor:trigger.open()?t().faint:p.plain?"transparent":t().fill}} onPress={toggle} hoverStyle={{backgroundColor:t().hover}}>
+      backgroundColor:trigger.open()?t().faint:p.plain?"transparent":t().fill,...motion(100)}} onPress={toggle} focusVisibleStyle={ring()} activeStyle={{backgroundColor:t().pressed}} hoverStyle={{backgroundColor:t().hover}}>
     <If when={p.icon}><Icon name={p.icon!} size={14}/></If>
     <Text style={{...text(13,500),flexShrink:1,numberOfLines:1}}>{p.label}</Text>
     <Icon name="chevron_down" size={12}/>
@@ -133,4 +201,20 @@ export function projectOptions(paths:string[],selected:string,choose:(p:string)=
   return paths.map(path=>({label:name(path),tooltip:path,checked:path===selected,
     hint:paths.some(p=>p!==path&&name(p)===name(path))?name(path.slice(0,-name(path).length)):undefined,
     onSelect:()=>choose(path)}));
+}
+
+// Use the same keyboard path for menus whose entries arrive after a file or IDE lookup.
+export function commandMenu(id:string,top=false){
+  const trigger=menuTrigger(),entries=signal<MenuRow[]>([]);
+  function choose(labels:string[],run:(index:number)=>void){
+    if(!labels.length)return;
+    entries.set(labels.map((label,i)=>({id:id+"-"+i,label,action:()=>run(i)})));
+    trigger.open.set(true);
+  }
+  function Layer(){
+    return <If when={trigger.open()}>
+      <NavigationMenu trigger={trigger} width={274} items={entries()} placement={top?"top":"bottom"} align="end"/>
+    </If>;
+  }
+  return {choose,Layer,ref:trigger.ref};
 }

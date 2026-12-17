@@ -1,0 +1,63 @@
+import { open, expect, test } from "nsh/test";
+
+test("background macOS host exercises the standalone entry",async()=>{
+  const app=await open("./App.tsx",{width:1140,height:760});
+  await app.waitFor("id:preview-action");
+  await app.press("id:theme-1");
+  await app.wait(180);
+  await app.screenshot("../preview-light.png");
+  await app.press("id:theme-2");
+  await app.press("id:compare");
+  await app.press("id:state-failed");
+  await app.waitFor("重新测试");
+  await app.wait(200);
+  await app.screenshot("../preview-dark.png");
+  await app.press("id:preview-action");
+  await app.waitFor("再次测试");
+  await app.press("id:width-2");
+  await app.press("id:long");
+  await app.setViewport(820,580);
+  await app.wait(150);
+  expect(app.layout("id:preview-action")!.clipped).toBe(false);
+  await app.screenshot("../preview-narrow.png");
+  await app.press("id:nav-status");
+  await app.press("id:replay");
+  await app.waitFor("已就绪");
+  await app.press("id:reset");
+  expect(app.shows("已发现")).toBe(true);
+  await app.press("id:nav-palette");
+  await app.waitFor("#1B1C20");
+  await app.screenshot("../preview-palette.png");
+},20000);
+
+test("macOS · inspect menus, previews, segments and search with native input",async()=>{
+  const app=await open("./App.tsx",{width:1140,height:760});
+  const tap=(id:string)=>app.press("id:"+id);
+  const snap=async(name:string)=>{await app.wait(260);await app.screenshot("../preview-"+name+".png")};
+  await app.waitFor("id:preview-action");await tap("theme-1");
+  await tap("nav-menu");await tap("sample-menu");await app.wait(220);
+  await app.hover("id:place-1");await snap("menu");
+  await tap("order");await snap("nested");
+  await app.keyboard.press("escape");await app.waitFor("id:place-0");
+  await app.keyboard.press("escape");
+  await tap("nav-segments");await tap("effort-3");await snap("segments");
+  await tap("nav-preview");await tap("reference");await app.waitFor("id:reference-card");
+  await snap("object");
+  await app.keyboard.press("escape");await app.wait(240);
+  await tap("theme-2");await tap("nav-search");await tap("race");
+  await app.waitFor("匹配的消息 · 兼容");await snap("search");
+  await app.waitFor("之前的查询 · 审查 返回");
+  expect(app.shows("之前的查询 · 审查")).toBe(false);
+  await tap("clear-search");await app.compose("id:sample-query","jian");
+  // AppKit exposes the marked string to accessibility before the input has committed it.
+  await app.wait(350);
+  expect(app.shows("id:clear-search")).toBe(false);
+  expect(app.shows("本周发布清单")).toBe(true);
+  await app.compose("id:sample-query","");
+  expect(app.value("id:sample-query")).toBe("");
+  await app.type("id:sample-query","兼容");
+  await tap("width-2");await app.setViewport(820,580);
+  await snap("compact");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:start-search");
+},24000);

@@ -1,5 +1,18 @@
 import type { Instance, Material, Model, Question, Tab, Job, Turn } from "./client";
 
+// The dock and the transcript must show the exact same proposal. Only a
+// validated command can reach the per-turn approval action.
+export function terminalReply(body:string){
+  try{
+    const value=JSON.parse(body);
+    const command=value?.command;
+    if(typeof command!=="string"||command.length>4096)return;
+    if(command&&(!/^[A-Za-z0-9_][A-Za-z0-9_.+-]*(?: +[A-Za-z0-9_./@=:+,-]+)*$/.test(command)||
+      (/^git(?: |$)/.test(command)&&command!=="git diff"&&command!=="git status --short")))return;
+    return {command,reason:typeof value.reason==="string"?value.reason:""};
+  }catch{return}
+}
+
 export const tools: Record<Tab,{label:string;icon:string}>={
   flow:{label:"工作流",icon:"workflow"},files:{label:"文件",icon:"files"},
   diff:{label:"差异",icon:"file_diff"},git:{label:"Git",icon:"git_branch"},
@@ -27,6 +40,10 @@ export function runningTotal(jobs:Pick<Job,"state"|"flow">[],worker:boolean){
 export const activeAdvice=(state:string)=>["queued","running","waiting","blocked"].includes(state);
 export const intensity:Record<string,string>={none:"关闭",minimal:"最低",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最高"};
 export const levelName=(v:string)=>intensity[v]||v||"默认";
+// Anchor is relative to the viewport centre. Keep the same graph point underneath it.
+export function zoomOffset(offset:{x:number;y:number},anchor:{x:number;y:number},ratio:number){
+  return {x:anchor.x+(offset.x-anchor.x)*ratio,y:anchor.y+(offset.y-anchor.y)*ratio};
+}
 export type Catalog=Partial<Record<string,Model[]>>;
 export function modelFor(p:Pick<Instance,"harness"|"model">,catalog:Catalog){
   const list=catalog[p.harness]||[];
@@ -87,12 +104,12 @@ export function mergeMaterials(before:Material[],incoming:Material[]){
   const list=[...before];
   for(const item of incoming){
     const i=list.findIndex(f=>item.image?item.image===f.image:item.id?item.id===f.id:
-      !f.id&&!f.image&&item.name===f.name&&item.text===f.text);
-    if(i>=0){list[i]=item;continue}
+      !f.id&&!f.image&&(item.originalName??item.name)===(f.originalName??f.name)&&item.parent===f.parent&&item.text===f.text);
+    if(i>=0){if(item.id||item.image)list[i]=item;continue}
     if(item.image||item.id){list.push(item);continue}
     let name=item.name,n=2;
     while(list.some(f=>f.name===name))name=item.name+" ("+(n++)+")";
-    list.push(name===item.name?item:{...item,name});
+    list.push(name===item.name?item:{...item,originalName:item.originalName??item.name,name});
   }
   return list;
 }
@@ -120,4 +137,10 @@ export function conversationOrder<T extends Pick<Turn,"state"|"options"|"dispatc
   const started=visible.filter(t=>t.dispatchOrder).sort((a,b)=>a.dispatchOrder!-b.dispatchOrder!);
   let next=0;
   return visible.map(row=>row.dispatchOrder?started[next++]:row);
+}
+
+export function maskExcerpt(value:string,start:number,end:number){
+  const from=Math.max(0,Math.min(start,end)),to=Math.min(value.length,Math.max(start,end));
+  if(to<=from)return value;
+  return value.slice(0,from)+"[已遮盖]"+value.slice(to);
 }

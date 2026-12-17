@@ -1,7 +1,7 @@
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type QueueItem,type Todo,nameOf,states} from "./client";
-import {Icon,IconButton,Button,theme as t,row,text,muted} from "./common";
+import {motion,ring,fieldFocus,Icon,IconButton,Button,theme as t,row,text,muted} from "./common";
 import {Selector} from "./navigationMenu";
 import {levelName,modelFor} from "./workbench";
 
@@ -48,7 +48,7 @@ export function Recovery(p:Props&{turn:number;session:number;target:string;harne
           <Text style={muted(12)}>{target()===p.harness?"沿用模型":"默认模型"}</Text>
           <Button label={locked()||read()?"只读":"询问"} disabled={locked()} action={()=>read.set(!read())}/>
         </View>
-        <View style={row}><Input testID="rescue-note" value={note()} onChange={e=>note.set(e.value)} placeholder="补充要求，例如只审查现有修改" style={field()}/></View>
+        <View style={row}><Input focusStyle={fieldFocus()} testID="rescue-note" value={note()} onChange={e=>note.set(e.value)} placeholder="补充要求，例如只审查现有修改" style={field()}/></View>
         <View style={wrap}>
           <Button label="收起" action={()=>info.set(null)}/>
           <Button id="resume-confirm" primary label="已核对，继续" disabled={ev().active||c.pending()} action={()=>run("resume",{target:target(),note:note(),readOnly:read()||locked(),confirmed:true,evidence:ev().token})}/>
@@ -83,7 +83,7 @@ function Tasks(p:Props){
   const save=()=>{if(draft().trim())todo(edit()?"rename":"add",undefined,{id:edit(),title:draft(),revision:edit()?rev():doc()?.rev||0},reset)};
   return <View style={{gap:6}}>
     <View style={{...row,gap:6}}>
-      <Input testID="todo-title" placeholder="新增任务…" value={draft()} onChange={e=>draft.set(e.value)} onSubmit={save} style={field()}/>
+      <Input focusStyle={fieldFocus()} testID="todo-title" placeholder="新增任务…" value={draft()} onChange={e=>draft.set(e.value)} onSubmit={save} style={field()}/>
       <Button id="save-todo" label={edit()?"保存":"添加"} disabled={!draft().trim()} action={save}/>
       <If when={edit()}><Button label="取消" action={reset}/></If>
       <If when={(doc()?.rev||0)>0}><Button id="todo-history" label={history().length?"收起历史":"历史"} action={()=>history().length?history.set([]):todo("history",undefined,{},r=>history.set(r))}/></If>
@@ -99,7 +99,7 @@ function Tasks(p:Props){
       <View style={{gap:5}}>
        <View style={{...row,gap:3}}>
         <IconButton id={"todo-check-"+k()} icon={i().status==="completed"?"check":i().status==="inProgress"?"activity":"clock_3"} color={i().status==="completed"?t().green:t().muted} label={i().status==="completed"?"重新打开":"标记完成"} action={()=>todo("mark",i(),{status:i().status==="completed"?"pending":"completed"})}/>
-        <View role="button" testID={"todo-edit-"+k()} onPress={()=>{draft.set(i().step);rev.set(doc()?.rev||0);edit.set(i().id)}} style={{flex:1,gap:2}}>
+        <View role="button" focusVisibleStyle={ring(true)} testID={"todo-edit-"+k()} onPress={()=>{draft.set(i().step);rev.set(doc()?.rev||0);edit.set(i().id)}} hoverStyle={{backgroundColor:t().hover}} style={{...motion(90),flex:1,gap:2,padding:5,borderRadius:8}}>
           <Text style={text(13,500)}>{i().step}</Text>
           <Text style={muted(11)}>{nameOf(i().source)} · {progress(i().status)}{i().turn?" · #"+i().turn:""}</Text>
         </View>
@@ -122,7 +122,7 @@ function EditEntry(p:Props&{entry:QueueItem;close:()=>void}){
   const selected=()=>modelFor({harness:target(),model:model()},c.catalog());
   void c.loadModels(target());
   return <View style={{gap:6}}>
-    <Input testID="queue-text" multiline value={prompt()} onChange={e=>prompt.set(e.value)} style={{...field(),flex:undefined,height:68,paddingVertical:7}}/>
+    <Input focusStyle={fieldFocus()} testID="queue-text" multiline value={prompt()} onChange={e=>prompt.set(e.value)} style={{...field(),flex:undefined,height:68,paddingVertical:7}}/>
     <View style={wrap}>
       <Selector id="queue-target" label={nameOf(target())} icon={target()} options={()=>options(c).map(h=>({label:nameOf(h),checked:target()===h,onSelect:()=>{target.set(h);model.set("");effort.set("");void c.loadModels(h)}}))}/>
       <Selector id="queue-model" label={selected()?.title||model()||"默认模型"} options={()=>[{label:"默认模型",checked:!model(),onSelect:()=>{model.set("");effort.set("")}},...(c.catalog()[target()]||[]).map(m=>({label:m.title,checked:m.id===model(),onSelect:()=>{model.set(m.id);effort.set("")}}))]}/>
@@ -167,7 +167,7 @@ function Queue(p:Props){
           <View style={{gap:4,paddingVertical:5}}>
            <View style={{...row,gap:5}}>
             <Icon name={x().harness} size={16}/>
-            <View role="button" testID={"edit-queued-"+x().turn} style={{flex:1,gap:2}} onPress={()=>edit.set(x().turn)}>
+            <View role="button" focusVisibleStyle={ring(true)} testID={"edit-queued-"+x().turn} hoverStyle={{backgroundColor:t().hover}} style={{...motion(90),flex:1,gap:2,padding:5,borderRadius:8}} onPress={()=>edit.set(x().turn)}>
              <Text style={{...text(13,500),numberOfLines:2}}>{x().prompt}</Text>
              <Text style={{...muted(11),numberOfLines:1}}>{nameOf(x().harness)} · {x().options.model||"默认模型"} · {levelName(x().options.effort||"")} · {x().state==="blocked"?"已暂停":"排队中"}</Text>
             </View>
@@ -216,7 +216,7 @@ export function Organizer(p:Props){
       <View style={{width:"100%",padding:10,gap:8,borderRadius:17,borderWidth:1,borderColor:t().line,backgroundColor:t().raised}}>
         <View style={{...row,gap:3}}>
          <Each of={tabs}>{entry=>
-          <View role="button" testID={"show-"+entry()[0]} onPress={()=>tab.set(entry()[0])} hoverStyle={{backgroundColor:t().hover}} style={{paddingHorizontal:10,paddingVertical:6,borderRadius:8,backgroundColor:tab()===entry()[0]?t().faint:"transparent"}}>
+          <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{selected:tab()===entry()[0]}} testID={"show-"+entry()[0]} onPress={()=>tab.set(entry()[0])} hoverStyle={{backgroundColor:t().hover}} style={{...motion(90),paddingHorizontal:10,paddingVertical:6,borderRadius:8,backgroundColor:tab()===entry()[0]?t().faint:"transparent"}}>
             <Text style={text(12,540,tab()===entry()[0]?t().blue:t().muted)}>{entry()[1]}</Text>
           </View>
          }</Each>

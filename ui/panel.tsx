@@ -1,3 +1,5 @@
+import {reveal} from "./surfaces";
+import {ring,motion} from "./common";
 import {Results} from "./results";
 import {barHeight,controlsInset} from "./windowBar";
 import {FlowPanel} from "./workflow";
@@ -36,19 +38,19 @@ function Changes(props:Props){
     <View style={{flex:1,minHeight:0}}>
       <View style={{...row,paddingHorizontal:17,paddingVertical:10}}>
         <Text style={{...muted(12,500),flex:1}}>本会话 · {c.changes().length} 次修改</Text>
-        <View role="button" onPress={()=>split.update(v=>!v)} style={{padding:4}}>
+        <View focusVisibleStyle={ring(true)} role="button" onPress={()=>split.update(v=>!v)} style={{padding:4}}>
           <Text style={muted(12)}>{split()?"切换到单栏":"并排查看"}</Text>
         </View>
       </View>
       <Scroll style={{maxHeight:142,flexShrink:0}} contentStyle={{paddingHorizontal:9,paddingBottom:10}}>
         <Each of={c.changes()} key={a=>a.id}>{a=>
           <View style={{...row,height:34,gap:6,borderRadius:8,paddingHorizontal:7,backgroundColor:a().id===file().id?t().faint:"transparent"}}>
-            <View role="button" accessibilityLabel={"选择 "+a().data.path} onPress={()=>{
+            <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel={"选择 "+a().data.path} onPress={()=>{
               checked.update(items=>items.includes(a().id)?items.filter(x=>x!==a().id):[...items,a().id]);
             }} style={{width:15,height:15,borderRadius:4,borderWidth:1,borderColor:t().border,backgroundColor:checked().includes(a().id)?"#345ddd":t().raised}}>
               <If when={checked().includes(a().id)}><Icon name="check" color="#ffffff" size={13}/></If>
             </View>
-            <View role="button" onPress={()=>focus.set(a().id)} tooltip={a().data.path} style={{...row,gap:6,flex:1,height:32}}>
+            <View focusVisibleStyle={ring(true)} role="button" onPress={()=>focus.set(a().id)} tooltip={a().data.path} style={{...row,gap:6,flex:1,height:32}}>
               <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{a().data.path}</Text>
               <Text style={muted(11)}>#{a().turn}</Text><Text style={text(11,550,t().green)}>{stats(patchOf(a()))}</Text>
             </View>
@@ -78,7 +80,7 @@ function Log(props:Props){
     <Scroll style={{flex:1}} contentStyle={{padding:12,gap:8}}>
       <Each of={c.events().slice().reverse()} key={e=>e.id}>{e=>
         <View style={{backgroundColor:t().fill,borderRadius:10,padding:12,gap:10}}>
-          <View role="button" onPress={()=>opened.set(opened()===e().id?0:e().id)} style={{...row,gap:8}}>
+          <View focusVisibleStyle={ring(true)} role="button" onPress={()=>opened.set(opened()===e().id?0:e().id)} style={{...row,gap:8}}>
             <Icon name={e().kind==="action"?"activity":e().data.ok?"check":"circle_alert"} color={e().data.ok?t().green:t().orange} size={14}/>
             <Text style={{...text(12,500),flex:1}}>{e().data.label}</Text><Text style={muted(11)}>#{e().turn}</Text>
             <Icon name={opened()===e().id?"chevron_down":"chevron_right"} size={13}/>
@@ -94,11 +96,11 @@ function Log(props:Props){
 import {Git} from "./repository";
 function Contents(props:Props){
   const {c}=props;
-  const menu=menuTrigger();
+  const menu=menuTrigger(),appear=reveal(220);
   function toolsMenu():MenuRow[]{
     const items:MenuRow[]=(Object.keys(tools) as Tab[]).map(k=>({
       id:"tab-"+k,label:tools[k].label,icon:tools[k].icon,selected:c.tab()===k,
-      disabled:!c.cwd()&&["files","git"].includes(k),action:()=>c.show(k)
+      disabled:!c.cwd()&&["files","git"].includes(k),hint:!c.cwd()&&["files","git"].includes(k)?"先关联项目":undefined,action:()=>c.show(k)
     }));
     if(!c.floating())items.push({id:"move-panel",label:c.dockLeft()?"停靠到右侧":"停靠到左侧",divider:true,icon:"panel_left",action:()=>c.dockLeft.update(v=>!v)});
     items.push({id:"detach",label:c.floating()?"放回主窗口":"移至独立窗口",icon:"external_link",divider:c.floating(),action:()=>{c.maximized.set(false);c.floating.update(v=>!v)}});
@@ -107,13 +109,13 @@ function Contents(props:Props){
   const last=computed(()=>c.trail().at(-1)?.tab);
   const active=()=>tools[c.tab()];
   const previous=()=>last()==="flow"?"画布":tools[last()!]?.label||"";
-  return <View style={{flex:1,minWidth:0,backgroundColor:t().paper}}>
+  return <View style={{...appear(),flex:1,minWidth:0,backgroundColor:t().paper}}>
     <View desktop={{windowDrag:true}} style={{...row,height:c.floating()?44:barHeight,
       paddingLeft:!c.floating()&&!c.visibleSide()&&(c.compactPanel()||c.dockLeft())?controlsInset(88):10,paddingRight:9,gap:2,borderBottomWidth:1,borderColor:t().line}}>
-      <If when={last()}><View testID="tool-back" role="button" accessibilityLabel={"返回"+previous()} onPress={c.returnTool} style={{...row,padding:5,gap:4,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
+      <If when={last()}><View testID="tool-back" focusVisibleStyle={ring()} role="button" accessibilityLabel={"返回"+previous()} onPress={c.returnTool} style={{...row,padding:5,gap:4,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name="chevron_left" size={15}/><Text style={muted(12,500)}>返回{previous()}</Text>
       </View></If>
-      <View role="button" testID="tool-switch" ref={menu.ref} onPress={menu.toggle} accessibilityLabel="切换工具" style={{...row,height:32,gap:6,paddingHorizontal:8,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
+      <View role="button" testID="tool-switch" focusVisibleStyle={ring()} accessibilityState={{expanded:menu.open()}} ref={menu.ref} onPress={menu.toggle} accessibilityLabel="切换工具" style={{...row,height:32,gap:6,paddingHorizontal:8,borderRadius:9,backgroundColor:menu.open()?t().faint:"transparent",...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name={active().icon} color={t().ink}/><Text style={text(13,550)}>{active().label}</Text><Icon name="chevron_down" size={12}/>
       </View>
       <If when={menu.open()}><NavigationMenu trigger={menu} items={toolsMenu()} width={224}/></If>

@@ -374,6 +374,8 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
     } else {
         s(&v["cwd"]).to_owned()
     };
+    let prompt = crate::citations::render(db, s(&v["prompt"]), &v["refs"])?;
+    let input_tokens = estimate(&prompt);
     let mut result = vec![];
     for p in list(&v["targets"]).iter().take(4) {
         let h = s(&p["harness"]);
@@ -393,7 +395,7 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
             sid,
             cwd: cwd.clone(),
             plan_mode: false,
-            prompt: s(&v["prompt"]).into(),
+            prompt: prompt.clone(),
             harness: h.into(),
             options: json!({"exclude":v["exclude"],"profile":p["profile"],"access":p["access"],"window":p["window"],"images":v["images"],"model":p["model"]}),
         };
@@ -443,7 +445,7 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
         } else {
             vec![]
         };
-        result.push(json!({"counts":counts,"compressed":compressed,"earlier":shortened,"resume":resume,"used":used,"records":records,"images":media_count(&items),"target":h}));
+        result.push(json!({"counts":counts,"inputTokens":input_tokens,"compressed":compressed,"earlier":shortened,"resume":resume,"used":used,"records":records,"images":media_count(&items),"target":h}));
     }
     Ok(json!(result))
 }

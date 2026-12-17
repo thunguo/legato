@@ -1,13 +1,13 @@
 import {List, Text, View, computed, effect, keymap, signal, windowSize,type ListRef} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,nameOf} from "./client";
-import {flyout,Icon,muted,row,text,theme as t} from "./common";
+import {motion,ring,flyout,Icon,muted,row,text,theme as t} from "./common";
 
 
 export function Outline(p:{c:Client}){
  const {c}=p;
- return <View role="button" testID="outline" onPress={()=>c.launcher.set("outline")} tooltip="会话目录" accessibilityLabel="会话目录"
-   style={{...row,height:26,gap:4,paddingHorizontal:6,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+ return <View role="button" focusVisibleStyle={ring(true)} testID="outline" onPress={()=>c.launcher.set("outline")} tooltip="会话目录" accessibilityLabel="会话目录"
+   style={{...row,...motion(90),height:26,gap:4,paddingHorizontal:6,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
    <Text style={muted(12)}>{c.stream().length} 轮</Text><Icon name="chevron_down" size={11}/>
  </View>
 }
@@ -50,8 +50,8 @@ export function OutlinePanel(p:{c:Client}){
     <If when={matches().length} else={<Text style={{...muted(),margin:14}}>没有匹配的问题</Text>}>
      <List ref={v=>list=v} each={matches()} keyExtractor={v=>String(v.id)} estimatedItemSize={38}
        style={{height:Math.min(matches().length*38,380,windowSize().height-186)}}>
-       {(v,i)=><View role="button" testID={"outline-turn-"+v().id} onPress={()=>jump(i())}
-        style={{...row,gap:9,height:38,paddingHorizontal:9,borderRadius:9,backgroundColor:choice()===i()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+       {(v,i)=><View role="button" focusVisibleStyle={ring(true)} testID={"outline-turn-"+v().id} onPress={()=>jump(i())} accessibilityState={{selected:choice()===i()}}
+        style={{...row,...motion(90),gap:9,height:38,paddingHorizontal:9,borderRadius:9,backgroundColor:choice()===i()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
         <Text style={muted(12)}>{v().index}</Text>
         <Text style={{...text(13),flex:1,numberOfLines:1}}>{v().label}</Text>
         <Text style={muted(11)}>{v().by}</Text>

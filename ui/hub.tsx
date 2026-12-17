@@ -1,8 +1,9 @@
+import {PageHeading} from "./surfaces";
 import {AgentChecks,AgentRow,Quiet} from "./agentChecks";
 import {View,Text,Scroll,signal,computed,effect,cleanup} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type Profile,request,folderName,nameOf} from "./client";
-import {Button,Icon,row,text,muted,theme as t} from "./common";
+import {ring,Button,Icon,row,text,muted,theme as t} from "./common";
 
 type Props={c:Client};
 type Extension={name:string;kind:"skill"|"mcp";targets:string[];on:boolean;path:string;args:string[]};
@@ -18,7 +19,7 @@ const names:Record<string,string>={rule:"路由规则",skill:"Skill",mcp:"MCP",p
 const toggle=(a:string[],x:string)=>a.includes(x)?a.filter(i=>i!==x):[...a,x];
 function Help(p:{value:string}){return <Text style={{...muted(12),lineHeight:18}}>{p.value}</Text>}
 function Chip(p:{id?:string;label:string;active?:boolean;action:()=>void}){
- return <View role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
+ return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
    style={{borderRadius:8,backgroundColor:p.active?t().faint:"transparent",paddingHorizontal:9,height:30,justifyContent:"center"}}
    hoverStyle={{backgroundColor:p.active?t().faint:t().hover}}>
     <Text style={text(13,p.active?570:450,p.active?t().blue:t().copy)}>{p.label}</Text>
@@ -45,7 +46,7 @@ function AgentList(p:Props&{open:(id:string)=>void}){
  }
  return <View style={{gap:5}} onLayout={e=>width.set(e.bounds.size.width)}>
    <View style={{...row,gap:8,marginBottom:10,flexWrap:"wrap"}}>
-    <Text style={{...text(20,550),flex:1}}>本机执行者</Text>
+    <View style={{flex:1,minWidth:115}}><PageHeading title="本机执行者"/></View>
     <Quiet id="refresh-agents" label="重新检测" icon="rotate_ccw" action={()=>void c.refresh(true)}/>
     <Quiet id="add-acp" label="添加 ACP" icon="plus" action={()=>inspect.set(!inspect())}/>
    </View>
@@ -214,7 +215,7 @@ export function Hub(p:Props){
  const {c}=p,tab=signal(tabs[0]);
  return <Scroll style={{flex:1}} contentStyle={{padding:28,paddingTop:14,paddingBottom:64}}>
   <View style={{width:"100%",maxWidth:722,alignSelf:"center",gap:18}}>
-   <View style={wrap}><Text style={{...text(24,620),flex:1}}>执行者与扩展</Text><Chip label="个人记忆" action={()=>c.go("personal")}/></View>
+   <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title="执行者与扩展"/></View><Chip label="个人记忆" action={()=>c.go("personal")}/></View>
    <View style={{...wrap,paddingBottom:9,borderBottomWidth:1,borderColor:t().line}}>
     <Each of={tabs}>{v=><Chip id={"hub-"+v()} label={v()} active={tab()===v()} action={()=>tab.set(v())}/>}</Each>
    </View>

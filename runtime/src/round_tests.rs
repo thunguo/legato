@@ -47,6 +47,25 @@ fn edit(db: &mut Store, j: &Job, new: &str) {
     .unwrap();
 }
 #[test]
+fn parallel_jobs_keep_each_instances_context_window() {
+    let (_tmp, mut db) = setup();
+    let mut request = group("compare");
+    request["team"][0]["window"] = json!(8192);
+    request["team"][1]["window"] = json!(131072);
+    db.launch_round(1, &request).unwrap();
+    db.advance().unwrap();
+    for _ in 0..2 {
+        let job = db.claim().unwrap().unwrap();
+        let expected = if job.options["model"] == "one" {
+            8192
+        } else {
+            131072
+        };
+        assert_eq!(job.options["window"], expected);
+    }
+}
+
+#[test]
 fn isolated_edits_fuse_into_new_copy_then_merge_once() {
     let (tmp, mut db) = setup();
     let file = tmp.path().join("project/note.txt");

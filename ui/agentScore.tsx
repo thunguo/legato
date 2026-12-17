@@ -1,5 +1,5 @@
-import { Animated, Canvas, View, createAnimatedValue, effect, reduceMotion } from "nsh";
-import { center, dark, theme as t } from "./common";
+import { Animated, Canvas, View, createAnimatedValue, effect } from "nsh";
+import { center, dark, quiet, theme as t } from "./common";
 
 const palettes: Record<string,string[]> = {
   codex:["#4479d7","#8671d9","#86b9ff","#b7a9ff"],
@@ -15,7 +15,7 @@ const palettes: Record<string,string[]> = {
 function clock(duration:number){
   const value=createAnimatedValue(0);
   effect(()=>{
-    if(reduceMotion())return;
+    if(quiet())return;
     const loop=Animated.loop(Animated.timing(value,{toValue:1,duration,easing:"linear",frameRate:30}));
     void loop.start();
     return ()=>loop.stop();

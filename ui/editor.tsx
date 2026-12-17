@@ -1,16 +1,14 @@
-import {Selector,projectOptions} from "./navigationMenu";
+import {commandMenu,Selector,projectOptions} from "./navigationMenu";
 import {View,Text,Scroll,signal,computed,untracked,effect,cleanup} from "nsh";
 import {Editor,Input,type EditorDiagnostic,type EditorSelection,type EditorRef,type EditorCompletionItem} from "nsh/base";
-import {Menu} from "nsh/desktop";
 import {type Client,type SourceFile,request,folderName,nameOf} from "./client";
-import {Button,IconButton,Icon,row,theme as t,text,muted} from "./common";
+import {ring,Button,IconButton,Icon,row,theme as t,text,muted} from "./common";
 
 type Props={c:Client};
 type Entry={path:string;folder:boolean};
 const keyOf=(f:Pick<SourceFile,"root"|"path">)=>JSON.stringify([f.root,f.path]);
 const dirty=(f:SourceFile)=>f.value!==f.original;
 const at=(line:number,column=0)=>({line,column});
-const choose=(items:string[],run:(i:number)=>void)=>void Menu.popup(items.map((label,i)=>({label,onSelect:()=>run(i)})));
 
 export function diagnostics(f:SourceFile):EditorDiagnostic[]{
   const problems:EditorDiagnostic[]=[];
@@ -55,6 +53,18 @@ export function excerpt(value:string,selection:EditorSelection){
   return {start:first+1,end:last+(to.column===0?0:1),body:selected.join("\n")};
 }
 
+function CloseFile(p:{file:SourceFile;close:(f:SourceFile)=>void}){
+  const {choose,Layer,ref}=commandMenu("close-file");
+  return <View ref={ref}>
+    <IconButton label={"关闭 "+p.file.path} icon="x" size={12} action={()=>{
+      const previous=p.file;
+      if(!dirty(previous)){p.close(previous);return}
+      choose(["保留修改","放弃修改并关闭"],i=>{if(i&&previous.value===p.file.value)p.close(p.file)});
+    }}/>
+    <Layer/>
+  </View>;
+}
+
 export function Files(p:Props){
   const {c}=p;
   const roots=computed(()=>c.sid()?c.desk().projects:[c.cwd()||""]);
@@ -97,10 +107,10 @@ export function Files(p:Props){
       <Scroll horizontal style={{flex:1,height:31}} contentStyle={{...row,gap:4}}>
         <Each of={tabs()} key={keyOf}>{f=>
           <View style={{...row,borderRadius:7,paddingLeft:9,backgroundColor:keyOf(f())===c.editKey()?t().faint:t().fill}}>
-            <View role="button" tooltip={f().root+"/"+f().path} onPress={()=>c.editKey.set(keyOf(f()))} style={{...row,height:29}}>
+            <View focusVisibleStyle={ring(true)} role="button" tooltip={f().root+"/"+f().path} onPress={()=>c.editKey.set(keyOf(f()))} style={{...row,height:29}}>
               <Text style={{...text(12,500),numberOfLines:1,maxWidth:174}}>{dirty(f())?"● ":""}{roots().length>1?folderName(f().root)+"/":""}{folderName(f().path)}</Text>
             </View>
-            <IconButton label={"关闭 "+f().path} icon="x" size={12} action={()=>dirty(f())?choose(["保留修改","放弃修改并关闭"],i=>{if(i)close(f())}):close(f())}/>
+            <CloseFile file={f()} close={close}/>
           </View>
         }</Each>
       </Scroll>
@@ -114,7 +124,7 @@ export function Files(p:Props){
       <If when={problem()}><Text style={{...muted(),padding:12}}>{problem()}</Text></If>
       <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:10}}>
         <Each of={entries()} key={f=>f.path}>{f=>
-          <View role="button" testID={"file-"+f().path} onPress={()=>f().folder?void list(listRoot(),f().path):open(listRoot(),f().path)}
+          <View focusVisibleStyle={ring(true)} role="button" testID={"file-"+f().path} onPress={()=>f().folder?void list(listRoot(),f().path):open(listRoot(),f().path)}
             hoverStyle={{backgroundColor:t().hover}} style={{...row,height:33,gap:9,paddingHorizontal:9,borderRadius:8}}>
             <Icon name={f().folder?"folder":"file_diff"} size={15}/>
             <Text style={{...text(13),flex:1,numberOfLines:1}}>{folderName(f().path)}</Text>
@@ -127,6 +137,8 @@ export function Files(p:Props){
 }
 function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
   const {c}=p, f=()=>p.file;
+  const head=commandMenu("editor-head"),foot=commandMenu("editor-tools",true);
+  const HeadMenu=head.Layer,FootMenu=foot.Layer;
   const args=()=>({session:c.sid(),cwd:c.cwd(),root:f().root,path:f().path,_space:c.desk().id});
   let editor:EditorRef|undefined,closed=false,reading=false;
   const selection=signal<EditorSelection>({head:at(0),anchor:at(0)});
@@ -171,8 +183,9 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
     const disk=external();if(disk===null)return;
     const update=()=>p.put({...f(),value:disk,original:disk,line:undefined,issue:undefined});
     if(!dirty(f())){update();external.set(null);return}
-    choose(["保留草稿","放弃草稿并载入磁盘版本","保留草稿，手动合并"],i=>{
-      if(i===0)return;
+    const original=f().value;
+    head.choose(["保留草稿","放弃草稿并载入磁盘版本","保留草稿，手动合并"],i=>{
+      if(i===0||external()!==disk||f().value!==original)return;
       if(i===1)update();else p.put({...f(),original:disk,line:undefined,issue:undefined});
       external.set(null);
     });
@@ -187,7 +200,7 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
         if(closed||dirty(f())||before!==f().original)return;
         void c.act("ide",{...file,app:apps[i],line,before});
       };
-      if(apps.length===1)open(0);else choose(apps,open);
+      if(apps.length===1)open(0);else if(!closed)head.choose(apps,open);
     }).catch(e=>{if(!closed)c.error.set(e.message)});
   }
   function ask(){
@@ -196,10 +209,11 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
     const label=folderName(f().root)+"/"+f().path+" · L"+range.start+(range.end!==range.start?"–"+range.end:"")+(dirty(f())?" · 草稿":"");
     const commands=["解释所选代码，说明它的输入和输出。","只审查所选代码，给出问题位置、影响和测试建议。","请给出这一处的最小修改建议及补丁，等待我决定后再写入。"];
     const target=c.target()==="auto"?"auto":nameOf(c.target());
-    choose(["解释","审查","生成修改建议"].map(s=>s+" · "+target),i=>c.askLine(commands[i],range.body,label,c.target()));
+    foot.choose(["解释","审查","生成修改建议"].map(s=>s+" · "+target),i=>c.askLine(commands[i],range.body,label,c.target()));
   }
   return <View style={{flex:1,minHeight:0}}>
-    <View style={{...row,gap:2,paddingHorizontal:9,height:41}}>
+    <View ref={head.ref} style={{...row,gap:2,paddingHorizontal:9,height:41}}>
+      <HeadMenu/>
       <Text tooltip={f().root+"/"+f().path} style={{...muted(12),flex:1,numberOfLines:1}}>{f().path}</Text>
       <IconButton id="editor-find" icon="search" label="查找和替换" size={15} action={()=>finding.update(v=>!v)}/>
       <IconButton icon="paperclip" label="引用此文件" size={15} action={()=>dirty(f())?c.attach(f().path+" · 草稿",f().value):c.pin({kind:"file",session:c.sid(),path:f().path,root:f().root})}/>
@@ -235,12 +249,13 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
       onCompletionRequest={e=>editor?.presentCompletions(e.id,suggestions(f(),e.query))}
       onSelectionChange={e=>{if(e.selections[0]){selection.set(e.selections[0]);c.editorPositions.set(key,e.selections[0].head)}}}
       style={{flex:1}} onFocus={()=>void verify()} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,issue:undefined,line:undefined})}}/>
-    <If when={report().length}><View role="button" onPress={()=>choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>goto(report()[i].range.start.line+1))} style={{...row,padding:9,gap:6}}>
+    <If when={report().length}><View focusVisibleStyle={ring(true)} role="button" onPress={()=>foot.choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>{const entry=report()[i];if(entry)goto(entry.range.start.line+1)})} style={{...row,padding:9,gap:6}}>
       <Icon name="circle_alert" color={t().orange} size={13}/><Text style={{...muted(12),flex:1,numberOfLines:1}}>{report().length} 项 · {report()[0]?.message}</Text>
     </View></If>
-    <View style={{...row,gap:6,padding:9,borderTopWidth:1,borderColor:t().line}}>
+    <View ref={foot.ref} style={{...row,gap:6,padding:9,borderTopWidth:1,borderColor:t().line}}>
+      <FootMenu/>
       <Text style={{...muted(12),flex:1}}>行 {selection().head.line+1} · 列 {selection().head.column+1}</Text>
-      <IconButton label="折叠或展开" icon="layers" action={()=>choose(["折叠当前块","展开当前块","全部折叠","全部展开","显示补全"],i=>editor?.run((["fold","unfold","foldAll","unfoldAll","showCompletions"] as const)[i]))}/>
+      <IconButton label="折叠或展开" icon="layers" action={()=>foot.choose(["折叠当前块","展开当前块","全部折叠","全部展开","显示补全"],i=>editor?.run((["fold","unfold","foldAll","unfoldAll","showCompletions"] as const)[i]))}/>
       <Button id="line-ai" label={selected().start===selected().end?"询问此行":"询问选区"} icon="activity" action={ask}/>
     </View>
   </View>;

@@ -1,0 +1,9 @@
+{
+  "name": "Legato Playground",
+  "id": "com.legato.playground",
+  "version": "0.16.8",
+  "build": 2,
+  "nsh": ">=0.9.0",
+  "window": { "title": "Legato Playground" },
+  "icon": { "macos": "assets/Legato-1024.png" }
+}

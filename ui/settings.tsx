@@ -1,7 +1,8 @@
+import {PageHeading} from "./surfaces";
 import {View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type InputRef, type JSX} from "nsh";
 import {Input, Switch} from "nsh/base";
 import {type Client, nameOf,request} from "./client";
-import {Button,Icon, IconButton, text, muted, row, theme as t, dark} from "./common";
+import {ring,Button,Icon, IconButton, text, muted, row, theme as t, dark} from "./common";
 import {NavigationMenu, menuTrigger} from "./navigationMenu";
 import {HubSection} from "./hub";
 import {Spaces} from "./desk";
@@ -40,7 +41,7 @@ function Appearance(){
  // The host reports the effective theme, including changes made from the View menu.
  return <View style={{...row,paddingVertical:14,gap:8}}>
   <Text style={{...text(14,500),flex:1}}>外观</Text>
-  <View ref={menu.ref} role="button" testID="settings-theme" accessibilityLabel="选择外观"
+  <View focusVisibleStyle={ring(true)} ref={menu.ref} role="button" testID="settings-theme" accessibilityLabel="选择外观"
    accessibilityState={{expanded:menu.open()}} onPress={menu.toggle}
    style={{...row,gap:8,paddingHorizontal:10,height:30,backgroundColor:t().fill,borderRadius:8}}
    hoverStyle={{backgroundColor:t().line}}>
@@ -63,7 +64,7 @@ function General(p:Props){
  const automation=()=>c.data().automation;
  const change=(action:"notify"|"login",on:boolean)=>void c.act("auto",{action,on});
  return <View>
-  <Text style={{...text(20,620),marginBottom:10}}>通用</Text>
+  <View style={{marginBottom:10}}><PageHeading title="通用"/></View>
   <Appearance/>
   <Option id="toggle-model-label" label="显示模型名称与推理强度" hint="单选时在输入框显示。关闭后仍可点「模型」调整。"
    on={c.showModel()} change={on=>c.showModel.set(on)}/>
@@ -84,7 +85,7 @@ const shortcuts=[
 ];
 function Shortcuts(){
  return <View>
-  <Text style={{...text(20,620),marginBottom:13}}>快捷键</Text>
+  <View style={{marginBottom:13}}><PageHeading title="快捷键"/></View>
   <Each of={shortcuts}>{item=>
    <View style={{...row,paddingVertical:10,gap:12,borderBottomWidth:1,borderColor:t().line}}>
     <Text style={{...text(13),flex:1}}>{item()[0]}</Text>
@@ -127,7 +128,7 @@ function StoragePanel(p:Props){
 function About(){
  const app=appInfo();
  return <View style={{gap:14}}>
-  <Text style={text(20,620)}>关于 Legato</Text>
+  <PageHeading title="关于 Legato"/>
   <View selectable style={{gap:6}}>
    <Text style={text(14,500)}>Legato {app.version||""}{app.build!=null?" ("+app.build+")":""}</Text>
    <Text style={muted(13)}>{app.id}</Text>
@@ -180,7 +181,7 @@ export function Settings(p:Props&{children:JSX.Element}){
    <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{gap:2,paddingBottom:24}}>
     <If when={!matches().length}><Text style={{...muted(13),padding:9}}>没有匹配的设置</Text></If>
     <Each of={matches()} key={x=>x.id}>{s=>
-     <View role="button" testID={s().id} accessibilityLabel={s().name} accessibilityState={{selected:selected()===s().name}}
+     <View focusVisibleStyle={ring(true)} role="button" testID={s().id} accessibilityLabel={s().name} accessibilityState={{selected:selected()===s().name}}
       onPress={()=>choose(s().name)}
       style={{...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,borderRadius:9,
        marginTop:!query()&&s().name==="快捷键"?15:0,backgroundColor:selected()===s().name?t().faint:"transparent"}}

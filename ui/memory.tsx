@@ -1,16 +1,17 @@
+import {PageHeading,StateLine} from "./surfaces";
 import {Budget} from "./budget";
 import {Settings} from "./settings";
 import {ReviewSettings} from "./review";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type MemoryEntry,type Scope,type InputItem,nameOf,folderName} from "./client";
-import {Icon,IconButton,Button,muted,text,row,card,theme as t} from "./common";
+import {ring,Icon,IconButton,Button,muted,text,row,card,theme as t} from "./common";
 type Props={c:Client};
 const title:Record<Scope,string>={workspace:"工作空间记忆",user:"个人记忆",project:"项目记忆",instruction:"项目指令",session:"会话记忆"};
 const roles:Record<string,string>={user:"用户",guidance:"运行中补充",assistant:"回复",tool:"工具",answer:"回答",question:"问题",excerpt:"早期摘录",workflow:"工作流",progress:"进度",instruction:"项目指令",project:"项目记忆",session:"会话记忆"};
 const size=(n:number)=>n<1024?n+" B":(n/1024).toFixed(1)+" KiB";
 function Link(p:{id?:string;label:string;action:()=>void;on?:boolean}){
- return <View role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
+ return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
    style={{...row,paddingHorizontal:8,height:28,borderRadius:7,backgroundColor:p.on?t().faint:"transparent"}}
    hoverStyle={{backgroundColor:t().hover}}>
    <Text style={text(12,500,p.on?t().blue:t().copy)}>{p.label}</Text>
@@ -68,7 +69,7 @@ function Entry(p:Props&{m:MemoryEntry}){
  const act=(action:string)=>c.memory(action,{id:p.m.id,rev:p.m.rev},()=>remove.set(false));
  return <View testID={"memory-"+p.m.id} style={{gap:6,paddingVertical:12,borderBottomWidth:1,borderColor:t().line}}>
    <If when={edit()} else={<View style={{gap:4}}>
-     <If when={p.m.state==="pending"}><Text style={text(12,550,t().orange)}>{p.m.scope==="user"?"待确认 · 尚未跨项目使用":"与已有规则冲突 · 待确认"}</Text></If>
+     <If when={p.m.state==="pending"}><StateLine tone="waiting" icon="circle_help" title={p.m.scope==="user"?"待确认 · 尚未跨项目使用":"与已有规则冲突 · 待确认"}/></If>
      <CopyText body={p.m.body} lines={more()?undefined:5}/>
      <If when={p.m.scope==="user"&&p.m.state==="active"&&c.desk().places.length>1}>
        <View style={{...row,flexWrap:"wrap",gap:4}}>
@@ -142,7 +143,7 @@ export function MemoryPage(p:Props){
  // App keys the two views separately, so the project page keeps its own tabs.
  if(c.page()==="personal")return <Settings c={c}>
   <View style={{gap:18}}>
-   <Text style={text(20,620)}>记忆</Text>
+   <PageHeading title="记忆"/>
    <List c={c} scope="user"/>
    <Text style={{...muted(12),lineHeight:18}}>跨项目共享偏好时，来源对话和文件仍留在原项目。</Text>
    <View style={{height:1,backgroundColor:t().line}}/>
@@ -170,7 +171,7 @@ export function MemoryPage(p:Props){
         <View style={{gap:5}}>
          <Section label={"会话 · "+sessions().length}/>
          <Each of={sessions().slice(0,tab()==="概览"?5:undefined)} key={s=>s.session}>{s=>
-           <View role="button" style={{...row,padding:9,gap:9,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>c.switchTo(s().session)}>
+           <View focusVisibleStyle={ring(true)} role="button" style={{...row,padding:9,gap:9,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>c.switchTo(s().session)}>
             <Icon name="corner_down_right" size={14}/><Text style={{...text(14,500),flex:1,numberOfLines:1}}>{s().title}</Text><Icon name="chevron_right" size={13}/>
            </View>
          }</Each>
@@ -181,7 +182,7 @@ export function MemoryPage(p:Props){
         <View style={{gap:5}}>
          <Section label={"工作流 · "+c.library().flows.length}/>
          <Each of={c.library().flows.slice(0,tab()==="概览"?4:undefined)} key={f=>f.id}>{f=>
-           <View role="button" style={{...row,padding:9,gap:9,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>{c.switchTo(f().session);c.openFlow(f().id)}}>
+           <View focusVisibleStyle={ring(true)} role="button" style={{...row,padding:9,gap:9,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>{c.switchTo(f().session);c.openFlow(f().id)}}>
              <Icon name="git_branch"/><Text style={{...text(14,500),flex:1}}>{f().title}</Text>
              <Text style={muted(12)}>{f().active?"运行中":f().runs+" 次运行"}</Text><Icon name="chevron_right" size={13}/>
            </View>
@@ -198,7 +199,7 @@ export function MemoryPage(p:Props){
            <CopyText small body="只读显示根目录中的 AGENTS.md 和 CLAUDE.md。各执行者自行决定是否读取。"/>
            <Each of={c.library().native}>{f=>
             <View style={{gap:6}}>
-             <View role="button" onPress={()=>open.set(open()===f().name?"":f().name)} style={{...row,gap:6,paddingVertical:8}}>
+             <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.set(open()===f().name?"":f().name)} style={{...row,gap:6,paddingVertical:8}}>
               <Icon name={open()===f().name?"chevron_down":"chevron_right"} size={13}/><Text style={text(13,550)}>{f().name}</Text>
              </View>
              <If when={open()===f().name}><CopyText body={f().body||f().error||"文件为空"}/></If>
@@ -217,7 +218,7 @@ function Material(p:Props&{id:string;label:string;value:string;detail?:string;re
  const used=()=>!c.excluded().includes(p.id);
  return <View style={{paddingVertical:8,borderBottomWidth:1,borderColor:t().line,gap:6}}>
    <View style={{...row,gap:4}}>
-     <View role="button" testID={"detail-"+p.id} accessibilityLabel={p.label} onPress={()=>expanded.set(!expanded())} style={{...row,height:30,flex:1,gap:6}}>
+     <View focusVisibleStyle={ring(true)} role="button" testID={"detail-"+p.id} accessibilityLabel={p.label} onPress={()=>expanded.set(!expanded())} style={{...row,height:30,flex:1,gap:6}}>
        <Icon name={expanded()?"chevron_down":"chevron_right"} size={13}/>
        <Text style={{...text(13,500,used()||p.readonly?t().ink:t().muted),flex:1,numberOfLines:1}}>{p.label}</Text>
      </View>

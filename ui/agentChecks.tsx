@@ -1,6 +1,6 @@
 import { View, Text, Canvas, signal, computed, effect, cleanup, openUrl, windowSize } from "nsh";
 import { request, type Agent, type Capabilities, type Client, type Model, type QuotaWindow } from "./client";
-import { center, dark, Icon, muted, row, text, theme as t } from "./common";
+import {ring, center, dark, Icon, muted, row, text, theme as t } from "./common";
 import { AgentMark } from "./agentMark";
 import { Score, StatusMark } from "./agentScore";
 import { money, quotaView, windowName } from "./quota";
@@ -61,7 +61,7 @@ const elapsed=(n:number)=>n<1000?n+" ms":(n/1000).toFixed(2)+" s";
 
 export function Quiet(p:{id?:string;label:string;icon?:string;action:()=>void;primary?:boolean;disabled?:boolean}){
   const color=()=>p.primary?t().paper:t().muted;
-  return <View testID={p.id} role="button" accessibilityLabel={p.label} disabled={p.disabled} onPress={()=>p.action()}
+  return <View focusVisibleStyle={ring(true)} testID={p.id} role="button" accessibilityLabel={p.label} disabled={p.disabled} onPress={()=>p.action()}
     style={{...row,...center,gap:6,height:p.primary?35:32,paddingHorizontal:p.primary?16:8,borderRadius:18,
       backgroundColor:p.primary?t().ink:"transparent",opacity:p.disabled?0.5:1}}
     hoverStyle={{backgroundColor:p.primary?t().copy:t().hover}}>
@@ -129,7 +129,7 @@ export function AgentRow(p:{agent:Agent;open:()=>void;width:number}){
   const hint=()=>kind()==="client"?"已安装桌面应用，缺少命令行工具":kind()==="found"?"已发现本机入口，点击检查连接":a().cap?.reason||label();
   const quota=liveQuota(()=>kind()==="ready"?a().cap:undefined);
   const description=()=>[a().title,label(),quota().hint].filter(Boolean).join("，");
-  return <View testID={"agent-"+a().id} role="button" accessibilityLabel={description()} onPress={()=>p.open()}
+  return <View focusVisibleStyle={ring(true)} testID={"agent-"+a().id} role="button" accessibilityLabel={description()} onPress={()=>p.open()}
     style={{...row,paddingHorizontal:narrow()?7:11,height:windowSize().height<680?46:56,borderRadius:12}} hoverStyle={{backgroundColor:t().hover}}>
     <View style={{...row,gap:narrow()?8:12,flex:1,minWidth:0}}>
       <AgentMark id={a().id} size={24}/>
@@ -213,7 +213,7 @@ function Logs(p:{a:Agent;cap:Capabilities;back:()=>void}){
       <Each of={plan(p.a)}>{k=>{
         const entry=()=>steps().find(s=>s.key===k()),shown=()=>open().includes(k());
         return <View style={{borderTopWidth:1,borderColor:t().line}}>
-          <View testID={"log-"+k()} role="button" disabled={!entry()} onPress={()=>open.set(shown()?open().filter(x=>x!==k()):[...open(),k()])}
+          <View focusVisibleStyle={ring(true)} testID={"log-"+k()} role="button" disabled={!entry()} onPress={()=>open.set(shown()?open().filter(x=>x!==k()):[...open(),k()])}
             style={{...row,height:50,gap:10}}>
             <If when={entry()} else={<View style={{width:15,height:1,backgroundColor:t().border}}/>}>
               <Icon name={entry()?.ok?"check":"circle_alert"} size={15} color={entry()?.ok?t().green:accent()}/>

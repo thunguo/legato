@@ -1,9 +1,10 @@
+import {PageHeading,StateLine} from "./surfaces";
 import {View,Text,Scroll,signal,computed,effect,cleanup,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {Selector,projectOptions} from "./navigationMenu";
 import {type Client,type Harness,type State,states,folderName,nameOf,request} from "./client";
 import {type Graph,kinds} from "./flow";
-import {Button,Icon,IconButton,row,theme as t,text,muted,Empty} from "./common";
+import {ring,Button,Icon,IconButton,row,theme as t,text,muted,Empty} from "./common";
 
 type Trigger="manual"|"daily"|"weekly"|"interval"|"git"|"files";
 type Spec={profile?:string;includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
@@ -43,13 +44,13 @@ function Label(p:{title:string}){
  return <Text style={text(13,600)}>{p.title}</Text>;
 }
 function Chip(p:{label:string;on?:boolean;id?:string;action:()=>void}){
- return <View role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{selected:!!p.on}} onPress={()=>p.action()}
+ return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{selected:!!p.on}} onPress={()=>p.action()}
   style={{...row,borderRadius:8,paddingHorizontal:10,height:29,backgroundColor:p.on?t().faint:"transparent"}} hoverStyle={{backgroundColor:p.on?t().faint:t().hover}}>
   <Text style={text(13,p.on?570:450,p.on?t().blue:t().copy)}>{p.label}</Text>
  </View>;
 }
 function Toggle(p:{id:string;label:string;on:boolean;action:()=>void}){
- return <View role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{selected:p.on}} style={{...row,gap:9,minHeight:30,paddingHorizontal:2}} onPress={()=>p.action()}>
+ return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{selected:p.on}} style={{...row,gap:9,minHeight:30,paddingHorizontal:2}} onPress={()=>p.action()}>
   <View style={{width:29,height:17,borderRadius:9,padding:2,backgroundColor:p.on?"#4264df":t().border,alignItems:p.on?"flex-end":"flex-start"}}>
     <View style={{width:13,height:13,borderRadius:7,backgroundColor:"#fff"}}/>
   </View>
@@ -85,12 +86,12 @@ export function Notifications(p:Props){
  }
  return <Scroll style={flex} contentStyle={content}>
   <View style={width()}>
-    <View style={wrap}><Text style={{...text(22,620),flex:1}}>最近通知</Text>
+    <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title="最近通知"/></View>
      <Button label="全部标为已读" id="read-all" disabled={!notes().some(x=>!x.seen)} action={()=>void c.act("auto",{action:"seen"})}/>
     </View>
     <If when={!notes().length}><View style={{height:220}}><Empty icon="bell" title="暂无通知" detail="自动化报告和异常会保存在这里。需要你决定的事项在收件箱。"/></View></If>
     <View><Each of={notes()} key={e=>e.id}>{e=>
-     <View role="button" testID={"notice-"+e().id} onPress={()=>open(e())} style={{...line(),...row,gap:13,paddingHorizontal:10}} hoverStyle={{backgroundColor:t().hover}}>
+     <View focusVisibleStyle={ring(true)} role="button" testID={"notice-"+e().id} onPress={()=>open(e())} style={{...line(),...row,gap:13,paddingHorizontal:10}} hoverStyle={{backgroundColor:t().hover}}>
       <View style={{width:7,height:7,borderRadius:4,backgroundColor:e().seen?"transparent":t().blue}}/>
       <View style={{...flex,gap:6}}><Text style={text(14,e().seen?450:590)}>{e().title}</Text><Help value={e().body}/></View>
       <Text style={muted(12)}>{format(e().when)}</Text><Icon name="chevron_right" size={14}/>
@@ -107,11 +108,11 @@ function RuleList(p:Props&{add:()=>void;show:(id:number)=>void}){
  return <Scroll style={flex} contentStyle={content}>
   <View style={width()}>
    <View style={{...wrap,marginBottom:4}}>
-    <Text style={{...text(23,620),flex:1}}>{data().paused?"自动化已暂停":"全部规则"}</Text>
-    <If when={data().rules.length}><Button id="pause-all" label={data().paused?"全部恢复":"全部暂停"} action={()=>void c.act("auto",{action:data().paused?"resumeAll":"pauseAll"})}/></If>
+    <View style={{flex:1,minWidth:115}}><PageHeading title={data().paused?"自动化已暂停":"全部规则"}/></View>
+    <If when={data().rules.length}><Button id="pause-all" disabled={c.pending()} label={data().paused?"全部恢复":"全部暂停"} action={()=>void c.act("auto",{action:data().paused?"resumeAll":"pauseAll"})}/></If>
     <Button primary icon="plus" id="auto-new" label="新建自动化" action={p.add}/>
    </View>
-   <If when={data().paused}><Help value="已暂停新的派发，正在处理的任务继续。恢复时跳过暂停期间发生的事件。"/></If>
+   <If when={data().paused}><StateLine tone="waiting" icon="timer" title="暂停期间不补跑" detail="当前任务继续，恢复后只接收新事件。"/></If>
    <If when={!data().rules.length}><View style={{gap:12,marginTop:34,marginBottom:38,maxWidth:570}}>
      <Icon name="timer" size={28} color={t().blue}/>
      <Text style={text(19,600)}>让重复的工作按时进行</Text>
@@ -126,7 +127,7 @@ function RuleList(p:Props&{add:()=>void;show:(id:number)=>void}){
       <Text style={{...muted(12),width:124}}>运行状态</Text><View style={{width:23}}/>
      </View>
      <Each of={data().rules} key={r=>r.id}>{r=>
-      <View role="button" testID={"rule-"+r().id} onPress={()=>p.show(r().id)} style={{...row,...line(),gap:12,paddingHorizontal:10}} hoverStyle={{backgroundColor:t().hover}}>
+      <View focusVisibleStyle={ring(true)} role="button" testID={"rule-"+r().id} onPress={()=>p.show(r().id)} style={{...row,...line(),gap:12,paddingHorizontal:10}} hoverStyle={{backgroundColor:t().hover}}>
         <Icon name={r().spec.graph?"git_branch":r().spec.harness} size={21}/>
         <View style={{...flex,gap:6}}>
           <Text style={{...text(15,560),numberOfLines:1}}>{r().spec.name}</Text>
@@ -165,7 +166,7 @@ function RunHistory(p:Props&{r:Rule}){
     <If when={!items().length}><Help value="还没有执行记录。可先手动运行一次，检查材料和权限。"/></If>
     <Each of={items()} key={v=>v.session}>{v=>
       <View style={{...line(),gap:9}}>
-       <View role="button" testID={"run-"+v().session} style={{...row,gap:9}} onPress={()=>inspect(v())}>
+       <View focusVisibleStyle={ring(true)} role="button" testID={"run-"+v().session} style={{...row,gap:9}} onPress={()=>inspect(v())}>
         <Icon name={selected()===v().session?"chevron_down":"chevron_right"} size={14}/>
         <View style={{...flex,gap:5}}>
          <Text style={text(14,550)}>{format(v().started)} · {states[v().state]}</Text>
@@ -204,7 +205,7 @@ function RuleDetail(p:Props&{r:Rule;back:()=>void;edit:()=>void}){
     <Button label="运行一次" primary id="rule-run" disabled={!!c.data().automation.paused||c.pending()} action={()=>act("run")}/>
    </View>
    <View style={{...line(),gap:10}}>
-    <View style={wrap}><Text style={{...text(23,610),flex:1}}>{d().name}</Text>
+    <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title={d().name}/></View>
      <Text style={text(13,550,t().blue)}>{status(p.r)}{p.r.waiting?" · 后续 "+p.r.waiting+" 次待运行":""}</Text>
     </View>
     <Help value={(d().cwd||"独立会话")+"  ·  V"+p.r.rev}/>
@@ -271,7 +272,7 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
  return <Scroll style={flex} contentStyle={content}>
   <View style={{...width(),maxWidth:698}}>
     <View style={wrap}>
-     <Text style={{...text(22,620),flex:1}}>{initial?"编辑自动化":"新建自动化"}</Text>
+     <View style={{flex:1,minWidth:115}}><PageHeading title={initial?"编辑自动化":"新建自动化"}/></View>
      <Chip id="rule-cancel" label="取消" action={p.back}/>
      <Button label={initial?"保存并暂停":"保存草稿"} id="rule-save" disabled={disabled()} action={()=>save(false)}/>
      <Button label="保存并启用" id="rule-enable" disabled={disabled()} primary action={()=>save(true)}/>

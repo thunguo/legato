@@ -1,7 +1,7 @@
 import {View,Text,Scroll,List,type ListRef,signal,computed,untracked,cleanup,effect,type JSX} from "nsh";
 import {DiffView,Input,type DiffViewRef} from "nsh/base";
 import {Selector} from "./navigationMenu";
-import {Icon,Button,IconButton,text,muted,row,theme as t} from "./common";
+import {ring,Icon,Button,IconButton,text,muted,row,theme as t} from "./common";
 import {type Client,type Turn,nameOf,request} from "./client";
 import {field,Note} from "./deliveryControls";
 import {Assessment} from "./assessment";
@@ -20,9 +20,9 @@ export function ResultSummary(p:Props&{turn:Turn}){
  effect(()=>{
    const stamp=key();
    if(previous===stamp||!v().assessment)return;
-   previous=stamp;
+   previous=stamp;totals.set(null);
    const args={session:c.sid(),turn:v().turn,_space:c.desk().id,action:"summary"};
-   untracked(()=>void request<Totals>("outcome",args).then(x=>{if(previous===stamp)totals.set(x)}).catch(()=>totals.set(null)));
+   untracked(()=>void request<Totals>("outcome",args).then(x=>{if(previous===stamp)totals.set(x)}).catch(()=>{if(previous===stamp)totals.set(null)}));
  });
  const validation=()=>{
    const r=totals();
@@ -46,19 +46,19 @@ export function ResultSummary(p:Props&{turn:Turn}){
   return {plus,minus};
  });
  return <View style={{...row,gap:6,flexWrap:"wrap",paddingVertical:5}}>
-   <View role="button" testID={"turn-changes-"+v().turn} accessibilityLabel="查看修改和检查记录" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
+   <View focusVisibleStyle={ring(true)} role="button" testID={"turn-changes-"+v().turn} accessibilityLabel="查看修改和检查记录" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
      style={{...row,gap:6,paddingVertical:5,paddingHorizontal:6,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
     <Icon name={files()?"file_diff":"terminal"} size={14}/>
-    <View testID={"diff-"+v().turn} role="button" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}><Text style={text(12,550,t().copy)}>{files()?files()+" 个文件":v().checks?v().checks+" 条命令":"任务 #"+v().turn}</Text></View>
+    <View focusVisibleStyle={ring(true)} testID={"diff-"+v().turn} role="button" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}><Text style={text(12,550,t().copy)}>{files()?files()+" 个文件":v().checks?v().checks+" 条命令":"任务 #"+v().turn}</Text></View>
     <If when={count().plus+count().minus>0}>
       <Text style={text(12,550,t().green)}>+{count().plus}</Text><Text style={text(12,550,t().orange)}>−{count().minus}</Text>
     </If>
    </View>
    <If when={c.cwd()}>
-    <View role="button" testID={"outcome-"+v().turn} onPress={()=>c.openResult(v().turn,"验收")} style={{...row,gap:4,padding:5,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+    <View focusVisibleStyle={ring(true)} role="button" testID={"outcome-"+v().turn} onPress={()=>c.openResult(v().turn,"验收")} style={{...row,gap:4,padding:5,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
       <Text style={text(12,500,totals()?.expired||totals()?.failed||v().checks&&v().passed!==v().checks?t().orange:t().muted)}>{[v().checks?"当时 "+v().passed+"/"+v().checks+" 条命令成功":"",validation()].filter(Boolean).join(" · ")}</Text>
     </View>
-    <View role="button" testID={"audit-"+v().turn} onPress={()=>c.openResult(v().turn,"审查")} style={{...row,padding:5,gap:3,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+    <View focusVisibleStyle={ring(true)} role="button" testID={"audit-"+v().turn} onPress={()=>c.openResult(v().turn,"审查")} style={{...row,padding:5,gap:3,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
      <Text style={muted(12,500)}>{reviewLabel()}</Text><Icon name="chevron_right" size={11}/>
     </View>
    </If>
@@ -72,7 +72,7 @@ export function Results(p:Props&{children:JSX.Element}){
   <View style={{flex:1,minHeight:0}}>
    <View style={{...row,gap:4,paddingHorizontal:12,paddingVertical:9,borderBottomWidth:1,borderColor:t().line}}>
     <Each of={tabs}>{name=>
-      <View testID={"result-"+name()} role="button" accessibilityState={{selected:place().tab===name()}} onPress={()=>c.rememberResult({turn:turn(),tab:name()})}
+      <View focusVisibleStyle={ring(true)} testID={"result-"+name()} role="button" accessibilityState={{selected:place().tab===name()}} onPress={()=>c.rememberResult({turn:turn(),tab:name()})}
        style={{paddingHorizontal:11,paddingVertical:6,backgroundColor:place().tab===name()?t().fill:"transparent",borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
        <Text style={text(13,place().tab===name()?600:450,place().tab===name()?t().ink:t().muted)}>{name()}</Text>
       </View>
@@ -135,7 +135,7 @@ function FileTree(p:{files:Entry[];focus:number;open:(e:Entry)=>void}){
  });
  return <List ref={r=>ref=r} testID="diff-files" each={rows()} keyExtractor={f=>f.key}
    estimatedItemSize={31} style={{height:Math.min(rows().length,4)*31+8,flexShrink:0}} contentStyle={{paddingHorizontal:9,paddingBottom:8}}>
-   {f=><View testID={"result-"+f().key} role="button" tooltip={f().folder||f().entry?.path}
+   {f=><View focusVisibleStyle={ring(true)} testID={"result-"+f().key} role="button" tooltip={f().folder||f().entry?.path}
       onPress={()=>{if(f().folder)toggle(f().folder!);else p.open(f().entry!)}}
       style={{...row,gap:6,height:31,paddingRight:8,paddingLeft:8+Math.min(f().depth,6)*12,borderRadius:8,backgroundColor:f().entry?.written===p.focus?t().faint:"transparent"}}
       hoverStyle={{backgroundColor:t().hover}}>
@@ -259,7 +259,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
    </If>
    <If when={doc()}>{d=><View style={{flex:1,minHeight:0}}>
     <View style={{...row,gap:3,borderTopWidth:1,borderColor:t().line,paddingHorizontal:11,paddingVertical:5}}>
-     <View role="button" testID="diff-seen" onPress={()=>void update("seen")} style={{...row,flex:1,gap:5,padding:4}}>
+     <View focusVisibleStyle={ring(true)} role="button" testID="diff-seen" onPress={()=>void update("seen")} style={{...row,flex:1,gap:5,padding:4}}>
       <Icon name={current()?.seen?"check":"file_diff"} size={13} color={current()?.seen?t().green:t().muted}/>
       <Text style={muted(12)}>{current()?.seen?"已查看":"标记已查看"}</Text>
      </View>
@@ -300,7 +300,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
        <If when={confirm()} else={
         <View style={{...row,gap:6}}>
          <Button id="block-keep" label={b().kept?"撤回保留":"保留此块"} icon={b().kept?"check":undefined} disabled={busy()||b().conflict&&!b().kept} action={()=>void update("mark")}/>
-         <Button id="block-undo" label="撤销此块…" disabled={busy()||b().conflict} action={()=>confirm.set(true)}/>
+         <Button id="block-undo" label="撤销此块…" reason={b().conflict?"与后续修改重叠，需先手动核对":undefined} disabled={busy()||b().conflict} action={()=>confirm.set(true)}/>
         </View>
        }>
         <Text style={text(12,500,t().orange)}>{d().linked?"移动前后的文件需一起恢复，确认撤销？":"将恢复选中部分，保留其他修改。确认撤销？"}</Text>
