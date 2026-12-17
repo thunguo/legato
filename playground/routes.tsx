@@ -77,27 +77,33 @@ test("P13 · workflow evidence keeps the failure visible and output folded",asyn
   await app.press("未成功");await app.waitFor("示例检查失败");
 },35000);
 
+async function closePicker(app:Awaited<ReturnType<typeof open>>){
+  await app.press("id:sheet-shield",{position:{x:8,y:30}});
+  await app.waitUntil(()=>!app.shows("id:model-picker"));
+}
+
 test("P03–05 · draft, instance identity, model scope, cancellation and first message",async()=>{
-  const app=await open("./App.tsx",{width:1220,height:790});
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
   const tap=async(id:string)=>{await app.waitFor("id:"+id);await app.press("id:"+id);await app.wait(175)};
   const snap=(tag:string)=>capture(app,tag);
   await app.waitFor("id:composer");
   await snap("blank");
   await app.type("id:composer","保留旧客户端兼容性");
-  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("cancel-team");
-  expect(app.shows("id:team-mode")).toBe(false);
-  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("add-claude");
+  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await app.keyboard.press("escape");
+  expect(app.shows("id:team-summary")).toBe(false);
+  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("add-recipient");await tap("add-claude");
   await snap("recipients");
-  await tap("apply-team");await tap("models");await tap("bulk-high");
-  await tap("member-model-1");await tap("model-b");
-  await tap("member-effort-1");await tap("effort-low");
+  await closePicker(app);await tap("models");await app.hover("id:uniform");await tap("bulk-high");
+  await app.hover("id:recipient-1");await app.waitFor("id:model-b");await app.hover("id:model-b");
+  await tap("effort-low");
   await snap("models");
-  expect(app.shows("2 / 3 可调 · 各自设置")).toBe(true);
-  await tap("finish-models");await app.waitUntil(()=>!app.shows("id:sheet-shield"));
+  await app.hover("id:uniform");await app.waitFor("id:bulk-high");
+  expect(app.texts().join("|")).toContain("A|模型甲|高|B|模型乙|低|C|模型丙|–");
+  await closePicker(app);
   await tap("context");await app.waitFor("C · Claude Code · 模型丙");
-  await capture(app,"budget");await tap("work");await tap("team-mode");await tap("mode-talk");
-  await tap("team-mode");await snap("discussion");await tap("mode-compare");
-  await tap("target");await tap("recipient-2");await tap("recipient-1");await tap("apply-team");
+  await capture(app,"budget");await tap("work");await tap("target");await app.hover("id:team-mode");await tap("mode-talk");
+  await snap("discussion");await tap("mode-compare");await closePicker(app);
+  await tap("target");await tap("remove-2");await tap("remove-1");await closePicker(app);
   expect(app.value("id:composer")).toBe("保留旧客户端兼容性");
   await tap("send");await app.waitFor("id:turn-1");await snap("thread");
   await tap("details-1");expect(app.shows("本机默认模型 · 强度 · 高")).toBe(true);
@@ -124,15 +130,15 @@ test("P08 · replying to one question leaves the other draft intact",async()=>{
   await app.waitFor("没有待处理的请求");
 },45000);
 
-async function project(id:number,width=1230){
-  const app=await open("./App.tsx",{width,height:820});
+async function project(id:number,width=1230,platform?:"macos"){
+  const app=await open("./App.tsx",{width,height:820,platform});
   const tap=async(key:string)=>{await app.waitFor("id:"+key);await app.press("id:"+key);await app.wait(210)};
   await app.waitFor("id:composer");
   if(id)await tap("session-"+id);
   return {app,tap};
 }
 test("P04 · isolate failed imports, preserve same-name files and unsupported images",async()=>{
-  const {app,tap}=await project(0);
+  const {app,tap}=await project(0,1230,"macos");
   await app.compose("id:composer","cao");expect(app.shows("id:turn-1")).toBe(false);await app.compose("id:composer","");
   await app.type("id:composer","这是");await app.paste("id:composer",{text:"草稿"});
   await app.paste("id:composer",{uris:["file:///sample/docs/README","file:///sample/api/README","file:///sample/retry.txt","file:///sample/sample.png"]});
@@ -144,7 +150,7 @@ test("P04 · isolate failed imports, preserve same-name files and unsupported im
   await tap("retry-import-1");await app.waitFor("id:cite-retry.txt");
   await tap("all-materials");await tap("material-row-1");await app.waitFor("README (2) · 固定原文");
   await tap("cite-README (2)");
-  await tap("models");await tap("model-b");await tap("finish-models");
+  await tap("models");await app.hover("id:model-b");await app.waitFor("id:effort-low");await tap("effort-default");
   expect(app.shows("id:remove-image-0")).toBe(true);
   expect(app.value("id:composer")).toBe("这是草稿");
   expect(app.enabled("id:send")).toBe(false);
@@ -190,10 +196,10 @@ test("P04 · restore checks image capabilities before opening a menu and blocks 
   await app.press("跳过此附件");await app.waitUntil(()=>app.enabled("id:send"));
 },35000);
 test("P04 · material changes refresh compression and dispatch preserves member windows",async()=>{
-  const {app,tap}=await project(0);
+  const {app,tap}=await project(0,1230,"macos");
   await app.type("id:composer","比较容量");
-  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("apply-team");
-  await tap("models");await tap("member-model-1");await tap("model-b");await tap("finish-models");
+  await tap("target");await tap("toggle-multi");await tap("duplicate-0");await closePicker(app);
+  await tap("models");await app.hover("id:recipient-1");await app.waitFor("id:model-b");await app.hover("id:model-b");await app.waitFor("id:effort-low");await tap("effort-default");await closePicker(app);
   await app.paste("id:composer",{uris:["file:///sample/budget.txt"]});
   await app.waitFor("id:cite-budget.txt");await tap("context");
   await app.waitUntil(()=>app.texts().some(s=>s.includes("早期材料将摘录")));
@@ -290,7 +296,7 @@ test("P05 · desktop light appearance and compact width",async()=>{
   const {app,tap}=await project(0,1160);
   await tap("settings");await tap("settings-theme");await tap("appearance-light");
   await tap("back");await app.waitFor("id:composer");
-  await capture(app,"light");await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("apply-team");await capture(app,"light-multi");await app.setViewport(838,580);await app.wait(320);
+  await capture(app,"light");await tap("target");await tap("toggle-multi");await tap("duplicate-0");await closePicker(app);await capture(app,"light-multi");await app.setViewport(838,580);await app.wait(320);
   await capture(app,"compact");expect(app.layout("id:send")!.clipped).toBe(false);
 },45000);
 
@@ -312,8 +318,9 @@ test("P03 · keyboard selects an installed recipient and model",async()=>{
   expect(app.shows("Claude Code")).toBe(true);
   await tap("target");await tap("pick-codex");
   await tap("models");await app.waitFor("id:model-a");await app.wait(250);
-  await app.keyboard.press("down");await app.keyboard.press("enter");await tap("finish-models");
-  expect(app.shows("模型甲 · 默认")).toBe(true);
+  await app.keyboard.press("down");await app.keyboard.press("right");await app.keyboard.press("enter");
+  expect(app.shows("id:model-picker")).toBe(false);
+  expect(app.shows("模型甲 默认")).toBe(true);
 },35000);
 
 test("P11 · settings search preserves separate memory and conversation drafts",async()=>{

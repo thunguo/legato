@@ -49,6 +49,21 @@ export function modelFor(p:Pick<Instance,"harness"|"model">,catalog:Catalog){
   const list=catalog[p.harness]||[];
   return p.model?list.find(v=>v.id===p.model):list.find(v=>v.isDefault);
 }
+// Keep the inherited selection empty on the wire. Only the presentation resolves it.
+export function modelSummary(members:Instance[],catalog:Catalog,separator=" · "){
+  const items=members.map(p=>{
+    const m=modelFor(p,catalog);
+    const level=p.effort||m?.defaultEffort||"";
+    return {name:m?.title||p.model,id:m?.id||p.model,level:level||(!m?.levels.length?"":"default")};
+  });
+  const first=items[0];
+  if(!first?.name||items.some(item=>!item.name))return items.length>1?"分别设置":"默认";
+  const count=new Set(items.map(x=>x.id)).size;
+  if(count>1)return count+" 种模型";
+  if(items.some(x=>x.name!==first.name))return "分别设置";
+  if(items.some(x=>x.level!==first.level))return first.name+separator+"强度不同";
+  return first.name+(first.level?separator+levelName(first.level==="default"?"":first.level):"");
+}
 export function tuneLevel(p:Instance,level:string,catalog:Catalog){
   if(!level)return {...p,effort:""};
   const m=modelFor(p,catalog);

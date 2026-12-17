@@ -43,7 +43,7 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
   const toggle=()=>open()?close():open.set(true);
   const itemStyle=()=>({...row,height:36,paddingHorizontal:10,borderRadius:9,gap:8,...motion(90)});
   return <View ref={v=>anchor=v}>
-    <If when={p.clear} else={<IconButton id="references" icon="plus" size={19} label="引用文件、会话或结果" action={toggle}/>}>
+    <If when={p.clear} else={<IconButton id="references" icon="plus" size={19} label="添加材料与更多操作" action={toggle}/>}>
       <Button id="cite-picker" label="引用会话或结果…" action={toggle}/>
     </If>
     <If when={open()}>
@@ -51,6 +51,14 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
         <View focusVisibleStyle={ring(true)} role="button" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="paperclip" size={16}/><Text style={text(13,500)}>添加图片或文件…</Text>
         </View>
+        <If when={!p.clear&&!c.planning()&&!c.lineDraft()}>
+          <View testID="plan" focusVisibleStyle={ring(true)} role="button" accessibilityState={{selected:c.choice().plan}} onPress={()=>{c.togglePlan();close()}}
+            style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+            <Icon name={c.choice().plan?"check":"layers"}/>
+            <Text style={{...text(13,500),flex:1}}>{c.choice().plan?"退出计划模式":"计划模式"}</Text>
+            <Text style={muted(12)}>{c.multi()||c.target()!=="codex"?"切换到 Codex":"/plan"}</Text>
+          </View>
+        </If>
         <If when={!p.clear&&!c.planning()&&!c.multi()&&!c.lineDraft()}>
          <View focusVisibleStyle={ring(true)} testID="stage-message" role="button" onPress={()=>{close();c.staging.set(true);c.queue.set(false)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="clock_3"/><Text style={text(13,500)}>安排消息…</Text>

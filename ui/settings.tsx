@@ -66,7 +66,7 @@ function General(p:Props){
  return <View>
   <View style={{marginBottom:10}}><PageHeading title="通用"/></View>
   <Appearance/>
-  <Option id="toggle-model-label" label="显示模型名称与推理强度" hint="单选时在输入框显示。关闭后仍可点「模型」调整。"
+  <Option id="toggle-model-label" label="显示模型名称与推理强度" hint="关闭后仍可从「模型」调整。"
    on={c.showModel()} change={on=>c.showModel.set(on)}/>
   <Text style={{...muted(12,550),marginTop:24,marginBottom:9}}>通知与后台运行</Text>
   <Option id="settings-notify" label="系统通知" hint="有任务结果或需要你处理时提醒。"

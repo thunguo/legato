@@ -92,7 +92,8 @@ try {
       strictMcpConfig:true,extraArgs:{'safe-mode':null},abortController:controller
     }})
     const models=await stream.supportedModels()
-    emit('catalog',{models:models.map(m=>({id:m.value,title:m.displayName,isDefault:m.value==="default",releaseDate:m.releaseDate,levels:m.supportedEffortLevels||[]}))})
+    emit('catalog',{models:models.map(m=>({id:m.value,title:m.displayName,isDefault:m.value==="default",
+      releaseDate:m.releaseDate,levels:m.supportedEffortLevels||[],defaultEffort:m.defaultEffortLevel??m.defaultEffort}))})
     // Deliver the catalog first. Older CLIs and non-subscription accounts may
     // not support the optional /usage control request.
     if(start.quota){

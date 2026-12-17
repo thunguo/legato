@@ -1,12 +1,12 @@
 import {open,test,expect} from "nsh/test";
 test("parallel project, fusion, decision, repeated instance and discussion",async()=>{
-  const app=await open("./App.tsx",{width:1340,height:856});
+  const app=await open("./App.tsx",{width:1340,height:856,platform:"macos"});
   const wait=async(s:string)=>app.waitFor(s,{timeout:24000});
   const press=async(s:string)=>{await wait(s);await app.press(s);};
   await wait("MARKER");
   await press("id:session-1");
   await press("id:access"); await press("id:access-ask");
-  await press("id:target");await press("id:toggle-multi");await press("id:add-claude");await press("id:apply-team");
+  await press("id:target");await press("id:toggle-multi");await press("id:add-recipient");await press("id:add-claude");await app.press("id:sheet-shield",{position:{x:8,y:30}});
   await app.type("id:composer","分别实现空数组保护，保留现有的接口。");
   await app.wait(250);
   // MULTISHOT
@@ -50,8 +50,8 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   expect(app.count("id:instance-0")).toBe(0);
   await press("新会话");await app.wait(850);
   await press("id:target");await press("id:pick-codex");
-  await press("id:target");await press("id:toggle-multi");await press("id:duplicate-0");await press("id:apply-team");
-  await wait("id:team-mode");
+  await press("id:target");await press("id:toggle-multi");await press("id:duplicate-0");await app.press("id:sheet-shield",{position:{x:8,y:30}});
+  await wait("id:team-summary");
   await app.type("id:composer","分别独立给出两份详细建议");
   await press("id:send");
   await wait("id:fusion");await wait("id:candidate-tab-1");
@@ -60,8 +60,7 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   // LONGSHOT
   await press("id:adopt-0");
   await wait("已采纳");
-  await press("id:target");await press("id:toggle-multi");await press("id:add-claude");await press("id:apply-team");
-  await press("id:team-mode");await press("id:mode-talk");
+  await press("id:target");await press("id:toggle-multi");await press("id:add-recipient");await press("id:add-claude");await app.hover("id:team-mode");await press("id:mode-talk");await app.press("id:sheet-shield",{position:{x:8,y:30}});
   await app.type("id:composer","讨论如何兼容历史接口。");
   await press("id:send");
   await app.waitUntil(()=>app.texts().some(t=>t.includes("双方同意")),{timeout:35000});

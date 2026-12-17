@@ -51,7 +51,9 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
       for(const skill of c.skills())add("$"+skill,"技能",()=>replace("请使用「"+skill+"」技能 "),skill);
       if(!c.skills().length)add("管理技能","Skills 与 MCP",()=>{replace();c.go("hub")},"");
     }else if(tag==="/"){
-      add("/plan","计划模式",()=>{replace();c.select("codex",true)});
+      add("/plan",c.choice().plan?"退出计划模式":"计划模式",()=>{
+        replace();c.togglePlan();
+      });
       if(c.cwd()){
         add("/files","项目文件",()=>{replace();c.show("files")});
         add("/review","查看变更",()=>{replace();c.show("diff")});

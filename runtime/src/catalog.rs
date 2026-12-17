@@ -216,15 +216,11 @@ fn read(h: &str, cli: &Path, home: &Path, report: &mut Report, check: bool) -> R
                 json!({"cursor":cursor,"limit":100}),
             )?;
             for m in reply["data"].as_array().context("模型格式无效")? {
-                let levels: Vec<_> = list(&m["supportedReasoningEfforts"])
-                    .iter()
-                    .map(|s| s["reasoningEffort"].clone())
-                    .collect();
                 models.push(model(
                     m,
                     m["model"].clone(),
                     &m["displayName"],
-                    json!(levels),
+                    m["supportedReasoningEfforts"].clone(),
                 ));
             }
             cursor = reply["nextCursor"].clone();
@@ -233,6 +229,17 @@ fn read(h: &str, cli: &Path, home: &Path, report: &mut Report, check: bool) -> R
             }
         }
         ensure!(cursor.is_null(), "模型目录未读取完整");
+        // model/list describes the provider default. A local override takes
+        // precedence, but older CLIs may not answer config/read.
+        if let Ok(reply) = rpc(
+            &mut child,
+            deadline.min(Instant::now() + Duration::from_millis(600)),
+            14,
+            "config/read",
+            json!({"includeLayers":false}),
+        ) {
+            apply_defaults(&mut models, &reply["config"]);
+        }
         report.catalog(&mut models, !check)?;
         // Quota is optional and has its own deadline. Never block a working connection on it.
         if check
@@ -250,6 +257,19 @@ fn read(h: &str, cli: &Path, home: &Path, report: &mut Report, check: bool) -> R
     }
     cap["models"] = json!(models);
     Ok(cap)
+}
+
+fn apply_defaults(models: &mut [Value], config: &Value) {
+    let configured = s(&config["model"]);
+    let effort = &config["model_reasoning_effort"];
+    for m in models {
+        if !configured.is_empty() {
+            m["isDefault"] = json!(m["id"] == configured);
+        }
+        if m["isDefault"] == true && list(&m["levels"]).contains(effort) {
+            m["defaultEffort"] = effort.clone();
+        }
+    }
 }
 
 fn claude_account(cli: &Path, home: &Path) -> Result<Value> {
@@ -271,5 +291,25 @@ mod tests {
         assert_eq!(mask_email(&json!("tester@example.org")), "t•••@example.org");
         assert_eq!(mask_email(&json!("internal-key")), "");
         assert_eq!(mask_email(&json!("name@domain\nprivate")), "");
+    }
+
+    #[test]
+    fn local_model_overrides_provider_default_without_inventing_levels() {
+        let mut rows = [
+            json!({"id":"a","isDefault":true}),
+            json!({"id":"b","levels":["high"]}),
+        ];
+        apply_defaults(
+            &mut rows,
+            &json!({"model":"b","model_reasoning_effort":"xhigh"}),
+        );
+        assert_eq!(rows[0]["isDefault"], false);
+        assert_eq!(rows[1]["isDefault"], true);
+        assert!(rows[1]["defaultEffort"].is_null());
+        apply_defaults(
+            &mut rows,
+            &json!({"model":"b","model_reasoning_effort":"high"}),
+        );
+        assert_eq!(rows[1]["defaultEffort"], "high");
     }
 }

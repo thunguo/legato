@@ -1,5 +1,5 @@
 import {test,expect} from "nsh/test";
-import {maskExcerpt,groupTune,modelFor,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
+import {maskExcerpt,groupTune,modelFor,modelSummary,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
 import type {Instance} from "./client";
 import {flowState,emptyWork} from "./flow";
 
@@ -13,6 +13,15 @@ const team:Instance[]=[
   {harness:"codex",model:"b",effort:"low",access:"read"}
 ];
 
+test("the composer summarizes the whole team and resolves inherited defaults only for display",()=>{
+  const source={codex:[{...catalog.codex[0],defaultEffort:"high"},catalog.codex[1]]};
+  expect(modelSummary([team[0]],source)).toBe("A · 高");
+  expect(modelSummary([team[0],{...team[0],model:"a",effort:"high"}],source)).toBe("A · 高");
+  expect(modelSummary([team[0],{...team[0],effort:"low"}],source)).toBe("A · 强度不同");
+  expect(modelSummary(team,catalog)).toBe("3 种模型");
+  expect(modelSummary(team,{})).toBe("分别设置");
+  expect(team[0].model).toBe("");
+});
 test("bulk effort respects each model, including two instances of the same harness",()=>{
   const group=groupTune(team,"high",catalog);
   expect(group.applied.join("")).toBe("AB");

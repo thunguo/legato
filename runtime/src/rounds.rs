@@ -83,7 +83,7 @@ fn enqueue_with_images(
         "INSERT INTO run_options VALUES(?,?)",
         params![
             tid,
-            json!({"images":images,"profile":p["profile"],"model":p["model"],"window":p["window"],"effort":p["effort"],"access":access(p)})
+            json!({"modelSelected":p["modelSelected"]==true,"images":images,"profile":p["profile"],"model":p["model"],"window":p["window"],"effort":p["effort"],"access":access(p)})
         ],
     )?;
     Ok(tid)
@@ -416,6 +416,11 @@ pub(crate) fn launch_tx(tx: &Connection, home: &Path, sid: i64, v: &Value) -> Re
         )?;
     for p in &mut team {
         ensure!(p.is_object(), "实例配置无效");
+        // Only the composer resolves a profile before sending. Workflow nodes
+        // also use enqueue(), but their empty strings can still mean inheritance.
+        if !text(&p["profile"]).is_empty() && p["model"].is_string() && p["effort"].is_string() {
+            p["modelSelected"] = json!(true);
+        }
         crate::media::validate(tx, text(&p["harness"]), &v["images"])?;
         strip_images(p);
         if mode == "talk" {
