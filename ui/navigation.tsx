@@ -16,7 +16,7 @@ export function navigation(c:Client) {
     const on=!c.visibleSide();c.side.set(on);c.forceSide.set(on);if(on)c.maximized.set(false);
   }
   function toggleTheme() {setColorScheme(dark()?"light":"dark");}
-  function project() {if(c.sid())newChat();c.pick();}
+  const project=c.pick;
   if(platform.os==="macos") {
     const sep={type:"separator"} as const;
     const menus:MenuItem[]=[
