@@ -118,7 +118,7 @@ pub(crate) fn public(db: &Connection, sid: i64) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND id NOT IN (SELECT session FROM members UNION SELECT session FROM flow_jobs UNION SELECT session FROM memory_jobs UNION SELECT session FROM classifiers UNION SELECT session FROM review_jobs UNION SELECT session FROM auto_drafts UNION SELECT session FROM consultations))",[sid],|r|r.get(0))?)
 }
 
-pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Value>> {
+pub(crate) fn materials(db: &Connection, sid: i64, root: &str, skip: &Value) -> Result<Vec<Value>> {
     if sid > 0 && !public(db, sid)? {
         return Ok(vec![]);
     }
@@ -127,7 +127,7 @@ pub(crate) fn materials(db: &Connection, sid: i64, root: &str) -> Result<Vec<Val
         "SELECT json_object('key','m:'||id,'rev',rev,'seq',0,'role',scope,'harness','Legato','body',body,'id',id,'title',CASE scope WHEN 'workspace' THEN '工作空间记忆' WHEN 'user' THEN '个人偏好' WHEN 'project' THEN '项目记忆' WHEN 'instruction' THEN '项目指令' ELSE '会话记忆' END) FROM memories WHERE state='active' AND (scope IN ('user','workspace') OR (scope IN ('project','instruction') AND root=? AND root<>'') OR (scope='session' AND owner=? AND owner>0)) ORDER BY CASE scope WHEN 'instruction' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,id",
         params![root, sid],
     )?;
-    if let Some(m) = crate::tasks::material(db, sid)? {
+    if let Some(m) = crate::tasks::material(db, sid, skip)? {
         items.push(m)
     }
     items.extend(crate::spaces::extras(db, sid, root)?);
@@ -178,11 +178,16 @@ pub(crate) fn history(db: &Connection, sid: i64, cursor: i64) -> Result<Vec<Valu
         params![sid, cursor],
     )
 }
+#[cfg(test)]
 pub(crate) fn seed(db: &Connection, sid: i64, exclude: &Value) -> Result<Vec<Value>> {
+    let (_, _, scope) = crate::objectives::scope(db, sid, 0, exclude)?;
+    seed_scoped(db, sid, &scope)
+}
+pub(crate) fn seed_scoped(db: &Connection, sid: i64, exclude: &Value) -> Result<Vec<Value>> {
     let root: String = db.query_row("SELECT cwd FROM sessions WHERE id=?", [sid], |r| r.get(0))?;
     Ok(combine(
         history(db, sid, 0)?,
-        materials(db, sid, &root)?,
+        materials(db, sid, &root, exclude)?,
         exclude,
     ))
 }
@@ -190,7 +195,7 @@ pub(crate) fn previous(db: &Connection, cursor: i64) -> Result<(Vec<String>, boo
     if cursor == 0 {
         return Ok((vec![], false));
     }
-    let old=db.query_row("SELECT selection,excluded FROM input_receipts WHERE turn=(SELECT turn FROM messages WHERE seq=?)",[cursor],|r|Ok((r.get::<_,Value>(0)?,r.get::<_,Value>(1)?))).optional()?;
+    let old=db.query_row("SELECT selection,coalesce((SELECT excluded FROM history_scope WHERE turn=input_receipts.turn),excluded) FROM input_receipts WHERE turn=(SELECT turn FROM messages WHERE seq=?)",[cursor],|r|Ok((r.get::<_,Value>(0)?,r.get::<_,Value>(1)?))).optional()?;
     Ok(old
         .map(|(a, b)| {
             (
@@ -213,11 +218,13 @@ fn build(
     cursor: i64,
     write: bool,
 ) -> Result<(Vec<Value>, bool, bool)> {
-    let excludes = &j.options["exclude"];
+    let (goal, epoch, excluded_keys) =
+        crate::objectives::scope(db, j.sid, j.id, &j.options["exclude"])?;
+    let excludes = &excluded_keys;
     let mut items = if j.options["classify"] == true {
         vec![]
     } else {
-        materials(db, j.sid, &j.cwd)?
+        materials(db, j.sid, &j.cwd, excludes)?
     };
     if j.options["classify"] != true && j.options["extract"] != true {
         items.extend(crate::resources::instructions(db, j)?);
@@ -227,20 +234,31 @@ fn build(
         .filter(|m| !excluded(excludes, s(&m["key"])))
         .map(key)
         .collect();
-    let pins = rows(
+    let mut pins = rows(
         db,
         "SELECT json_object('pin','pin:'||k.turn) FROM kept k JOIN turns t ON t.id=k.turn WHERE t.session=?",
         [j.sid],
     )?;
+    pins.retain(|p| !excluded(excludes, &s(&p["pin"]).replacen("pin:", "t:", 1)));
     for pin in &pins {
         selected.insert(s(&pin["pin"]).to_owned());
+    }
+    if epoch > 0 || goal > 0 {
+        selected.insert(format!("task:{goal}:{epoch}"));
     }
     let (old, limited) = previous(db, cursor)?;
     // Codex registers dynamic tools only on thread/start. An older binding
     // or a plain scratch chat may not have the checklist tool yet.
     let checklist = j.harness == "codex" && items.iter().any(|m| m["key"] == "tasks");
     const TASK_TOOL: &str = "tool:legato_tasks";
-    let needs_registration = checklist && !old.iter().any(|k| k == TASK_TOOL);
+    let public =
+        public(db, j.sid)? && j.options["classify"] != true && j.options["extract"] != true;
+    let needs_registration = (checklist && !old.iter().any(|k| k == TASK_TOOL))
+        || (public && !old.iter().any(|k| k == "tool:legato_history"));
+    if public {
+        selected.insert("tool:legato_history".into());
+    }
+
     if checklist {
         selected.insert(TASK_TOOL.into());
     }
@@ -263,7 +281,10 @@ fn build(
             || needs_registration
             || limited
             || newly_pinned
-            || !list(excludes).is_empty()
+            || !list(&j.options["exclude"]).is_empty()
+            || selected
+                .iter()
+                .any(|k| k.starts_with("task:") && !old.contains(k))
             || old.iter().any(|k| !selected.contains(k)));
     let prior = if rebuild { 0 } else { cursor };
     let mut regular = history(db, j.sid, prior)?;
@@ -285,7 +306,10 @@ fn build(
         .filter(|m| prior == 0 || !old.contains(&key(m)))
         .collect();
     let mut input = combine(regular, extra, excludes);
-    if public(db, j.sid)? && j.options["classify"] != true && j.options["extract"] != true {
+    if public {
+        if let Some(m) = crate::objectives::material(db, j.sid, j.id, goal, excludes)? {
+            input.push(m);
+        }
         input.extend(crate::changes::handoff(db, j, excludes, write)?);
     }
     if let Some(details) = db
@@ -343,13 +367,25 @@ fn build(
         size + j.prompt.len() <= 4 * 1024 * 1024,
         "上下文超过 4 MiB，请从检查器减少材料后重试"
     );
+    if public {
+        db.execute(
+            "INSERT OR REPLACE INTO history_scope VALUES(?,?,?,?,?)",
+            params![
+                j.id,
+                goal,
+                epoch,
+                json!(crate::spaces::roots(db, j.sid)?),
+                json!(list(&j.options["exclude"]))
+            ],
+        )?;
+    }
     db.execute(
         "INSERT OR REPLACE INTO input_receipts VALUES(?,?,?,?,?,?)",
         params![
             j.id,
             json!(selected),
             json!(&sent),
-            json!(list(excludes)),
+            json!(list(&j.options["exclude"])),
             compressed,
             prior > 0
         ],
@@ -374,7 +410,9 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
     } else {
         s(&v["cwd"]).to_owned()
     };
+    crate::objectives::check_focus(db, sid, v)?;
     let prompt = crate::citations::render(db, s(&v["prompt"]), &v["refs"])?;
+    let (_, _, skip) = crate::objectives::scope(db, sid, 0, &v["exclude"])?;
     let input_tokens = estimate(&prompt);
     let mut result = vec![];
     for p in list(&v["targets"]).iter().take(4) {
@@ -412,7 +450,10 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
         if resume && used.is_none() {
             counts[0] = history(db, sid, 0)?
                 .iter()
-                .filter(|m| m["seq"].as_i64().unwrap_or_default() <= cursor)
+                .filter(|m| {
+                    !excluded(&skip, s(&m["key"]))
+                        && m["seq"].as_i64().unwrap_or_default() <= cursor
+                })
                 .map(|m| estimate(s(&m["body"])))
                 .sum();
         }
@@ -441,7 +482,7 @@ pub(crate) fn meter(store: &Store, v: &Value) -> Result<Value> {
             counts[3] += estimate(&body[split..]);
         }
         let shortened = if compressed {
-            rows(db,"SELECT json_object('turn',t.id) FROM turns t JOIN messages m ON m.turn=t.id WHERE t.session=?1 AND m.seq>?2 AND m.seq<=?3 AND m.role='assistant' AND t.id NOT IN (SELECT turn FROM kept) ORDER BY t.id",params![sid,if rebuild{0}else{cursor},until])?.into_iter().filter(|r|!excluded(&v["exclude"],&format!("t:{}",r["turn"])) && !items.iter().any(|m|m["turn"]==r["turn"]&&m["role"]=="assistant")).map(|r|r["turn"].clone()).collect::<Vec<Value>>()
+            rows(db,"SELECT json_object('turn',t.id) FROM turns t JOIN messages m ON m.turn=t.id WHERE t.session=?1 AND m.seq>?2 AND m.seq<=?3 AND m.role='assistant' AND t.id NOT IN (SELECT turn FROM kept) ORDER BY t.id",params![sid,if rebuild{0}else{cursor},until])?.into_iter().filter(|r|!excluded(&skip,&format!("t:{}",r["turn"])) && !items.iter().any(|m|m["turn"]==r["turn"]&&m["role"]=="assistant")).map(|r|r["turn"].clone()).collect::<Vec<Value>>()
         } else {
             vec![]
         };

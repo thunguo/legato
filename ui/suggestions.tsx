@@ -61,7 +61,19 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
       add("/inbox","收件箱",()=>{replace();c.go("inbox")});
       add("/context","本轮上下文",()=>{replace();c.inspector()});
       add("/workflow","工作流画布",()=>{replace();c.show("flow")});
-    }else if(tag==="@"&&c.cwd()){
+    }else if(tag==="@"){
+      if(query){
+        for(const m of (c.current()?.messages||[]).slice().reverse()){
+          if(!["user","assistant"].includes(m.role)||c.owner(m.turn)!==c.goalId()||c.excluded().includes("t:"+m.turn))continue;
+          const title=(m.role==="user"?"提问":"回答")+" #"+m.turn;
+          add(title+" · "+m.body.slice(0,36),"引用原文",()=>{
+            c.selection("reply-"+m.seq,title+" · 消息 "+m.seq,m.body,m.turn);
+            if(c.materials().some(a=>a.selection==="reply-"+m.seq))replace();
+          },title+" "+m.body.slice(0,200));
+        }
+      }
+      if(!c.cwd())return rows.sort((a,b)=>a.score-b.score).slice(0,24);
+
       const paths=files();
       const use=(path:string)=>{
         const before=c.draft();

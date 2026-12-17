@@ -65,6 +65,9 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
          </View>
         </If>
         <If when={!p.clear&&c.sid()>0}>
+         <View focusVisibleStyle={ring(true)} testID="session-goals" role="button" onPress={()=>{close();c.goalOpen.set(true)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="layers"/><Text style={text(13,500)}>会话任务…</Text>
+         </View>
          <View focusVisibleStyle={ring(true)} testID="session-tasks" role="button" onPress={()=>{close();c.organizer.set("tasks")}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="check"/><Text style={text(13,500)}>任务清单与接管策略…</Text>
          </View>
@@ -92,7 +95,7 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
     </If>
   </View>
 }
-const key=(m:Material)=>m.image|| (m.id?"pin-"+m.id:m.name);
+const key=(m:Material)=>m.selection||m.image|| (m.id?"pin-"+m.id:m.name);
 export function Attachments(p:{c:Client;focus:()=>void}){
   const {c}=p,active=signal(""),view=signal<Material|null>(null),changes=signal(true);
   const item=computed(()=>c.materials().find(m=>key(m)===active()));

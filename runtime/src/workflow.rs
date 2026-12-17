@@ -127,7 +127,7 @@ fn start_run(db: &Connection, f: &mut Value, from: Option<(usize, &str)>) -> Res
     } else {
         (
             arr(&f["versions"]).len() as i64,
-            rounds::context(db, id(&f["session"]), false, &f["initialExclude"])?,
+            crate::objectives::flow_seed(db, f, &f["initialExclude"])?,
             json!({}),
         )
     };
@@ -174,7 +174,7 @@ fn plan(db: &Connection, f: &mut Value, v: &Value, project: bool) -> Result<()> 
     let base = arr(&f["versions"]).len();
     ensure!(id(&v["base"]) == base as i64, "图已更新，请重新打开最新版");
     let sid = child(db, f, &Value::Null, "", "拟图")?;
-    let context = rounds::context(db, id(&f["session"]), false, &v["exclude"])?;
+    let context = crate::objectives::flow_seed(db, f, &v["exclude"])?;
     if base == 0 {
         f["initialExclude"] = v["exclude"].clone();
     }

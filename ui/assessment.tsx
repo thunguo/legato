@@ -46,7 +46,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
  const profile=signal<Profile>({lead:"codex",team:[],rev:0}),leader=signal(c.target()==="auto"?"codex":c.target()),target=signal(leader());
  const proceed=signal(false),instruction=signal("");
  const config=signal(false),batch=signal(""),history=signal<History[]>([]),showOld=signal(false),links=signal(false);
- const selected=signal<string[]>([]),question=signal(""),command=signal(""),archive=signal(false);
+ const selected=computed(()=>c.materials().flatMap(m=>m.originTurn===turn&&m.review?[m.review.id]:[])),question=signal(""),command=signal(""),archive=signal(false);
  const current=()=>c.sid()===sid&&space===c.desk().id;
  const jobs=computed(()=>data()?.jobs||[]),items=computed(()=>data()?.items||[]);
  const proposals=computed(()=>jobs().filter(j=>j.kind==="extract"));
@@ -104,15 +104,22 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
    showOld.update(v=>!v);if(!showOld())return;
    try{history.set(await request<History[]>("outcome",{...opts(),action:"history"}))}catch(e){err.set((e as Error).message)}
  }
- function chooseGroup(id:string){batch.set(id);selected.set([]);question.set("");archive.set(false)}
+ function chooseGroup(id:string){batch.set(id);pickIssues([]);question.set("");archive.set(false)}
  function editItem(it?:Standard){top();editor.set(it?.id||"new");input.set(it?.title||"")}
  function saveItem(){
    const id=editor();
    void act(id==="new"?"add":"edit",{item:id,title:input()},()=>{input.set("");editor.set("")})
  }
  const setMember=(i:number,patch:Partial<Profile["team"][number]>)=>profile.update(x=>({...x,team:x.team.map((v,k)=>k===i?{...v,...patch}:v)}));
- const toggleIssue=(id:string)=>selected.update(v=>v.includes(id)?v.filter(x=>x!==id):[...v,id]);
- const send=(fix:boolean)=>void act(fix?"fix":"discuss",{harness:target(),issues:visible(),note:question()},()=>{selected.set([]);question.set("")});
+ function pickIssues(ids:string[]){
+   for(const key of selected())if(!ids.includes(key))c.selection("issue-"+key,"","");
+   for(const i of displayed())if(ids.includes(i.id)&&!selected().includes(i.id)){
+     const source=team().find(j=>j.issues?.some(x=>x.id===i.id));
+     c.selection("issue-"+i.id,"审查 "+i.id+" · "+i.path+":"+i.line+" · 检查点 "+source?.point,i.message,turn,undefined,{snapshot:true,id:i.id,rev:data()!.doc.rev,batch:batch()});
+   }
+ }
+ const toggleIssue=(id:string)=>pickIssues(selected().includes(id)?selected().filter(x=>x!==id):[...selected(),id]);
+ const send=(fix:boolean)=>void act(fix?"fix":"discuss",{harness:target(),issues:visible(),note:question()},()=>{pickIssues([]);question.set("")});
  const toggle=(key:string)=>{detail.set(detail()===key?"":key);criteriaNote.set("");command.set("");chosen.set("")};
  const result=(it:Standard)=>jobs().filter(j=>j.meta.item===it.id).sort((a,b)=>b.point-a.point);
  function label(it:Standard){
@@ -304,7 +311,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
        }</Each>
        <If when={earlier().length}><Option label="先前尝试" hint={String(earlier().length)} action={()=>archive.update(v=>!v)}/></If>
        <If when={archive()}><Each of={earlier()}>{j=><Raw job={j()}/>}</Each></If>
-       <If when={displayed().length}><Button label="选择待处理意见" action={()=>selected.set(displayed().filter(i=>!closedIssue(i.id)).map(i=>i.id))}/></If>
+       <If when={displayed().length}><Button label="选择待处理意见" action={()=>pickIssues(displayed().filter(i=>!closedIssue(i.id)).map(i=>i.id))}/></If>
        <Button id="review-again" label="按当前版本重新审查…" disabled={busy()||active()} action={()=>configure(true)}/>
       </If>
      </If>
@@ -315,7 +322,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
       <View style={{...row,gap:6}}>
         <Text style={{...muted(12),flex:1}}>已选 {visible().length} 条</Text>
         <Reviewer c={c} id="issue-target" current={target()} set={target.set}/>
-        <IconButton label="取消选择" icon="x" action={()=>selected.set([])}/>
+        <IconButton label="取消选择" icon="x" action={()=>pickIssues([])}/>
       </View>
       <If when={visible().some(closedIssue)}><Text style={text(12,500,t().orange)}>已忽略或关闭的意见可继续讨论，修复前请重新打开。</Text></If>
       <Input testID="issue-note" value={question()} onChange={e=>question.set(e.value)} placeholder="补充要求或提出疑问…" style={field()}/>

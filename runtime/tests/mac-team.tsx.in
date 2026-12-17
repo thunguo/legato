@@ -7,6 +7,7 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   await press("id:session-1");
   await press("id:access"); await press("id:access-ask");
   await press("id:target");await press("id:toggle-multi");await press("id:add-recipient");await press("id:add-claude");await app.press("id:sheet-shield",{position:{x:8,y:30}});
+  await app.wait(420);
   await app.type("id:composer","分别实现空数组保护，保留现有的接口。");
   await app.wait(250);
   // MULTISHOT
@@ -36,6 +37,7 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   await wait("前往收件箱");
   await press("收件箱");
   await press("id:approve-3");await press("id:submit-3");
+  await wait("id:next-request");await press("id:next-request");
   await wait("id:adopt-2");
   await press("id:adopt-2");
   await app.wait(280);
@@ -52,6 +54,7 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   await press("id:target");await press("id:pick-codex");
   await press("id:target");await press("id:toggle-multi");await press("id:duplicate-0");await app.press("id:sheet-shield",{position:{x:8,y:30}});
   await wait("id:team-summary");
+  await app.wait(420);
   await app.type("id:composer","分别独立给出两份详细建议");
   await press("id:send");
   await wait("id:fusion");await wait("id:candidate-tab-1");
@@ -61,6 +64,7 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   await press("id:adopt-0");
   await wait("已采纳");
   await press("id:target");await press("id:toggle-multi");await press("id:add-recipient");await press("id:add-claude");await app.hover("id:team-mode");await press("id:mode-talk");await app.press("id:sheet-shield",{position:{x:8,y:30}});
+  await app.wait(420);
   await app.type("id:composer","讨论如何兼容历史接口。");
   await press("id:send");
   await app.waitUntil(()=>app.texts().some(t=>t.includes("双方同意")),{timeout:35000});

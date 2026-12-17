@@ -14,6 +14,7 @@ impl Store {
         ensure!(crate::context::public(&self.db, sid)?, "仅支持主会话");
         let n=self.db.execute("INSERT OR IGNORE INTO guidance(turn,body,state)
           SELECT id,?3,'queued' FROM turns WHERE id=?2 AND session=?1 AND state='running' AND cancel=0
+          AND coalesce((SELECT goal FROM goal_turn WHERE turn=?2),0)=coalesce((SELECT current FROM goal_focus WHERE owner=?1),0)
           AND harness='codex' AND EXISTS(SELECT 1 FROM events WHERE turn=?2 AND kind='steer_ready')
           AND id NOT IN (SELECT anchor FROM rounds)",params![sid,turn,body])?;
         ensure!(n == 1, "本轮已结束、正在等待或已有补充待确认。草稿已保留。");

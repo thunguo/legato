@@ -3,7 +3,7 @@ import {commandRetries,progressLabel} from "./execution";
 import {StateLine} from "./surfaces";
 import {Pin} from "./references";
 import {View,Text,Scroll,PanResponder,signal,computed,windowSize} from "nsh";
-import {Input} from "nsh/base";
+import {Input,TextView} from "nsh/base";
 import {Selector,projectOptions} from "./navigationMenu";
 import {GraphCanvas} from "./graphCanvas";
 import {type Client,type Harness,type Instance,nameOf,letter,folderName} from "./client";
@@ -234,7 +234,9 @@ function Evidence(p:Props&{st:Step}){
    <If when={p.st.progress?.label}><ExecutionEvidence label={p.st.progress?.label||""} summary={progressLabel(p.st.progress?.label||"")}/></If>
    <If when={p.st.progress?.text}><Body value={p.st.progress?.text||""} lines={8}/></If>
    <If when={p.st.output}>
-     <If when={p.st.state==="failed"} else={<Body value={p.st.output||""}/>}><FailureDetail error={p.st.output||""}/></If>
+     <If when={p.st.state==="failed"} else={<TextView markdown={p.st.output||""} selectable links="report" options={{html:false,images:false,links:false,preserveLineBreaks:true}}
+      onSelectionChange={e=>{if(e.text&&!e.dragging)c.selection("flow-"+w.fid()+"-"+w.run()?.id+"-"+w.selection(),p.st.title+" · 工作流 #"+w.fid()+" v"+p.st.version+" 运行 #"+w.run()?.id,e.text,undefined,w.fid())}}
+      styles={{root:{...text(13),lineHeight:20},paragraph:{...text(13),lineHeight:20}}}/>}><FailureDetail error={p.st.output||""}/></If>
    </If>
    <Each of={p.st.evidence||[]} key="index">{(e,i)=>
      <View style={{padding:9,gap:6,borderRadius:8,backgroundColor:t().fill}}>

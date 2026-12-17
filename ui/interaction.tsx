@@ -87,7 +87,7 @@ function External(p:Props){
     </View>
     <If when={!p.inline||q.flow||q.slot!=null}>
       <View style={{...row,gap:8}}>
-        <Text style={{...muted(),flex:1,numberOfLines:2}}>{q.title}{q.flow?" · 工作流 "+q.flow+" · "+(q.node||"拟图"):""}{q.slot!=null?" · 候选 "+letter(q.slot):""}</Text>
+        <Text style={{...muted(),flex:1,numberOfLines:2}}>{q.goalTitle?q.goalTitle+" · ":""}{q.title}{q.flow?" · 工作流 "+q.flow+" · "+(q.node||"拟图"):""}{q.slot!=null?" · 候选 "+letter(q.slot):""}</Text>
         <If when={!p.inline}><Button label={p.space?"进入空间":"查看"+jobDestination(p.q)} action={()=>p.space?void c.switchSpace(p.space,"inbox"):c.openJob(q)}/></If>
       </View>
     </If>
@@ -180,7 +180,7 @@ function Questions(p:Props) {
   return <View style={card()} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
       <Icon name={p.q.outcome==="check"?"terminal":p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{jobName(p.q)}</Text>
-      <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.flow?"工作流 "+p.q.flow+" · 运行 "+p.q.run+" · "+(p.q.node||"拟图"):p.q.title}</Text>
+      <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.goalTitle?p.q.goalTitle+" · ":""}{p.q.flow?"工作流 "+p.q.flow+" · 运行 "+p.q.run+" · "+(p.q.node||"拟图"):p.q.title}</Text>
       <If when={!p.inline}><View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} onPress={()=>p.space?void c.switchSpace(p.space,"inbox"):c.openJob(p.q)} style={{...row,gap:4,padding:4}}>
         <Text style={text(12,500,t().blue)}>{p.space?"进入空间":"查看"+jobDestination(p.q)}</Text><Icon name="arrow_right" size={13} color={t().blue}/>
       </View></If>

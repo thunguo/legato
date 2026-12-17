@@ -88,7 +88,7 @@ pub(crate) fn queue(db: &Connection, sid: i64) -> Result<Value> {
     Ok(json!({"token":token,"entries":entries}))
 }
 pub fn decorate(db: &Connection, sid: i64, data: &mut Value) -> Result<()> {
-    data["tasks"] = tasks::current(db, sid)?;
+    data["tasks"] = tasks::scoped(db, sid)?;
     data["policy"] = policy(db, sid)?;
     data["queue"] = queue(db, sid)?;
     let issues = rows(
@@ -195,7 +195,8 @@ fn recover(db: &Connection, home: &Path, sid: i64, t: i64, v: &Value) -> Result<
         cfg["model"] = opts["model"].clone();
         cfg["effort"] = opts["effort"].clone();
     }
-    let history = context::seed(db, sid, &opts["exclude"])?;
+    let (_, _, skip) = crate::objectives::scope(db, sid, t, &opts["exclude"])?;
+    let history = context::seed_scoped(db, sid, &skip)?;
     media::validate(db, target, &media::all(&history, &cfg["images"]))?;
     let instructions = s(&v["note"]).trim();
     let commands: Vec<_> = list(&ev["commands"])
@@ -220,6 +221,11 @@ fn recover(db: &Connection, home: &Path, sid: i64, t: i64, v: &Value) -> Result<
         true,
         false,
         &cfg,
+    )?;
+    crate::objectives::assign(db, id(&sent["turn"]), crate::objectives::assigned(db, t)?)?;
+    db.execute(
+        "INSERT INTO relay SELECT ?,anchor,detail FROM relay WHERE turn=?",
+        params![id(&sent["turn"]), t],
     )?;
     let new = id(&sent["turn"]);
     db.execute(
@@ -262,6 +268,18 @@ fn convert(db: &Connection, home: &Path, sid: i64, q: &Value) -> Result<Value> {
             wait = Some(t);
             continue;
         }
+        ensure!(
+            crate::objectives::assigned(db, t)? == crate::objectives::focus(db, sid)?.0,
+            "请先将队列中的消息归入同一任务"
+        );
+        ensure!(
+            !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM relay WHERE turn=?)",
+                [t],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "含审查意见的消息请在原任务下执行"
+        );
         let o = &task["options"];
         ensure!(
             task["plan"] != 1
@@ -365,6 +383,18 @@ pub fn control(store: &mut Store, v: &Value) -> Result<Value> {
                 .position(|x| x["turn"] == t)
                 .context("这条消息已开始或已移除")?;
             let item = pending[i];
+            let linked = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM relay WHERE turn=?)",
+                [t],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if a == "side" {
+                ensure!(
+                    crate::objectives::assigned(&db, t)? == crate::objectives::focus(&db, sid)?.0,
+                    "请切回此消息所属任务"
+                );
+                ensure!(!linked, "已绑定原任务审查，请在原队列继续");
+            }
             let mut opts = item["options"].clone();
             let h = s(&item["harness"]);
             if matches!(a, "one" | "all" | "convert" | "side") {
@@ -390,6 +420,10 @@ pub fn control(store: &mut Store, v: &Value) -> Result<Value> {
                 }
                 "edit" => {
                     let text = s(&v["text"]).trim();
+                    ensure!(
+                        !linked || text == s(&item["prompt"]),
+                        "已绑定审查意见，修改正文前请取消此消息并重新选择意见"
+                    );
                     let target = s(&v["target"]);
                     ensure!(
                         !text.is_empty()

@@ -57,8 +57,38 @@ fn save(db: &Connection, sid: i64, items: &Value, source: &str, turn: i64) -> Re
     db.execute("INSERT INTO task_history(session,rev,at_seq,source,origin,items) SELECT session,rev,coalesce((SELECT max(seq) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=?1),0)+EXISTS(SELECT 1 FROM turns WHERE session=?1 AND state IN ('running','waiting')),?2,?3,items FROM task_lists WHERE session=?1",params![sid,source,turn])?;
     Ok(())
 }
-pub fn fork(db: &Connection, from: i64, to: i64, cut: i64) -> Result<()> {
-    if let Some(items) = db
+// A plan item follows its originating turn, even after regrouping.
+// User-authored checklist entries without an origin remain session-level.
+fn visible(item: &Value, skip: &Value) -> bool {
+    item["turn"]
+        .as_i64()
+        .is_none_or(|t| !list(skip).contains(&json!(format!("t:{t}"))))
+}
+fn filter(items: &mut Value, skip: &Value) {
+    if let Some(items) = items.as_array_mut() {
+        items.retain(|item| visible(item, skip));
+        for item in items {
+            if !visible(&item["suggestion"], skip) {
+                item.as_object_mut().unwrap().remove("suggestion");
+            }
+        }
+    }
+}
+pub fn scoped(db: &Connection, sid: i64) -> Result<Value> {
+    let mut doc = current(db, sid)?;
+    let (_, _, skip) = crate::objectives::scope(db, sid, 0, &Value::Null)?;
+    filter(&mut doc["items"], &skip);
+    Ok(doc)
+}
+pub fn fork(
+    db: &Connection,
+    from: i64,
+    to: i64,
+    cut: i64,
+    skip: &Value,
+    keys: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    if let Some(mut items) = db
         .query_row(
             "SELECT items FROM task_history WHERE session=? AND at_seq<=? ORDER BY id DESC LIMIT 1",
             params![from, cut],
@@ -66,6 +96,24 @@ pub fn fork(db: &Connection, from: i64, to: i64, cut: i64) -> Result<()> {
         )
         .optional()?
     {
+        filter(&mut items, skip);
+        for item in items.as_array_mut().unwrap() {
+            for key in ["turn", "suggestion"] {
+                let val = if key == "turn" {
+                    &mut item["turn"]
+                } else if item["suggestion"].is_object() {
+                    &mut item["suggestion"]["turn"]
+                } else {
+                    continue;
+                };
+                if let Some(t) = val.as_i64() {
+                    *val = json!(
+                        keys.get(&format!("t:{t}"))
+                            .and_then(|k| k.strip_prefix("t:")?.parse::<i64>().ok())
+                    );
+                }
+            }
+        }
         save(db, to, &items, "分叉快照", 0)?;
     }
     Ok(())
@@ -73,11 +121,16 @@ pub fn fork(db: &Connection, from: i64, to: i64, cut: i64) -> Result<()> {
 pub fn user(db: &Connection, sid: i64, v: &Value) -> Result<Value> {
     let mut doc = current(db, sid)?;
     if v["action"] == "history" {
-        return Ok(json!(rows(
+        let (_, _, skip) = crate::objectives::scope(db, sid, 0, &Value::Null)?;
+        let mut snapshots = rows(
             db,
-            "SELECT json_object('rev',rev,'source',source,'turn',origin,'created',created,'items',json(items)) FROM task_history WHERE session=? ORDER BY id DESC LIMIT 40",
-            [sid]
-        )?));
+            "SELECT json_object('rev',rev,'source',source,'turn',origin,'created',created,'items',json(items)) FROM task_history WHERE session=? AND origin NOT IN (SELECT substr(value,3)+0 FROM json_each(?) WHERE value LIKE 't:%') ORDER BY id DESC LIMIT 40",
+            params![sid, skip],
+        )?;
+        for snap in &mut snapshots {
+            filter(&mut snap["items"], &skip);
+        }
+        return Ok(json!(snapshots));
     }
     ensure!(
         v["revision"] == doc["rev"],
@@ -95,9 +148,10 @@ pub fn user(db: &Connection, sid: i64, v: &Value) -> Result<Value> {
     if v["action"] == "add" {
         items.push(json!({"id":Uuid::new_v4().to_string(),"step":title()?,"status":"pending","source":"我","edited":true}));
     } else {
+        let (_, _, skip) = crate::objectives::scope(db, sid, 0, &Value::Null)?;
         let i = items
             .iter()
-            .position(|i| i["id"] == v["id"])
+            .position(|i| i["id"] == v["id"] && visible(i, &skip))
             .context("任务已移除")?;
         match s(&v["action"]) {
             "delete" => {
@@ -132,7 +186,7 @@ pub fn user(db: &Connection, sid: i64, v: &Value) -> Result<Value> {
         }
     }
     save(db, sid, &doc["items"], "我", 0)?;
-    current(db, sid)
+    scoped(db, sid)
 }
 
 pub fn native(db: &Connection, turn: i64, steps: &Value) -> Result<()> {
@@ -148,6 +202,7 @@ pub fn native(db: &Connection, turn: i64, steps: &Value) -> Result<()> {
     )?;
     if crate::context::public(&tx, sid)? {
         let mut doc = current(&tx, sid)?;
+        let (_, _, skip) = crate::objectives::scope(&tx, sid, turn, &Value::Null)?;
         let old = doc["items"].clone();
         let items = doc["items"].as_array_mut().unwrap();
         // A missing item that appeared in a previous snapshot was removed
@@ -166,7 +221,7 @@ pub fn native(db: &Connection, turn: i64, steps: &Value) -> Result<()> {
             let update = json!({"step":name,"status":status,"source":h,"turn":turn});
             if let Some(item) = items
                 .iter_mut()
-                .find(|x| x["step"] == name || x["nativeName"] == name)
+                .find(|x| visible(x, &skip) && (x["step"] == name || x["nativeName"] == name))
             {
                 if item["edited"] == true {
                     if item["status"] != status {
@@ -181,9 +236,9 @@ pub fn native(db: &Connection, turn: i64, steps: &Value) -> Result<()> {
                 }
             } else if items.len() < 200 {
                 if removed.is_none() {
-                    let mut stmt=tx.prepare("SELECT DISTINCT json_extract(j.value,'$.step') FROM task_history h,json_each(h.items) j WHERE h.session=?")?;
+                    let mut stmt=tx.prepare("SELECT DISTINCT json_extract(j.value,'$.step') FROM task_history h,json_each(h.items) j WHERE h.session=? AND coalesce('t:'||json_extract(j.value,'$.turn'),'') NOT IN (SELECT value FROM json_each(?))")?;
                     removed = Some(
-                        stmt.query_map([sid], |r| r.get::<_, String>(0))?
+                        stmt.query_map(params![sid, skip], |r| r.get::<_, String>(0))?
                             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?,
                     );
                 }
@@ -203,8 +258,9 @@ pub fn native(db: &Connection, turn: i64, steps: &Value) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-pub fn material(db: &Connection, sid: i64) -> Result<Option<Value>> {
-    let doc = current(db, sid)?;
+pub fn material(db: &Connection, sid: i64, skip: &Value) -> Result<Option<Value>> {
+    let mut doc = current(db, sid)?;
+    filter(&mut doc["items"], skip);
     if list(&doc["items"]).is_empty() {
         return Ok(None);
     }

@@ -1,0 +1,26 @@
+import {open,test,expect} from "nsh/test";
+test("restore tasks and remove selected material",async()=>{
+ const app=await open("./App.tsx",{width:1230,height:820,platform:"macos"});
+ const click=async(s:string)=>{await app.waitFor("id:"+s,{timeout:5500});await app.press("id:"+s);await app.wait(300)};
+ await click("remove-issue-5-0");
+ expect(app.value("id:composer")).toBe("只修第二条，保留旧接口");
+ await click("goal-switch");await click("goal-switch-option-1");
+ expect(app.value("id:composer")).toBe("记录登录接口的返回值");
+ await click("goal-switch");await click("goal-switch-option-0");
+ expect(app.shows("id:cite-issue-5-0")).toBe(false);
+ await click("references");await click("stage-message");await click("send");
+ await click("goal-issue-3-0");await click("send");
+ await click("add-to-queue");
+ await app.type("id:composer","解释这行代码");await app.wait(450);
+ await click("result-修改");await click("diff-note");await click("quote-diff-line");
+ await click("quote-diff-line");
+ expect(app.count("id:cite-diff-1")).toBe(1);
+ await click("send");await app.waitFor("id:add-to-queue",{timeout:6000});
+ await click("add-to-queue");
+ await app.type("id:composer","解释选中的两条意见");await app.wait(450);
+ await click("result-审查");await click("issue-pick-4-0");await click("issue-pick-5-0");
+ expect(app.shows("id:cite-issue-4-0")).toBe(true);
+ expect(app.shows("id:cite-issue-5-0")).toBe(true);
+ await click("send");await app.waitFor("id:add-to-queue",{timeout:6000});
+ await app.wait(500);
+},52000);

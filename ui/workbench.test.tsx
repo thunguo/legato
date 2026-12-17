@@ -1,5 +1,5 @@
 import {test,expect} from "nsh/test";
-import {maskExcerpt,groupTune,modelFor,modelSummary,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
+import {diffSelection,maskExcerpt,groupTune,modelFor,modelSummary,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
 import type {Instance} from "./client";
 import {flowState,emptyWork} from "./flow";
 
@@ -239,4 +239,14 @@ test("graph ordering remains stable for fan-out, joins and pinned positions",()=
   expect(layout[1].x<layout[2].x).toBe(true);
   expect(layout[3].y>layout[2].y).toBe(true);
   expect(arrange({title:"pinned",nodes:[{...nodes[0],x:109,y:12}]})[0].x).toBe(109);
+});
+
+test("diff selection preserves the original side, range and revision",()=>{
+ const file={path:"login.py",turn:4,written:17};
+ const d={before:"zero\none\ntwo\nthree\nfour",after:"a\nb\nc\n"};
+ const old=diffSelection(file,d,{side:"old",start:1,end:3});
+ expect(old?.body).toBe("one\ntwo\nthree");
+ expect(old?.label).toBe("login.py · #4 版本 17 · 修改前 L2–4");
+ expect(diffSelection(file,d,{side:"new",start:1,end:1})?.body).toBe("b");
+ expect(diffSelection(file,d,{side:"new",start:1,end:4})).toBe(undefined);
 });

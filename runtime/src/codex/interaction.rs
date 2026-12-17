@@ -316,6 +316,10 @@ impl Dispatch {
             }
             MCP => elicitation::mcp(a),
             INPUT => elicitation::input(a),
+            TOOL if a["tool"] == "legato_history" => {
+                let value = crate::recall::query(ctx, &a["arguments"])?;
+                return p.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":tool_result(value)}));
+            }
             TOOL if a["tool"] == "legato_tasks" => {
                 ctx.check()?;
                 let Ok(value) = crate::tasks::report(ctx, &a["arguments"]) else {

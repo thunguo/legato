@@ -159,3 +159,15 @@ export function maskExcerpt(value:string,start:number,end:number){
   if(to<=from)return value;
   return value.slice(0,from)+"[已遮盖]"+value.slice(to);
 }
+
+// DiffView reports zero-based, inclusive lines on one revision.
+export function diffSelection(file:{path:string;turn:number;written:number},detail:{before:string;after:string},
+                              range:{side:string;start:number;end:number}){
+  const {start,end,side}=range;
+  const lines=(side==="old"?detail.before:detail.after).split("\n");
+  if(start<0||end<start||end>=lines.length)return;
+  const body=lines.slice(start,end+1).join("\n");
+  if(!body.trim())return;
+  const label=file.path+" · #"+file.turn+" 版本 "+file.written+" · "+(side==="old"?"修改前":"修改后")+" L"+(start+1)+(end===start?"":"–"+(end+1));
+  return {key:"diff-"+file.written,label,body,turn:file.turn};
+}

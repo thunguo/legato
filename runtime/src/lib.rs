@@ -21,9 +21,11 @@ mod interaction;
 mod media;
 mod memory;
 mod mix;
+pub mod objectives;
 pub mod outcomes;
 mod probe;
 mod quota;
+mod recall;
 mod resources;
 mod review;
 mod rounds;
@@ -82,3 +84,6 @@ mod engineering_tests;
 
 #[cfg(test)]
 mod outcome_tests;
+
+#[cfg(test)]
+mod goal_tests;

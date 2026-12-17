@@ -811,3 +811,63 @@ fn restore_checks_live_versions_and_unknown_manual_edits() {
         assert_eq!(read("fixed"), "initial manual");
     }
 }
+
+#[test]
+fn two_late_graphs_return_to_their_own_task_and_honor_exclusion() -> anyhow::Result<()> {
+    use crate::{objectives, recall};
+    let (_tmp, mut db) = setup();
+    let a = objectives::action(
+        &mut db,
+        &json!({"action":"create","session":1,"title":"login"}),
+    )?["current"]
+        .clone();
+    let left = start(&mut db, graph(vec![step("first", "read", &[])]));
+    let right = start(&mut db, graph(vec![step("second", "read", &[])]));
+    let j1 = task(&mut db);
+    let j2 = task(&mut db);
+    assert_ne!(j1.sid, j2.sid);
+    let b = objectives::action(
+        &mut db,
+        &json!({"action":"create","session":1,"title":"docs"}),
+    )?["current"]
+        .clone();
+    assert!(recall::lookup(&db.db, &j1, &json!({"kind":"message"})).is_err());
+    done(&mut db, &j2, "private-workflow-two");
+    done(&mut db, &j1, "private-workflow-one");
+    db.advance()?;
+    assert_eq!(db.show(1)?["goals"]["current"], b);
+    assert_eq!(
+        db.show(1)?["goals"]["items"][0]["flows"],
+        json!([left, right])
+    );
+    db.enqueue(1, "claude", "doc task", "docs", false, false)?;
+    let j = task(&mut db);
+    let ctx = crate::context::select(&db.db, &j, 0)?;
+    assert!(!json!(ctx.0).to_string().contains("private-workflow"));
+    assert_eq!(
+        recall::lookup(&db.db, &j, &json!({"kind":"workflow"}))?["results"],
+        json!([])
+    );
+    done(&mut db, &j, "docs done");
+    objectives::action(&mut db, &json!({"action":"switch","session":1,"target":a}))?;
+    let blocked: i64 =
+        db.db
+            .query_row("SELECT id FROM flow_context WHERE flow=?", [right], |r| {
+                r.get(0)
+            })?;
+    db.dispatch(
+        1,
+        "codex",
+        "which",
+        "check",
+        false,
+        false,
+        &json!({"exclude":[format!("w:{blocked}")]}),
+    )?;
+    let j = task(&mut db);
+    crate::context::select(&db.db, &j, 0)?;
+    let hits = recall::lookup(&db.db, &j, &json!({"kind":"workflow"}))?;
+    assert_eq!(hits["results"].as_array().unwrap().len(), 1);
+    assert_eq!(hits["results"][0]["source"]["flow"], left);
+    Ok(())
+}

@@ -245,6 +245,10 @@ impl Client {
             self.probes.insert(key, job);
             return Ok(state);
         }
+        if op == "goal" {
+            self.previous = None;
+            return crate::objectives::action(&mut self.store, v);
+        }
         if op == "grants" {
             return crate::execution::manage(&self.store, v);
         }
@@ -591,7 +595,7 @@ impl Client {
                 if v["team"].is_array() {
                     return db.launch_round(sid, v);
                 }
-                let settings = json!({"modelSelected":v["model"].is_string() && v["effort"].is_string(),"staged":v["stage"]==true,"window":v["window"],"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
+                let settings = json!({"modelSelected":v["model"].is_string() && v["effort"].is_string(),"goal":v["goal"],"issueRef":v["issueRef"],"staged":v["stage"]==true,"window":v["window"],"images":v["images"],"terminal":v["terminal"],"refs":v["refs"],"profile":v["profile"],"route":v["route"],"exclude":v["exclude"],"access":v["access"].as_str().unwrap_or("read"),"model":v["model"],"effort":v["effort"]});
                 if v["edit"].is_object() {
                     return crate::timeline::edit(db, v, sid, &settings);
                 }

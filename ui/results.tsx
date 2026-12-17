@@ -1,3 +1,4 @@
+import {diffSelection} from "./workbench";
 import {View,Text,Scroll,List,type ListRef,signal,computed,untracked,cleanup,effect,type JSX} from "nsh";
 import {DiffView,Input,type DiffViewRef} from "nsh/base";
 import {Selector} from "./navigationMenu";
@@ -232,6 +233,12 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
    }catch(e){fail(e)}finally{busy.set(false);confirm.set(false)}
  }
  const other=()=>current()?.harness==="codex"?"claude":"codex";
+ function quoteLines(range:{side:string;start:number;end:number}){
+   const f=current(),d=doc();if(!f||!d||aggregate())return;
+   const q=diffSelection(f,d,range);
+   if(q)c.selection(q.key,q.label,q.body,q.turn);
+   else notice.set("该行没有可引用的文本");
+ }
  function askAbout(fix:boolean,quick=false){
    const e=current(),d=doc();if(!e||!d||c.multi()||c.lineDraft()||c.wf.intent()>=0){error.set("请先完成当前编排或行内提问，再选择单个执行者");return;}
    const label=e.path+" · #"+e.turn+" · "+(side()==="old"?"原文件":"修改后")+" L"+line();
@@ -278,6 +285,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
     <DiffView ref={r=>{ref=r}} testID="patch" oldValue={aggregate()&&d().cumulative?d().cumulative!.before:d().before} newValue={d().after} ignoreWhitespace={whitespace()}
       language={current()?.path} layout={place().split?"split":"unified"} lineNumbers fontSize={12} lineHeight={21} fontFamily="Menlo" softWrap selectLineOnPress
       onScroll={e=>{if(valid()&&Math.abs((place().offset||0)-e.offset.y)>12)c.rememberResult({offset:e.offset.y})}}
+      onLineSelectionChange={e=>{if(e.range)quoteLines(e.range)}}
       onLineNumberPress={e=>{if(aggregate()){notice.set("切到单轮差异后可选行评论");return}line.set(e.line.number);side.set(e.line.side);comment.set(true);showPart.set(false);confirm.set(false);if(draft())changeNote(draft())}}
       style={{flex:1,minHeight:55}}/>
     <View style={{borderTopWidth:1,borderColor:t().line,padding:12,gap:9}}>
@@ -286,6 +294,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
        <Input testID="diff-comment" placeholder="写下问题或修改要求…" multiline value={draft()} onChange={e=>changeNote(e.value)} style={{...field(),height:60}}/>
        <View style={{...row,gap:6,flexWrap:"wrap"}}>
         <Button label="取消" action={()=>comment.set(false)}/>
+        <If when={!aggregate()}><Button id="quote-diff-line" label="引用此行" action={()=>quoteLines({side:side(),start:line()-1,end:line()-1})}/></If>
         <Button label="追问" disabled={!draft().trim()} action={()=>askAbout(false)}/>
         <Button label="请求修复" disabled={!draft().trim()} action={()=>askAbout(true)}/>
        </View>

@@ -17,7 +17,7 @@ from pathlib import Path
 from outcome_ui import create
 
 if sys.platform != "darwin" or not __debug__ or len(sys.argv) != 3:
-    raise SystemExit("Run on macOS with paths to the 0.14.1 and 0.15.1 executables")
+    raise SystemExit("Run on macOS with paths to the 0.14.1 and 0.17.1 executables")
 old, new = (Path(v).resolve(strict=True) for v in sys.argv[1:])
 
 with tempfile.TemporaryDirectory(prefix='legato-staged-') as tmp:
@@ -39,10 +39,10 @@ with tempfile.TemporaryDirectory(prefix='legato-staged-') as tmp:
     assert all(t['options']['staged'] for t in latest['turns'])
     assert len(list(folder.glob('before-v015-*.sqlite3')))==1
     with sqlite3.connect(folder/'legato.sqlite3') as db:
-        assert db.execute('pragma user_version').fetchone()[0]==15
+        assert db.execute('pragma user_version').fetchone()[0]==16
         assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
         assert db.execute('pragma foreign_key_check').fetchall()==[]
-    print('0.14.1 -> 0.15.1: backup checked, ordered staged instructions, effort, checklist and policy preserved, no dispatch')
+    print('0.14.1 -> 0.17.1: backup checked, ordered staged instructions, effort, checklist and policy preserved, no dispatch')
 
 with tempfile.TemporaryDirectory(prefix='legato-compare-') as tmp:
     base=Path(tmp)

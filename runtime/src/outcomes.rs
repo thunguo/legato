@@ -44,7 +44,7 @@ fn validate_team(p: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn load(db: &Connection, owner: i64, anchor: i64) -> Result<Value> {
+pub(crate) fn load(db: &Connection, owner: i64, anchor: i64) -> Result<Value> {
     ensure!(context::public(db, owner)?, "请选择项目会话");
     let root:String=db.query_row("SELECT s.cwd FROM sessions s JOIN turns t ON t.session=s.id WHERE t.id=? AND s.id=? AND t.state IN ('done','failed','cancelled','unknown')
     AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.anchor=t.id AND g.state NOT IN ('done','dismissed','failed'))",params![anchor,owner],|r|r.get(0)).context("请先等待本轮结束")?;
@@ -53,7 +53,7 @@ fn load(db: &Connection, owner: i64, anchor: i64) -> Result<Value> {
     ensure!(doc["root"] == root, "任务的主项目已变化，请切回原目录");
     Ok(doc)
 }
-fn save(db: &Connection, d: &mut Value) -> Result<()> {
+pub(crate) fn save(db: &Connection, d: &mut Value) -> Result<()> {
     d["rev"] = json!(n(&d["rev"]) + 1);
     db.execute("INSERT INTO outcomes VALUES(?,?,?,?,?) ON CONFLICT(anchor) DO UPDATE SET doc=excluded.doc,rev=excluded.rev",params![n(&d["anchor"]),n(&d["owner"]),s(&d["root"]),n(&d["rev"]),&*d])?;
     db.execute(
@@ -126,7 +126,7 @@ pub(crate) fn empty_suite(command: &str, output: &str) -> bool {
         _ => false,
     }
 }
-fn job_data(db: &Connection, d: &Value) -> Result<Vec<Value>> {
+pub(crate) fn job_data(db: &Connection, d: &Value) -> Result<Vec<Value>> {
     let mut data=rows(db,"SELECT json_object('turn',j.turn,'point',j.point,'kind',j.kind,'batch',j.batch,'slot',j.slot,'meta',json(j.meta),'state',t.state,'harness',t.harness,'error',t.error,
  'reply',(SELECT body FROM messages WHERE turn=t.id AND role='assistant' ORDER BY seq DESC LIMIT 1),
  'test',json((SELECT data FROM events WHERE turn=t.id AND kind='check' ORDER BY id DESC LIMIT 1)))
@@ -312,7 +312,7 @@ fn spawn(db: &Connection, d: &Value, meta: &Value, prompt: &str) -> Result<i64> 
     record(db, d, meta, t)?;
     Ok(t)
 }
-fn record(db: &Connection, d: &Value, meta: &Value, t: i64) -> Result<()> {
+pub(crate) fn record(db: &Connection, d: &Value, meta: &Value, t: i64) -> Result<()> {
     let mut m = meta.clone();
     m["items"] = d["items"].clone();
     m["members"] = d["members"].clone();
@@ -547,9 +547,10 @@ fn follow(db: &Connection, home: &std::path::Path, d: &mut Value, v: &Value) -> 
         &uid(),
         false,
         false,
-        &json!({"access":if fix{"ask"}else{"read"},"submitted":display}),
+        &json!({"access":if fix{"ask"}else{"read"},"submitted":display,"viaOutcome":true}),
     )?;
     let tid = n(&t["turn"]);
+    crate::objectives::assign(db, tid, crate::objectives::assigned(db, n(&d["anchor"]))?)?;
     if fix {
         d["members"].as_array_mut().unwrap().push(json!(tid));
     }
@@ -641,6 +642,10 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
         "member" => {
             let id = n(&v["member"]);
             ensure!(id != anchor, "不能移除任务起点");
+            ensure!(
+                crate::objectives::assigned(&db, id)? == crate::objectives::assigned(&db, anchor)?,
+                "请先将两轮归入同一任务"
+            );
             load(&db, sid, id)?;
             let members = d["members"].as_array_mut().unwrap();
             if members.contains(&json!(id)) {

@@ -484,3 +484,36 @@ fn discussion_keeps_picture_once_on_main_timeline_and_once_per_speaker() {
         v["images"]
     );
 }
+
+#[test]
+fn pending_choice_does_not_capture_the_other_task_or_its_composer() {
+    let (_tmp, mut db) = setup();
+    let (a, b) = two(&mut db);
+    complete(&mut db, &a, "candidate-a");
+    complete(&mut db, &b, "candidate-b");
+    db.advance().unwrap();
+    let goal = crate::objectives::action(
+        &mut db,
+        &json!({"action":"create","session":1,"title":"new"}),
+    )
+    .unwrap()["current"]
+        .clone();
+    assert!(
+        db.round_action(
+            1,
+            &json!({"action":"follow","goal":goal,"text":"other task"})
+        )
+        .is_err()
+    );
+    db.enqueue(1, "codex", "new prompt", "fresh", false, false)
+        .unwrap();
+    let j = db.claim().unwrap().unwrap();
+    assert_eq!(j.sid, 1);
+    assert_eq!(crate::objectives::assigned(&db.db, j.id).unwrap(), goal);
+    complete(&mut db, &j, "done");
+    let r = db
+        .round_action(1, &json!({"action":"adopt","member":b.sid,"turn":b.id}))
+        .unwrap();
+    assert_eq!(r["goal"], 0);
+    assert_eq!(crate::objectives::focus(&db.db, 1).unwrap().0, goal);
+}

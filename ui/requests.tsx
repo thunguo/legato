@@ -23,7 +23,7 @@ export function Inbox(p:Props){
     for(const r of c.data().rescues||[])append("rescue-"+r.turn,r.title,"待接管 · "+nameOf(r.harness)+" → "+nameOf(r.target));
     for(const q of c.data().inbox)append(requestKey(q),
       q.outcome==="check"?q.prompt:q.fields[0]?.question||q.title,
-      jobName(q)+(q.task?" · #"+q.task:"")+" · "+q.title,c.asking(q.id));
+      jobName(q)+(q.goalTitle?" · "+q.goalTitle:"")+(q.task?" · #"+q.task:"")+" · "+q.title,c.asking(q.id));
     for(const q of c.data().work.inbox)append(flowKey(q),q.step.title,q.title,!!q.step.consult);
     for(const m of c.data().pendingMemory)append("memory-"+m.id,m.body,"确认个人记忆");
     for(const r of c.decisions())append("review-"+r.id,r.reason||"审查结果","持续审查 · "+folderName(r.root));
@@ -32,6 +32,9 @@ export function Inbox(p:Props){
     return [...list.values()].sort((a,b)=>Number(a.waiting)-Number(b.waiting));
   });
   // Choose only on first entry. Never move another decision under the pointer on refresh.
+  // A completed request can disappear while the user is back in chat.
+  // Only choose a replacement on entry. Never switch cards on a live refresh.
+  if(c.inboxKey() && items().length && !items().some(i=>i.key===c.inboxKey()))c.inboxKey.set("");
   const active=computed(()=>c.inboxKey()||items()[0]?.key||"");
   effect(()=>{if(!c.inboxKey()&&active())c.inboxKey.set(active())});
   function select(key:string){

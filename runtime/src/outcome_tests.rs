@@ -352,3 +352,266 @@ fn empty_test_suites_are_not_evidence_of_acceptance() {
     ));
     assert!(empty_suite("python3 -m unittest", "Ran 0 tests in 0.000s"));
 }
+
+fn completed_batch(db: &mut Store) -> Result<()> {
+    let rev = view(db)?["doc"]["rev"].as_i64().unwrap();
+    review(db, rev)?;
+    for answer in [A, B] {
+        let j = db.claim()?.unwrap();
+        db.commit(&j, "fixture", &format!("review-{}", j.id), answer)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_fix_binds_frozen_review_and_rechecks_files() -> Result<()> {
+    for h in ["codex", "claude"] {
+        let (temp, mut db) = setup()?;
+        send(&mut db, "add", 0, json!({"title":"legacy-X99"}))?;
+        completed_batch(&mut db)?;
+        db.dispatch(
+            1,
+            h,
+            "只修第二条，保留旧接口",
+            "apply",
+            false,
+            false,
+            &json!({"access":"ask"}),
+        )?;
+        let j = db.claim()?.unwrap();
+        let sent = crate::context::select(&db.db, &j, 0)?.0;
+        let target = sent.iter().find(|x| x["key"] == "active-goal").unwrap()["body"]
+            .as_str()
+            .unwrap();
+        assert!(
+            target.contains("second") && target.contains("legacy-X99") && !target.contains("retry")
+        );
+        assert_eq!(view(&mut db)?["doc"]["members"], json!([1, j.id]));
+        guard(&db.db, j.id)?;
+        fs::write(temp.path().join("code/a.txt"), "manual\n")?;
+        assert!(guard(&db.db, j.id).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_batches_require_explicit_current_identity() -> Result<()> {
+    let (_temp, mut db) = setup()?;
+    completed_batch(&mut db)?;
+    completed_batch(&mut db)?;
+    let query = json!({"session":1,"action":"resolve","text":"只修第二条"});
+    let list = crate::objectives::action(&mut db, &query)?;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_ne!(list[0]["batch"], list[1]["batch"]);
+    assert!(
+        db.enqueue(1, "codex", "只修第二条", "auto", false, false)
+            .is_err()
+    );
+    assert!(
+        db.dispatch(
+            1,
+            "codex",
+            "只修第二条",
+            "skip",
+            false,
+            false,
+            &json!({"access":"ask","exclude":["t:1"],"issueRef":list[0]})
+        )
+        .is_err()
+    );
+    let rev = list[0]["rev"].as_i64().unwrap();
+    send(
+        &mut db,
+        "flag",
+        rev,
+        json!({"issue":list[0]["id"],"state":"ignore"}),
+    )?;
+    assert!(
+        db.dispatch(
+            1,
+            "claude",
+            "只修第二条",
+            "old",
+            false,
+            false,
+            &json!({"access":"ask","issueRef":list[1]})
+        )
+        .is_err()
+    );
+    let now = crate::objectives::action(&mut db, &query)?;
+    assert!(
+        db.dispatch(
+            1,
+            "claude",
+            "只修第二条",
+            "closed",
+            false,
+            false,
+            &json!({"access":"ask","issueRef":now[0]})
+        )
+        .is_err()
+    );
+    db.dispatch(
+        1,
+        "claude",
+        "只修第二条",
+        "correct",
+        false,
+        false,
+        &json!({"access":"ask","issueRef":now[1]}),
+    )?;
+    let j = db.claim()?.unwrap();
+    let bound: Value = db
+        .db
+        .query_row("select detail from relay where turn=?", [j.id], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(bound["id"], list[1]["id"]);
+    Ok(())
+}
+
+#[test]
+fn direct_issue_selection_without_an_ordinal_uses_the_pinned_review() -> Result<()> {
+    let (_tmp, mut store) = setup()?;
+    completed_batch(&mut store)?;
+    let choices = crate::objectives::action(
+        &mut store,
+        &json!({"session":1,"action":"resolve","text":"只修第二条"}),
+    )?;
+    let mut selected = choices[0].clone();
+    selected["snapshot"] = json!(true);
+    let opts = json!({"access":"ask","issueRef":selected});
+    assert!(
+        store
+            .dispatch(1, "claude", "只修第一条", "conflict", false, false, &opts)
+            .is_err()
+    );
+    store.dispatch(1, "claude", "请修复这里", "explicit", false, false, &opts)?;
+    let job = store.claim()?.unwrap();
+    let input = crate::context::select(&store.db, &job, 0)?.0;
+    let body = input.iter().find(|x| x["key"] == "active-goal").unwrap()["body"]
+        .as_str()
+        .unwrap();
+    assert!(body.contains("second") && !body.contains("do not retry"));
+    Ok(())
+}
+
+#[test]
+fn task_boundary_discussing_reviews_does_not_register_a_fix() -> Result<()> {
+    let (_temp, mut db) = setup()?;
+    completed_batch(&mut db)?;
+    for (i, text) in [
+        "解释第二条",
+        "第二条为什么需要修改",
+        "第二条先别修，解释一下",
+    ]
+    .iter()
+    .enumerate()
+    {
+        db.dispatch(
+            1,
+            "claude",
+            text,
+            &format!("discuss-{i}"),
+            false,
+            false,
+            &json!({"access":"ask"}),
+        )?;
+        let j = db.claim()?.unwrap();
+        assert!(
+            json!(crate::context::select(&db.db, &j, 0)?.0)
+                .to_string()
+                .contains("second")
+        );
+        assert_eq!(view(&mut db)?["doc"]["members"], json!([1]));
+        db.commit(&j, "fixture", &format!("explain-{i}"), "ok")?;
+    }
+    assert!(
+        db.dispatch(
+            1,
+            "codex",
+            "修复第九条",
+            "bad",
+            false,
+            false,
+            &json!({"access":"ask"})
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn task_boundary_decisions_prioritize_explicit_requirements() -> Result<()> {
+    let (_temp, mut db) = setup()?;
+    send(&mut db, "add", 0, json!({"title":"legacy-X99"}))?;
+    for i in 0..23 {
+        db.enqueue(
+            1,
+            "codex",
+            "another request",
+            &format!("chat-{i}"),
+            false,
+            false,
+        )?;
+        let j = db.claim()?.unwrap();
+        db.commit(&j, "fixture", &format!("talk-{i}"), "ok")?;
+    }
+    db.enqueue(1, "claude", "what was decided", "read", false, false)?;
+    let j = db.claim()?.unwrap();
+    crate::context::select(&db.db, &j, 0)?;
+    let hit = crate::recall::lookup(&db.db, &j, &json!({"kind":"decisions"}))?;
+    assert!(hit.to_string().contains("legacy-X99"));
+    Ok(())
+}
+
+#[test]
+fn multiple_pinned_issues_validate_together_before_dispatch() -> Result<()> {
+    let (_temp, mut db) = setup()?;
+    completed_batch(&mut db)?;
+    let unrelated = crate::objectives::action(
+        &mut db,
+        &json!({"session":1,"action":"resolve","text":"修改第二个函数"}),
+    )?;
+    assert_eq!(unrelated, json!([]));
+    let mut refs = vec![];
+    for text in ["修第一条", "修第二条"] {
+        let result = crate::objectives::action(
+            &mut db,
+            &json!({"action":"resolve","session":1,"text":text}),
+        )?;
+        let mut r = result[0].clone();
+        r["snapshot"] = json!(true);
+        refs.push(r);
+    }
+    let opts = json!({"access":"ask","issueRef":refs});
+    let mut stale = opts.clone();
+    stale["issueRef"][1]["rev"] = json!(10000);
+    assert!(
+        db.dispatch(1, "codex", "修复已选问题", "stale", false, false, &stale)
+            .is_err()
+    );
+    assert_eq!(view(&mut db)?["doc"]["members"], json!([1]));
+    db.dispatch(
+        1,
+        "codex",
+        "修复已选问题，不要改其他文件",
+        "both",
+        false,
+        false,
+        &opts,
+    )?;
+    let j = db.claim()?.unwrap();
+    let input = crate::context::select(&db.db, &j, 0)?.0;
+    let body = input.iter().find(|m| m["key"] == "active-goal").unwrap()["body"]
+        .as_str()
+        .unwrap();
+    let d = view(&mut db)?;
+    for r in refs {
+        let id = r["id"].as_str().unwrap();
+        assert!(body.contains(id));
+        assert_eq!(d["doc"]["flags"][id]["turn"], j.id);
+    }
+    assert_eq!(d["doc"]["members"], json!([1, j.id]));
+    Ok(())
+}

@@ -230,10 +230,10 @@ function Material(p:Props&{id:string;label:string;value:string;detail?:string;re
 }
 function Inputs(p:Props){
  const {c}=p;
- const latest=computed(()=>c.current()?.turns.slice().reverse().find(t=>t.state==="done"&&!t.round));
+ const latest=computed(()=>c.current()?.turns.slice().reverse().find(t=>c.owner(t.turn)===c.goalId()&&!c.excluded().includes("t:"+t.turn)&&t.state==="done"&&!t.round));
  const note=computed(()=>c.library().jobs[0]);
  const ask=signal(false),full=signal(false);
- const rounds=computed(()=>c.stream().filter(t=>t.state==="done"&&(!t.round||t.round.state==="done")).slice().reverse());
+ const rounds=computed(()=>c.stream().filter(t=>c.owner(t.turn)===c.goalId()&&t.state==="done"&&(!t.round||t.round.state==="done")).slice().reverse());
  const detail=(m:InputItem)=>{
    if(m.role==="automation")return "自动化规则 · V"+m.rev+" · 启动时快照";
    if(m.flow)return "工作流 #"+m.flow+" · 节点 "+m.node+" · V"+m.rev;

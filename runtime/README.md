@@ -1,10 +1,29 @@
-# Legato Runtime 0.16.1
+# Legato Runtime 0.17.1
 
-[0.16 的界面更新](../docs/product/v0.16.md)沿用 0.15.1 的本地协议与数据库结构 15。切换到新版前，请等任务结束并在旧客户端停止 Runtime。
+[任务接续](../docs/product/v0.17.md)使用结构 16。升级前先等当前任务结束，停止旧 Runtime 并退出旧客户端。从 0.16.1 首次打开时会备份 `before-v017-*.sqlite3`。不要同时运行两个版本。
+
+## 会话任务与原文查询
+
+示例使用临时会话 1。任务号来自 `current` 或 `items[].id`，普通对话的编号为 0。写操作可携带 `goal` 和 `epoch` 防止覆盖已变化的归属。拆分与合并保留原轮次、工作流与派发回执。
+
+```sh
+legato-runtime goal '{"action":"list","session":1}'
+legato-runtime goal '{"action":"create","session":1,"title":"登录兼容","turns":[1]}'
+legato-runtime goal '{"action":"resolve","session":1,"text":"只修第二条","exclude":[]}'
+legato-runtime goal '{"action":"switch","session":1,"target":0}'
+```
+
+`split` 需要选中的 `turns` 或 `flows`，`link` 把选中记录归入 `target`，`merge` 将当前任务合入 `target`。`dismiss` 忽略指定 `turn` 的任务建议。`revoke` 从当前任务正在执行的历史查询中移除指定材料。下一次使用对应的原生线程时会重建上下文。
+
+主输入框发送时可用 `issueRef` 传入选中的意见对象或同一批次的对象数组。每个对象携带 `id`、`batch` 和 `rev`，手动勾选时带 `snapshot: true`。任一对象过期或归属不符会回滚整次派发。关联修复与操作授权单独检查。普通讨论保留处理状态。并行结果的采纳回执含来源 `goal`，输入框的插话和追问也带当前任务号。
+
+Codex 和 Claude Code 的公开主会话可调用 `legato_history`。参数 `kind` 为 `search`、`message`、`decisions`、`changes`、`reviews`、`tests` 或 `workflow`。`query` 为字面文本，`id` 为返回的来源标识，不使用时传空串。每次最多返回 20 项。搜索命中可能是片段，按 `id` 读取可用原文，用 `excerpt` 和返回状态区分。`suggest` 仅在本地登记一个任务标题建议，用户主动采纳才建立任务。
+
+运行时按实际执行中的轮次确定会话、项目集合、任务和排除项，拒绝使用工具参数切换作用域。工作流子进程、并行候选和私有审查进程不暴露此工具。完整检索内容不写入工具事件，事件保存操作类型、状态及来源标识。检索无权触发命令、重用旧审批或修改文件。排除和撤权不能收回之前已发给服务的内容。
 
 ## 修改、审查与验收
 
-数据库结构 15。从 0.15.0 首次升级会保存 `before-v0151-*.sqlite3`。从结构 13 首次升级会在数据目录保存 `before-v015-*.sqlite3`，完整步骤见 [macOS 使用说明](../docs/macos.md)。先等待旧任务结束并停止旧 Runtime。下面使用示例项目会话 1 的第 1 轮。
+数据库结构 16。从 0.15.0 首次升级会保存 `before-v0151-*.sqlite3`。从结构 13 首次升级会在数据目录保存 `before-v015-*.sqlite3`，完整步骤见 [macOS 使用说明](../docs/macos.md)。先等待旧任务结束并停止旧 Runtime。下面使用示例项目会话 1 的第 1 轮。
 
 ```sh
 legato-runtime changes '{"session":1,"turn":1,"action":"index","scope":"turn"}'

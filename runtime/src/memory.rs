@@ -146,11 +146,17 @@ fn view(db: &Connection, root: &str, sid: i64, v: &Value) -> Result<Value> {
         .optional()?;
     let jobs = rows(
         db,
-        "SELECT json_object('turn',j.turn,'original',j.original,'status',j.status,'detail',j.detail,'harness',t.harness,'state',t.state) FROM memory_jobs j JOIN turns t ON t.id=j.turn WHERE j.owner=? ORDER BY j.turn DESC LIMIT 5",
+        "SELECT json_object('turn',j.turn,'original',j.original,'status',j.status,'detail',j.detail,'harness',t.harness,'state',t.state) FROM memory_jobs j JOIN turns t ON t.id=j.turn LEFT JOIN goal_turn g ON g.turn=j.original WHERE j.owner=?1 AND coalesce(g.goal,0)=coalesce((SELECT current FROM goal_focus WHERE owner=?1),0) ORDER BY j.turn DESC LIMIT 5",
         [sid],
     )?;
-    let items = context::materials(db, sid, root)?;
-    let preview = context::combine(context::history(db, sid, 0)?, items.clone(), &v["exclude"]);
+    let (_, _, foreign) = crate::objectives::scope(db, sid, 0, &Value::Null)?;
+    let mut skip = foreign.clone();
+    skip.as_array_mut()
+        .unwrap()
+        .extend(v["exclude"].as_array().into_iter().flatten().cloned());
+    let mut items = context::materials(db, sid, root, &skip)?;
+    items.retain(|m| !foreign.as_array().unwrap().contains(&m["key"]));
+    let preview = context::combine(context::history(db, sid, 0)?, items.clone(), &skip);
     let (input, compressed) = crate::db::compact(preview);
     let bytes: usize = input.iter().map(|r| s(&r["body"]).len()).sum();
     let groups = rows(
@@ -209,6 +215,11 @@ impl Store {
             }
             "extract" => {
                 let original = num(&v["turn"]);
+                ensure!(
+                    crate::objectives::assigned(&db, original)?
+                        == crate::objectives::check_focus(&db, sid, v)?,
+                    "请在原任务中提取记忆"
+                );
                 result["turn"] = json!(extract(&db, &self.home, sid, original, s(&v["harness"]))?);
             }
             _ => bail!("未知记忆操作"),

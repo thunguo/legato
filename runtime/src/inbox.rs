@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 impl Store {
     pub fn inbox(&self) -> Result<Value> {
-        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),'title',coalesce(ps.title,s.title),'flow',w.id,'run',j.run,'node',j.node,'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'outcome',oj.kind,'task',oj.anchor,
+        let mut st=self.db.prepare("SELECT json_object('id',q.id,'session',coalesce(rj.owner,z.owner,w.owner,g.parent,t.session),'title',coalesce(ps.title,s.title),'goalTitle',(SELECT name.title FROM goals name WHERE name.id=coalesce((SELECT goal FROM goal_flow WHERE flow=w.id),(SELECT goal FROM goal_turn WHERE turn=coalesce(oj.anchor,g.anchor,t.id)))),'flow',w.id,'run',j.run,'node',j.node,'slot',b.slot,'anchor',b.anchor,'turn',t.id,'harness',t.harness,'outcome',oj.kind,'task',oj.anchor,
         'prompt',CASE WHEN oj.kind='review' THEN '只读审查 · '||json_extract(oj.meta,'$.role')
                       WHEN oj.kind='extract' THEN '提取验收标准'
                       WHEN oj.kind='merge' THEN '汇总审查意见'

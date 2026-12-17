@@ -80,8 +80,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 15, "此数据目录需要更高版本的 Runtime");
-        if version < 15 {
+        ensure!(version <= 16, "此数据目录需要更高版本的 Runtime");
+        if version < 16 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -96,7 +96,9 @@ impl Store {
             } else {
                 let backup = home.join(format!(
                     "before-{}-{}.sqlite3",
-                    if version == 14 {
+                    if version == 15 {
+                        "v017"
+                    } else if version == 14 {
                         "v0151"
                     } else if version == 13 {
                         "v015"
@@ -162,7 +164,10 @@ impl Store {
             if version < 14 {
                 db.execute_batch(include_str!("v14.sql"))?;
             }
-            db.execute_batch(include_str!("v15.sql"))?;
+            if version < 15 {
+                db.execute_batch(include_str!("v15.sql"))?;
+            }
+            db.execute_batch(include_str!("v16.sql"))?;
             // Resumed Codex threads retain their original tool schemas.
             if (10..12).contains(&version) {
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
@@ -332,7 +337,7 @@ impl Store {
         tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
         let busy=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=? AND state IN ('running','waiting','queued','blocked'))",[sid],|r|r.get::<_,bool>(0))?;
         ensure!(
-            queue || (!busy && !tx.query_row("SELECT EXISTS(SELECT 1 FROM rounds WHERE parent=? AND state IN ('queued','running','paused','choice'))",[sid],|r|r.get::<_,bool>(0))?),
+            queue || (!busy && !tx.query_row("SELECT EXISTS(SELECT 1 FROM rounds WHERE parent=?1 AND (state IN ('queued','running') OR (state IN ('paused','choice') AND coalesce((SELECT goal FROM goal_turn WHERE turn=anchor),0)=coalesce((SELECT current FROM goal_focus WHERE owner=?1),0))))",[sid],|r|r.get::<_,bool>(0))?),
             "会话已有任务。要等待前序结果，请显式传入 --queue"
         );
         let blocked = tx.query_row(
@@ -353,6 +358,7 @@ impl Store {
             "INSERT INTO run_options(turn,settings) VALUES(?,?)",
             params![id, options],
         )?;
+        crate::objectives::bind(tx, sid, id, prompt, &options)?;
         if options["staged"] == true {
             ensure!(access != "full", "排队任务不能预设完全访问");
             tx.execute("UPDATE turns SET state='blocked' WHERE id=?", [id])?;
@@ -366,7 +372,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
             WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND (u.state IN ('running','waiting') OR u.state='blocked' AND NOT EXISTS(SELECT 1 FROM lanes WHERE turn=t.id AND solo=1) AND coalesce((SELECT pos FROM lanes WHERE turn=u.id),u.id)<coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)))
-            AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND g.state IN ('queued','running','paused','choice'))
+            AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND (g.state IN ('queued','running') OR (g.state IN ('paused','choice') AND coalesce((SELECT goal FROM goal_turn WHERE turn=g.anchor),0)=coalesce((SELECT goal FROM goal_turn WHERE turn=t.id),0))))
             ORDER BY coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id) LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
         if let Some(j) = &mut job {
             if !crate::hub::list(&j.options["refs"]).is_empty() {
@@ -597,6 +603,7 @@ impl Store {
             "SELECT json_object('seq',m.seq,'turn',m.turn,'harness',t.harness,'role',m.role,'body',m.body) FROM messages m JOIN turns t ON t.id=m.turn WHERE t.session=? ORDER BY m.seq",
             [sid],
         )?);
+        data["goals"] = crate::objectives::view(&tx, sid)?;
         crate::guidance::decorate(&tx, sid, &mut data)?;
         crate::continuity::decorate(&tx, sid, &mut data)?;
         data["activity"] = Value::Array(rows(

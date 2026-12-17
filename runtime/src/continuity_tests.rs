@@ -181,9 +181,9 @@ fn task_history_preserves_user_changes_and_separates_branch() -> Result<()> {
             .contains("check V1 and V2")
     );
     db.create("branch", None)?;
-    tasks::fork(&db.db, 1, 2, 0)?;
+    tasks::fork(&db.db, 1, 2, 0, &json!([]), &Default::default())?;
     assert_eq!(tasks::current(&db.db, 2)?["rev"], 0);
-    tasks::fork(&db.db, 1, 2, 2)?;
+    tasks::fork(&db.db, 1, 2, 2, &json!([]), &Default::default())?;
     v["action"] = json!("accept");
     v["revision"] = json!(3);
     control(&mut db, &v)?;

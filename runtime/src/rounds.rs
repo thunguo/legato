@@ -183,12 +183,17 @@ pub(crate) fn view(db: &Connection, anchor: i64) -> Result<Option<Value>> {
     Ok(Some(g))
 }
 
+#[cfg(test)]
 pub(crate) fn context(db: &Connection, sid: i64, partial: bool, exclude: &Value) -> Result<Value> {
-    let mut seed = crate::context::seed(db, sid, exclude)?;
+    let (_, _, skip) = crate::objectives::scope(db, sid, 0, exclude)?;
+    scoped_context(db, sid, partial, &skip)
+}
+fn scoped_context(db: &Connection, sid: i64, partial: bool, exclude: &Value) -> Result<Value> {
+    let mut seed = crate::context::seed_scoped(db, sid, exclude)?;
     if partial {
         let activity = rows(
             db,
-            "SELECT json_object('prompt',t.prompt,'harness',t.harness,'turn',t.id,'images',json((SELECT json_extract(settings,'$.images') FROM run_options WHERE turn=t.id))) FROM turns t LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor WHERE coalesce(g.parent,t.session)=? AND t.state IN ('running','waiting') ORDER BY t.id",
+            "SELECT json_object('prompt',t.prompt,'harness',t.harness,'turn',coalesce(b.anchor,t.id),'images',json((SELECT json_extract(settings,'$.images') FROM run_options WHERE turn=t.id))) FROM turns t LEFT JOIN members b ON b.session=t.session LEFT JOIN rounds g ON g.anchor=b.anchor WHERE coalesce(g.parent,t.session)=? AND t.state IN ('running','waiting') ORDER BY t.id",
             [sid],
         )?;
         for a in activity {
@@ -249,12 +254,12 @@ pub(crate) fn prepare(db: &Connection, home: &Path, g: &Value) -> Result<()> {
     let root = Path::new(text(&g["cwd"]));
     let base = copies::folder(home, root, text(&g["token"])).join("base");
     copies::snapshot(root, &base, home)?;
-    let seed = context(
-        db,
-        sid,
-        g["meta"]["immediate"] == true,
-        &g["meta"]["exclude"],
-    )?;
+    let (goal, _, skip) = crate::objectives::scope(db, sid, anchor, &g["meta"]["exclude"])?;
+    let mut seed = scoped_context(db, sid, g["meta"]["immediate"] == true, &skip)?;
+    if let Some(m) = crate::objectives::material(db, sid, anchor, goal, &skip)? {
+        seed.as_array_mut().unwrap().push(m);
+    }
+
     db.execute(
         "UPDATE rounds SET seed=? WHERE anchor=?",
         params![seed, anchor],
@@ -428,7 +433,7 @@ pub(crate) fn launch_tx(tx: &Connection, home: &Path, sid: i64, v: &Value) -> Re
         }
         validate(p, !Path::new(&root).starts_with(home.join("scratch")))?;
     }
-    let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=?1 AND state IN ('queued','running','waiting','blocked') UNION ALL SELECT 1 FROM rounds WHERE parent=?1 AND state IN ('queued','running','paused'))",[sid],|r|r.get(0))?;
+    let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=?1 AND state IN ('queued','running','waiting','blocked') UNION ALL SELECT 1 FROM rounds WHERE parent=?1 AND (state IN ('queued','running') OR (state='paused' AND coalesce((SELECT goal FROM goal_turn WHERE turn=anchor),0)=coalesce((SELECT current FROM goal_focus WHERE owner=?1),0))))",[sid],|r|r.get(0))?;
     ensure!(
         !busy || immediately || v["queue"] == true,
         "会话仍有任务，请选择排队或立即并行"
@@ -440,6 +445,13 @@ pub(crate) fn launch_tx(tx: &Connection, home: &Path, sid: i64, v: &Value) -> Re
         params![sid, Uuid::new_v4().to_string(), h, ask],
     )?;
     let anchor = tx.last_insert_rowid();
+    crate::objectives::bind(
+        tx,
+        sid,
+        anchor,
+        ask,
+        &json!({"goal":v["goal"],"issueRef":v["issueRef"],"exclude":v["exclude"],"access":"read"}),
+    )?;
     let meta = json!({"team":team,"images":v["images"],"refs":v["refs"],"exclude":v["exclude"],"immediate":immediately,"queued":v["queue"]==true,"limit":team.len()*2+1,"steps":0});
     tx.execute(
         "INSERT INTO rounds(anchor,parent,mode,state,token,meta) VALUES(?,?,?,'queued',?,?)",
@@ -494,7 +506,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let g = header(&tx, anchor)?;
             let outcome = if g["state"] == "queued" {
-                let wait:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=?1 AND id<?2 AND state IN ('queued','running','waiting','blocked') UNION ALL SELECT 1 FROM rounds WHERE parent=?1 AND anchor<?2 AND (state IN ('queued','running','paused') OR (?3 AND state='choice')))",params![id(&g["session"]),anchor,g["meta"]["queued"]==true],|r|r.get(0))?;
+                let wait:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=?1 AND id<?2 AND state IN ('queued','running','waiting','blocked') UNION ALL SELECT 1 FROM rounds WHERE parent=?1 AND anchor<?2 AND (state IN ('queued','running') OR ((state='paused' OR (?3 AND state='choice')) AND coalesce((SELECT goal FROM goal_turn WHERE turn=anchor),0)=coalesce((SELECT goal FROM goal_turn WHERE turn=?2),0))))",params![id(&g["session"]),anchor,g["meta"]["queued"]==true],|r|r.get(0))?;
                 if wait {
                     continue;
                 }
@@ -568,7 +580,14 @@ impl Store {
         let selected = id(&v["member"]);
         let team = participants(&tx, anchor)?;
         let target = team.iter().find(|m| id(&m["session"]) == selected);
-        let mut result = json!({"session":sid,"anchor":anchor});
+        let goal = crate::objectives::assigned(&tx, anchor)?;
+        if v["goal"].is_number() {
+            ensure!(
+                crate::objectives::check_focus(&tx, sid, v)? == goal,
+                "这轮回答属于另一任务，请重新选择"
+            );
+        }
+        let mut result = json!({"session":sid,"anchor":anchor,"goal":goal});
         ensure!(!matches!(status, "done" | "dismissed"), "该请求已处理");
         if op == "mixPreview" {
             ensure!(

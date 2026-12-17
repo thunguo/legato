@@ -2,6 +2,7 @@ import {ExecutionToggle,FailureDetail,StatusIcon} from "./executionView";
 import {operationTitle,progressLabel,resultLabel} from "./execution";
 import {composerSurface,StateLine} from "./surfaces";
 import { Request, pendingLabel } from "./interaction";
+import {Goals} from "./goals";
 import {Organizer,Recovery} from "./continuity";
 import {receiveFiles} from "./attachments";
 import {ResultSummary} from "./results";
@@ -47,7 +48,7 @@ function Composer(p:Props) {
   });
   effect(()=>{c.target();c.cwd();c.sid();void c.choicesForProject();});
   const canSend=()=>!suggest.composing()&&!c.importing()&&!c.importIssues().length&&!c.imageWarning()&&!c.classifying()&&c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
-  const running=computed(()=>c.jobs().find(j=>!j.anchor&&(j.state==="running"||j.state==="waiting")));
+  const running=computed(()=>c.jobs().find(j=>c.owner(j.turn)===c.goalId()&&!j.anchor&&(j.state==="running"||j.state==="waiting")));
   const stopping=()=>!!running()&&!c.draft().trim();
   const submit=singleAction(()=>{
     const job=running();
@@ -61,6 +62,7 @@ function Composer(p:Props) {
   });
   effect(()=>{if(!c.draft())height.set(48);});
   return <View style={{...column,gap:9}}>
+    <Goals c={c}/>
     <Organizer c={c}/>
     <Choices/>
     <If when={c.desk().projects.length>1}><View focusVisibleStyle={ring(true)} role="button" testID="composer-projects" onPress={()=>c.manage()} style={{...row,gap:6,paddingHorizontal:10}}>
@@ -84,6 +86,9 @@ function Composer(p:Props) {
       </View>
     </If>
     <If when={c.lineDraft()}><View style={row}><Text style={{...muted(),flex:1}}>行级请求 · 已保留原草稿</Text><Button label="返回草稿" action={c.restoreLine}/></View></If>
+    <If when={c.sid()&&c.budgetTargets().some(a=>!["codex","claude","auto"].includes(a.harness))}>
+      <Text style={{...muted(11),paddingHorizontal:9}}>当前执行者不支持查回历史原文。可用「+」手动引用需要的材料。</Text>
+    </If>
     <If when={c.transfer()}>
       <View style={{...row,gap:7,paddingHorizontal:10}}>
         <Icon name="corner_down_right" size={14} color={t().blue}/>
@@ -215,8 +220,8 @@ function TerminalMessage(p:{value:string}){
     </View>
   }</If>
 }
-function Body(p:{value:string}) {
-  return <TextView markdown={p.value} selectable links="report" options={{math:true,html:false,images:false,links:false,preserveLineBreaks:true}}
+function Body(p:{value:string;quote?:(text:string)=>void}) {
+  return <TextView markdown={p.value} selectable onSelectionChange={e=>{if(e.text&&!e.dragging)p.quote?.(e.text)}} links="report" options={{math:true,html:false,images:false,links:false,preserveLineBreaks:true}}
     codeBlockLanguageLabel codeBlockScrollbar tableScrollbar
     styles={{root:{...text(15,400,t().copy),lineHeight:24},paragraph:{...text(15,400,t().copy),lineHeight:24},
       heading:{...text(17,600),lineHeight:26},code:{fontFamily:"Menlo",fontSize:13,color:t().blue},
@@ -417,7 +422,7 @@ function Conversation(p:Props) {
               }</Each>
               <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
                 <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
-                  <If when={turn().options.terminal} else={<Body value={m().body}/>}>
+                  <If when={turn().options.terminal} else={<Body value={m().body} quote={v=>c.selection("reply-"+m().seq,"回答 #"+turn().turn+" · 消息 "+m().seq,v,turn().turn)}/>}>
                     <TerminalMessage value={m().body}/>
                   </If>
                 </If>

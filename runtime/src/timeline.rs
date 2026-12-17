@@ -214,6 +214,14 @@ fn branch(
         matches!(kind, "dialog" | "work" | "history"),
         "分支方式无效"
     );
+    let source = edit.map(|(turn, _, _)| turn).unwrap_or_default();
+    let (goal, _, skip) = crate::objectives::scope(&db, sid, source, &Value::Null)?;
+    if let Some((_, _, settings)) = edit {
+        ensure!(
+            crate::objectives::check_focus(&db, sid, settings)? == goal,
+            "请切换回原任务再编辑消息"
+        );
+    }
     let mut cutoff = v["seq"].as_i64().unwrap_or(seq(&db, sid)?);
     let paths = if kind == "history" {
         let (at, paths) = manifest(&db, sid, point)?;
@@ -276,6 +284,9 @@ fn branch(
         let mut old = 0;
         let mut turn = 0;
         for m in messages {
+            if list(&skip).contains(&json!(format!("t:{}", m["turn"]))) {
+                continue;
+            }
             if old != m["turn"] {
                 old = m["turn"].as_i64().unwrap();
                 db.execute("INSERT INTO turns(session,client_key,harness,prompt,state,ended,plan_mode) SELECT ?,?,harness,prompt,'done',unixepoch(),plan_mode FROM turns WHERE id=?",params![new,Uuid::new_v4().to_string(),old])?;
@@ -293,15 +304,15 @@ fn branch(
                 params![turn, s(&m["role"]), s(&m["body"])],
             )?;
         }
-        crate::tasks::fork(&db, sid, new, cutoff)?;
+        crate::tasks::fork(&db, sid, new, cutoff, &skip, &keys)?;
         inherited.extend(rows(&db,"INSERT INTO memories(scope,root,owner,body,state,source)
             SELECT 'session','',?,body,'active',json_object('session',?,'manual',1,'inherited','m:'||id)
             FROM memories WHERE scope='session' AND owner=? AND state='active' AND id IN (SELECT memory FROM memory_start WHERE after_seq<=?)
             RETURNING json_array(json_extract(source,'$.inherited'),'m:'||id)",params![new,sid,sid,cutoff])?);
         inherited.extend(rows(&db,"INSERT INTO memories(scope,root,owner,body,state,source)
             SELECT 'session','',?,body,'active',json_object('session',?,'manual',1,'inherited','w:'||id)
-            FROM flow_context WHERE owner=? AND after_seq<?
-            RETURNING json_array(json_extract(source,'$.inherited'),'m:'||id)",params![new,sid,sid,cutoff])?);
+            FROM flow_context WHERE owner=? AND after_seq<? AND coalesce((SELECT goal FROM goal_flow WHERE flow=flow_context.flow),0)=?
+            RETURNING json_array(json_extract(source,'$.inherited'),'m:'||id)",params![new,sid,sid,cutoff,goal])?);
         if kind != "dialog" {
             for (path, dir) in paths.iter().zip(&dirs) {
                 keys.insert(format!("m:project-{path}"), format!("m:project-{dir}"));
@@ -358,6 +369,7 @@ fn branch(
         let mut reply = json!({"session":new,"seq":cutoff,"projects":dirs});
         if let Some((origin, request, settings)) = edit {
             let mut options = settings.clone();
+            options["goal"] = json!(0);
             let previous=db.query_row("SELECT coalesce((SELECT json_extract(settings,'$.exclude') FROM run_options WHERE turn=?),'[]')",[origin],|r|r.get::<_,Value>(0))?;
             let exclude = list(&previous)
                 .iter()
