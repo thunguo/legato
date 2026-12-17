@@ -61,6 +61,13 @@ test("parallel project, fusion, decision, repeated instance and discussion",asyn
   await press("id:candidate-tab-0");
   await app.wait(250);
   // LONGSHOT
+  await press("id:invite-answer");await press("id:extra-claude");await app.wait(320);
+  // INVITESHOT
+  await press("id:run-extra");await wait("id:candidate-tab-2");await wait("id:fusion");
+  await press("id:target");await press("id:toggle-multi");await press("id:pick-claude");
+  await app.type("id:composer","先单独解释兼容性测试");await press("id:send");
+  await wait("独立追问完成");
+  await press("id:candidate-tab-0");
   await press("id:adopt-0");
   await wait("已采纳");
   await press("id:target");await press("id:toggle-multi");await press("id:add-recipient");await press("id:add-claude");await app.hover("id:team-mode");await press("id:mode-talk");await app.press("id:sheet-shield",{position:{x:8,y:30}});

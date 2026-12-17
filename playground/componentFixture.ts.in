@@ -1,0 +1,25 @@
+import {client,type Client,type Group,type MemoryEntry,type QueueItem} from "./client";
+import {defaults} from "./coordination";
+import * as fx from "./demoRuntime";
+
+export const root=fx.session.cwd;
+export const noop=()=>{};
+const cap={state:"ready",quotaAt:Date.now()/1000,models:[{id:"demo",title:"示例模型",levels:[]}],quota:[{minutes:60,remaining:12}],balances:[{currency:"CNY" as const,amount:2.5}],steps:[{key:"models",command:"demo",ok:true,ms:4,result:"可用"}]};
+export const agent={...fx.hub[0],args:[],protocol:"native",models:Array.from({length:13},(_,i)=>({id:String(i),title:"示例模型 "+(i+1),levels:[]})),cap};
+export const entry:QueueItem={...fx.task(7),options:{access:"read",model:"",effort:"",profile:""},state:"queued",pos:1,plan:0};
+const team=fx.team.map(v=>({...v,access:"read" as const}));
+export const group:Group={...fx.round,title:"对照方案",cwd:root,mode:"compare",state:"choice",meta:{...fx.round.meta,team,immediate:false},
+  members:fx.members.map((v,i)=>({...v,prefs:team[i],kind:"original",state:"done",activity:null,error:null}))};
+export const run={id:2,session:1,goal:0,origin:1,title:"交付验证",policy:{...defaults(),depth:"deliver" as const,checks:[]},rev:1,state:"paused",reason:"尚无验收依据，请核对成果",phase:"review",lead:"codex",used:1,calls:1,fixes:0,deadline:Date.now()/1000+50,log:[],steps:[],receipts:[{line:"npm test",body:"checked",ok:true}]};
+export const memory:MemoryEntry={id:1,rev:1,scope:"user",body:"始终中文",source:{quote:"来源原文",manual:true},state:"active",shared:[]};
+export const review={id:1,revision:1,owner:1,origin:1,stage:"review",state:"decision",round:1,root,policy:fx.policy,reason:"检查结果",issues:[],log:[],changes:[]};
+export function fixture():Client{
+  const base=client();
+  const current={...fx.current,queue:{entries:[entry],token:"demo"}};
+  return Object.assign(base,{sid:()=>1,cwd:()=>root,projectRoot:()=>root,current:()=>current,
+    wf:{...base.wf,current:()=>({...fx.flow,proposal:fx.graph}),graph:()=>fx.graph,number:()=>1},
+    profiles:()=>[{name:"本机方案",model:"",target:"codex",effort:"",access:"read"}],
+    changes:()=>[{id:1,turn:1,kind:"diff",data:{body:"patch\n"+fx.members[0].patches[0].patch,path:"client.ts"}}],
+    stream:()=>fx.history.slice(0,10).map(t=>({...t,messages:[]})),
+    coordination:()=>({pending:[],records:[],plan:{title:"任务方案",steps:"检查兼容性",criteria:"",turn:1,created:false},runs:[run]})});
+}

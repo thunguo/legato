@@ -94,6 +94,7 @@ fn isolated_edits_fuse_into_new_copy_then_merge_once() {
     db.advance().unwrap();
     let d = db.decisions().unwrap();
     assert_eq!(d[0]["state"], "choice");
+    assert_eq!(db.pending_rounds().unwrap(), d);
     assert_eq!(db.show(1).unwrap()["messages"], json!([]));
     assert_eq!(fs::read_to_string(&file).unwrap(), "dirty\n");
     db.round_action(1,&json!({"action":"fuse","prefs":{"harness":"claude","access":"ask"},"sources":[a.sid,b.sid],"text":"combine"})).unwrap();
@@ -162,6 +163,37 @@ fn conflict_preflight_prevents_partial_write_and_keeps_choice() {
     );
     assert_eq!(db.decisions().unwrap()[0]["state"], "choice");
 }
+#[test]
+fn a_fresh_turn_can_leave_candidates_open_and_adopt_later() {
+    let (_tmp, mut db) = setup();
+    let (a, b) = two(&mut db);
+    complete(&mut db, &a, "private-a");
+    complete(&mut db, &b, "private-b");
+    db.advance().unwrap();
+    assert_eq!(db.pending_rounds().unwrap(), json!([]));
+    db.enqueue(1, "claude", "unrelated", "free", false, false)
+        .unwrap();
+    let j = db.claim().unwrap().unwrap();
+    let text = db.plan(&j, "source").unwrap().quoted_prompt("unrelated");
+    assert!(!text.contains("private-a") && !text.contains("private-b"));
+    complete(&mut db, &j, "third answer");
+    db.round_action(1,&json!({"action":"invite","text":"second opinion","prefs":{"harness":"claude","access":"ask"},"sources":[a.sid]})).unwrap();
+    let guest = db.claim().unwrap().unwrap();
+    assert_eq!(guest.options["access"], "read");
+    assert!(guest.prompt.contains("private-a") && !guest.prompt.contains("private-b"));
+    complete(&mut db, &guest, "another view");
+    db.advance().unwrap();
+    db.round_action(1, &json!({"action":"adopt","member":b.sid,"turn":b.id}))
+        .unwrap();
+    db.enqueue(1, "codex", "continue", "next", false, false)
+        .unwrap();
+    let j = db.claim().unwrap().unwrap();
+    let text = db.plan(&j, "source").unwrap().quoted_prompt("continue");
+    assert!(
+        text.contains("private-b") && text.contains("third answer") && !text.contains("private-a")
+    );
+}
+
 #[test]
 fn compare_follow_keeps_branches_separate_and_only_selected_enters_parent() {
     let (_tmp, mut db) = setup();

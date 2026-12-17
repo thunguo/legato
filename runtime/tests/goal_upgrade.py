@@ -33,15 +33,15 @@ def test():
         if version==15:
             assert task['items']==[]
             backup,=backups
-            assert read(backup,15)==read(source,17)==initial
+            assert read(backup,15)==read(source,18)==initial
             task=run('goal',json.dumps(dict(action='create',session=1,title='Login',turns=[1])))
         else:
             backup,=backups
             assert task==saved and read(backup,16)==initial
         assert task['items'][0]['reviews']==[1]
         assert task==run('show','1')['goals']
-        assert read(source,17)==initial and list(home.glob(pattern))==backups
-    print(f'schema {version} -> 17 verified backup policy, integrity, turn, messages, reviews, writes, zero replay, persisted task')
+        assert read(source,18)==initial and list(home.glob(pattern))==backups
+    print(f'schema {version} -> 18 verified backup policy, integrity, turn, messages, reviews, writes, zero replay, persisted task')
 
 if __name__=="__main__":
     test()

@@ -1,13 +1,15 @@
+import { radii, actionLayout } from "./design";
+import { Button as ActionButton, Spinner } from "nsh-longbridge";
 import {Transcript} from "./patterns";
-import {View,Text,Scroll,signal,computed,Clipboard,cleanup,effect,type ViewRef} from "nsh";
+import { View, Text, Scroll, signal, computed, Clipboard, cleanup, effect, type ViewRef } from "nsh";
 import {type Client,type Turn} from "./client";
-import {Icon,IconButton,row,ring,motion,text,muted,theme as t} from "./common";
+import { Hint, Icon, IconButton, row, text, muted, theme as t } from "./common";
 import {failureTitle,feedbackTitle,operationName,operationTitle,shortTitle,outputText,resultLabel,type Operation} from "./execution";
 
 export function StatusIcon(p:{op:Operation}){
   const state=()=>p.op.result;
-  return <Icon size={14} name={state()==="failed"?"circle_alert":state()==="retried"?"rotate_ccw":state()==="active"?"activity":state()==="unknown"?"circle_help":p.op.kind==="diff"?"file_diff":"check"}
-    color={state()==="failed"?t().orange:state()==="active"?t().blue:state()==="success"?t().green:t().muted}/>;
+  return <If when={state()==="active"} else={<Icon size={14} name={state()==="failed"?"circle_alert":state()==="retried"?"rotate_ccw":state()==="active"?"activity":state()==="unknown"?"circle_help":p.op.kind==="diff"?"file_diff":"check"}
+    color={state()==="failed"?t().warning:state()==="active"?t().primary:state()==="success"?t().success:t().muted}/>}><Spinner size="sm"/></If>;
 }
 
 // One disclosure below the reply doubles as the operation summary.
@@ -15,14 +17,41 @@ export function ExecutionToggle(p:{c:Client;turn:Turn}){
   const {c}=p,id=p.turn.turn;
   const info=()=>c.feedback(id),title=()=>feedbackTitle(info()),open=()=>!!c.expanded()[id];
   const problem=()=>!!info()?.failed;
-  return <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel={title()==="执行详情"?title():"执行详情 · "+title()} accessibilityState={{expanded:open()}}
-    testID={"details-"+id} onPress={()=>c.expanded.update(all=>({...all,[id]:!all[id]}))}
-    style={{...row,maxWidth:"100%",gap:5,paddingHorizontal:6,minHeight:28,borderRadius:8,...motion(95)}} hoverStyle={{backgroundColor:t().hover}}>
+  return <ActionButton variant="ghost" size="sm" accessibilityLabel={title()==="执行详情"?title():"执行详情 · "+title()} testID={"details-"+id} tooltip={<Hint label={open()?"收起本轮执行记录":"查看本轮执行记录"}/>} onPress={()=>c.expanded.update(all=>({...all,[id]:!all[id]}))} expanded={open()}
+      style={[actionLayout.row, {...row,maxWidth:"100%",gap:5,paddingHorizontal:6,minHeight:28}]}>
     <If when={info()&&title()!=="执行详情"}>
-      <Icon name={problem()?"circle_alert":info()?.unknown?"circle_help":"check"} size={13} color={problem()?t().orange:t().muted}/>
+      <Icon name={problem()?"circle_alert":info()?.unknown?"circle_help":"check"} size={13} color={problem()?t().warning:t().muted}/>
     </If>
     <Text style={{...muted(12,500),flexShrink:1,numberOfLines:1}}>{title()}</Text>
     <Icon name={open()?"chevron_down":"chevron_right"} size={12}/>
+  </ActionButton>;
+}
+
+
+const operationAnchors=new Map<number,ViewRef>();
+const burstOf=new Map<number,number>();
+const burstOpen=signal<Record<number,boolean>>({});
+const markedOp=signal(0);
+export function rememberBurst(id:number,burst:number){burstOf.set(id,burst)}
+export function burstOpened(id:number){return !!burstOpen()[id]}
+export function closeBurst(id:number){burstOpen.update(all=>{if(!all[id])return all;const next={...all};delete next[id];return next})}
+export function revealOperation(id:number){
+  const burst=burstOf.get(id);
+  if(burst)burstOpen.update(all=>all[burst]?all:{...all,[burst]:true});
+  markedOp.set(id);
+  requestAnimationFrame(()=>operationAnchors.get(id)?.reveal({vertical:"center",animated:true}));
+  setTimeout(()=>{if(markedOp()===id)markedOp.set(0)},1400);
+}
+export function OperationLine(p:{op:Operation;waiting?:boolean;onPress:()=>void;testID?:string}){
+  const problem=()=>p.op.result==="failed"||p.op.result==="unknown";
+  return <View ref={v=>{if(v)operationAnchors.set(p.op.id,v)}} style={{alignSelf:"flex-start",maxWidth:"100%",borderRadius:radii.inner,backgroundColor:markedOp()===p.op.id?t().fill:"transparent"}}>
+    <ActionButton variant="ghost" size="sm" testID={p.testID} onPress={p.onPress}
+      style={[actionLayout.row, {...row,gap:7,paddingHorizontal:4,paddingVertical:2,maxWidth:"100%"}]}>
+      <StatusIcon op={p.op}/>
+      <Text style={{...text(12,500,t().copy),numberOfLines:1,flexShrink:1}}>{operationTitle(p.op)}</Text>
+      <Text style={text(11,480,problem()?t().warning:t().muted)}>{p.op.kind==="diff"?"查看 Diff":p.op.result==="active"&&p.waiting?"等待审批":resultLabel[p.op.result]}</Text>
+      <Icon name="chevron_right" size={12}/>
+    </ActionButton>
   </View>;
 }
 
@@ -38,7 +67,7 @@ function Code(p:{label:string;value:string;directory?:string}){
   return <View style={{gap:3}}>
     <View style={{...row,gap:6}}>
       <Text style={{...muted(11,520),flex:1,numberOfLines:1}}>{p.label}{p.directory&&p.directory!=="."?" · "+p.directory:""}</Text>
-      <If when={failed()}><Text style={text(11,480,t().orange)}>复制失败</Text></If>
+      <If when={failed()}><Text style={text(11,480,t().warning)}>复制失败</Text></If>
       <IconButton icon={copied()?"check":"copy"} confirmed={copied()} size={13} label={copied()?"已复制":"复制"+p.label} action={()=>void copy()}/>
     </View>
     <Transcript value={p.value}/>
@@ -82,14 +111,14 @@ export function ExecutionLog(p:{c:Client}){
     <Each of={records()} key={e=>e.id}>{e=>{
       const id=e().id,open=()=>focus()===id;
       cleanup(()=>headers.delete(id));
-      return <View style={{backgroundColor:t().fill,borderRadius:10,padding:10,gap:6}}>
-        <View ref={v=>headers.set(id,v)} focusVisibleStyle={ring(true)} role="button" testID={"log-"+e().id} accessibilityState={{expanded:open()}}
-          onPress={()=>c.focusEvent.set(open()?0:e().id)} style={{...row,gap:7,padding:4,borderRadius:7,...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
+      return <View style={{backgroundColor:t().fill,borderRadius:radii.sheet,padding:10,gap:6}}>
+        <ActionButton variant="ghost" size="sm" ref={v=>headers.set(id,v)} testID={"log-"+e().id} onPress={()=>c.focusEvent.set(open()?0:e().id)} expanded={open()}
+      style={[actionLayout.row, {...row,gap:7,padding:4}]}>
           <StatusIcon op={e()}/>
           <Text style={{...text(12,500),numberOfLines:1,flex:1}}>{operationTitle(e())}</Text>
           <Text style={muted(11)}>{resultLabel[e().result]} · #{e().turn}</Text>
           <Icon name={open()?"chevron_down":"chevron_right"} size={13}/>
-        </View>
+        </ActionButton>
         <If when={open()}>
           <ExecutionRecord label={e().data.label} path={e().data.path} body={e().data.body} tail={e().data.tail} command={operationName(e().data.label,e().data.via)==="运行命令"}/>
         </If>
@@ -104,13 +133,13 @@ export function Evidence(p:{id?:string;label:string;body?:string;ok?:boolean;ret
   const command=()=>operationName(p.label)==="运行命令";
   const title=()=>p.summary||shortTitle(p.label);
   return <View style={{gap:5,flexShrink:1,minWidth:0}}>
-    <View role="button" testID={p.id} focusVisibleStyle={ring(true)} accessibilityState={{expanded:open()}} onPress={()=>open.update(x=>!x)}
-      style={{...row,gap:6,minHeight:26,paddingHorizontal:4,borderRadius:7,...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
-      <Icon name={p.retried?"rotate_ccw":p.ok===false?"circle_alert":p.ok?"check":"activity"} color={!p.retried&&p.ok===false?t().orange:t().muted} size={13}/>
+    <ActionButton variant="ghost" size="sm" testID={p.id} onPress={()=>open.update(x=>!x)} expanded={open()}
+      style={[actionLayout.row, {...row,gap:6,minHeight:26,paddingHorizontal:4}]}>
+      <Icon name={p.retried?"rotate_ccw":p.ok===false?"circle_alert":p.ok?"check":"activity"} color={!p.retried&&p.ok===false?t().warning:t().muted} size={13}/>
       <Text style={{...muted(12,500),flexShrink:1,numberOfLines:1}}>{title()}</Text>
       <If when={p.status}><Text style={muted(11)}>{p.retried?resultLabel.retried:p.status}</Text></If>
       <Icon name={open()?"chevron_down":"chevron_right"} size={12}/>
-    </View>
+    </ActionButton>
     <If when={open()}><ExecutionRecord label={p.label} body={p.body} command={command()}/></If>
   </View>;
 }
@@ -118,12 +147,12 @@ export function Evidence(p:{id?:string;label:string;body?:string;ok?:boolean;ret
 export function FailureDetail(p:{error:string}){
   const visible=signal(false);
   return <View style={{gap:6}}>
-    <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{expanded:visible()}} onPress={()=>visible.update(v=>!v)}
-      style={{...row,gap:6,padding:4,borderRadius:7,...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
-      <Icon name="circle_alert" color={t().orange} size={13}/>
+    <ActionButton variant="ghost" size="sm" onPress={()=>visible.update(v=>!v)} expanded={visible()}
+      style={[actionLayout.row, {...row,gap:6,padding:4}]}>
+      <Icon name="circle_alert" color={t().warning} size={13}/>
       <Text style={{...muted(12),numberOfLines:1,flexShrink:1}}>{failureTitle(p.error)}</Text>
       <Icon name={visible()?"chevron_down":"chevron_right"} size={12}/>
-    </View>
+    </ActionButton>
     <If when={visible()}><Code label="错误详情" value={p.error}/></If>
   </View>;
 }

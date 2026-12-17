@@ -83,6 +83,10 @@ function handle(q:any){
       if(q.action==="consult")initial.desk.advice.push({ask:q.text,question:q.question,state:"running",text:""});
       return null;
     case "answer":{
+      if(q.id===71){
+        const result=JSON.parse(q.answer);
+        if(result.action!=="accept"||result.content.jobs!==2||result.content.cache!==false)throw Error("表单值或类型不正确");
+      }
       const advice=initial.desk.advice[0];
       if(advice&&q.id===42){
         if(JSON.parse(q.answer).choice!=="仅允许本次")throw Error("审批项错误");
@@ -113,6 +117,14 @@ export const Runtime={request:async(raw:string)=>{
   const q=JSON.parse(raw);
   if(q.op==="media"&&q.name==="slow.txt")await new Promise(resolve=>setTimeout(resolve,1750));
   if(q.op==="desk"&&q.action==="loadUI"){
+    if(await Storage.getItem("demo-form")==="1"){
+      const form={...initial.inbox[0],id:71,turn:71,anchor:0,title:"验证项目配置"};
+      Object.assign(form,{fields:[
+        {interaction:"form",source:"模拟工具",message:"核对构建参数",id:"jobs",question:"并发数量",required:true,type:"integer",minimum:1,maximum:4},
+        {interaction:"form",id:"cache",question:"使用缓存",required:true,type:"boolean"}
+      ]});
+      initial.inbox=[form];
+    }
     executionFixture=JSON.parse(await Storage.getItem("demo-execution")||"null");
     const state=await Storage.getItem("demo-restore");
     if(state)return JSON.stringify({data:JSON.parse(state)});

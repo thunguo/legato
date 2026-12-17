@@ -22,7 +22,7 @@ test("P13 · a repaired shell command stays in details and its original output i
   await app.waitFor("已完成 2 项操作");
   expect(app.texts().some(t=>/sample-raw|sample-tail|未成功|unmatched/.test(t))).toBe(false);
   await capture(app,"execution-clean");
-  await tap("details-8");await app.waitFor("后续重试成功");
+  await tap("details-8");await tap("operation-group-2");await app.waitFor("后续重试成功");
   await tap("operation-2");await app.waitFor("text:zsh:4: unmatched '");
   expect(app.texts().filter(t=>t.includes("sample-raw-command")).length).toBe(1);
   await capture(app,"execution-log");
@@ -36,14 +36,14 @@ test("P13 · an unrelated success cannot hide a failed tool in another adapter",
   await app.waitFor("1 项操作未成功");
   expect(app.texts().some(t=>t.includes("pnpm test"))).toBe(false);
   await capture(app,"execution-warning");
-  await tap("details-8");await tap("operation-1");
+  await tap("details-8");await tap("operation-group-1");await tap("operation-1");
   await app.waitFor("测试未通过");
 },35000);
 
 test("P13 · an active long command never spills its tail into chat",async()=>{
   const {app,tap}=await executionExample([{id:1,turn:8,kind:"action",data:{label:"/bin/zsh -lc 'do-not-show'",key:"s",tail:"raw-terminal-output"}}],"codex","running");
   await app.waitFor("正在运行命令");await capture(app,"execution-running");
-  expect(app.texts().some(t=>/do-not-show|raw-terminal-output/.test(t))).toBe(false);
+  expect(app.texts().some(t=>/raw-terminal-output|\/bin\/zsh/.test(t))).toBe(false);
   await tap("details-8");await tap("operation-1");await app.waitFor("raw-terminal-output");
 },35000);
 
@@ -102,7 +102,7 @@ test("P03–05 · draft, instance identity, model scope, cancellation and first 
   await tap("effort-low");
   await snap("models");
   await app.hover("id:uniform");await app.waitFor("id:bulk-high");
-  expect(app.texts().join("|")).toContain("A|模型甲|高|B|模型乙|低|C|模型丙|–");
+  expect(app.texts().join("|")).toContain("Codex 1|模型甲|高|Codex 2|模型乙|低|Claude Code|模型丙|–");
   await closePicker(app);
   await tap("context");await app.waitFor("C · Claude Code · 模型丙");
   await capture(app,"budget");await tap("work");await tap("target");await app.hover("id:team-mode");await tap("mode-talk");
@@ -331,7 +331,7 @@ test("P03 · keyboard selects an installed recipient and model",async()=>{
   await tap("models");await app.waitFor("id:model-a");await app.wait(250);
   await app.keyboard.press("down");await app.keyboard.press("right");await app.keyboard.press("enter");
   expect(app.shows("id:model-picker")).toBe(false);
-  expect(app.shows("模型甲 默认")).toBe(true);
+  expect(app.shows("模型甲")).toBe(true);
 },35000);
 
 test("P11 · settings search preserves separate memory and conversation drafts",async()=>{
@@ -352,23 +352,26 @@ test("filter a long execution by evidence without losing the other actions",asyn
   id:i+1,turn:8,kind:i===2?"diff":"tool",data:{key:"t"+i,label,ok:i!==1,path:"login.ts",body:"record"}
  })));
  await tap("details-8");await tap("activity-filter-8-2");
- expect(app.shows("id:operation-2")).toBe(true);
- expect(app.shows("id:operation-3")).toBe(false);
+ expect(app.shows("id:operation-index-2")).toBe(true);
+ expect(app.shows("id:operation-index-3")).toBe(false);
  await tap("activity-filter-8-1");
- expect(app.shows("id:operation-3")).toBe(true);
- expect(app.shows("id:operation-2")).toBe(false);
+ expect(app.shows("id:operation-index-3")).toBe(true);
+ expect(app.shows("id:operation-index-2")).toBe(false);
  await tap("activity-filter-8-0");
- expect(app.shows("id:operation-2")).toBe(true);
+ expect(app.shows("id:operation-index-2")).toBe(true);
  await capture(app,"execution-trail");
 },30000);
 
 test("Gallery · run controls stay reachable and cancel without applying",async()=>{
   const {app,tap}=await project(0,900,"macos");
   await app.type("id:composer","保留我的草稿");
-  await tap("references");await tap("mission-settings");
-  expect(app.shows("id:mission-independent")).toBe(false);
-  await tap("mission-continuous");
+  await tap("send-options");await tap("mission-settings");
+  expect(app.shows("id:mission-independent")).toBe(true);
+  expect(app.shows("id:mission-background")).toBe(false);
   await tap("mission-independent");
+  await tap("advanced-run");
+  await tap("mission-mode");await app.waitFor("手动调度");await app.press("手动调度");
+  await app.waitFor("每次委派都由你指定执行者。");
   await tap("mission-background");
   expect(app.layout("id:mission-save")!.clipped).toBe(false);
   await capture(app,"run-controls");
@@ -385,10 +388,54 @@ test("Gallery · settings search clears in place and model visibility is reversi
   expect(app.value("id:settings-search")).toBe("");
   await tap("settings-general");await tap("toggle-model-label");
   await tap("back");await app.waitFor("id:composer");
-  expect(app.shows("模型甲 默认")).toBe(false);
+  expect(app.shows("模型甲")).toBe(false);
   expect(app.shows("模型")).toBe(true);
   await tap("settings");await tap("settings-general");await tap("toggle-model-label");
   await tap("back");await app.waitFor("id:composer");
   expect(app.shows("id:models")).toBe(true);
-  await app.waitFor("模型甲 默认");
+  await app.waitFor("模型甲");
+},30000);
+
+test("P08 · required radio answers can be cleared and invalid numeric fields cannot be sent",async()=>{
+  const app=await open("./App.tsx",{width:1240,height:930,storage:{"demo-form":"1"}});
+  await app.waitFor("id:composer");await app.press("收件箱");
+  await app.waitFor("并发数量（必填）");await app.waitFor("使用缓存（必填）");
+  await app.waitFor("id:field-71-jobs");await app.type("id:field-71-jobs","9");
+  await app.waitFor("请检查输入类型和范围");
+  await app.clear("id:field-71-jobs");await app.type("id:field-71-jobs","2");
+  await app.waitUntil(()=>!app.shows("请检查输入类型和范围"));
+  await app.press("是");await app.waitFor("清除选择");await app.press("清除选择");
+  await app.waitUntil(()=>!app.shows("清除选择"));
+  await app.press("否");await app.waitFor("清除选择");
+  await capture(app,"external-form");
+  await app.press("id:accept-71");await app.waitUntil(()=>!app.shows("id:question-71"));
+},30000);
+
+test("P08 · activity tabs, workspace and automation fields keep drafts local",async()=>{
+  const {app,tap}=await project(0,1200,"macos");
+  await app.type("id:composer","正在写的消息");
+  await app.press("活动");await tap("activity-notifications");
+  await capture(app,"notifications");await tap("activity-running");await capture(app,"running");
+  await tap("settings");await tap("settings-shortcuts");await capture(app,"shortcuts");
+  await tap("settings-about");await capture(app,"about");
+  await tap("open-spaces");await app.waitFor("id:space-name");
+  await app.type("id:space-name","示例空间");await capture(app,"spaces");
+  await tap("automation");await tap("auto-new");await app.waitFor("id:auto-prompt");
+  await app.waitFor("任务描述");await app.waitFor("名称");
+  await app.type("id:auto-prompt","检查改动");await app.type("id:auto-name","示例任务");
+  await tap("rule-options");await capture(app,"automation-form");
+  expect(app.value("id:auto-prompt")).toBe("检查改动");
+  expect(app.value("id:auto-name")).toBe("示例任务");
+},40000);
+
+test("P08 · desk tabs expose branch and checkpoint forms without creating anything",async()=>{
+  const {app,tap}=await project(1,1160,"macos");
+  await tap("more-options");await tap("more-link");
+  await tap("desk-1");await app.waitFor("id:branch-name");await app.type("id:branch-name","示例分支");
+  await capture(app,"branch-form");
+  await tap("desk-2");await app.waitFor("id:point-name");
+  expect(app.value("id:point-name")).toBe("");
+  await app.type("id:point-name","示例检查点");await capture(app,"checkpoint-form");
+  await tap("desk-0");await capture(app,"linked-projects");
+  expect(app.shows("id:point-name")).toBe(false);
 },30000);

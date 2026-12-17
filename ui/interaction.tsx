@@ -1,10 +1,14 @@
-import {formField} from "./formControls";
-import {codeMetrics} from "./design";
+import {radii} from "./design";
+import { Field as FormField, FieldLabel, FieldDescription, FieldError, RadioGroup, RadioGroupItem, Card, Button as ActionButton, Textarea, Input } from "nsh-longbridge";
+import { actionLayout, codeMetrics, diffStyles } from "./design";
+
+import { formField } from "./formControls";
+
 import {OptionRow} from "./patterns";
 import { View, Scroll, Text, signal, effect } from "nsh";
-import { Input, DiffView } from "nsh/base";
+import { DiffView } from "nsh/base";
 import { type Client, type Field, type Question, jobDestination, jobName, nameOf, states, letter } from "./client";
-import {fieldFocus, Button, Icon, card, ring, motion, row, theme as t, muted, text } from "./common";
+import { Button, Icon, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client;q:Question;inline?:boolean;space?:string};
 
@@ -82,11 +86,11 @@ function External(p:Props){
     else await c.act("answer",{id:q.id,answer},done);
     if(c.error())sending.set(false);
   }
-  return <View style={{...card(),gap:10}} testID={"question-"+q.id}>
+  return <Card style={{padding:16,gap:10}} testID={"question-"+q.id}>
     <View style={{...row,gap:7}}>
       <Icon name="codex" size={18}/>
       <Text style={{...text(13,600),flex:1}}>{nameOf(q.harness)} · {head.computerUse?"Computer Use":"外部工具"}</Text>
-      <Text style={text(12,550,t().orange)}>{sending()?"提交中":form?"等待填写":"等待授权"}</Text>
+      <Text style={text(12,550,t().warning)}>{sending()?"提交中":form?"等待填写":"等待授权"}</Text>
     </View>
     <If when={!p.inline||q.flow||q.slot!=null}>
       <View style={{...row,gap:8}}>
@@ -101,35 +105,36 @@ function External(p:Props){
       <Text style={{...text(13,400,t().copy),lineHeight:20}}>{head.computerUse?"授权后工具可能读取界面内容并操作应用。":"外部工具可能在项目之外执行操作。"}项目只读设置不限制外部操作。</Text>
       <If when={expanded()}><Text style={muted(12)}>本次决定仅回复当前请求。实际访问范围和持续时间由服务决定。</Text></If>
     </View>
-    <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} accessibilityState={{expanded:expanded()}} onPress={()=>expanded.set(!expanded())} style={{...row,...motion(90),gap:5,padding:5,borderRadius:8}}>
-      <Icon name={expanded()?"chevron_down":"chevron_right"} size={13} color={t().blue}/>
-      <Text style={text(13,500,t().blue)}>{expanded()?"收起详情":"查看请求详情"}</Text>
-    </View>
+    <ActionButton variant="ghost" size="sm" onPress={()=>expanded.set(!expanded())} expanded={expanded()}
+      style={[actionLayout.row, {...row,gap:5,padding:5}]}>
+      <Icon name={expanded()?"chevron_down":"chevron_right"} size={13} color={t().primary}/>
+      <Text style={text(13,500,t().primary)}>{expanded()?"收起详情":"查看请求详情"}</Text>
+    </ActionButton>
     <Each of={form?q.fields:[]} key={f=>f.id}>{f=>
-      <View style={{gap:6}}>
-        <Text style={text(14,550)}>{f().question}{f().required?"（必填）":"（可选）"}</Text>
-        <If when={f().description}><Text style={muted()}>{f().description}</Text></If>
-        <If when={constraints(f())}><Text style={muted(12)}>{constraints(f())}</Text></If>
+      <FormField invalid={get(f())!=null&&!valid(f())}>
+        <FieldLabel><Text>{f().question+(f().required?"（必填）":"（可选）")}</Text></FieldLabel>
         <If when={choices(f()).length>0} else={
-          <Input focusStyle={fieldFocus()} testID={"field-"+q.id+"-"+f().id} placeholder={f().type==="string"?"输入内容":f().type==="integer"?"输入整数":"输入数字"}
-            value={get(f())??""} onChange={e=>set(f(),e.value)}
-            style={formField()}/>
+          <Input accessibilityLabel={f().question} cleanable={false} testID={"field-"+q.id+"-"+f().id}
+            placeholder={f().type==="string"?"输入内容":f().type==="integer"?"输入整数":"输入数字"}
+            value={get(f())??""} onChange={e=>set(f(),e.value)}/>
         }>
-          <View style={{...row,gap:8,flexWrap:"wrap"}}>
-            <Each of={choices(f())}>{v=>
-              <Button label={v()} primary={get(f())===v()} action={()=>set(f(),get(f())===v()?undefined:v())}/>
-            }</Each>
-          </View>
+          <RadioGroup accessibilityLabel={f().question} value={get(f())??""} onChange={e=>set(f(),e.value)}>
+            <Each of={choices(f())}>{v=><RadioGroupItem value={v()}>{v()}</RadioGroupItem>}</Each>
+          </RadioGroup>
+          <If when={get(f())!=null}><Button label="清除选择" action={()=>set(f(),undefined)}/></If>
         </If>
-        <If when={get(f())!=null&&!valid(f())}><Text style={text(12,500,t().orange)}>请检查输入类型和范围</Text></If>
-      </View>
+        <If when={f().description||constraints(f())}>
+          <FieldDescription>{[f().description,constraints(f())].filter(Boolean).join(" · ")}</FieldDescription>
+        </If>
+        <FieldError>{get(f())!=null&&!valid(f())?"请检查输入类型和范围":null}</FieldError>
+      </FormField>
     }</Each>
     <View style={{...row,justifyContent:"flex-end",flexWrap:"wrap",gap:7,paddingTop:4}}>
       <Button id={"cancel-request-"+q.id} label="取消请求" disabled={busy()} action={()=>void reply("cancel")}/>
       <Button id={"decline-"+q.id} label="拒绝" danger disabled={busy()} action={()=>void reply("decline")}/>
       <Button id={"accept-"+q.id} label={form?"提交并允许":"允许本次请求"} primary disabled={busy()||(form&&!q.fields.every(valid))} action={()=>void reply("accept")}/>
     </View>
-  </View>;
+  </Card>;
 }
 
 type Answers=Record<string,string[]>;
@@ -180,20 +185,22 @@ function Questions(p:Props) {
     else await c.act("answer",{id:p.q.id,answer:JSON.stringify(result)},done);
     if(c.error())sending.set(false);
   }
-  return <View style={card()} testID={"question-"+p.q.id}>
+  return <Card style={{gap:12,padding:16}} testID={"question-"+p.q.id}>
     <View style={{...row,gap:8}}>
       <Icon name={p.q.outcome==="check"?"terminal":p.q.harness} size={19}/><Text style={text(13,600)}>{p.q.slot!=null?letter(p.q.slot)+" · ":""}{jobName(p.q)}</Text>
       <Text style={{...muted(12),flex:1,numberOfLines:1}}>{p.q.goalTitle?p.q.goalTitle+" · ":""}{p.q.flow?"工作流 "+p.q.flow+" · 运行 "+p.q.run+" · "+(p.q.node||"拟图"):p.q.title}</Text>
-      <If when={!p.inline}><View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} onPress={()=>p.space?void c.switchSpace(p.space,"inbox"):c.openJob(p.q)} style={{...row,gap:4,padding:4}}>
-        <Text style={text(12,500,t().blue)}>{p.space?"进入空间":"查看"+jobDestination(p.q)}</Text><Icon name="arrow_right" size={13} color={t().blue}/>
-      </View></If>
+      <If when={!p.inline}><ActionButton variant="ghost" size="sm" onPress={()=>p.space?void c.switchSpace(p.space,"inbox"):c.openJob(p.q)}
+      style={[actionLayout.row, {...row,gap:4,padding:4}]}>
+        <Text style={text(12,500,t().primary)}>{p.space?"进入空间":"查看"+jobDestination(p.q)}</Text><Icon name="arrow_right" size={13} color={t().primary}/>
+      </ActionButton></If>
     </View>
     <If when={p.q.fields[0].blocking===false}><Text style={muted(12)}>可稍后回答，任务仍在执行</Text></If>
-    <If when={!p.inline&&p.q.prompt!==p.q.title}><View selectable style={{paddingVertical:10,paddingHorizontal:12,backgroundColor:t().fill,borderRadius:10}}>
+    <If when={!p.inline&&p.q.prompt!==p.q.title}><View selectable style={{paddingVertical:10,paddingHorizontal:12,backgroundColor:t().fill,borderRadius:radii.sheet}}>
       <Text style={{...text(13,400,t().copy),lineHeight:20,numberOfLines:p.q.flow&&!full()?4:undefined}}>{p.q.prompt}</Text>
-      <If when={p.q.flow}><View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} accessibilityState={{expanded:full()}} style={{...motion(90),borderRadius:8,padding:6}} onPress={()=>full.set(!full())}>
-        <Text style={text(12,500,t().blue)}>{full()?"收起":"完整上下文"}</Text>
-      </View></If>
+      <If when={p.q.flow}><ActionButton variant="ghost" size="sm" onPress={()=>full.set(!full())} expanded={full()}
+      style={[actionLayout.stack, {padding:6}]}>
+        <Text style={text(12,500,t().primary)}>{full()?"收起":"完整上下文"}</Text>
+      </ActionButton></If>
     </View></If>
     <Each of={p.q.fields} key={f=>f.id}>{f=>
       <View style={{gap:7}}>
@@ -202,15 +209,15 @@ function Questions(p:Props) {
         </View>
         <If when={f().kind}>
           <If when={f().kind==="command"&&f().project&&f().argv} else={<Text style={muted(12)}>{f().cwd}</Text>}>
-            <View selectable style={{gap:5,padding:10,borderRadius:9,backgroundColor:t().fill}}>
+            <View selectable style={{gap:5,padding:10,borderRadius:radii.field,backgroundColor:t().fill}}>
               <Text style={{...muted(12),lineHeight:18}}>{f().project===f().cwd?"项目根目录":"项目"} · {f().project}</Text>
               <If when={f().project!==f().cwd}><Text style={{...muted(12),lineHeight:18}}>工作目录 · {f().cwd}</Text></If>
               <Scroll style={{maxHeight:144}}><View selectable><Text style={{...text(12),fontFamily:"Menlo",lineHeight:18}}>{f().argv?.map(arg=>JSON.stringify(arg)).join("  ")}</Text></View></Scroll>
             </View>
           </If>
-          <If when={f().kind==="write"&&f().patch?.startsWith("--- ")} else={<Text style={{...text(13,450,t().orange),lineHeight:20}}>{f().patch}</Text>}>
-            <DiffView patch={f().patch} {...codeMetrics} lineNumbers layout="unified" softWrap
-              style={{height:Math.max(112,Math.min(270,(f().patch?.split("\n").length??5)*22)),borderRadius:9}}/>
+          <If when={f().kind==="write"&&f().patch?.startsWith("--- ")} else={<Text style={{...text(13,450,t().warning),lineHeight:20}}>{f().patch}</Text>}>
+            <DiffView {...codeMetrics} styles={diffStyles()} patch={f().patch} lineNumbers layout="unified" softWrap
+              style={{height:Math.max(112,Math.min(270,(f().patch?.split("\n").length??5)*22)),borderRadius:radii.field}}/>
           </If>
         </If>
         <Each of={f().options}>{o=>
@@ -218,14 +225,14 @@ function Questions(p:Props) {
             label={o().label} detail={o().description} on={selected(f(),o().label)} disabled={sending()} choose={()=>toggle(f(),o().label)}/>
         }</Each>
         <If when={f().kind&&selected(f(),"拒绝")}>
-          <Input focusStyle={fieldFocus()} value={feedback()} placeholder="告诉它如何调整（可选）" onChange={e=>feedback.set(e.value)}
+          <Input accessibilityLabel="告诉它如何调整（可选）" cleanable={false} value={feedback()} placeholder="告诉它如何调整（可选）" onChange={e=>feedback.set(e.value)}
             style={formField(38)}/>
         </If>
         <If when={f().free||!f().options?.length}>
-          <Input testID={"answer-"+p.q.id+"-"+f().id} placeholder="输入你的回答…" value={valueOf(f())}
-            onChange={e=>edit(f(),e.value)} multiline submitBehavior="newline"
+          <Textarea accessibilityLabel={f().question} testID={"answer-"+p.q.id+"-"+f().id} placeholder="输入你的回答…" value={valueOf(f())}
+            onChange={e=>edit(f(),e.value)} submitBehavior="newline"
             style={formField(66,true)}
-            focusStyle={{borderColor:t().blue}}/>
+           />
         </If>
       </View>
     }</Each>
@@ -234,9 +241,9 @@ function Questions(p:Props) {
     </View>}</Each>
     <If when={waiting()}><Text style={muted(12)}>等待执行者回复 · 尚未提交决定</Text></If>
     <If when={ask()}><View style={{...row,gap:8}}>
-      <Input focusStyle={fieldFocus()} testID={"ask-"+p.q.id} value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...formField(),flex:1,minWidth:0}}/>
+      <Input accessibilityLabel="只读追问，原请求继续等待" cleanable={false} testID={"ask-"+p.q.id} value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...formField(),flex:1,minWidth:0}}/>
       <Button id={"send-consult-"+p.q.id} label={"询问 "+nameOf(p.q.harness)} disabled={!consult().trim()||waiting()||c.pending()} action={askForAdvice}/>
     </View></If>
     <View style={{...row,justifyContent:"flex-end",gap:8}}><If when={!p.space}><Button id={"consult-"+p.q.id} label={ask()?"收起":"追问"} action={()=>ask.set(!ask())}/></If><Button label={sending()?"提交中":p.q.fields[0].kind?"确认决定":"提交回答"} id={"submit-"+p.q.id} primary busy={sending()} danger={p.q.fields.some(f=>!!f.kind&&selected(f,"拒绝"))} disabled={!complete()||busy()} action={()=>void submit()}/></View>
-  </View>;
+  </Card>;
 }

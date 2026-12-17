@@ -170,7 +170,7 @@ fn migrating_v11_retains_transcript_and_creates_upgrade_backup() -> Result<()> {
         store
             .db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        17
+        18
     );
     assert!(
         fs::read_dir(home)?

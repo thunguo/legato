@@ -1,5 +1,5 @@
 import { View, Text, Scroll, Canvas, signal } from "nsh";
-import { Button, Icon, IconButton, row, center, text, muted, theme as t, dark } from "../ui/common";
+import { Button, Icon, IconButton, row, center, text, muted, theme as t } from "../ui/common";
 import { StatusMark } from "../ui/agentScore";
 import {Specimens,isSpecimen} from "./Specimens";
 import { ControlSamples } from "./ControlSamples";
@@ -8,7 +8,7 @@ import { scripted, descriptions, type Scene, type State } from "./scenario";
 const swatches = [
   ["paper", "主界面"], ["raised", "浮层"], ["fill", "控件"],
   ["ink", "标题"], ["copy", "正文"], ["muted", "辅助"],
-  ["blue", "强调"], ["green", "完成"], ["orange", "等待"]
+  ["primary", "强调"], ["success", "完成"], ["warning", "等待"]
 ] as const;
 
 function Palette() {
@@ -30,7 +30,7 @@ function Palette() {
 }
 
 const marks: Record<State, string> = { idle:"found", busy:"checking", failed:"login", done:"ready", disabled:"missing" };
-const tones = { idle:"muted", busy:"blue", failed:"orange", done:"green", disabled:"muted" } as const;
+const tones = { idle:"muted", busy:"primary", failed:"warning", done:"success", disabled:"muted" } as const;
 
 function Example(p:{ scene:Scene; reduced:boolean; primary:boolean; long:boolean; baseline?:boolean }) {
   const s = p.scene;
@@ -49,7 +49,7 @@ function Example(p:{ scene:Scene; reduced:boolean; primary:boolean; long:boolean
     <If when={p.baseline}><Text style={muted(12,500)}>初始状态</Text></If>
     <View testID={p.baseline?"baseline":"sample"} accessibilityElementsHidden={p.baseline} style={{...row, pointerEvents:p.baseline?"none":"auto", gap:12, padding:18, borderRadius:17, backgroundColor:t().raised,
       borderWidth:1, borderColor:t().line, boxShadow:t().shadow}}>
-      <View style={{...center,width:40,height:40,borderRadius:12,backgroundColor:copy()?t().fill:"#ffffff",borderColor:t().line,borderWidth:1}}>
+      <View style={{...center,width:40,height:40,borderRadius:12,backgroundColor:copy()?t().fill:t().paper,borderColor:t().line,borderWidth:1}}>
         <Icon name={copy()?"terminal":"codex"} size={copy()?21:28}/>
       </View>
       <View style={{flex:1,minWidth:0,gap:5}}>
@@ -77,9 +77,9 @@ function Example(p:{ scene:Scene; reduced:boolean; primary:boolean; long:boolean
 export function Preview(p:{scene:Scene; primary:boolean; long:boolean; reduced:boolean; compare:boolean; width:number}){
   const s=p.scene;
   const measured=signal(0);
-  return <View style={{flex:1,minHeight:0,alignItems:"center",justifyContent:"center",backgroundColor:dark()?"#18191d":"#f7f8fb"}}>
+  return <View style={{flex:1,minHeight:0,alignItems:"center",justifyContent:"center",backgroundColor:t().side}}>
     <Canvas style={{position:"absolute",top:0,bottom:0,left:0,right:0,pointerEvents:"none"}} draw={(g,size)=>{
-      g.fillStyle=dark()?"#ffffff13":"#24326118";
+      g.fillStyle=t().line;
       for(let y=10;y<size.height;y+=20)for(let x=10;x<size.width;x+=20)g.fillRect(x,y,1.25,1.25);
     }}/>
     <View testID="stage" onLayout={e=>measured.set(Math.round(e.bounds.size.width))}
@@ -99,7 +99,7 @@ export function Preview(p:{scene:Scene; primary:boolean; long:boolean; reduced:b
           <View style={{...row,gap:5}}>
             <Each of={s.steps()} key="index">{(value,i)=>
               <View style={{height:4,width:30,borderRadius:2,backgroundColor:t().border,overflow:"hidden"}}>
-                <View style={{width:30,height:4,borderRadius:2,backgroundColor:i()===s.index()?t()[tones[s.state()]]:t().blue,
+                <View style={{width:30,height:4,borderRadius:2,backgroundColor:i()===s.index()?t()[tones[s.state()]]:t().primary,
                   transform:[{translateX:i()<=s.index()?0:-30}],transitionDuration:p.reduced?0:170,transitionProperty:"transform"}}/>
               </View>
             }</Each>

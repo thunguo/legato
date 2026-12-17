@@ -1,6 +1,8 @@
+import {actionLayout} from "../ui/design";
+import {Button as ActionButton} from "nsh-longbridge";
 import { View, Text, Scroll, Image, computed, mount, signal, windowSize, reduceMotion, setColorScheme } from "nsh";
 import { Window } from "nsh/desktop";
-import { Input, Switch } from "nsh/base";
+import { Input, Switch } from "nsh-longbridge";
 import { Segments } from "../ui/controls";
 import { row, QuietMotion, muted, text, Button, Icon, IconButton, theme as t, dark } from "../ui/common";
 import { mainTitleBar } from "../ui/windowBar";
@@ -50,11 +52,11 @@ function Sidebar(p:{s:Scene}) {
       </View>
     </View>
     <View style={{...row,marginHorizontal:12,gap:6,height:33,paddingHorizontal:9,borderRadius:9,
-      backgroundColor:t().hover,borderWidth:1,borderColor:"transparent"}} focusWithinStyle={{borderColor:t().blue}}>
+      backgroundColor:t().hover,borderWidth:1,borderColor:"transparent"}} focusWithinStyle={{borderColor:t().primary}}>
       <Icon name="search" size={14}/>
-      <Input testID="find" accessibilityLabel="搜索组件" placeholder="搜索组件" autoCorrect={false} value={query()}
+      <Input cleanable={false} variant="unstyled" testID="find" accessibilityLabel="搜索组件" placeholder="搜索组件" autoCorrect={false} value={query()}
         onChange={e=>query.set(e.value)} onSubmit={()=>{if(results().length)p.s.switchTo(results()[0])}}
-        style={{...text(13),height:29,flex:1,borderWidth:0,backgroundColor:"transparent",padding:0,placeholderColor:t().muted}}/>
+        style={{...text(13),height:29,flex:1,borderWidth:0,backgroundColor:"transparent",padding:0}}/>
       <If when={query()}><IconButton id="clear" icon="x" label="清除搜索" action={()=>query.set("")} size={12}/></If>
     </View>
     <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:10,paddingBottom:22}}>
@@ -65,13 +67,11 @@ function Sidebar(p:{s:Scene}) {
           <If when={i()===0||catalog[results()[i()-1]]?.group!==item().group}>
             <Text style={{...muted(12,530),marginTop:24,marginLeft:10,marginBottom:7}}>{item().group}</Text>
           </If>
-          <View role="button" accessibilityLabel={item().title} accessibilityState={{selected:selected()}} testID={"nav-"+key()}
-            onPress={()=>p.s.switchTo(key())}
-            style={{...row,height:36,borderRadius:9,paddingHorizontal:10,gap:9,backgroundColor:selected()?t().selected:"transparent"}}
-            hoverStyle={{backgroundColor:selected()?t().selected:t().hover}} focusVisibleStyle={{backgroundColor:t().faint}}>
-            <Icon name={item().icon} size={16} color={selected()?t().blue:t().muted}/>
+          <ActionButton variant="ghost" size="sm" accessibilityLabel={item().title} testID={"nav-"+key()} onPress={()=>p.s.switchTo(key())} selected={selected()}
+      style={[actionLayout.row, {...row,height:36,paddingHorizontal:10,gap:9,backgroundColor:selected()?t().selected:"transparent"}]}>
+            <Icon name={item().icon} size={16} color={selected()?t().primary:t().muted}/>
             <Text style={text(13,selected()?580:450)}>{item().title}</Text>
-          </View>
+          </ActionButton>
         </View>;
       }}</Each>
       <If when={!results().length}><Text style={{...muted(),marginTop:23,textAlign:"center"}}>没有匹配的组件</Text></If>
@@ -91,9 +91,7 @@ function Toggle(p:{ id:string; title:string; value:boolean; disabled?:boolean; s
   return <View style={{...row,height:34}}>
     <Text style={{...text(13,440,t().copy),flex:1}}>{p.title}</Text>
     <Switch testID={p.id} checked={p.value} disabled={p.disabled} onChange={e=>p.set(e.checked)}
-      accessibilityLabel={p.title} trackStyle={{width:32,height:19,padding:2,borderRadius:12,
-        alignItems:p.value?"flex-end":"flex-start",backgroundColor:p.value?t().blue:t().border}}
-      thumbStyle={{width:15,height:15,borderRadius:8,backgroundColor:"#ffffff",boxShadow:"0 1px 2px #00000022"}}/>
+      accessibilityLabel={p.title}/>
   </View>;
 }
 
@@ -109,7 +107,7 @@ function Events(p:{s:Scene}) {
       <Each of={p.s.log()} key={entry=>entry.id}>{entry=>
         <View style={{...row,gap:12,height:26}}>
           <Text style={{...muted(12),width:67}}>{(entry().time/1000).toFixed(2)} s</Text>
-          <Text style={{...text(12,500,t().blue),width:46}}>{entry().source}</Text>
+          <Text style={{...text(12,500,t().primary),width:46}}>{entry().source}</Text>
           <Text style={{...text(12,400,t().copy),flex:1,numberOfLines:1}}>{entry().value}</Text>
         </View>
       }</Each>
@@ -181,12 +179,11 @@ function Playground(){
               <Text style={{...muted(),marginTop:5}}>指定状态</Text>
               <View style={{gap:2}}>
                 <Each of={labels}>{v=>
-                  <View role="button" testID={"state-"+v()} accessibilityLabel={stateNames[v()]} accessibilityState={{selected:s.state()===v()}}
-                    onPress={()=>s.simulate(v())} style={{...row,height:30,borderRadius:8,paddingHorizontal:9,backgroundColor:s.state()===v()?t().faint:"transparent"}}
-                    hoverStyle={{backgroundColor:s.state()===v()?t().faint:t().hover}}>
-                    <Text style={{...text(13,450,s.state()===v()?t().blue:t().copy),flex:1}}>{stateNames[v()]}</Text>
-                    <If when={s.state()===v()}><Icon name="check" size={14} color={t().blue}/></If>
-                  </View>
+                  <ActionButton variant="ghost" size="sm" testID={"state-"+v()} accessibilityLabel={stateNames[v()]} onPress={()=>s.simulate(v())} selected={s.state()===v()}
+      style={[actionLayout.row, {...row,height:30,paddingHorizontal:9,backgroundColor:s.state()===v()?t().faint:"transparent"}]}>
+                    <Text style={{...text(13,450,s.state()===v()?t().primary:t().copy),flex:1}}>{stateNames[v()]}</Text>
+                    <If when={s.state()===v()}><Icon name="check" size={14} color={t().primary}/></If>
+                  </ActionButton>
                 }</Each>
               </View>
               <View style={{borderTopWidth:1,borderColor:t().line,paddingTop:9}}>

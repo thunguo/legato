@@ -40,40 +40,18 @@ test("agent list keeps each connection status next to its navigation target",asy
   expect(app.shows("id:acp-path")).toBe(true);
 },15000);
 
-test("home callout opens local agents without dropping the draft",async()=>{
-  const app=await open("./App.tsx",{width:1220,height:790});
-  await app.waitFor("id:harness-callout");
-  await app.clear("id:composer");
-  await app.type("id:composer","接着聊");
-  await app.press("id:harness-callout");
-  await app.waitFor("id:refresh-agents");
-  expect(app.shows("本机执行者")).toBe(true);
-  await app.press("新会话");
-  await app.waitFor("id:harness-callout");
-  expect(app.value("id:composer")).toBe("接着聊");
-  const y=app.layout("id:composer")!.y;
-  await app.press("id:dismiss-harness-callout");
-  expect(app.shows("id:harness-callout")).toBe(false);
-  expect(app.layout("id:composer")!.y).toBe(y);
-  await app.waitUntil(()=>app.storage()["home.harnessCallout.dismissed"]==="1");
-},15000);
-
-test("home callout leaves room for the composer in a narrow split",async()=>{
-  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos",colorScheme:"dark",reducedMotion:true});
-  await app.waitFor("id:harness-callout");
-  await app.press("id:compose-workflow");
-  await app.waitFor("id:flow-board");
-  await app.waitUntil(()=>app.layout("id:harness-callout")?.height===220);
-  const card=app.layout("id:harness-callout")!;
-  expect(card.x+card.width<=app.layout("id:flow-board")!.x).toBe(true);
-  expect(card.y>app.layout("id:send")!.y+app.layout("id:send")!.height).toBe(true);
-  await app.setViewport(820,540);
-  await app.waitUntil(()=>!app.shows("id:harness-callout"));
-  expect(app.layout("id:composer")!.clipped).toBe(false);
-  await app.setViewport(1220,790);
-  await app.waitFor("id:harness-callout");
-  await app.press("id:close-panel");
-  await app.waitUntil(()=>app.layout("id:harness-callout")?.height===134);
+test("the attachment menu stays separate from sending",async()=>{
+  const app=await open("./App.tsx",{width:920,height:680});
+  await app.waitFor("id:composer");
+  await app.type("id:composer","比较 #123 和 #456");
+  await app.press("id:references");
+  await app.waitFor("引用会话或结果");
+  expect(app.shows("id:mission-settings")).toBe(false);
+  await app.keyboard.press("escape");await app.wait(300);
+  await app.press("id:send-options");await app.waitFor("id:send-rule");
+  expect(app.shows("id:intent-suggestion")).toBe(false);
+  await app.keyboard.press("escape");
+  expect(app.value("id:composer")).toBe("比较 #123 和 #456");
 },15000);
 
 // The macOS host removes a dismissed popover from the tree before its
@@ -120,9 +98,12 @@ test("draft survives switching harness and checking the inbox",async()=>{
   await id("target");
   if(app.shows("id:recipient-0"))await id("toggle-multi");
   await id("pick-auto");
-  await id("references");
+  await app.waitFor("跟随路由");
+  await id("send-options");
   await id("plan");
   await app.waitFor("id:exit-plan");
+  await app.waitFor("id:models");
+  expect(app.texts().includes("跟随路由")).toBe(false);
   expect(app.texts()).toContain("Codex");
   await id("exit-plan");
   expect(app.value("id:composer")).toBe("请审查这段逻辑");
@@ -159,7 +140,7 @@ test("a narrow split keeps the model control and composer inside the conversatio
   await id("target");
   if(app.shows("id:recipient-0"))await id("toggle-multi");
   await id("pick-codex");
-  await app.press("id:compose-workflow");
+  await app.press("id:flow-panel");
   await app.waitFor("id:flow-board");
   expect(app.shows("id:tool-back")).toBe(false);
   for(const width of [1220,1090,1089,930,820]){
@@ -236,7 +217,7 @@ test("composer popovers keep the team and draft when dismissed or changed",async
   await app.hover("id:team-mode");await app.waitFor("id:mode-talk");
   expect(app.texts().some(t=>t.includes("轮流发言"))).toBe(true);
   await id("mode-talk");await id("close-picker");
-  const discussing=()=>app.texts().some(t=>t.startsWith("只读讨论 · A · "));
+  const discussing=()=>app.texts().some(t=>t.startsWith("只读讨论 · "));
   expect(discussing()).toBe(true);
   await id("target");await id("team-mode");await id("mode-compare");
   await app.keyboard.press("escape");expect(discussing()).toBe(true);

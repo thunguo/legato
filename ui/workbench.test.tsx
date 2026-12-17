@@ -7,6 +7,13 @@ const catalog={
   codex:[{id:"a",title:"A",levels:["low","high"],isDefault:true},{id:"b",title:"B",levels:["low"]}],
   claude:[{id:"s",title:"S",levels:["low","high","max"]}]
 };
+test("native default has one short label and preserves a real effort",()=>{
+ const models={claude:[{id:"default",title:"Default (recommended)",levels:["high"],isDefault:true}]};
+ const local:Instance={harness:"claude",model:"",effort:"",access:"read"};
+ expect(modelSummary([local],models)).toBe("本机默认");
+ expect(modelSummary([{...local,effort:"high"}],models)).toBe("本机默认 · 高");
+});
+
 const team:Instance[]=[
   {harness:"codex",model:"",effort:"",access:"ask"},
   {harness:"claude",model:"s",effort:"",access:"read",profile:"review"},
@@ -129,7 +136,7 @@ test("activity counts execution only, grouped by workflow and gated on a live wo
 });
 
 import {activityGroups} from "./workbench";
-import {executionIndex,feedbackTitle,outputText,progressLabel,shortTitle} from "./execution";
+import {burstIcon,burstSummary,executionIndex,feedbackTitle,outputText,placedCuts,progressLabel,replyBlocks,replyPieces,replySource,shortTitle} from "./execution";
 import type {Activity} from "./client";
 
 function event(id:number,label:string,ok:boolean,turn=1,kind:Activity["kind"]="tool",key="",status?:string):Activity{
@@ -185,6 +192,29 @@ test("execution · disjoint actions without a result stay unknown, diffs and int
   expect(events[0].kind).toBe("diff");
   expect(events.length).toBe(3);
   expect(feedbackTitle(byTurn.get(1))).toBe("2 项未收到结果");
+});
+
+test("a tool stays between the markdown that ran around it",()=>{
+  const pieces=replyPieces("先看文件",[{id:7,at:2}],[7,8]);
+  expect(pieces.map(p=>p.text||p.id).join("|")).toBe("先看|7|文件|8");
+  expect(replySource({partial:"先看文件",cuts:[{id:7,at:2}],deltaChars:4},"别的").text).toBe("先看文件");
+  expect(replySource({deltaChars:4,cuts:[{id:7,at:2}]},"先看文件").cuts?.[0].at).toBe(2);
+  expect(replySource({deltaChars:3,streamText:"先看文件",cuts:[{id:7,at:2}]},"完成").text).toBe("先看文件");
+  expect(replySource({deltaChars:3},"完成").cuts).toBe(undefined);
+  const stayed=placedCuts([{id:10,at:2},{id:12,at:4}],[{id:10,turn:1,kind:"action",data:{key:"a"}},{id:12,turn:1,kind:"tool",data:{key:"a"}}],[{id:12,turn:1,data:{key:"a"}}]);
+  expect(replyPieces("先看文件",stayed,[12]).map(p=>p.text||p.id).join("|")).toBe("先看|12|文件");
+});
+
+test("consecutive reply tools collapse to one phrase while a single call stays separate",()=>{
+  const pieces=replyPieces("先看文件",[{id:1,at:2},{id:2,at:2}],[1,2,3]);
+  expect(replyBlocks(pieces).map(block=>block.text||(block.ids||[]).join("+")).join("|")).toBe("先看|1+2|文件|3");
+  expect(replyBlocks(replyPieces("只有一段",undefined,[4])).map(block=>block.ids?.length||block.text).join("|")).toBe("只有一段|1");
+  expect(burstSummary([{label:"读取 README.md"},{label:"运行 git status"}])).toBe("已读取文件运行了命令");
+  expect(burstSummary([{label:"搜索 src"},{label:"修改 login.ts"},{label:"Git · status"},{label:"MCP · 查询"}])).toBe("已读取文件已修改文件执行了 Git使用了工具");
+  expect(burstSummary([{label:"看看这个"}])).toBe("使用了工具");
+  expect(burstIcon([{label:"读取 a"},{label:"运行 git status"}])).toBe("files");
+  expect(burstIcon([{label:"运行 git status"}])).toBe("terminal");
+  expect(burstIcon([{label:"修改 a",kind:"diff"}])).toBe("file_diff");
 });
 
 test("adjacent tool calls group only across confirmed successes",()=>{

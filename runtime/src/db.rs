@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -80,8 +81,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 17, "此数据目录需要更高版本的 Runtime");
-        if version < 17 {
+        ensure!(version <= 18, "此数据目录需要更高版本的 Runtime");
+        if version < 18 {
             let lease = crate::service::lock(&home)?;
             lease
                 .try_lock()
@@ -96,7 +97,9 @@ impl Store {
             } else {
                 let backup = home.join(format!(
                     "before-{}-{}.sqlite3",
-                    if version == 16 {
+                    if version == 17 {
+                        "v019"
+                    } else if version == 16 {
                         "v018"
                     } else if version == 15 {
                         "v017"
@@ -172,7 +175,10 @@ impl Store {
             if version < 16 {
                 db.execute_batch(include_str!("v16.sql"))?;
             }
-            db.execute_batch(include_str!("v17.sql"))?;
+            if version < 17 {
+                db.execute_batch(include_str!("v17.sql"))?;
+            }
+            db.execute_batch(include_str!("v18.sql"))?;
             // Resumed Codex threads retain their original tool schemas.
             if (10..12).contains(&version) {
                 db.execute("DELETE FROM bindings WHERE harness='codex' AND session IN (SELECT id FROM sessions WHERE instr(cwd,?)!=1)",[home.join("scratch").to_str()])?;
@@ -293,6 +299,9 @@ impl Store {
         if !crate::hub::list(&options["refs"]).is_empty() {
             options["submitted"] = json!(prompt);
         }
+        if let Some(map) = options.as_object_mut() {
+            map.remove("freeReply");
+        }
         let existing = tx
             .query_row(
                 "SELECT id,session,harness,prompt,plan_mode FROM turns WHERE client_key=?",
@@ -315,7 +324,7 @@ impl Store {
                     && (p == prompt || options["submitted"] == prompt)
                     && plan_mode == old_plan
                     && tx.query_row(
-                        "SELECT coalesce((SELECT settings FROM run_options WHERE turn=?),'{}')",
+                        "SELECT json_remove(coalesce((SELECT settings FROM run_options WHERE turn=?),'{}'),'$.freeReply')",
                         [id],
                         |r| r.get::<_, Value>(0)
                     )? == options,
@@ -346,9 +355,12 @@ impl Store {
         tx.execute("DELETE FROM archived WHERE session=?", [sid])?;
         let busy=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session=? AND state IN ('running','waiting','queued','blocked'))",[sid],|r|r.get::<_,bool>(0))?;
         ensure!(
-            queue || (!busy && !tx.query_row("SELECT EXISTS(SELECT 1 FROM rounds WHERE parent=?1 AND (state IN ('queued','running') OR (state IN ('paused','choice') AND coalesce((SELECT goal FROM goal_turn WHERE turn=anchor),0)=coalesce((SELECT current FROM goal_focus WHERE owner=?1),0))))",[sid],|r|r.get::<_,bool>(0))?),
+            queue || (!busy && !tx.query_row("SELECT EXISTS(SELECT 1 FROM rounds WHERE parent=?1 AND (state IN ('queued','running') OR ((state='paused' OR (state='choice' AND mode!='compare')) AND coalesce((SELECT goal FROM goal_turn WHERE turn=anchor),0)=coalesce((SELECT current FROM goal_focus WHERE owner=?1),0))))",[sid],|r|r.get::<_,bool>(0))?),
             "会话已有任务。要等待前序结果，请显式传入 --queue"
         );
+        if !queue && tx.query_row("SELECT EXISTS(SELECT 1 FROM rounds WHERE parent=? AND mode='compare' AND state='choice')",[sid],|r|r.get::<_,bool>(0))? {
+            options["freeReply"]=json!(true);
+        }
         let blocked = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE session=? AND state='blocked')",
             [sid],
@@ -383,7 +395,7 @@ impl Store {
         let mut job=tx.query_row("SELECT t.id,t.session,t.harness,t.prompt,s.cwd,t.plan_mode,coalesce((SELECT settings FROM run_options WHERE turn=t.id),'{}') FROM turns t JOIN sessions s ON s.id=t.session
             WHERE t.state='queued' AND NOT EXISTS(SELECT 1 FROM mission_steps ms JOIN missions mm ON mm.id=ms.mission WHERE ms.turn=t.id AND mm.state!='working')
             AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.session=t.session AND (u.state IN ('running','waiting') OR u.state='blocked' AND NOT EXISTS(SELECT 1 FROM lanes WHERE turn=t.id AND solo=1) AND coalesce((SELECT pos FROM lanes WHERE turn=u.id),u.id)<coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id)))
-            AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND (g.state IN ('queued','running') OR (g.state IN ('paused','choice') AND coalesce((SELECT goal FROM goal_turn WHERE turn=g.anchor),0)=coalesce((SELECT goal FROM goal_turn WHERE turn=t.id),0))))
+            AND NOT EXISTS(SELECT 1 FROM rounds g WHERE g.parent=t.session AND g.anchor<t.id AND (g.state IN ('queued','running') OR ((g.state='paused' OR (g.state='choice' AND (g.mode!='compare' OR NOT EXISTS(SELECT 1 FROM run_options ro WHERE ro.turn=t.id AND json_extract(ro.settings,'$.freeReply')=1)))) AND coalesce((SELECT goal FROM goal_turn WHERE turn=g.anchor),0)=coalesce((SELECT goal FROM goal_turn WHERE turn=t.id),0))))
             ORDER BY coalesce((SELECT pos FROM lanes WHERE turn=t.id),t.id) LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,sid:r.get(1)?,harness:r.get(2)?,prompt:r.get(3)?,cwd:r.get(4)?,plan_mode:r.get(5)?,options:r.get(6)?})).optional()?;
         if let Some(j) = &mut job {
             if !crate::mission::reserve(&tx, j)? {
@@ -603,6 +615,8 @@ impl Store {
             'assessment',(SELECT rev FROM outcomes WHERE anchor=turns.id),
             'dispatchOrder',(SELECT min(id) FROM events WHERE turn=turns.id AND kind='started'),
             'written',(SELECT count(DISTINCT path) FROM writes w JOIN points p ON p.id=w.point WHERE p.turn=turns.id AND p.session=turns.session),
+            'deliveryResult',json((SELECT json_object('ok',json_extract(data,'$.ok'),'empty',json_extract(data,'$.empty'),'skipped',json_extract(data,'$.skipped'))
+                FROM events WHERE turn=turns.id AND kind='check' AND json_extract(data,'$.label')='交付检查' ORDER BY id DESC LIMIT 1)),
             'checks',(SELECT count(*) FROM checks WHERE turn=turns.id),'passed',(SELECT count(*) FROM checks WHERE turn=turns.id AND ok=1),'steps',json((SELECT data FROM events WHERE turn=turns.id AND kind='plan' ORDER BY id DESC LIMIT 1)),'elapsed',max(0,ended-started),'usage',(SELECT json_extract(data,'$.total') FROM events WHERE turn=turns.id AND kind='usage' ORDER BY id DESC LIMIT 1),'native',native,'handoff',json(handoff),'error',error,'plan_mode',plan_mode,'cancel_requested',cancel,'codex',json((SELECT data FROM events WHERE turn=turns.id AND kind='codex_status' ORDER BY id DESC LIMIT 1)),'options',json(coalesce((SELECT settings FROM run_options WHERE turn=turns.id),'{}'))) FROM turns WHERE session=? ORDER BY id",
             [sid],
         )?);
@@ -611,6 +625,9 @@ impl Store {
             .query_map([sid], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
         for turn in data["turns"].as_array_mut().unwrap() {
+            if turn["deliveryResult"].is_null() {
+                turn.as_object_mut().unwrap().remove("deliveryResult");
+            }
             if turn["assessment"].is_null() {
                 turn.as_object_mut().unwrap().remove("assessment");
                 turn.as_object_mut().unwrap().remove("criteria");
@@ -645,6 +662,7 @@ impl Store {
             "SELECT json_object('harness',harness,'native',native,'cursor',cursor) FROM bindings WHERE session=? ORDER BY harness",
             [sid],
         )?);
+        attach_stream(&tx, sid, &mut data)?;
         tx.commit()?;
         Ok(data)
     }
@@ -660,6 +678,89 @@ impl Store {
         ensure!(n == 1, "请检查绑定是否存在且会话空闲");
         Ok(json!({"reset":h,"session":sid}))
     }
+}
+
+
+pub(crate) fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+struct StreamLayout {
+    chars: usize,
+    cursor: i64,
+    text: String,
+    cuts: Vec<Value>,
+}
+
+fn stream_layouts(db: &Connection, sid: i64) -> Result<HashMap<i64, StreamLayout>> {
+    let mut layouts = HashMap::new();
+    let mut stmt = db.prepare(
+        "SELECT e.turn, e.id, e.kind, e.data FROM events e JOIN turns t ON t.id=e.turn WHERE t.session=? AND e.kind IN ('delta','action','tool','diff') ORDER BY e.id",
+    )?;
+    let mut rows = stmt.query([sid])?;
+    while let Some(row) = rows.next()? {
+        let turn: i64 = row.get(0)?;
+        let id: i64 = row.get(1)?;
+        let kind: String = row.get(2)?;
+        let raw: String = row.get(3)?;
+        let layout = layouts.entry(turn).or_insert_with(|| StreamLayout {
+            chars: 0,
+            cursor: 0,
+            text: String::new(),
+            cuts: Vec::new(),
+        });
+        layout.cursor = id;
+        if kind == "delta" {
+            let piece = serde_json::from_str::<String>(&raw).unwrap_or_default();
+            layout.chars += utf16_len(&piece);
+            layout.text.push_str(&piece);
+        } else {
+            layout.cuts.push(json!({"id": id, "at": layout.chars}));
+        }
+    }
+    Ok(layouts)
+}
+
+fn assistant_bodies(messages: &Value) -> HashMap<i64, String> {
+    let mut bodies = HashMap::new();
+    let Some(rows) = messages.as_array() else {
+        return bodies;
+    };
+    for message in rows {
+        if message["role"] == "assistant" {
+            if let (Some(turn), Some(body)) = (message["turn"].as_i64(), message["body"].as_str()) {
+                bodies.insert(turn, body.to_string());
+            }
+        }
+    }
+    bodies
+}
+
+fn attach_stream(db: &Connection, sid: i64, data: &mut Value) -> Result<()> {
+    let layouts = stream_layouts(db, sid)?;
+    let bodies = assistant_bodies(&data["messages"]);
+    let Some(turns) = data["turns"].as_array_mut() else {
+        return Ok(());
+    };
+    for turn in turns {
+        let id = turn["turn"].as_i64().unwrap_or(0);
+        let Some(layout) = layouts.get(&id) else {
+            continue;
+        };
+        let state = turn["state"].as_str().unwrap_or("").to_string();
+        let obj = turn.as_object_mut().unwrap();
+        obj.insert("deltaChars".into(), json!(layout.chars));
+        obj.insert("cuts".into(), json!(layout.cuts));
+        if state == "running" || state == "waiting" {
+            obj.insert("partial".into(), json!(layout.text));
+            obj.insert("streamCursor".into(), json!(layout.cursor));
+        } else if let Some(body) = bodies.get(&id) {
+            if layout.chars > 0 && utf16_len(body) != layout.chars {
+                obj.insert("streamText".into(), json!(layout.text));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn record_tools(tx: &Connection, id: i64) -> Result<()> {

@@ -7,7 +7,8 @@ test("plan, edit, apply, approve, pass evidence to review and reuse a template",
   await wait("MARKER");
   await press("id:session-1");
   await app.type("id:composer","让 #Codex 定位空数组问题，#Claude Code 修改，然后由 #Codex 审查。");
-  await press("id:send");
+  await press("id:intent-suggestion");
+  await press("id:flow-save");await press("id:flow-start");
   await wait("id:flow-card-1");await wait("id:node-implement");
   await app.waitUntil(()=>app.texts().some(t=>t.includes("等待审批")),{timeout:30000});
   await app.wait(360);

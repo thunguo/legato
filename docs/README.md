@@ -4,7 +4,7 @@
 
 先读 [产品需求文档](PRD.md)。它定义了从一次普通对话到多工具协作、图执行、审批和后台自动化的完整体验。**V1.0 指文档版本。** [项目运行说明](../README.md) 包括 Native Shell 的 macOS 客户端及 [独立运行服务](architecture/runtime.md)。本文档不代表产品已经发布。
 
-[当前客户端 0.18.1](macos.md) · [0.10 代码交付](product/v0.10.md) · [0.9 引用、审查与编辑器](product/v0.9.md) · [0.8 工作空间与验收](product/v0.8.md) · [0.4 工作流与验收](product/v0.4.md) · [0.5 上下文与记忆](product/v0.5.md) · [0.6 自动化与验收](product/v0.6.md)
+[当前客户端 0.21.0](macos.md) · [0.10 代码交付](product/v0.10.md) · [0.9 引用、审查与编辑器](product/v0.9.md) · [0.8 工作空间与验收](product/v0.8.md) · [0.4 工作流与验收](product/v0.4.md) · [0.5 上下文与记忆](product/v0.5.md) · [0.6 自动化与验收](product/v0.6.md)
 
 ## 如何使用
 
@@ -28,9 +28,17 @@
 - **待实测假设** 使用 V 编号。交互演示、真实 Harness、本机后台及跨设备实测分别记录。在取得证据前不把候选接口当成完整兼容。
 - **工程建议** 说明实现需保留的事实和验证边界。[ADR 001](architecture/sdk-bridge.md) 记录已确认的进程边界。具体数据模型、通信格式、同步与加密协议仍待验证。
 
-## 0.19 任务执行与成果交付 · 已确认，待实现
+## 0.21 对话与任务 · macOS 构建 34
 
-[下一版方案](product/v0.19.md)涵盖普通对话自动形成任务、项目级执行规范及对话、执行、交付三种深度。首条验收路径检查自主执行的真实回执能否用于逐项验收。见 [R78–R80](product/requirements.md)、[Q45–Q47 和 V50–V53](product/decisions.md) 与 [BG–BJ](product/acceptance.md)。
+[会话、多 Harness 与自然语言拟定](product/v0.21.md) · [本机使用说明](macos.md)
+
+## 0.20 体验收敛 · macOS 构建 33
+
+[产品走查与全局取舍](product/v0.20.md) · [六条验收路径](STORIES.md) · [界面用词建议](GLOSSARY.md)。
+
+## 0.19 任务执行与成果交付 · macOS 构建 32
+
+[版本说明与验收](product/v0.19.md)涵盖普通对话自动形成任务、项目级执行规范及对话、执行、交付三种深度。首条验收路径检查自主执行的真实回执能否用于逐项验收。见 [R78–R80](product/requirements.md)、[Q45–Q47 和 V50–V53](product/decisions.md) 与 [BG–BJ](product/acceptance.md)。
 
 ## 0.18 委派、决定与自主执行 · macOS 构建 31
 

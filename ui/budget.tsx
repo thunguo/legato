@@ -1,8 +1,10 @@
+import { actionLayout } from "./design";
+import { Button as ActionButton, Progress, Card } from "nsh-longbridge";
 import {CapacityRing} from "./surfaces";
-import {Text,View,computed} from "nsh";
+import { Text, View, computed } from "nsh";
 import {type Client,nameOf,letter} from "./client";
 import {modelFor} from "./workbench";
-import {text,muted,ring,theme as t,row,center} from "./common";
+import { text, muted, theme as t, row, center } from "./common";
 
 export type Estimate={inputTokens?:number;target:string;records:number;used?:number|null;counts:number[];images:number;resume:boolean;compressed:boolean;earlier:number[]};
 export const tokens=(value:string)=>Math.ceil((value.length+3*(value.match(/[^\x00-\x7F]/g)?.length||0))/4);
@@ -37,33 +39,32 @@ export function ContextButton(p:{c:Client}){
  const {c}=p,rows=readings(c);
  const high=computed(()=>rows().reduce((a,b)=>b.limit&&(!a.limit||b.total/b.limit>a.total/a.limit)?b:a,rows()[0]));
  const label=()=>"本轮上下文　⌘⇧I\n"+rows().map(r=>r.label).join("\n");
- return <View testID="context" focusVisibleStyle={ring()} role="button" tooltip={label()} accessibilityLabel={label()} onPress={c.inspector}
-  style={{...center,width:29,height:30,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
+ return <ActionButton variant="ghost" size="sm" testID="context" tooltip={label()} accessibilityLabel={label()} onPress={c.inspector}
+      style={[actionLayout.square, {...center,width:29,height:30}]}>
    <CapacityRing total={high()?.total||0} limit={high()?.limit||0} unknown={rows().some(r=>!r.limit)||!!c.excluded().length} highlight={c.inspectVisible()}/>
- </View>
+ </ActionButton>
 }
 export function Budget(p:{c:Client}){
  const {c}=p,rows=readings(c);
  return <View style={{gap:9}}>
    <Each of={rows()}>{r=>
-     <View style={{gap:7,padding:12,borderRadius:12,backgroundColor:t().fill}}>
+     <Card style={{gap:8,padding:12}}>
        <Text style={text(13,600)}>{r().title} · {r().model}</Text>
-       <Text style={text(12,500,r().percent>=85?t().orange:t().copy)}>约 {number(r().total)}{r().limit?" / "+number(r().limit)+" tokens · "+r().percent+"%":" tokens · 模型未报告容量"}</Text>
+       <Text style={text(12,500,r().percent>=85?t().warning:t().copy)}>约 {number(r().total)}{r().limit?" / "+number(r().limit)+" tokens · "+r().percent+"%":" tokens · 模型未报告容量"}</Text>
        <If when={r().change}><Text style={muted(12)}>{r().change}</Text></If>
-       <If when={r().limit}><View style={{backgroundColor:t().border,height:4,borderRadius:2}}>
-         <View style={{height:4,borderRadius:2,width:(Math.min(100,r().percent)+"%") as `${number}%`,backgroundColor:r().total>r().limit?t().danger:r().percent>=85?t().orange:t().blue}}/>
-       </View></If>
+       <If when={r().limit}><Progress value={r().percent} accessibilityLabel={r().title+" 上下文占用"}
+         indicatorStyle={{backgroundColor:r().total>r().limit?t().danger:r().percent>=85?t().warning:t().primary}}/></If>
        <If when={r().used}><Text style={muted(12)}>既有线程 · 上次用量 {number(r().used)}</Text></If>
        <If when={r().e?.resume&&r().e?.used==null}><Text style={muted(11)}>线程未报告用量，按本地历史原文估算</Text></If>
        <Each of={["历史消息","记忆和规则","工具结果","文本附件","新消息"]}>{(item,i)=>
          <View style={row}><Text style={{...muted(12),flex:1}}>{item()}</Text><Text style={text(12,500)}>{number(i()===4?tokens(c.draft()):r().counts[i()]+(i()===3?r().files:0))}</Text></View>
        }</Each>
        <If when={r().images}><Text style={muted(11)}>另有 {r().images} 张图片，未计入估算</Text></If>
-       <If when={r().e?.compressed}><Text style={text(12,500,t().orange)}>早期材料将摘录 · {(r().e?.earlier||[]).slice(0,8).map(n=>"#"+n).join("、")}{(r().e?.earlier.length||0)>8?" 等":""}　可在下方固定原文</Text></If>
-       <If when={r().percent>=85}><Text style={text(12,500,t().orange)}>{r().total>r().limit?"预计超出 "+number(r().total-r().limit)+" tokens，请核对固定材料和压缩范围":"接近容量，建议精简本轮材料。"}</Text></If>
-     </View>
+       <If when={r().e?.compressed}><Text style={text(12,500,t().warning)}>早期材料将摘录 · {(r().e?.earlier||[]).slice(0,8).map(n=>"#"+n).join("、")}{(r().e?.earlier.length||0)>8?" 等":""}　可在下方固定原文</Text></If>
+       <If when={r().percent>=85}><Text style={text(12,500,t().warning)}>{r().total>r().limit?"预计超出 "+number(r().total-r().limit)+" tokens，请核对固定材料和压缩范围":"接近容量，建议精简本轮材料。"}</Text></If>
+     </Card>
    }</Each>
    <Text style={{...muted(11),lineHeight:17}}>用量按当前执行者估算，历史仅统计新增原文或摘录。原生线程按最近一次回执计入，实际用量以执行者为准。切换模型后重新估算。</Text>
-   <If when={c.budgetError()}><Text style={text(12,500,t().orange)}>{c.budgetError()}</Text></If>
+   <If when={c.budgetError()}><Text style={text(12,500,t().warning)}>{c.budgetError()}</Text></If>
  </View>;
 }

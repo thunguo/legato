@@ -1,0 +1,29 @@
+--- a/src/components/input_group.rs
++++ b/src/components/input_group.rs
+@@ -299,9 +299,12 @@
+         && let Some(g) = group
+     {
+-        g.blocks.update(|n| *n += 1);
+-        cleanup(move || {
+-            if let Some(n) = untracked(|| g.blocks.try_get()) {
+-                g.blocks.try_set(n.saturating_sub(1));
+-            }
++        // Register after the addon mounts, and pair cleanup with registration.
++        effect(move || {
++            untracked(|| g.blocks.update(|n| *n += 1));
++            cleanup(move || {
++                if let Some(n) = untracked(|| g.blocks.try_get()) {
++                    g.blocks.try_set(n.saturating_sub(1));
++                }
++            });
+         });
+     }
+--- a/src/components/select.rs
++++ b/src/components/select.rs
+@@ -329,5 +329,5 @@
+     effect(move || {
+         if is_open() {
+-            held.set(true);
++            untracked(|| held.set(true));
+         }
+     });

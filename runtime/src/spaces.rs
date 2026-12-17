@@ -172,7 +172,7 @@ fn decision_count(db: &Connection) -> rusqlite::Result<i64> {
         extra+=db.query_row("SELECT (SELECT count(*) FROM mandates WHERE state='pending')+(SELECT count(*) FROM missions WHERE state IN ('ask','triage','limited','blocked','paused','changed'))",[],|r|r.get::<_,i64>(0))?;
     }
     db.query_row(
-        "WITH requests(key) AS (
+        &format!("WITH requests(key) AS (
            SELECT CASE WHEN j.flow IS NOT NULL THEN 'workflow-'||j.flow||'-'||j.run
                        WHEN b.anchor IS NOT NULL THEN 'round-'||b.anchor ELSE 'ask-'||q.id END
            FROM questions q JOIN turns t ON q.turn=t.id
@@ -191,8 +191,8 @@ fn decision_count(db: &Connection) -> rusqlite::Result<i64> {
          )
          SELECT (SELECT count(*) FROM requests)
               + (SELECT count(*) FROM memories WHERE state='pending')
-              + (SELECT count(*) FROM rounds WHERE state IN ('choice','paused'))
-              + (SELECT count(*) FROM reviews WHERE state='decision')",
+              + (SELECT count(*) FROM rounds WHERE {})
+              + (SELECT count(*) FROM reviews WHERE state='decision')", if version>=18 {crate::rounds::REQUIRED} else {"state IN ('choice','paused')"}),
         [],
         |r| Ok(r.get::<_,i64>(0)?+extra),
     )

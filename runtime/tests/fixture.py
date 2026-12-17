@@ -51,7 +51,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply='已修改首项读取逻辑'
         if getattr(self.server,'auto',False):
             raw=encode(list(blocks(msg.get('input',msg.get('messages',[])))))
-            if 'LEGATO_AUTOMATION_V1' in raw:
+            if 'LEGATO_INTENT_V1' in raw:
+                if '每周五' in raw.split('用户原话 ')[-1]:
+                    reply=encode(dict(kind='automation',name='周五双审',prompt='检查项目，是否修复由我决定',trigger='weekly',day=5,time='15:00',team=['claude','codex'],mode='compare',harness='claude'))
+                elif '这个项目以后' in raw.split('用户原话 ')[-1]:
+                    reply=encode(dict(kind='instruction',body='使用 pnpm'))
+                elif '记住' in raw:
+                    reply=encode(dict(kind='memory',scope='session',body='保留旧版客户端'))
+                elif '持续审查' in raw.split('用户原话 ')[-1]:
+                    reply=encode(dict(kind='review',reviewer='claude',developer='codex',enabled=True))
+                else:
+                    reply=encode(dict(kind='automation',name='每日兼容性审查',prompt='审查上一次检查以来的提交，优先跟进未解决的兼容性问题。',trigger='daily',time='09:00',harness='codex'))
+            elif 'LEGATO_AUTOMATION_V1' in raw:
                 reply=encode(dict(name='每日兼容性审查',prompt='审查上一次检查以来的提交，优先跟进未解决的兼容性问题。',trigger='daily',time='09:00',harness='codex'))
             else:
                 reply='已核对接口变更，旧版客户端的返回字段均保留。建议补充一条空数组回归测试。'
@@ -73,7 +84,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     graph.append(node('confirm','核对修改范围','human','codex',['implement'],'补丁已就绪。是否交给 Codex 审查？'))
                     dep='confirm'
                 graph.append(node('review','复核兼容性','read','codex',[dep],'审查这次实际提交的补丁'))
-                reply=encode(dict(title='空数组兼容性修复',nodes=graph))
+                proposal=dict(title='空数组兼容性修复',nodes=graph)
+                reply=encode(dict(kind='workflow',graph=proposal) if 'LEGATO_INTENT_V1' in raw else proposal)
             elif '本节点任务：为 compat.ts 实现 guard' in raw:
                 tool=('mcp__legato__legato_edit',{'path':'compat.ts','old':'return items[0];','new':'if (!items.length) return undefined;\n  return items[0];'})
                 reply='已增加空数组保护，原接口保持不变。'
@@ -89,6 +101,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif '建议保留旧接口' in raw_text:
                     reply='双方同意保留旧接口，新增字段使用默认值。\n[LEGATO_END]'
                 else:reply='建议保留现有客户端的读取逻辑。请 B 检查兼容性。'
+            elif '先单独解释兼容性测试' in raw_text:reply='独立追问完成'
             elif '分别独立给出' in raw_text:
                 reply='### 渐进迁移方案\\n\\n'.replace('\\n','\n') + ('先固定边界条件，再验证新旧调用方式都能得到一致的返回值。' * 12)
             elif '分别实现空数组' in raw_text:

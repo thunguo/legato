@@ -1,0 +1,26 @@
+import {open,test,expect} from "nsh/test";
+test("review the chosen harness's local drafts, edit, confirm or return to chat",async()=>{
+ const app=await open("./App.tsx",{width:1260,height:820,platform:"macos"});
+ const click=async(s:string)=>{await app.waitFor("id:"+s,{timeout:22000});await app.press("id:"+s);await app.wait(320)};
+ const snap=async(name:string)=>{await app.wait(300);if(String(SHOTS).length)await app.screenshot(SHOTS+"/"+name+".png")};
+ const propose=async(s:string)=>{await app.type("id:composer",s);await click("intent-suggestion")};
+ try{
+  await app.waitFor("MARKER");await click("session-1");
+  await propose("这个项目以后都用 pnpm");
+  await app.waitFor("id:proposal-body",{timeout:22000});await snap("Instruction");
+  await app.type("id:proposal-body"," 10");await click("save-proposal");
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("已保存到")));
+  await propose("这个项目以后还要用 pnpm");
+  await click("save-proposal");await app.waitFor("已保存到项目指令");
+  await propose("记住这次要保留旧版客户端");
+  await click("save-proposal");await app.waitFor("已保存到当前会话");
+  await propose("修改后持续审查，让 Claude 审，Codex 修复");
+  await app.waitFor("id:reviews-save",{timeout:22000});await snap("ReviewDraft");await click("back");
+  await click("target");await click("pick-claude");await click("target");await click("toggle-multi");await click("add-recipient");await click("add-codex");
+  await app.press("id:sheet-shield",{position:{x:8,y:30}});await app.wait(420);
+  await propose("每周五下午三点，让 Claude Code 和 Codex 分别检查这个项目，发现问题后由我决定是否修复。");
+  await app.waitFor("id:rule-save",{timeout:22000});
+  expect(app.texts().some(t=>t.includes("每周五 15:00")&&t.includes("Claude Code / Codex"))).toBe(true);
+  await snap("Friday");await click("rule-save");await app.waitFor("id:rule-run");
+ }catch(e){await snap("IntentError");throw e}
+},115000);

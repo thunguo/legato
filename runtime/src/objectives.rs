@@ -137,6 +137,21 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
             }
             changed = false;
         }
+        "rename" => {
+            ensure!(from > 0 && dest == from, "请先选中要重命名的任务");
+            valid(&db, sid, dest)?;
+            let title = s(&v["title"]).trim();
+            ensure!(
+                !title.is_empty()
+                    && title.chars().count() <= 100
+                    && !title.contains(char::is_control),
+                "请填写 1–100 字的任务名称"
+            );
+            db.execute(
+                "UPDATE goals SET title=? WHERE id=? AND owner=?",
+                params![title, dest, sid],
+            )?;
+        }
         "create" | "split" | "link" => {
             if act == "link" {
                 valid(&db, sid, dest)?;
@@ -194,6 +209,10 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
                         params![dest, t],
                     )?;
                 }
+                db.execute(
+                    "UPDATE delivery_plans SET goal=? WHERE turn=?",
+                    params![dest, t],
+                )?;
                 assign(&db, t, dest)?;
                 db.execute("UPDATE goal_suggestions SET dismissed=1 WHERE turn=?", [t])?;
             }
@@ -228,7 +247,26 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
                 "UPDATE missions SET goal=?,revision=revision+1 WHERE owner=? AND goal=?",
                 params![dest, sid, from],
             )?;
+            db.execute(
+                "UPDATE delivery_plans SET goal=? WHERE goal=?",
+                params![dest, from],
+            )?;
             db.execute("UPDATE goals SET merged=? WHERE id=?", params![dest, from])?;
+        }
+        "detach" => {
+            let turn = n(&v["turn"]);
+            ensure!(from>0 && db.query_row("SELECT EXISTS(SELECT 1 FROM delivery_plans p JOIN turns t ON p.turn=t.id WHERE p.goal=? AND p.turn=? AND t.session=?)",params![from,turn,sid],|r|r.get::<_,bool>(0))?,"任务归属已变化");
+            // An active run retains its own immutable history when leaving a task.
+            let attached:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM mission_steps WHERE turn=?1) OR EXISTS(SELECT 1 FROM outcomes WHERE anchor=?1) OR EXISTS(SELECT 1 FROM mandates WHERE source=?1) OR EXISTS(SELECT 1 FROM turns WHERE id=?1 AND state IN ('running','waiting','queued','blocked'))",[turn],|r|r.get(0))?;
+            if !attached {
+                assign(&db, turn, 0)?;
+                db.execute("DELETE FROM delivery_plans WHERE turn=?", [turn])?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO goal_suggestions VALUES(?, '已解除关联',1)",
+                [turn],
+            )?;
+            dest = 0;
         }
         "dismiss" => {
             db.execute("UPDATE goal_suggestions SET dismissed=1 WHERE turn=? AND turn IN (SELECT id FROM turns WHERE session=?)",params![n(&v["turn"]),sid])?;

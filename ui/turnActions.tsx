@@ -1,8 +1,10 @@
-import {View,Text,Scroll,computed,signal,type JSX} from "nsh";
-import {DiffView} from "nsh/base";
+import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
+import { Button as ActionButton } from "nsh-longbridge";
+import { View, Text, Scroll, computed, signal, type JSX } from "nsh";
+import { DiffView } from "nsh/base";
 import {type Client,type Turn,nameOf,accessName} from "./client";
 import {revisionPrefs} from "./workbench";
-import {motion,ring,Button,Icon,IconButton,muted,text,row,theme as t} from "./common";
+import { Button, Icon, IconButton, muted, text, row, theme as t } from "./common";
 
 type Part={key:string;kept?:boolean;conflict:boolean;diff:string};
 type Change={path:string;manual:string;parts:Part[];linked?:string[]};
@@ -76,7 +78,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
    <If when={note()}><Text style={muted(12)}>{note()}</Text></If>
   </View>
   <If when={data()}>{info=>
-    <View style={{gap:10,borderRadius:14,borderColor:t().border,borderWidth:1,padding:12}}>
+    <View style={{gap:10,borderRadius:radii.sheet,borderColor:t().border,borderWidth:1,padding:12}}>
       <View style={{...row,gap:6,flexWrap:"wrap"}}>
        <If when={canRetry()}><Button id="mode-retry" label="重新生成" primary={mode()==="retry"} action={()=>{if(reset())chosen.set(safe());mode.set("retry")}}/></If>
        <If when={parts().length}>
@@ -93,7 +95,7 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
         <If when={showAgents()}><View style={{...row,gap:5,flexWrap:"wrap"}}>
           <Each of={c.agents()}>{h=><Button id={"retry-"+h()} label={nameOf(h())} primary={h()===agent()} disabled={!!c.unavailable(h())} action={()=>{agent.set(h());showAgents.set(false)}}/>}</Each>
         </View></If>
-        <If when={noImages()}><Text style={text(12,500,t().orange)}>原提问含图片，请选择支持图片的执行者。</Text></If>
+        <If when={noImages()}><Text style={text(12,500,t().warning)}>原提问含图片，请选择支持图片的执行者。</Text></If>
         <Text style={muted(12)}>从原提问创建新版本，保留原附件和此前对话。旧回答与后续消息不会带入。</Text>
         <If when={files().length}><View style={{...row,gap:5,flexWrap:"wrap"}}>
           <Button label="保留当前代码" primary={!reset()} action={()=>reset.set(false)}/>
@@ -101,10 +103,10 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
         </View></If>
       </If>
       <Each of={info().checks}>{check=>
-       <Text style={text(12,500,check().stale||!check().ok?t().orange:t().green)}>{check().stale?"已过期 · "+(check().ok?"曾成功 · ":"曾失败 · "):check().ok?"成功 · ":"失败 · "}{check().label}</Text>
+       <Text style={text(12,500,check().stale||!check().ok?t().warning:t().success)}>{check().stale?"已过期 · "+(check().ok?"曾成功 · ":"曾失败 · "):check().ok?"成功 · ":"失败 · "}{check().label}</Text>
       }</Each>
       <If when={needsUndo()&&parts().length}>
-        <If when={parts().some(x=>x.kept&&chosen().includes(x.key))}><Text style={text(12,500,t().orange)}>本次选择包含已标记保留的修改，确认后也会撤销。</Text></If>
+        <If when={parts().some(x=>x.kept&&chosen().includes(x.key))}><Text style={text(12,500,t().warning)}>本次选择包含已标记保留的修改，确认后也会撤销。</Text></If>
         <Text style={muted(12)}>仅撤销选中的受管文本修改。命令副作用、目录和暂存区保持不变。</Text>
         <Scroll style={{maxHeight:320}}>
          <Each of={files()}>{f=>{
@@ -113,24 +115,25 @@ export function TurnActions(p:{c:Client;turn:Turn;children:JSX.Element}){
             <Button label={f().path} disabled={mode()!=="undo"||!ids().length} action={()=>toggle(ids())}/>
             <If when={f().linked?.length}><Text style={muted(12)}>移动前后的文件一起撤销</Text></If>
             <If when={f().manual}><View selectable style={{gap:4}}>
-             <Text style={text(12,500,t().orange)}>本轮结束后又有变化 · 保留这些内容</Text>
+             <Text style={text(12,500,t().warning)}>本轮结束后又有变化 · 保留这些内容</Text>
              <Text style={{...muted(11),fontFamily:"Menlo"}}>{f().manual}</Text>
             </View></If>
             <Each of={f().parts}>{part=>
              <View style={{gap:4}}>
-              <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{selected:chosen().includes(part().key)}} testID={"part-"+part().key} disabled={part().conflict||mode()!=="undo"} onPress={()=>toggle([part().key])} hoverStyle={{backgroundColor:t().hover}} style={{...row,...motion(90),gap:6,padding:5,borderRadius:8}}>
-                <Icon name={part().conflict?"circle_alert":chosen().includes(part().key)?"check":"minus"} color={part().conflict?t().orange:t().blue} size={14}/>
+              <ActionButton variant="ghost" size="sm" testID={"part-"+part().key} disabled={part().conflict||mode()!=="undo"} onPress={()=>toggle([part().key])} selected={chosen().includes(part().key)}
+      style={[actionLayout.row, {...row,gap:6,padding:5}]}>
+                <Icon name={part().conflict?"circle_alert":chosen().includes(part().key)?"check":"minus"} color={part().conflict?t().warning:t().primary} size={14}/>
                 <Text style={muted(12)}>{part().conflict?"改动重叠或无法确认归属 · 需手动核对":chosen().includes(part().key)?"将撤销此处":"保留此处"}</Text>
-              </View>
+              </ActionButton>
               <If when={part().diff.startsWith("@@")||part().diff.startsWith("--- ")} else={<Text style={muted(12)}>{part().diff}</Text>}>
-              <DiffView patch={part().diff.startsWith("@@")?"--- a/"+f().path+"\n+++ b/"+f().path+"\n"+part().diff:part().diff} fontFamily="Menlo" lineNumbers layout="unified" fontSize={12} lineHeight={20} softWrap style={{height:Math.min(210,Math.max(74,part().diff.split("\n").length*22)),borderRadius:8}}/>
+              <DiffView {...codeMetrics} styles={diffStyles()} patch={part().diff.startsWith("@@")?"--- a/"+f().path+"\n+++ b/"+f().path+"\n"+part().diff:part().diff} lineNumbers layout="unified" softWrap style={{height:Math.min(210,Math.max(74,part().diff.split("\n").length*22)),borderRadius:radii.field}}/>
               </If>
              </View>
             }</Each>
            </View>
          }}</Each>
         </Scroll>
-        <If when={partial()&&mode()!=="undo"}><Text style={text(12,500,t().orange)}>无法完整撤销。可在独立分支中尝试，或保留当前代码。</Text></If>
+        <If when={partial()&&mode()!=="undo"}><Text style={text(12,500,t().warning)}>无法完整撤销。可在独立分支中尝试，或保留当前代码。</Text></If>
       </If>
       <If when={!files().length&&mode()!=="retry"}><Text style={muted(12)}>没有剩余的可撤销修改。</Text></If>
       <View style={{...row,gap:6,flexWrap:"wrap"}}>

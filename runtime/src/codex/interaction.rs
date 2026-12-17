@@ -318,7 +318,7 @@ impl Dispatch {
             INPUT => elicitation::input(a),
             TOOL if matches!(
                 a["tool"].as_str(),
-                Some("legato_delegate" | "legato_decision" | "legato_progress")
+                Some("legato_task" | "legato_delegate" | "legato_decision" | "legato_progress")
             ) =>
             {
                 let value = crate::mission::tool(

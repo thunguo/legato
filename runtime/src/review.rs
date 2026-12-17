@@ -411,13 +411,8 @@ impl Store {
                     "请确认启用和授权范围"
                 );
                 db.execute("INSERT INTO review_rules(root,rev,spec) VALUES(?,?,?) ON CONFLICT(root) DO UPDATE SET rev=excluded.rev,spec=excluded.spec",params![root,rev,next])?;
-                for mut r in rows(
-                    &db,
-                    "SELECT doc FROM reviews WHERE root=? AND state IN ('ready','active','decision')",
-                    [root],
-                )? {
-                    stop(&db, &mut r, "项目审查设置已变更")?;
-                }
+                // In-flight reviews keep their original instructions. granted()
+                // matches the live revision so old automatic grants lapse.
                 spec(&db, root)?
             }
             "stop" | "continue" => {
@@ -433,10 +428,6 @@ impl Store {
                     ensure!(r["state"] == "decision", "无需继续");
                     let root = s(&r["root"]).to_owned();
                     let dir = spaces::valid(&root)?;
-                    ensure!(
-                        spec(&db, &root)?["rev"] == r["policy"]["rev"],
-                        "项目策略已变化"
-                    );
                     if list(&r["files"]).is_empty() {
                         let t = num(&r["origin"]);
                         extend(&db, &mut r, t)?;

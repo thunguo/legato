@@ -1,7 +1,9 @@
-import {View,Text,Scroll,signal,untracked} from "nsh";
-import {DiffView} from "nsh/base";
+import { radii, codeMetrics, diffStyles } from "./design";
+import { Card } from "nsh-longbridge";
+import { View, Text, Scroll, signal, untracked } from "nsh";
+import { DiffView } from "nsh/base";
 import {type Client,type Group,request} from "./client";
-import {Button,row,text,muted,theme as t,card} from "./common";
+import { Button, row, text, muted, theme as t } from "./common";
 import {Note,Option} from "./deliveryControls";
 
 type Block={id:string;source:string;path:string;body:string;member:number;turn:number};
@@ -28,7 +30,7 @@ export function Mixed(p:{c:Client;g:Group;close:()=>void}){
   if(!first||!v?.files.length||busy())return;
   c.decide(p.g,{action:"adopt",member:first.member,turn:first.turn,mix:picks(),preview:v.files,merge:true},p.close);
  }
- return <View style={{...card(),gap:8}}>
+ return <Card style={{padding:16,gap:8}}>
   <View style={{...row,gap:6}}>
    <Text style={{...text(14,550),flex:1}}>组合变更 · 已选 {picks().length} 块</Text>
    <Button label="清空" disabled={busy()} action={()=>void load([])}/>
@@ -36,23 +38,23 @@ export function Mixed(p:{c:Client;g:Group;close:()=>void}){
   </View>
   <Scroll style={{maxHeight:245}} contentStyle={{gap:5}}>
    <Each of={blocks()} key={b=>b.id}>{b=>
-    <View style={{backgroundColor:t().fill,borderRadius:8,padding:6,gap:4}}>
+    <View style={{backgroundColor:t().fill,borderRadius:radii.field,padding:6,gap:4}}>
      <Option label={b().source} active={picks().includes(b().id)} action={()=>toggle(b())}/>
      <Note mono body={b().body}/>
      <View style={{...row,justifyContent:"flex-end"}}><Button label="切换此候选的整份文件" action={()=>toggle(b(),true)}/></View>
     </View>
    }</Each>
   </Scroll>
-  <If when={problem()}><Text style={text(12,500,t().orange)}>{problem()}</Text></If>
+  <If when={problem()}><Text style={text(12,500,t().warning)}>{problem()}</Text></If>
   <If when={view()?.files.length}>
    <Text style={muted(12)}>合入预览 · 相对当前目录，组合结果需重新测试</Text>
    <Each of={view()?.files||[]}>{f=>
     <View style={{gap:4}}>
      <Text style={text(12,550)}>{f().path}</Text>
-     <DiffView patch={f().patch} layout="unified" softWrap lineNumbers fontFamily="Menlo" fontSize={11} lineHeight={18} style={{height:166}}/>
+     <DiffView {...codeMetrics} styles={diffStyles()} patch={f().patch} layout="unified" softWrap lineNumbers style={{height:166}}/>
     </View>
    }</Each>
    <Button label="确认合入所选变更" primary disabled={busy()||c.pending()} action={merge}/>
   </If>
- </View>
+ </Card>
 }

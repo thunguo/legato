@@ -121,6 +121,83 @@ export function executionIndex(activity:(Activity|InteractionActivity)[],turns:R
   return {events,byTurn};
 }
 
+
+export type ReplyPiece={key:string;text?:string;id?:number};
+export function replySource(turn:{partial?:string;streamText?:string;deltaChars?:number;cuts?:{id:number;at:number}[]},body:string){
+  if(turn.partial!=null)return {text:turn.partial,cuts:turn.cuts};
+  if(turn.streamText)return {text:turn.streamText,cuts:turn.cuts};
+  if(turn.deltaChars!=null&&body.length===turn.deltaChars)return {text:body,cuts:turn.cuts};
+  return {text:body,cuts:undefined as {id:number;at:number}[]|undefined};
+}
+// Split a reply at the delta offset where each tool actually started.
+// Later events for the same tool keep that first row. Unknown rows stay at the end.
+export function placedCuts(cuts:{id:number;at:number}[]|undefined,activity:{id:number;turn:number;kind:string;data?:{key?:string;label?:string}}[],ops:{id:number;turn:number;data:{key?:string}}[]){
+  const at=new Map((cuts||[]).map(cut=>[cut.id,cut.at]));
+  const placed:{id:number;at:number}[]=[];
+  for(const op of ops){
+    let offset=at.get(op.id);
+    if(op.data.key){
+      for(const item of activity){
+        if(item.kind==="interaction"||item.turn!==op.turn||item.data?.key!==op.data.key)continue;
+        const candidate=at.get(item.id);
+        if(candidate!=null&&(offset==null||candidate<offset))offset=candidate;
+      }
+    }
+    if(offset!=null)placed.push({id:op.id,at:offset});
+  }
+  return placed;
+}
+export function replyPieces(text:string,cuts:{id:number;at:number}[]|undefined,ids:number[]):ReplyPiece[]{
+  const wanted=new Set(ids),seen=new Set<number>();
+  const pieces:ReplyPiece[]=[];
+  let cursor=0,n=0;
+  const points=(cuts||[]).filter(cut=>wanted.has(cut.id)).sort((a,b)=>a.at-b.at||a.id-b.id);
+  for(const point of points){
+    if(seen.has(point.id))continue;
+    seen.add(point.id);
+    const at=Math.max(cursor,Math.min(text.length,point.at));
+    const slice=text.slice(cursor,at);
+    if(slice.trim())pieces.push({key:"t"+(n++),text:slice});
+    pieces.push({key:"o"+point.id,id:point.id});
+    cursor=at;
+  }
+  const rest=text.slice(cursor);
+  if(rest.trim())pieces.push({key:"t"+(n++),text:rest});
+  for(const id of ids)if(!seen.has(id))pieces.push({key:"o"+id,id});
+  return pieces;
+}
+
+export type ReplyBlock={key:string;text?:string;ids?:number[]};
+export function replyBlocks(pieces:ReplyPiece[]):ReplyBlock[]{
+  const blocks:ReplyBlock[]=[];
+  let ids:number[]=[];
+  const flush=()=>{if(!ids.length)return;blocks.push({key:"b"+ids[0],ids:[...ids]});ids=[];};
+  for(const piece of pieces){
+    if(piece.id)ids.push(piece.id);
+    else {flush();blocks.push({key:piece.key,text:piece.text});}
+  }
+  flush();
+  return blocks;
+}
+export function burstSummary(items:{label:string;via?:string}[]){
+  const names=new Set(items.map(item=>operationName(item.label,item.via)));
+  const phrase=[
+    names.has("读取文件")||names.has("查找文件")?"已读取文件":"",
+    names.has("运行命令")?"运行了命令":"",
+    names.has("修改文件")?"已修改文件":"",
+    names.has("Git 操作")?"执行了 Git":"",
+    names.has("调用 MCP 工具")||names.has("工具调用")?"使用了工具":"",
+  ].filter(Boolean).join("");
+  return phrase||"已使用工具";
+}
+export function burstIcon(items:{label:string;via?:string;kind?:string}[]){
+  const names=new Set(items.map(item=>item.kind==="diff"?"修改文件":operationName(item.label,item.via)));
+  if(names.has("读取文件")||names.has("查找文件"))return "files" as const;
+  if(names.has("运行命令")||names.has("Git 操作"))return "terminal" as const;
+  if(names.has("修改文件"))return "file_diff" as const;
+  return "files" as const;
+}
+
 export const resultLabel={active:"执行中",unknown:"未收到结果",success:"已完成",retried:"后续重试成功",failed:"未成功"};
 export function feedbackTitle(f:Feedback|undefined){
   if(!f)return "执行详情";

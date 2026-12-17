@@ -1,30 +1,48 @@
-import { LayoutAnimation, type ViewRef, View, Text, Image, context, reduceMotion, type KeyEvent, type PressEvent } from "nsh";
-import { Tooltip } from "nsh/base";
+import { LayoutAnimation, type ViewRef, View, Text, Image, context, reduceMotion, type PressEvent } from "nsh";
+import { Button as Control, Icon as Glyph, type IconName as GlyphName, Tooltip, Kbd, Empty as Blank, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "nsh-longbridge";
 import { icons, type IconName } from "./icons";
 
 export {dark,theme,design} from "./design";
-import {dark,theme,design} from "./design";
+import { theme, design } from "./design";
 export const flyout=(width=292)=>({
-  padding:design.space.tight,borderRadius:design.radius.sheet,width,borderColor:theme().border,borderWidth:1,backgroundColor:theme().raised,
+  padding:design.space.tight,borderRadius:design.radius.field,width,borderColor:theme().border,borderWidth:1,backgroundColor:theme().raised,
   boxShadow:theme().floatShadow
 });
 export const row = {flexDirection:"row",alignItems:"center"} as const;
 export const center = {alignItems:"center",justifyContent:"center"} as const;
 export const column = {width:"100%",maxWidth:design.reading,alignSelf:"center"} as const;
-export const card = () => ({backgroundColor:theme().raised,borderColor:theme().border,borderWidth:1,borderRadius:design.radius.sheet,padding:design.space.panel,gap:design.space.block});
 export const text = (size:number=design.type.body,weight=400,color=theme().ink) => ({fontSize:size,fontWeight:weight,color});
 export const muted = (size=12,weight=400) => text(size,weight,theme().muted);
 
+export function singleLine(value?:string){
+  return (value||"").replace(/\s+/g," ").trim();
+}
+
+// Prefer the library glyphs. The packaged SVGs supply missing symbols,
+// brand marks and pixel sizes outside the library's control scale.
+const glyphs:Partial<Record<IconName,GlyphName>>={
+  plus:"plus",x:"x",check:"check",archive:"archive",folder:"folder",copy:"copy",
+  ellipsis:"ellipsis",search:"search",settings:"settings",activity:"activity",
+  arrow_right:"arrow-right",chevron_left:"chevron-left",chevron_right:"chevron-right",chevron_down:"chevron-down"
+};
 const marks:Record<string,string>={pi:"π"};
 export function Icon(p:{name:string;size?:number;color?:string}) {
   const brand=()=>["codex","claude","deepseek","antigravity"].includes(p.name);
   const size=()=>p.size??16;
-  return <If when={marks[p.name]} else={<Image src={p.name==="dsh"?icons.deepseek:Object.prototype.hasOwnProperty.call(icons,p.name)?icons[p.name as IconName]:p.name==="auto"?icons.git_branch:icons.layers} fadeDuration={0}
+  const glyph=()=>Object.prototype.hasOwnProperty.call(glyphs,p.name)?glyphs[p.name as IconName]:undefined;
+  const supported=()=>[12,14,16].includes(size())&&(!p.color||[theme().primary,theme().ink,theme().muted,theme().success,theme().warning,theme().danger,theme().contrast].includes(p.color));
+  return <If when={glyph()&&supported()} else={
+  <If when={marks[p.name]} else={<Image src={p.name==="dsh"?icons.deepseek:Object.prototype.hasOwnProperty.call(icons,p.name)?icons[p.name as IconName]:p.name==="auto"?icons.git_branch:icons.layers} fadeDuration={0}
     style={{width:p.size??16,height:p.size??16,flexShrink:0,objectFit:"contain",
       tintColor:brand()||p.name==="dsh"?undefined:["kimi","opencode"].includes(p.name)?theme().ink:p.color??theme().muted}}/>}>
     <View style={{...center,width:size(),height:size(),borderRadius:size()*0.28,borderWidth:1,borderColor:theme().border,backgroundColor:theme().fill}}>
       <Text style={text(Math.round(size()*0.66),650,p.color??theme().copy)}>{marks[p.name]}</Text>
     </View>
+  </If>}>
+    <Glyph name={glyph()!} size={size()===12?"xs":size()===14?"sm":"md"}
+      class={!p.color||p.color===theme().muted?"text-muted-foreground":p.color===theme().contrast?"text-primary-foreground":
+        p.color===theme().success?"text-success":p.color===theme().warning?"text-warning":
+        p.color===theme().danger?"text-destructive":p.color===theme().primary?"text-primary":"text-foreground"}/>
   </If>;
 }
 // A host may opt out of movement, but cannot override the system preference.
@@ -42,61 +60,41 @@ export function fadeOut(ms=95){
 export function reflow(ref:ViewRef|undefined,duration=160){
   if(!quiet())ref?.animateLayout({type:"bezier",duration,bezier:[.23,1,.32,1]});
 }
-export const ring=(inside=false)=>({outlineColor:theme().blue,outlineWidth:2,outlineOffset:inside?-2:2});
-export const fieldFocus=()=>({outlineColor:theme().blue,outlineWidth:1.5,outlineOffset:0});
+export const ring=(inside=false)=>({outlineColor:theme().ring,outlineWidth:2,outlineOffset:inside?-2:2});
 export function Hint(p:{label:string;shortcut?:string}){
-  return <Tooltip delay={450} margin={12} offset={6}
-    style={{...row,gap:10,maxWidth:320,paddingHorizontal:10,paddingVertical:6,borderRadius:8,
-      backgroundColor:dark()?"#41424a":"#24252b",boxShadow:"0 3px 10px #00000021",...motion(110,"opacity")}}
-    startingStyle={{opacity:0}} endingStyle={{opacity:0,...motion(80,"opacity")}}>
-    <Text style={{...text(12,470,"#ffffff"),flexShrink:1}}>{p.label}</Text>
-    <If when={p.shortcut}><Text style={text(12,450,"#d1d3de")}>{p.shortcut}</Text></If>
-  </Tooltip>;
+  return <Tooltip>{p.label}<If when={p.shortcut}><Kbd>{p.shortcut!}</Kbd></If></Tooltip>;
 }
 
 // A single press cannot submit and then cancel when a running job replaces the action.
 export function singleAction(run:()=>void){
-  return {
-    captureKeys:["enter","space"],
-    onKeyDown:(e:KeyEvent)=>{
-      if(e.defaultPrevented&&!e.repeat&&(e.key==="Enter"||e.key===" "))run();
-    },
-    onPress:(e:PressEvent)=>{if(e.clickCount<=1)run()}
-  };
+  return {onPress:(e:PressEvent)=>{if(e.clickCount<=1)run()}};
 }
+
 type Action={id?:string;label:string;action:()=>void;disabled?:boolean;busy?:boolean;reason?:string;shortcut?:string};
 export function IconButton(p:Action & {icon:IconName;size?:number;color?:string;confirmed?:boolean}) {
-  const off=()=>!!(p.disabled||p.busy);
-  return <View testID={p.id} role="button" accessibilityLabel={p.label}
-    accessibilityHint={p.reason||p.shortcut} disabled={off()} accessibilityState={{busy:p.busy}}
-    tooltip={<Hint label={p.reason||p.label} shortcut={p.shortcut}/>} onPress={()=>{if(!off())p.action()}}
-    style={{...center,width:design.control,height:design.control,borderRadius:design.radius.button,opacity:off()?0.52:1,backgroundColor:p.confirmed?theme().green+"16":"transparent",transform:[{scale:p.confirmed&&!quiet()?1.04:1}],...motion(100,"backgroundColor, transform")}}
-    focusVisibleStyle={ring()} hoverStyle={{backgroundColor:theme().hover}}
-    activeStyle={{backgroundColor:theme().pressed,transform:[{scale:quiet()?1:0.98}],...motion(design.motion.press,"backgroundColor, transform")}}>
-      <Icon name={p.busy?"clock_3":p.icon} size={p.size??16} color={p.color}/>
-    </View>;
+  return <Control testID={p.id} variant="ghost" size="md" iconOnly selected={!!p.confirmed}
+    accessibilityLabel={p.label} accessibilityHint={p.reason||p.shortcut}
+    disabled={!!p.disabled} loading={!!p.busy} onPress={()=>p.action()}
+    tooltip={<Hint label={p.reason||p.label} shortcut={p.shortcut}/>}>
+    <Icon name={p.icon} size={p.size??16} color={p.confirmed?theme().success:p.color}/>
+  </Control>;
 }
 export function Button(p:Action & {icon?:string;primary?:boolean;danger?:boolean}) {
-  const off=()=>!!(p.disabled||p.busy);
-  const ink=()=>p.primary?"#ffffff":p.danger?theme().danger:theme().copy;
-  return <View role="button" testID={p.id} disabled={off()} accessibilityLabel={p.label}
-    accessibilityHint={p.reason||p.shortcut} accessibilityState={{busy:p.busy}}
-    tooltip={p.reason||p.shortcut?<Hint label={p.reason||p.label} shortcut={p.shortcut}/>:undefined}
-    onPress={()=>{if(!off())p.action()}}
-    style={{...row,...center,gap:6,paddingHorizontal:11,height:design.control,borderRadius:design.radius.button,borderWidth:1,
-      borderColor:p.primary?"#14295e2a":theme().line,backgroundColor:p.primary?(p.danger?"#b83240":theme().action):theme().fill,
-      opacity:p.disabled?0.48:p.busy?0.78:1,boxShadow:p.primary&&!off()?"0 1px 2px #13286824":"none",...motion(design.motion.hover)}}
-    focusVisibleStyle={ring()}
-    hoverStyle={{backgroundColor:p.primary?(p.danger?"#a62632":"#284fc1"):(dark()?"#34353b":"#ebedf2")}}
-    activeStyle={{backgroundColor:p.primary?(p.danger?"#98232e":"#2345a8"):(dark()?"#3c3d45":"#e1e3ea"),...motion(design.motion.press)}}>
-    <If when={p.icon}><Icon name={p.busy?"clock_3":p.icon!} size={14} color={ink()}/></If>
-    <Text style={{...text(13,500,ink()),numberOfLines:1}}>{p.label}</Text>
-  </View>;
+  return <Control testID={p.id} size="md" variant={p.danger?"destructive":p.primary?"default":"outline"}
+    accessibilityLabel={p.label} accessibilityHint={p.reason||p.shortcut}
+    disabled={!!p.disabled} loading={!!p.busy} onPress={()=>p.action()}
+    tooltip={p.reason||p.shortcut?<Hint label={p.reason||p.label} shortcut={p.shortcut}/>:undefined}>
+    <If when={p.icon&&!p.busy}><Icon name={p.icon!} size={16} color={p.danger?theme().destructiveText:p.primary?theme().contrast:theme().ink}/></If>
+    {p.label}
+  </Control>;
 }
+
 export function Empty(p:{icon:IconName;title:string;detail:string}) {
-  return <View style={{...center,flex:1,gap:8,paddingHorizontal:28,paddingBottom:52}}>
-    <Icon name={p.icon} color={theme().muted} size={30}/>
-    <Text style={{...text(16,600),marginTop:6}}>{p.title}</Text>
-    <Text style={{...muted(13),textAlign:"center"}}>{p.detail}</Text>
-  </View>;
+  return <Blank style={{flex:1}}>
+    <EmptyHeader>
+      <EmptyMedia variant="icon"><Icon name={p.icon} size={20}/></EmptyMedia>
+      <EmptyTitle>{p.title}</EmptyTitle>
+      <EmptyDescription>{p.detail}</EmptyDescription>
+    </EmptyHeader>
+  </Blank>;
 }

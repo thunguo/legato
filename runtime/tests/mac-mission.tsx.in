@@ -5,15 +5,15 @@ test("configure one run, decline a delegation and confirm a decision",async()=>{
  const wait=async(s:string)=>await app.waitFor("id:"+s,{timeout:6200});
  const click=async(s:string)=>{await wait(s);await app.press("id:"+s);await app.wait(340)};
  try{
- await wait("references"); /* set viewport */
- await click("references");await click("mission-settings");await click("mission-continuous");
- await click("mission-independent");await click("mission-mode");await click("mode-auto");
+ await wait("send-options"); /* set viewport */
+ await click("send-options");await click("mission-settings");
+ await click("mission-independent");await click("advanced-run");await click("mission-mode");await click("mode-auto");
  await snap("MissionSettings");expect(app.layout("id:mission-save")!.clipped).toBe(false);await click("mission-save");await wait("mission-edit");await click("mission-remove");
  await click("session-1");await wait("mission-approve-codex");await snap("Delegation");
  await click("mission-materials");await snap("DelegationInputs");await click("mission-materials");await click("mission-details");await wait("mission-decline");await snap("DelegationDetails");
- await wait("ticket-2");await click("run-view-1");await wait("branch-lead");
+ await wait("ticket-2");await click("run-view");await click("run-view-1");await wait("branch-lead");
  await click("branch-lead");expect(app.shows("id:ticket-2")).toBe(false);
- await click("branch-lead");await click("run-view-2");await click("ticket-2");await snap("ActualTimeline");
+ await click("branch-lead");await click("run-view");await click("run-view-2");await click("ticket-2");await snap("ActualTimeline");
  await click("mission-details");await click("mission-decline");await app.wait(420);expect(app.shows("id:mission-approve-codex")).toBe(false);
  await app.press("收件箱");await wait("decision-confirm");await snap("DecisionInbox");await click("decision-confirm");
  await click("session-1");await click("context");await wait("decision-history");await snap("DecisionInspector");

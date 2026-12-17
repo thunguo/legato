@@ -1,6 +1,25 @@
-# Legato Runtime 0.18.1
+# Legato Runtime 0.21.0
 
-[调度与自主执行](../docs/product/v0.18.md)使用结构 17。0.17.x 升级前会保留 `before-v018-*.sqlite3`。升级前先等当前任务结束，停止旧 Runtime 并退出旧客户端。从 0.16.1 首次打开时会备份 `before-v017-*.sqlite3`。不要同时运行两个版本。
+[0.21](../docs/product/v0.21.md) 沿用结构 18。`auto` 的 `compose` 操作将文字交给用户选定的执行者，只读拟定。`proposal` 通过返回的 turn 读取候选设置，保存仍经过对应模块的授权与校验。普通比较可通过 `round` 的 `invite` 动作把勾选的材料交给新实例只读回答。CLI 的 `decisions` 仍列出所有未结束的组，客户端收件箱只计需要处理的组。
+
+
+[0.20](../docs/product/v0.20.md) 延续 0.19.0 的结构 18。项目持续审查默认值只影响后续工作，旧授权受规则版本约束。交付检查摘要随原轮次读取，不重新执行命令。
+
+[任务与交付](../docs/product/v0.19.md)使用结构 18。0.18.x 升级前会保留 `before-v019-*.sqlite3`。0.17.x 升级前会保留 `before-v018-*.sqlite3`。升级前先等当前任务结束，停止旧 Runtime 并退出旧客户端。从 0.16.1 首次打开时会备份 `before-v017-*.sqlite3`。不要同时运行两个版本。
+
+## 本次深度与项目规范
+
+在关联了项目的会话里，先查询项目规范，再明确指定实际实施者。以下示例使用临时会话 1。发送会入队，后台运行会调用真实执行者并可能消耗额度。检查命令需要独立授权。
+
+~~~sh
+legato-runtime mission '{"action":"profile","session":1}'
+legato-runtime send 1 claude '检查空输入行为' --access read --policy '{"depth":"deliver","checks":[{"line":"python3 -m unittest -v","title":"空输入返回 False","case":"test_empty"}],"background":true}'
+legato-runtime mission '{"action":"list","session":1}'
+~~~
+
+depth 可选 chat、execute、deliver。仅 deliver 会加载主项目的规范。显式提供的字段优先，checks 整组覆盖。保存规范用 saveProfile，传入查询返回的 root、saved.rev 对应的 rev、lead 和 policy。规范不包含权限授予。
+
+恢复前调用 previewRecovery，传 session、id 和 rev。核对本次快照后调用 recover，沿用这三个字段，传入返回的 basis 并显式设置 confirm 为 true。可附加 instruction、lead、checks 和预算。文件或标准变化后重新预览。人工核对无测试的成果使用 signDelivery，必须写明 note。见 [本机验收脚本](tests/delivery_cli.py)。
 
 ## 本次调度
 

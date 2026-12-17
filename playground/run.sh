@@ -4,12 +4,13 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
+python3 "$root/scripts/setup-nsh.py"
 nsh=${NSH_BIN:-$(command -v nsh || true)}
 if [[ -z "$nsh" && -x "$root/../../work/nsh/bin/nsh" ]]; then
   nsh="$root/../../work/nsh/bin/nsh"
 fi
 if [[ -z "$nsh" ]]; then
-  echo "Native Shell 0.9+ is required. Set NSH_BIN to its executable." >&2
+  echo "Native Shell 0.10+ is required. Set NSH_BIN to its executable." >&2
   exit 1
 fi
 if [[ "$nsh" != /* ]]; then
@@ -22,10 +23,11 @@ export CARGO_PROFILE_RUNNER_LTO=false CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16 CARG
 stage=$(mktemp -d "$here/.nsh/stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage"/{playground,assets,ui/icons}
+cp "$root/ui/theme.json" "$stage/ui/"
 cp "$here"/{nsh.json,tsconfig.json} "$stage/"
 echo 'import "./playground/App";' > "$stage/App.tsx"
 cp "$here"/{App.tsx,Preview.tsx,ControlSamples.tsx,Specimens.tsx,scenario.ts} "$stage/playground/"
-cp "$root"/ui/{common.tsx,design.ts,designme.ts,coordination.ts,patterns.tsx,runViews.tsx,surfaces.tsx,controls.tsx,navigationMenu.tsx,searchPanel.tsx,icons.ts,windowBar.ts,agentScore.tsx} "$stage/ui/"
+cp "$root"/ui/{common.tsx,design.ts,coordination.ts,patterns.tsx,runViews.tsx,surfaces.tsx,controls.tsx,navigationMenu.tsx,searchPanel.tsx,icons.ts,windowBar.ts,agentScore.tsx} "$stage/ui/"
 cp "$root"/ui/icons/*.svg "$stage/ui/icons/"
 cp "$root"/assets/{Legato.png,Legato-1024.png} "$stage/assets/"
 cd "$stage"

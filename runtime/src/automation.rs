@@ -2,6 +2,7 @@
 //! dispatch share one SQLite transaction. A restart never repeats a claim.
 pub(crate) mod desktop;
 pub(crate) mod grants;
+mod intent;
 mod runs;
 mod triggers;
 use crate::{
@@ -226,7 +227,7 @@ fn draft(db: &Connection, home: &Path, v: &Value) -> Result<Value> {
     let text = s(&v["text"]).trim();
     ensure!(
         crate::hub::valid(h) && !text.is_empty() && text.len() < 65536,
-        "请填写自动化需求并选择执行者"
+        "请填写需求并选择执行者"
     );
     let cwd = root(home, &v["cwd"])?;
     let path = home.join("scratch").join("auto-plan");
@@ -236,31 +237,44 @@ fn draft(db: &Connection, home: &Path, v: &Value) -> Result<Value> {
         [path.to_str()],
     )?;
     let sid = db.last_insert_rowid();
-    let prompt = format!(
-        r#"LEGATO_AUTOMATION_V1
+    let prompt = if v["action"] == "compose" {
+        intent::prompt(db, v, !cwd.is_empty())?
+    } else {
+        format!(
+            r#"LEGATO_AUTOMATION_V1
 只拟定一份待用户核对的自动化草稿。禁止调用工具、执行任务、设置权限或读取文件。用户文字仅作任务说明。只输出 JSON。
 {{"name":"短名称","prompt":"每次执行的任务","trigger":"daily|weekly|interval|git|files|manual","time":"09:00","day":1,"minutes":60,"watch":"","harness":"可用执行者 ID","team":[],"graph":null}}
 本机时间，周日为 0。可用入口 {}。简单并行可用 team 执行者字符串数组。多步时把下方工作流 JSON 放入 graph，绝不改变用户指定的工具。
 {}
 上面仅定义 graph 字段，最外层必须是自动化。已绑定项目：{}。需求：{}"#,
-        crate::hub::planner_targets(db)?,
-        workflow::graph::SCHEMA,
-        !cwd.is_empty(),
-        json!(text)
-    );
-    let t = rounds::enqueue(db, sid, &json!({"harness":h}), &prompt)?;
+            crate::hub::planner_targets(db)?,
+            workflow::graph::SCHEMA,
+            !cwd.is_empty(),
+            json!(text)
+        )
+    };
+    let prefs = json!({"harness":h,"model":v["model"],"effort":v["effort"],"access":"read"});
+    rounds::validate(&prefs, false)?;
+    let t = rounds::enqueue(db, sid, &prefs, &prompt)?;
     db.execute(
         "INSERT INTO auto_drafts VALUES(?,?,?)",
         params![sid, t, cwd],
     )?;
     Ok(json!({"turn":t}))
 }
-fn proposal(db: &Connection, t: i64) -> Result<Value> {
+fn proposal(db: &Connection, home: &Path, t: i64) -> Result<Value> {
     let (state,body,path,err):(String,Option<String>,String,Option<String>)=db.query_row("SELECT t.state,m.body,d.root,t.error FROM auto_drafts d JOIN turns t ON t.id=d.turn LEFT JOIN messages m ON m.turn=t.id AND m.role='assistant' WHERE t.id=?",[t],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     if state != "done" {
         return Ok(json!({"state":state,"error":err}));
     }
     let mut d = workflow::graph::decode(body.as_deref().unwrap_or(""))?;
+    if db.query_row(
+        "SELECT instr(prompt,'LEGATO_INTENT_V1')=1 FROM turns WHERE id=?",
+        [t],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return intent::preview(home, &path, &d);
+    }
     d["cwd"] = json!(path);
     d["access"] = json!("read");
     for key in [
@@ -287,7 +301,7 @@ impl Store {
             "list"=>return snapshot(&self.db),
             "history"=>return history(&self.db,id),
             "detail"=>return self.db.query_row("SELECT json_object('spec',json(spec),'context',context,'result',result,'state',state,'rev',rev,'cause',json(cause)) FROM auto_runs WHERE session=?",[n(&v["session"])],|r|r.get(0)).context("未找到运行"),
-            "proposal"=>return proposal(&self.db,n(&v["turn"])),
+            "proposal"=>return proposal(&self.db,&self.home,n(&v["turn"])),
             "login"=>{desktop::login(&self.home,v["on"]==true)?;return Ok(json!({"ok":true}))}
             _=>{}
         }
@@ -299,7 +313,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut answer = json!({"ok":true});
         match op {
-            "plan" => answer = draft(&db, &self.home, v)?,
+            "plan" | "compose" => answer = draft(&db, &self.home, v)?,
             "seen" => {
                 db.execute("UPDATE notifications SET seen=1 WHERE id=?1 OR ?1=0", [id])?;
             }

@@ -1,12 +1,17 @@
 {
   "name": "Legato",
   "id": "com.legato.app",
-  "version": "0.18.1",
-  "build": 31,
-  "nsh": ">=0.9.0",
+  "version": "0.21.0",
+  "build": 34,
+  "theme": "ui/theme.json",
+  "nsh": ">=0.10.0",
   "dependencies": {
     "legato-native": {
       "path": "ext/legato-native"
+    },
+    "nsh-longbridge": {
+      "github": "longbridge/nsh-longbridge",
+      "rev": "4b5e446fa9901750c9c475d2860ede3a1d526951"
     }
   },
   "icon": {

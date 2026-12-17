@@ -62,7 +62,7 @@ test("catalog, theme and compact viewport use real layout constraints",async()=>
   expect(app.shows("id:nav-button")).toBe(false);
   await app.press("id:nav-palette");
   await app.press("id:theme-2");
-  await app.waitFor("#1B1C20");
+  await app.waitFor("#0A0A0A");
   await app.press("id:theme-1");
   await app.waitFor("#FFFFFF");
   await app.press("id:clear");
@@ -277,11 +277,11 @@ test("a blocked run does not finish on its own and updating the run keeps the se
  await app.type("id:find","委派树");await app.submit("id:find");
  await app.press("id:sample-state-1");
  await app.waitFor("id:ticket-46");
- await app.press("id:run-view-2");
+ await app.waitFor("id:run-view-2");await app.press("id:run-view-2");
  await app.waitFor("尚未开始");
  await app.press("id:sample-state-2");
  expect(app.shows("id:ticket-46")).toBe(false);
  expect(app.shows("id:branch-lead")).toBe(false);
- await app.press("id:run-view-1");await app.press("id:branch-lead");
+ await app.waitFor("id:run-view-1");await app.press("id:run-view-1");await app.press("id:branch-lead");
  expect(app.shows("id:ticket-42")).toBe(false);
 });

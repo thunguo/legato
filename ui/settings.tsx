@@ -1,10 +1,14 @@
-import {searchText} from "./formControls";
-import {design} from "./design";
+import {Kbd} from "nsh-longbridge";
+import { actionLayout, design } from "./design";
+import { Button as ActionButton, Input, Switch, type InputRef } from "nsh-longbridge";
+
+import { searchText } from "./formControls";
+
 import {PageHeading} from "./surfaces";
-import {View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type InputRef, type JSX} from "nsh";
-import {Input, Switch} from "nsh/base";
+import { View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type JSX } from "nsh";
+
 import {type Client, nameOf,request} from "./client";
-import {ring,Button,Icon, IconButton, text, muted, row, theme as t, dark} from "./common";
+import { Button, Icon, IconButton, text, muted, row, theme as t, dark } from "./common";
 import {NavigationMenu, menuTrigger} from "./navigationMenu";
 import {HubSection} from "./hub";
 import {Spaces} from "./desk";
@@ -31,10 +35,7 @@ function Option(p:{id:string;label:string;hint:string;on:boolean;disabled?:boole
    <Text style={{...muted(12),lineHeight:18}}>{p.hint}</Text>
   </View>
   <Switch testID={p.id} checked={p.on} disabled={p.disabled} accessibilityLabel={p.label} accessibilityHint={p.hint}
-   hitSlop={5} onChange={e=>p.change(e.checked)} style={{opacity:p.disabled?0.55:1}}
-   trackStyle={{width:32,height:19,padding:2,borderRadius:10,alignItems:p.on?"flex-end":"flex-start",
-    backgroundColor:p.on?t().action:t().border}}
-   thumbStyle={{width:15,height:15,borderRadius:8,backgroundColor:"#fff",boxShadow:"0 1px 2px #00000030"}}/>
+   onChange={e=>p.change(e.checked)}/>
  </View>;
 }
 
@@ -43,14 +44,12 @@ function Appearance(){
  // The host reports the effective theme, including changes made from the View menu.
  return <View style={{...row,paddingVertical:14,gap:8}}>
   <Text style={{...text(14,500),flex:1}}>外观</Text>
-  <View focusVisibleStyle={ring(true)} ref={menu.ref} role="button" testID="settings-theme" accessibilityLabel="选择外观"
-   accessibilityState={{expanded:menu.open()}} onPress={menu.toggle}
-   style={{...row,gap:8,paddingHorizontal:10,height:design.control,backgroundColor:t().fill,borderRadius:design.radius.button}}
-   hoverStyle={{backgroundColor:t().line}}>
+  <ActionButton variant="ghost" size="sm" ref={menu.ref} testID="settings-theme" accessibilityLabel="选择外观" onPress={menu.toggle} expanded={menu.open()}
+      style={[actionLayout.row, {...row,gap:8,paddingHorizontal:10,height:design.control,backgroundColor:t().fill,borderRadius:design.radius.button}]}>
    <Icon name={dark()?"moon":"sun"} size={14}/>
    <Text style={text(13,500)}>{dark()?"深色":"浅色"}</Text>
    <Icon name="chevron_down" size={12}/>
-  </View>
+  </ActionButton>
   <If when={menu.open()}>
    <NavigationMenu trigger={menu} align="end" width={158} items={[
     {id:"appearance-light",label:"浅色",icon:"sun",selected:!dark(),action:()=>setColorScheme("light")},
@@ -91,7 +90,7 @@ function Shortcuts(){
   <Each of={shortcuts}>{item=>
    <View style={{...row,paddingVertical:10,gap:12,borderBottomWidth:1,borderColor:t().line}}>
     <Text style={{...text(13),flex:1}}>{item()[0]}</Text>
-    <Text style={text(13,500,t().muted)}>{item()[1]}</Text>
+    <Kbd>{item()[1]}</Kbd>
    </View>
   }</Each>
  </View>;
@@ -152,11 +151,13 @@ export function Settings(p:Props&{children:JSX.Element}){
  const matches=computed(()=>{
   const words=query().toLowerCase().trim().split(/\s+/);
   return sections.filter(s=>{
+   if(!query().trim()&&s.name==="执行者配置")return false;
    const extra=s.name==="执行者"?c.data().hub.map(a=>nameOf(a.id)).join(" "):s.name==="快捷键"?shortcuts.flat().join(" "):"";
    const index=[s.name,s.keywords,extra].join(" ").toLowerCase();
    return words.every(word=>index.includes(word));
   });
  });
+ const active=(name:Category)=>selected()===name||(!query().trim()&&selected()==="执行者配置"&&name==="执行者");
  function choose(name:Category){
   const old=selected();
   if((old==="记忆"||old==="工作空间")&&!kept().includes(old))kept.set([...kept(),old]);
@@ -171,9 +172,9 @@ export function Settings(p:Props&{children:JSX.Element}){
     paddingTop:narrow()?14:25,paddingHorizontal:narrow()?16:36,gap:narrow()?18:42}}>
   <View style={{width:narrow()?145:181,gap:14}}>
    <View style={{...row,gap:7,height:33,paddingLeft:10,paddingRight:4,borderRadius:design.radius.field,borderWidth:1,
-     backgroundColor:t().fill,borderColor:focus()?t().blue:"transparent"}}>
+     backgroundColor:t().fill,borderColor:focus()?t().primary:"transparent"}}>
     <Icon name="search" size={15}/>
-    <Input testID="settings-search" ref={v=>search=v} accessibilityLabel="搜索设置" value={query()} placeholder="搜索设置" autoCorrect={false}
+    <Input cleanable={false} variant="unstyled" testID="settings-search" ref={v=>search=v} accessibilityLabel="搜索设置" value={query()} placeholder="搜索设置" autoCorrect={false}
      onChange={e=>query.set(e.value)} onCompositionChange={e=>composing.set(e.composing)}
      onFocus={()=>focus.set(true)} onBlur={()=>focus.set(false)}
      onSubmit={()=>{if(!composing()&&matches()[0])choose(matches()[0].name)}}
@@ -183,15 +184,13 @@ export function Settings(p:Props&{children:JSX.Element}){
    <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{gap:2,paddingBottom:24}}>
     <If when={!matches().length}><Text style={{...muted(13),padding:9}}>没有匹配的设置</Text></If>
     <Each of={matches()} key={x=>x.id}>{s=>
-     <View focusVisibleStyle={ring(true)} role="button" testID={s().id} accessibilityLabel={s().name} accessibilityState={{selected:selected()===s().name}}
-      onPress={()=>choose(s().name)}
-      style={{...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,borderRadius:9,
-       marginTop:!query()&&s().name==="快捷键"?15:0,backgroundColor:selected()===s().name?t().faint:"transparent"}}
-      hoverStyle={{backgroundColor:selected()===s().name?t().faint:t().hover}}>
-      <Icon name={s().icon} size={15} color={selected()===s().name?t().blue:t().muted}/>
-      <Text style={{...text(13,selected()===s().name?580:460,selected()===s().name?t().blue:t().copy),numberOfLines:1,flex:1}}>{s().name}</Text>
-      <If when={s().name==="记忆"&&pending()}><Text style={text(12,550,t().blue)}>{pending()}</Text></If>
-     </View>
+     <ActionButton variant="ghost" size="sm" testID={s().id} accessibilityLabel={s().name} onPress={()=>choose(s().name)} selected={active(s().name)}
+      style={[actionLayout.row, {...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,
+       marginTop:!query()&&s().name==="快捷键"?15:0,backgroundColor:active(s().name)?t().faint:"transparent"}]}>
+      <Icon name={s().icon} size={15} color={active(s().name)?t().primary:t().muted}/>
+      <Text style={{...text(13,active(s().name)?580:460,active(s().name)?t().primary:t().copy),numberOfLines:1,flex:1}}>{s().name}</Text>
+      <If when={s().name==="记忆"&&pending()}><Text style={text(12,550,t().primary)}>{pending()}</Text></If>
+     </ActionButton>
     }</Each>
    </Scroll>
   </View>
@@ -206,6 +205,12 @@ export function Settings(p:Props&{children:JSX.Element}){
      <If when={name()==="快捷键"}><Shortcuts/></If>
      <If when={name()==="关于 Legato"}><About/></If>
      <If when={["执行者","执行者配置","Skills 与 MCP","自动路由"].includes(name())}>
+      <If when={name()==="执行者"||name()==="执行者配置"}>
+       <View style={{...row,gap:5,marginBottom:12}}>
+        <Button label="本机连接" primary={name()==="执行者"} action={()=>choose("执行者")}/>
+        <Button id={query().trim()?"settings-config-tab":"hub-执行者配置"} label="模型与权限" primary={name()==="执行者配置"} action={()=>choose("执行者配置")}/>
+       </View>
+      </If>
       <HubSection c={c} tab={name()}/>
      </If>
     </Scroll>

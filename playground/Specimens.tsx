@@ -1,10 +1,13 @@
+import { actionLayout, codeMetrics, diffStyles } from "../ui/design";
+import {Button as ActionButton} from "nsh-longbridge";
 import {View,Text,Scroll,signal,computed} from "nsh";
-import {Input,DiffView} from "nsh/base";
-import {row,Button,Icon,muted,text,theme as t,ring,design} from "../ui/common";
+import {Input} from "nsh-longbridge";
+import {DiffView} from "nsh/base";
+import { row, Button, Icon, muted, text, theme as t, design } from "../ui/common";
 import {Segments} from "../ui/controls";
 import {OptionRow,Identity,NodeFace,SwitchRow,Transcript} from "../ui/patterns";
 import {RunViews,PhaseMark} from "../ui/runViews";
-import {inputStyle,panelStyle,codeMetrics} from "../ui/design";
+import {inputStyle,panelStyle} from "../ui/design";
 import type {Ticket} from "../ui/coordination";
 import type {Scene,Subject} from "./scenario";
 
@@ -56,18 +59,18 @@ export function Specimens(p:{scene:Scene;kind:Subject;long:boolean}){
      <OptionRow id={"pick-answer-"+i()} label={v()} detail={i()?"变更调用方式":"沿用当前返回格式"} disabled={saved()}
       on={selected()===i()} choose={()=>{selected.set(i());log(v())}}/>
     }</Each>
-    <Input testID="sample-note" style={inputStyle()} readonly={saved()} value={note()} placeholder="补充要求…" onChange={e=>note.set(e.value)}/>
+    <Input accessibilityLabel="补充要求…" cleanable={false} testID="sample-note" style={inputStyle()} readonly={saved()} value={note()} placeholder="补充要求…" onChange={e=>note.set(e.value)}/>
     <View style={row}><Text style={{...muted(),flex:1}}>{saved()?"已模拟提交":"仅限本地预览"}</Text>
      <Button id="sample-confirm" primary disabled={selected()<0} label={saved()?"模拟过期":"确认"} action={()=>{saved.set(!saved());log(saved()?"已提交":"需要重新确认")}}/>
     </View>
    </If>
    <If when={p.kind==="node"}>
     <Modes/>
-    <View role="button" testID="sample-node" accessibilityLabel="选择画布节点" accessibilityState={{selected:toggle()}} focusVisibleStyle={ring()}
-      onPress={()=>{toggle.update(v=>!v);log("选择节点")}} style={{width:190,alignSelf:"center",gap:7,padding:12,borderWidth:1,
-        borderRadius:14,borderColor:toggle()?t().blue:t().border,backgroundColor:toggle()?t().faint:t().raised}}>
-     <NodeFace zoom={1} icon="codex" title={title()} agent="Codex" condition="全部成功" status={["执行中","待确认","失败","完成"][mode()]} color={[t().blue,t().orange,t().danger,t().green][mode()]}/>
-    </View>
+    <ActionButton variant="ghost" size="sm" testID="sample-node" accessibilityLabel="选择画布节点" onPress={()=>{toggle.update(v=>!v);log("选择节点")}} selected={toggle()}
+      style={[actionLayout.stack, {width:190,alignSelf:"center",gap:7,padding:12,borderWidth:1,
+        borderColor:toggle()?t().primary:t().border,backgroundColor:toggle()?t().faint:t().raised}]}>
+     <NodeFace zoom={1} icon="codex" title={title()} agent="Codex" condition="全部成功" status={["执行中","待确认","失败","完成"][mode()]} color={[t().primary,t().warning,t().danger,t().success][mode()]}/>
+    </ActionButton>
    </If>
    <If when={p.kind==="output"}>
     <Segments id="output" label="证据" options={["命令","修改","失败","未知"]} selected={mode()} change={i=>{mode.set(i);log("切换证据")}}/>
@@ -76,7 +79,7 @@ export function Specimens(p:{scene:Scene;kind:Subject;long:boolean}){
       <Transcript value={"$ pnpm test login\n"+(p.long?"src/authentication/legacy/compatibility/login.test.ts\n".repeat(6):"")+
         (mode()===0?"✓ 14 tests passed":mode()===2?"✗ login: expected false, got null":"连接中断，未收到退出状态")}/>
     </View>}>
-     <DiffView {...codeMetrics} oldValue="return null" newValue="return false" lineNumbers layout="unified" softWrap style={{height:110}}/>
+     <DiffView {...codeMetrics} styles={diffStyles()} oldValue="return null" newValue="return false" lineNumbers layout="unified" softWrap style={{height:110}}/>
     </If>
    </If>
    <If when={p.kind==="options"}>

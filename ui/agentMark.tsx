@@ -15,7 +15,7 @@ export function AgentMark(p: { id: string; size: number; rotate?: number; opacit
   const known = () => Object.prototype.hasOwnProperty.call(marks, p.id);
   const tint = () => {
     if (dark() && ["pi", "kimi", "opencode"].includes(p.id)) return theme().ink;
-    return p.id === "opencode" ? "#1d2433" : undefined;
+    return p.id === "opencode" ? theme().ink : undefined;
   };
   return <If when={known()} else={<Icon name="layers" size={p.size}/>}>
     <Image src={marks[p.id as AgentMarkId]} fadeDuration={0} style={{

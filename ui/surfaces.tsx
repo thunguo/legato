@@ -1,3 +1,5 @@
+import {radii} from "./design";
+import {Spinner} from "nsh-longbridge";
 import {View,Text,Overlay,Canvas,Scroll,signal,cleanup,windowSize,type JSX,type ViewRef} from "nsh";
 import {row,Icon,text,muted,theme as t,flyout,motion,quiet} from "./common";
 
@@ -35,18 +37,11 @@ export function reveal(duration:number,shift=0){
   });
 }
 
-import {design} from "./design";
-export const composerSurface=(focused:boolean,drop:boolean)=>({
-  padding:1,borderRadius:design.radius.composer,backgroundColor:drop?t().blue:t().border,
-  backgroundImage:focused&&!drop?t().focus:undefined,boxShadow:drop?"0 0 0 3px "+t().blue+"22":focused?t().focusShadow:t().shadow,
-  ...motion(120,"backgroundColor, boxShadow")
-});
-
 export function CapacityRing(p:{total:number;limit:number;unknown:boolean;highlight?:boolean}){
   return <Canvas style={{width:18,height:18}} draw={g=>{
     const fraction=p.limit?p.total/p.limit:0,angle=Math.PI*2,start=-Math.PI/2;
     g.lineWidth=2;g.lineCap="round";g.beginPath();g.strokeStyle=t().border;g.arc(9,9,6.5,0,angle);g.stroke();
-    const color=fraction>1?t().danger:fraction>=.85?t().orange:fraction>=.65||p.highlight?t().blue:t().muted;
+    const color=fraction>1?t().danger:fraction>=.85?t().warning:fraction>=.65||p.highlight?t().primary:t().muted;
     g.strokeStyle=color;
     if(fraction>0){g.beginPath();g.arc(9,9,6.5,start,start+angle*Math.min(1,fraction));g.stroke()}
     if(p.unknown){g.fillStyle=color;g.beginPath();g.arc(9,9,1.6,0,angle);g.fill()}
@@ -56,11 +51,11 @@ export function CapacityRing(p:{total:number;limit:number;unknown:boolean;highli
 type Tone="normal"|"active"|"waiting"|"failed"|"done";
 export function StateLine(p:{title:string;detail?:string;icon?:string;tone?:Tone;id?:string}){
   const appear=reveal(135,2);
-  const color=()=>p.tone==="failed"?t().danger:p.tone==="waiting"?t().orange:p.tone==="done"?t().green:p.tone==="active"?t().blue:t().muted;
+  const color=()=>p.tone==="failed"?t().danger:p.tone==="waiting"?t().warning:p.tone==="done"?t().success:p.tone==="active"?t().primary:t().muted;
   return <View testID={p.id} style={{...row,...appear(),gap:9,minHeight:28}}>
-    <If when={p.icon} else={<View style={{width:7,height:7,borderRadius:4,marginHorizontal:4,backgroundColor:color(),...motion(100)}}/>}>
+    <If when={p.tone==="active"&&!quiet()} else={<If when={p.icon} else={<View style={{width:7,height:7,borderRadius:radii.round,marginHorizontal:4,backgroundColor:color(),...motion(100)}}/>}>
       <Icon name={p.icon!} size={15} color={color()}/>
-    </If>
+    </If>}><Spinner size="xs" accessibilityLabel={p.title}/></If>
     <View style={{flex:1,gap:3}}>
       <Text style={{...text(13,540,p.tone==="failed"||p.tone==="waiting"?color():t().ink),lineHeight:19}}>{p.title}</Text>
       <If when={p.detail}><Text style={{...muted(12),lineHeight:18}}>{p.detail}</Text></If>

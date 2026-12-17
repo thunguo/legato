@@ -1,10 +1,12 @@
-import {design} from "./design";
+import { radii, actionLayout, design, codeMetrics } from "./design";
+import { Button as ActionButton, Textarea, Input } from "nsh-longbridge";
+
 import {commandMenu} from "./navigationMenu";
 import {maskExcerpt,terminalReply} from "./workbench";
-import {View,Text,Scroll,signal,computed,cleanup,untracked,effect,PanResponder,windowSize} from "nsh";
-import {Terminal,type TerminalRef,Input} from "nsh/base";
+import { View, Text, Scroll, signal, computed, cleanup, untracked, effect, PanResponder, windowSize } from "nsh";
+import { Terminal, type TerminalRef } from "nsh/base";
 import {Window} from "nsh/desktop";
-import {fieldFocus,Icon,IconButton,Button,ring,motion,text,muted,row,theme as t} from "./common";
+import { Icon, IconButton, Button, text, muted, row, theme as t } from "./common";
 import {type Client,request,folderName,nameOf} from "./client";
 import {field} from "./deliveryControls";
 
@@ -61,14 +63,15 @@ function ProjectConsole(p:{c:Client;root:string}){
    <Text style={{...muted(12,550),maxWidth:110,numberOfLines:1}} tooltip={root}>{folderName(root)}</Text>
    <Scroll horizontal style={{height:30,flex:1}} contentStyle={{...row,gap:5}}>
     <Each of={tabs()} key={v=>v.id}>{(tab,i)=>
-     <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{selected:index()===i()}} testID={"pty-tab-"+tab().n} onPress={()=>choose(i())} style={{...row,gap:5,borderRadius:design.radius.tag,...motion(90),backgroundColor:index()===i()?t().faint:"transparent",paddingHorizontal:9,paddingVertical:5}} hoverStyle={{backgroundColor:t().hover}}>
-      <Icon name="terminal" size={12} color={index()===i()?t().blue:t().muted}/>
+     <ActionButton variant="ghost" size="sm" testID={"pty-tab-"+tab().n} onPress={()=>choose(i())} selected={index()===i()}
+      style={[actionLayout.row, {...row,gap:5,borderRadius:design.radius.tag,backgroundColor:index()===i()?t().faint:"transparent",paddingHorizontal:9,paddingVertical:5}]}>
+      <Icon name="terminal" size={12} color={index()===i()?t().primary:t().muted}/>
       <Text style={text(12,500,index()===i()?t().ink:t().muted)}>终端 {tab().n}</Text>
-     </View>}
+     </ActionButton>}
     </Each>
    </Scroll>
    <IconButton id="pty-new" label="新建终端" icon="plus" action={()=>void add()}/>
-   <IconButton id="pty-split" label={split()?"收起分屏":"分屏"} icon="panel_right" color={split()?t().blue:t().muted} action={()=>{if(tabs().length<2)void add(!!tabs().length);else{pool.split=!split();split.set(pool.split)}}}/>
+   <IconButton id="pty-split" label={split()?"收起分屏":"分屏"} icon="panel_right" color={split()?t().primary:t().muted} action={()=>{if(tabs().length<2)void add(!!tabs().length);else{pool.split=!split();split.set(pool.split)}}}/>
    <If when={tabs().length}><View ref={closeAnchor}><IconButton label="关闭当前终端…" icon="x" action={close}/><CloseMenu/></View></If>
    <IconButton id="detach-terminal" label={c.terminalWindow()?"重新停靠":"移至独立窗口"} icon={c.terminalWindow()?"panel_right":"external_link"} action={()=>c.terminalWindow.update(v=>!v)}/>
    <Button label="收起" action={()=>{c.terminalWindow.set(false);c.consoleOpen.set(false)}}/>
@@ -88,7 +91,6 @@ function Console(p:{c:Client;root:string;item:Tab}){
  const proc=signal<Proc|null>(null),input=signal(""),ask=signal(""),problem=signal(""),lease=signal<Hold|null>(item.hold||null);
  const range=signal({start:0,end:0}),disconnected=signal(false),approving=signal(false);
  const ready=signal(false),done=signal(false),hidden=signal(false);
- const height=computed(()=>Math.max(68,(c.terminalWindow()?windowSize().height:Math.min(c.dockHeight(),windowSize().height-280))-(lease()?proposal()?154:121:91)));
  let term:TerminalRef|undefined,cursor=0,closed=false,timer=0,gen=0;
  function error(e:Error){if(!closed)problem.set(e.message)}
  function reclaim(){
@@ -148,8 +150,8 @@ function Console(p:{c:Client;root:string;item:Tab}){
   <If when={proc()}>{st=>
    <Scroll style={{flex:1}} contentStyle={{gap:7}}>
     <Text style={muted(12)}>仅分享下列内容、目录和进程组 · {st().dir} · {st().pid}</Text>
-    <Input focusStyle={fieldFocus()} testID="pty-share-text" placeholder="粘贴已选输出，移除令牌和个人信息…" value={input()} onChange={e=>input.set(e.value)} onSelectionChange={e=>range.set({start:e.start,end:e.end})} multiline style={field(56)}/>
-    <If when={hand()}><Input focusStyle={fieldFocus()} placeholder="希望执行者检查什么？" value={ask()} onChange={e=>ask.set(e.value)} style={field()}/></If>
+    <Textarea accessibilityLabel="授权分享的终端输出" testID="pty-share-text" placeholder="粘贴已选输出，移除令牌和个人信息…" value={input()} onChange={e=>input.set(e.value)} onSelectionChange={e=>range.set({start:e.start,end:e.end})} style={field(56)}/>
+    <If when={hand()}><Input accessibilityLabel="希望执行者检查什么？" cleanable={false} placeholder="希望执行者检查什么？" value={ask()} onChange={e=>ask.set(e.value)} style={field()}/></If>
     <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <Button id="pty-mask" label="遮盖选中内容" disabled={range().start===range().end} action={()=>{
        input.set(maskExcerpt(input(),range().start,range().end));range.set({start:0,end:0});
@@ -159,19 +161,19 @@ function Console(p:{c:Client;root:string;item:Tab}){
     </View>
    </Scroll>
   }</If>
-  <View style={{flex:1,flexDirection:"column",display:proc()?"none":"flex"}}>
-   <View style={{width:"100%",height:height()}}>
-    <Terminal ref={v=>term=v} testID={"terminal-"+item.n} accessibilityLabel={"本机终端 "+item.n} style={{width:"100%",height:height(),backgroundColor:t().paper}} fontFamily="Menlo" lineHeight={18} fontSize={12}
+  <View style={{flex:1,minHeight:0,flexDirection:"column",display:proc()?"none":"flex"}}>
+   <View style={{width:"100%",flex:1,minHeight:0}}>
+    <Terminal {...codeMetrics} ref={v=>term=v} testID={"terminal-"+item.n} accessibilityLabel={"本机终端 "+item.n} style={{width:"100%",height:"100%",backgroundColor:t().paper}}
     onData={e=>{if(!lease()&&!disconnected()&&!done()&&!closed)void cmd("input",{text:e.data}).catch(error)}}
     onResize={e=>{if(!closed&&e.rows>1&&e.cols>5)void cmd("size",e).catch(error)}}/>
    </View>
    <If when={lease()&&proposal()}>
-    <Scroll testID="pty-command" style={{height:56,flexShrink:1,minHeight:28,borderRadius:8,backgroundColor:t().fill}} contentStyle={{padding:7}}>
+    <Scroll testID="pty-command" style={{height:56,flexShrink:1,minHeight:28,borderRadius:radii.field,backgroundColor:t().fill}} contentStyle={{padding:7}}>
       <View selectable><Text style={{...text(12,460,t().copy),fontFamily:"Menlo",lineHeight:18}}>{proposal()}</Text></View>
     </Scroll>
    </If>
-   <View style={{...row,gap:5,flexWrap:"wrap",paddingVertical:3}}>
-    <Text style={{...text(11,500,lease()?t().blue:t().muted),flex:1,numberOfLines:1}}>{item.n} · {disconnected()?"连接中断":done()?"已退出":lease()?nameOf(lease()!.agent)+" 申请执行":hidden()?"本人输入 · 已暂停分享":ready()?"我在操作":"手动控制"}</Text>
+   <View style={{...row,gap:5,flexShrink:0,flexWrap:"wrap",paddingVertical:3}}>
+    <Text style={{...text(11,500,lease()?t().primary:t().muted),flex:1,numberOfLines:1}}>{item.n} · {disconnected()?"连接中断":done()?"已退出":lease()?nameOf(lease()!.agent)+" 申请执行":hidden()?"本人输入 · 已暂停分享":ready()?"我在操作":"手动控制"}</Text>
     <If when={disconnected()}><Button id="pty-retry" label="重新连接" action={()=>{problem.set("");disconnected.set(false);void poll()}}/></If>
     <If when={lease()} else={<Button id={"pty-share-"+item.n} disabled={done()||hidden()||disconnected()} label="分享与接管…" action={()=>void offer().catch(error)}/>}>{l=>
      <View style={{...row,gap:5}}><If when={proposal()} else={<Text style={muted(11)}>{turn()?.state==="done"?"无可执行命令":"等待提案"}</Text>}>
@@ -186,6 +188,7 @@ function Console(p:{c:Client;root:string;item:Tab}){
     <Button label="中断" disabled={done()||disconnected()} action={()=>{reclaim();void cmd("interrupt").catch(error)}}/>
    </View>
   </View>
-  <If when={problem()}><View role="button" focusVisibleStyle={ring(true)} accessibilityLabel={"关闭错误提示 "+problem()} onPress={()=>problem.set("")}><Text style={text(12,500,t().orange)}>{problem()}</Text></View></If>
+  <If when={problem()}><ActionButton variant="ghost" size="sm" accessibilityLabel={"关闭错误提示 "+problem()} onPress={()=>problem.set("")}
+      style={actionLayout.stack}><Text style={text(12,500,t().warning)}>{problem()}</Text></ActionButton></If>
  </View>
 }

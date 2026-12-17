@@ -8,6 +8,23 @@ use anyhow::Result;
 use serde_json::json;
 
 #[test]
+fn rename_keeps_task_identity_and_rejects_stale_edits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Store::open(tmp.path())?;
+    db.create("tasks", None)?;
+    let v = action(
+        &mut db,
+        &json!({"session":1,"action":"create","title":"login"}),
+    )?;
+    let request = json!({"session":1,"action":"rename","goal":v["current"],"target":v["current"],"title":"compat","epoch":v["epoch"]});
+    let renamed = action(&mut db, &request)?;
+    assert_eq!(renamed["items"][0]["title"], "compat");
+    assert_eq!(renamed["current"], v["current"]);
+    assert!(action(&mut db, &request).is_err());
+    Ok(())
+}
+
+#[test]
 fn queued_turn_and_approval_stay_with_source_task_after_switch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut store = Store::open(dir.path())?;

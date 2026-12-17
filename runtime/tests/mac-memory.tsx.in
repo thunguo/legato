@@ -6,7 +6,7 @@ test("memory provenance, confirmation and next delivery",async()=>{
   await wait("MARKER");await press("id:session-1");
   await app.type("id:composer","以后审查意见用中文，保留旧客户端。");
   await press("id:send");await wait("id:details-1");
-  await press("id:context");await press("id:extract");await press("id:confirm-extract");
+  await press("id:context");if(!app.shows("id:extract"))await press("id:context-memory");await press("id:extract");await press("id:confirm-extract");
   await app.waitUntil(()=>app.texts().some(t=>t.includes("已记入项目 1 条")),{timeout:20000});
   await press("id:close-panel");await press("id:settings");await press("id:settings-memory");
   await wait("id:approve-memory-2");await app.wait(300);
@@ -15,7 +15,7 @@ test("memory provenance, confirmation and next delivery",async()=>{
   await app.waitUntil(()=>app.count("id:approve-memory-2")===0,{timeout:8000});
   await press("id:origin-2");await app.wait(300);
   // PERSONALSHOT
-  await press("id:home-workspace");await press("id:project-记忆");
+  await press("id:home-workspace");await press("id:project-项目设置");await press("id:project-记忆");
   await press("id:origin-3");await app.wait(300);
   // MEMPROJECTSHOT
   await press("id:edit-memory-3");await app.type("id:memory-body","仅适用于稳定接口。");await press("id:memory-save");
@@ -31,6 +31,6 @@ test("memory provenance, confirmation and next delivery",async()=>{
   await wait("id:next-context");await app.wait(320);
   // RECEIPTSHOT
   await press("id:next-context");await wait("id:toggle-m:3");
-  await press("id:new-session");await app.type("id:memory-body","这一轮只核对接口签名。");await press("id:memory-save");
+  if(!app.shows("id:new-session"))await press("id:context-memory");await press("id:new-session");await app.type("id:memory-body","这一轮只核对接口签名。");await press("id:memory-save");
   await wait("id:toggle-m:4");
 },125000);

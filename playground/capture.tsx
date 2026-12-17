@@ -26,7 +26,7 @@ test("background macOS host exercises the standalone entry",async()=>{
   await app.press("id:reset");
   expect(app.shows("已发现")).toBe(true);
   await app.press("id:nav-palette");
-  await app.waitFor("#1B1C20");
+  await app.waitFor("#0A0A0A");
   await app.screenshot("../preview-palette.png");
 },20000);
 

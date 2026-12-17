@@ -1,0 +1,114 @@
+--- a/src/diff/controller.rs
++++ b/src/diff/controller.rs
+@@ -1368,5 +1368,6 @@
+     fn bump(&self) {
+         self.geo_pending.set(false);
+-        self.rev.update(|r| *r += 1);
++        // Notify views after applying the imperative layout change.
++        untracked(|| self.rev.update(|r| *r += 1));
+     }
+
+@@ -1458,5 +1459,5 @@
+                 untracked(|| dv.texts_changed());
+             } else if syntax_changed {
+-                dv.hl_rev.update(|r| *r += 1);
++                untracked(|| dv.hl_rev.update(|r| *r += 1));
+             }
+             if model_changed || dv.reported.get().is_none() {
+@@ -1481,5 +1482,5 @@
+             let decorations = dv.props.decorations.get();
+             if dv.st.borrow_mut().set_decorations(decorations) {
+-                dv.hl_rev.update(|r| *r += 1);
++                untracked(|| dv.hl_rev.update(|r| *r += 1));
+             }
+         });
+@@ -1494,5 +1495,5 @@
+             };
+             if changed {
+-                dv.hl_rev.update(|r| *r += 1);
++                untracked(|| dv.hl_rev.update(|r| *r += 1));
+                 untracked(|| dv.load_syntaxes());
+             }
+--- a/src/editor/controller.rs
++++ b/src/editor/controller.rs
+@@ -288,5 +288,5 @@
+             let value = ed.props.value.get();
+             if let Some(value) = value {
+-                ed.take_value(&value);
++                untracked(|| ed.take_value(&value));
+             }
+         });
+@@ -375,5 +375,5 @@
+                     ed.load_syntaxes();
+                 }
+-                ed.hl_rev.update(|r| *r += 1);
++                untracked(|| ed.hl_rev.update(|r| *r += 1));
+             }
+         });
+@@ -426,5 +426,5 @@
+                 st.search_result()
+             };
+-            ed.marks_rev.update(|r| *r += 1);
++            untracked(|| ed.marks_rev.update(|r| *r += 1));
+             ed.cx.emit(EditorEvent::SearchChange(result));
+         });
+@@ -437,5 +437,5 @@
+                 st.set_diagnostics(marks);
+             }
+-            ed.marks_rev.update(|r| *r += 1);
++            untracked(|| ed.marks_rev.update(|r| *r += 1));
+         });
+         let ed = self.clone();
+@@ -448,5 +448,5 @@
+                 st.set_decorations(marks, items)
+             };
+-            ed.marks_rev.update(|r| *r += 1);
++            untracked(|| ed.marks_rev.update(|r| *r += 1));
+             if relaid {
+                 ed.bump_text();
+@@ -548,5 +548,6 @@
+
+     pub(crate) fn bump_text(&self) {
+-        self.text_rev.update(|r| *r += 1);
++        // The buffer has changed. Publish its revision independently of the prop reader.
++        untracked(|| self.text_rev.update(|r| *r += 1));
+     }
+
+--- a/src/editor/hooks.rs
++++ b/src/editor/hooks.rs
+@@ -376,19 +376,21 @@
+         });
+         let ed = self.clone();
+-        let gutter = computed(move || {
++        // The first read of a lazy memo would publish its value inside this
++        // effect. Compare the layout key locally, without a second signal.
++        let previous = Cell::new(None);
++        effect(move || {
+             ed.text_rev.get();
+-            let st = ed.st.borrow();
+-            let digits = st.buffer.line_count().max(1).ilog10();
+-            (
+-                ed.props.line_numbers.get(),
+-                ed.props.folding.get(),
+-                st.has_gutter_marks(),
+-                digits,
+-            )
+-        });
+-        let ed = self.clone();
+-        effect(move || {
+-            gutter.get();
+-            ed.measure_place();
++            let gutter = {
++                let st = ed.st.borrow();
++                (
++                    ed.props.line_numbers.get(),
++                    ed.props.folding.get(),
++                    st.has_gutter_marks(),
++                    st.buffer.line_count().max(1).ilog10(),
++                )
++            };
++            if previous.replace(Some(gutter)) != Some(gutter) {
++                ed.measure_place();
++            }
+         });
+     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::outcomes;
 use std::path::Path;
 fn setup() -> Result<(tempfile::TempDir, Store)> {
     let tmp = tempfile::tempdir()?;
@@ -745,5 +746,162 @@ fn visual_history_matches_real_tickets_and_never_contains_prompts() -> Result<()
     assert!(active[1]["end"].is_null());
     assert!(!active.to_string().contains("private-body"));
     assert!(active[0].get("prompt").is_none());
+    Ok(())
+}
+
+#[test]
+fn scoped_plan_once_and_delegate_uses_original_steps() -> Result<()> {
+    let (_dir, mut db) = setup()?;
+    let j = send(
+        &mut db,
+        json!({"depth":"deliver","background":true,"independent":true}),
+    )?;
+    let args = json!({"title":"compat","steps":"check-old-contract-419","criteria":"old login"});
+    let first = delivery::task(&db.db, &j, &args)?;
+    let twice = delivery::task(&db.db, &j, &args)?;
+    assert_eq!(first["goal"], twice["goal"]);
+    assert_eq!(objectives::assigned(&db.db, j.id)?, 1);
+    assert_eq!(objectives::focus(&db.db, 1)?.0, 1);
+    db.commit(&j, "fixture", "first", "ready")?;
+    db.advance()?;
+    let m = status(&db)?;
+    assert_eq!(m["plan"]["steps"], "check-old-contract-419");
+    answer(&mut db, &m, "approve")?;
+    let review = db.claim()?.unwrap();
+    assert!(review.prompt.contains("check-old-contract-419"));
+    objectives::action(
+        &mut db,
+        &json!({"action":"detach","session":1,"turn":j.id,"goal":1}),
+    )?;
+    assert_eq!(objectives::focus(&db.db, 1)?.0, 0);
+    assert_eq!(objectives::assigned(&db.db, review.id)?, 1);
+    assert!(!db.cancelled(review.id)?);
+    Ok(())
+}
+
+#[test]
+fn ordinary_chat_detaches_without_deleting_history() -> Result<()> {
+    let (_dir, mut db) = setup()?;
+    db.enqueue(1, "codex", "explain", "a", false, false)?;
+    let j = db.claim()?.unwrap();
+    assert!(list(&objectives::view(&db.db, 1)?["items"]).is_empty());
+    db.commit(&j, "fixture", "a", "details")?;
+    db.enqueue(1, "codex", "implement", "b", false, false)?;
+    let j = db.claim()?.unwrap();
+    delivery::task(&db.db, &j, &json!({"title":"implementation"}))?;
+    db.commit(&j, "fixture", "b", "done")?;
+    objectives::action(
+        &mut db,
+        &json!({"action":"detach","session":1,"turn":j.id,"goal":1}),
+    )?;
+    assert_eq!(objectives::assigned(&db.db, j.id)?, 0);
+    assert_eq!(list(&db.show(1)?["turns"]).len(), 2);
+    Ok(())
+}
+
+#[test]
+fn profile_version_and_authority_are_independent() -> Result<()> {
+    let (dir, mut db) = setup()?;
+    let root = dir.path().join("app").canonicalize()?;
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"noop","lint":"noop"}}"#,
+    )?;
+    let v = json!({"action":"saveProfile","session":1,"lead":"claude","root":root,"rev":0,"policy":{"mode":"auto","fixes":3,"access":"ask","background":true,"checks":[{"line":"npm test"}]}});
+    let result = action(&mut db, &v)?;
+    assert!(list(&result["found"]).contains(&json!("npm run lint")));
+    assert!(action(&mut db, &v).is_err());
+    let p = delivery::resolve(
+        &db.db,
+        1,
+        &json!({"depth":"deliver","access":"read"}),
+        "claude",
+    )?;
+    assert_eq!(p["mode"], "suggest");
+    assert_eq!(p["access"], "read");
+    assert_eq!(p["background"], false);
+    assert_eq!(p["fixes"], 0);
+    assert_eq!(p["command"], "npm test");
+    db.create("other", None)?;
+    assert!(
+        delivery::resolve(
+            &db.db,
+            2,
+            &json!({"depth":"deliver","profileRoot":root,"profileRev":1}),
+            "claude"
+        )
+        .is_err()
+    );
+    let other = delivery::resolve(&db.db, 2, &json!({"depth":"deliver"}), "claude")?;
+    assert_eq!(other["command"], "");
+    Ok(())
+}
+
+#[test]
+fn rules_validate_directories_commands_and_parallel_limits() {
+    for r in [
+        json!({"line":"sh -c id"}),
+        json!({"line":"npm test","dir":"../outside"}),
+        json!({"line":"npm test","env":"PATH=."}),
+        json!({"line":"npm test && env"}),
+    ] {
+        assert!(policy(&json!({"continuous":true,"checks":[r]}), "claude").is_err());
+    }
+    assert!(
+        policy(
+            &json!({"continuous":true,"checks":vec![json!({"line":"npm test"});5],"parallel":true}),
+            "claude"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn delivery_without_test_or_review_needs_explicit_human_evidence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(&dir.path().join("db"))?;
+    db.create("report", None)?;
+    let j = send(&mut db, json!({"depth":"deliver","background":true}))?;
+    db.commit(&j, "fixture", "one", "report")?;
+    db.advance()?;
+    let m = status(&db)?;
+    assert_eq!(m["state"], "blocked", "{m}");
+    assert!(answer(&mut db, &m, "signDelivery").is_err());
+    let v = json!({"action":"signDelivery","note":"核对了原始来源","session":1,"id":m["id"],"rev":m["rev"]});
+    action(&mut db, &v)?;
+    assert_eq!(status(&db)?["state"], "done");
+    assert!(action(&mut db, &v).is_err());
+    Ok(())
+}
+
+#[test]
+fn unassigned_delivery_ignores_unrelated_criteria() -> Result<()> {
+    let (_dir, mut db) = setup()?;
+    let first = send(&mut db, json!({"depth":"execute","background":true}))?;
+    db.commit(&first, "fixture", "one", "previous")?;
+    db.advance()?;
+    let mut d = outcomes::load(&db.db, 1, first.id)?;
+    outcomes::mutate(&mut d, &json!({"action":"add","title":"unrelated"}))?;
+    outcomes::save(&db.db, &mut d)?;
+    let mut m = json!({"session":1,"goal":0,"origin":2,"policy":{"checks":[]}});
+    assert_eq!(delivery::criteria(&db.db, 1, 0)?.len(), 1);
+    assert!(delivery::unmet(&db.db, &m)?.is_empty());
+    m["policy"]["checks"] = json!([{"bindings":[{"anchor":first.id}]}]);
+    assert_eq!(delivery::unmet(&db.db, &m)?, vec!["unrelated"]);
+    Ok(())
+}
+
+#[test]
+fn changes_since_recovery_preview_require_new_confirmation() -> Result<()> {
+    let (dir, mut db) = setup()?;
+    let j = send(&mut db, json!({"depth":"deliver","background":true}))?;
+    db.commit(&j, "fixture", "main", "done")?;
+    db.advance()?;
+    let m = status(&db)?;
+    let preview = answer(&mut db, &m, "previewRecovery")?;
+    std::fs::write(dir.path().join("app/main.py"), "manual\n")?;
+    let v = json!({"action":"recover","session":1,"id":m["id"],"rev":m["rev"],"confirm":true,"basis":preview["basis"],"instruction":"continue"});
+    assert!(action(&mut db, &v).is_err());
+    assert!(db.claim()?.is_none());
     Ok(())
 }

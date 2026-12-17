@@ -1,8 +1,11 @@
+import { radii, actionLayout, codeMetrics } from "./design";
+import { Button as ActionButton, Input } from "nsh-longbridge";
+
 import {commandMenu,Selector,projectOptions} from "./navigationMenu";
-import {View,Text,Scroll,signal,computed,untracked,effect,cleanup} from "nsh";
-import {Editor,Input,type EditorDiagnostic,type EditorSelection,type EditorRef,type EditorCompletionItem} from "nsh/base";
+import { View, Text, Scroll, signal, computed, untracked, effect, cleanup } from "nsh";
+import { Editor, type EditorDiagnostic, type EditorSelection, type EditorRef, type EditorCompletionItem } from "nsh/base";
 import {type Client,type SourceFile,request,folderName,nameOf} from "./client";
-import {ring,Button,IconButton,Icon,row,theme as t,text,muted} from "./common";
+import { Button, IconButton, Icon, row, theme as t, text, muted } from "./common";
 
 type Props={c:Client};
 type Entry={path:string;folder:boolean};
@@ -106,10 +109,11 @@ export function Files(p:Props){
       <IconButton id="editor-list" icon="folder_open" label="浏览文件" action={()=>{const root=file()?.root||listRoot();c.editKey.set("");void list(root)}}/>
       <Scroll horizontal style={{flex:1,height:31}} contentStyle={{...row,gap:4}}>
         <Each of={tabs()} key={keyOf}>{f=>
-          <View style={{...row,borderRadius:7,paddingLeft:9,backgroundColor:keyOf(f())===c.editKey()?t().faint:t().fill}}>
-            <View focusVisibleStyle={ring(true)} role="button" tooltip={f().root+"/"+f().path} onPress={()=>c.editKey.set(keyOf(f()))} style={{...row,height:29}}>
+          <View style={{...row,borderRadius:radii.inner,paddingLeft:9,backgroundColor:keyOf(f())===c.editKey()?t().faint:t().fill}}>
+            <ActionButton variant="ghost" size="sm" tooltip={f().root+"/"+f().path} onPress={()=>c.editKey.set(keyOf(f()))}
+      style={[actionLayout.row, {...row,height:29}]}>
               <Text style={{...text(12,500),numberOfLines:1,maxWidth:174}}>{dirty(f())?"● ":""}{roots().length>1?folderName(f().root)+"/":""}{folderName(f().path)}</Text>
-            </View>
+            </ActionButton>
             <CloseFile file={f()} close={close}/>
           </View>
         }</Each>
@@ -124,11 +128,11 @@ export function Files(p:Props){
       <If when={problem()}><Text style={{...muted(),padding:12}}>{problem()}</Text></If>
       <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:10}}>
         <Each of={entries()} key={f=>f.path}>{f=>
-          <View focusVisibleStyle={ring(true)} role="button" testID={"file-"+f().path} onPress={()=>f().folder?void list(listRoot(),f().path):open(listRoot(),f().path)}
-            hoverStyle={{backgroundColor:t().hover}} style={{...row,height:33,gap:9,paddingHorizontal:9,borderRadius:8}}>
+          <ActionButton variant="ghost" size="sm" testID={"file-"+f().path} onPress={()=>f().folder?void list(listRoot(),f().path):open(listRoot(),f().path)}
+      style={[actionLayout.row, {...row,height:33,gap:9,paddingHorizontal:9}]}>
             <Icon name={f().folder?"folder":"file_diff"} size={15}/>
             <Text style={{...text(13),flex:1,numberOfLines:1}}>{folderName(f().path)}</Text>
-          </View>
+          </ActionButton>
         }</Each>
       </Scroll>
     </If>
@@ -222,26 +226,26 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
     </View>
     <If when={external()!==null||problem()}>
       <View style={{...row,gap:7,padding:10,backgroundColor:t().fill}}>
-        <Text style={{...text(12,500,t().orange),flex:1}}>{problem()||"磁盘内容已变化，已保留当前编辑"}</Text>
+        <Text style={{...text(12,500,t().warning),flex:1}}>{problem()||"磁盘内容已变化，已保留当前编辑"}</Text>
         <If when={external()!==null}><Button id="editor-reload" label="核对版本" action={reload}/></If>
       </View>
     </If>
     <If when={finding()}>
       <View style={{padding:8,gap:6}}>
         <View style={{...row,gap:4}}>
-          <Input testID="find-query" autoFocus value={query()} placeholder="查找" onChange={e=>query.set(e.value)} onSubmit={()=>editor?.run("findNext")} style={{...text(12),padding:7,flex:1,borderRadius:7,backgroundColor:t().fill}}/>
+          <Input accessibilityLabel="查找" cleanable={false} testID="find-query" autoFocus value={query()} placeholder="查找" onChange={e=>query.set(e.value)} onSubmit={()=>editor?.run("findNext")} style={{...text(12),padding:7,flex:1,borderRadius:radii.inner,backgroundColor:t().fill}}/>
           <Text style={muted(11)}>{count()} 处</Text>
           <IconButton icon="arrow_up" label="上一处" action={()=>editor?.run("findPrevious")}/>
           <IconButton icon="arrow_down" label="下一处" action={()=>editor?.run("findNext")}/>
         </View>
         <View style={{...row,gap:4}}>
-          <Input testID="find-replace" value={replacement()} placeholder="替换为" onChange={e=>replacement.set(e.value)} style={{...text(12),padding:7,flex:1,borderRadius:7,backgroundColor:t().fill}}/>
+          <Input accessibilityLabel="替换为" cleanable={false} testID="find-replace" value={replacement()} placeholder="替换为" onChange={e=>replacement.set(e.value)} style={{...text(12),padding:7,flex:1,borderRadius:radii.inner,backgroundColor:t().fill}}/>
           <Button label="替换" disabled={!count()} action={()=>editor?.replace(replacement())}/>
           <Button id="replace-all" label="全部替换" disabled={!count()} action={()=>void editor?.replaceAll(replacement())}/>
         </View>
       </View>
     </If>
-    <Editor ref={v=>editor=v} testID="code" value={f().value} language={f().path} fontFamily="Menlo" fontSize={12.5} lineHeight={21} readOnly={c.pending()}
+    <Editor {...codeMetrics} ref={v=>editor=v} testID="code" value={f().value} language={f().path} readOnly={c.pending()}
       lineNumbers folding autoClose autoIndent activeLine indentGuides highlighting completion softWrap
       diagnostics={report()} search={finding()?{query:query()}:null}
       onSearchChange={e=>count.set(e.result.count)} onFindWithSelection={e=>{query.set(e.query);finding.set(true)}}
@@ -249,9 +253,10 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
       onCompletionRequest={e=>editor?.presentCompletions(e.id,suggestions(f(),e.query))}
       onSelectionChange={e=>{if(e.selections[0]){selection.set(e.selections[0]);c.editorPositions.set(key,e.selections[0].head)}}}
       style={{flex:1}} onFocus={()=>void verify()} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,issue:undefined,line:undefined})}}/>
-    <If when={report().length}><View focusVisibleStyle={ring(true)} role="button" onPress={()=>foot.choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>{const entry=report()[i];if(entry)goto(entry.range.start.line+1)})} style={{...row,padding:9,gap:6}}>
-      <Icon name="circle_alert" color={t().orange} size={13}/><Text style={{...muted(12),flex:1,numberOfLines:1}}>{report().length} 项 · {report()[0]?.message}</Text>
-    </View></If>
+    <If when={report().length}><ActionButton variant="ghost" size="sm" onPress={()=>foot.choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>{const entry=report()[i];if(entry)goto(entry.range.start.line+1)})}
+      style={[actionLayout.row, {...row,padding:9,gap:6}]}>
+      <Icon name="circle_alert" color={t().warning} size={13}/><Text style={{...muted(12),flex:1,numberOfLines:1}}>{report().length} 项 · {report()[0]?.message}</Text>
+    </ActionButton></If>
     <View ref={foot.ref} style={{...row,gap:6,padding:9,borderTopWidth:1,borderColor:t().line}}>
       <FootMenu/>
       <Text style={{...muted(12),flex:1}}>行 {selection().head.line+1} · 列 {selection().head.column+1}</Text>

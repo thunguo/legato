@@ -1,4 +1,4 @@
-"""Open a 0.18.0 database with a pending delegation using the patch Runtime."""
+"""Open a 0.18.x or 0.19.x store with a pending delegation. Verify migration only when needed."""
 import json
 import os
 from pathlib import Path
@@ -34,6 +34,9 @@ def test(old, new):
                                     env=env,cwd=repo,capture_output=True,timeout=20)
             assert result.returncode==0, result.stderr
             return json.loads(result.stdout)
+        with sqlite3.connect(home/"legato.sqlite3") as db:
+            schema = db.execute("PRAGMA user_version").fetchone()[0]
+            assert schema in (17, 18)
         upgraded = call()["runs"][0]
         assert upgraded["rev"]==first["rev"] and upgraded["state"]=="ask"
         assert [r["body"] for r in upgraded["shared"]]==["v1"]
@@ -41,9 +44,16 @@ def test(old, new):
         assert call()["runs"][0]["state"]=="stopped"
         with sqlite3.connect(home/"legato.sqlite3") as db:
             assert db.execute("SELECT count(*) FROM turns").fetchone()==(2,)
-            assert db.execute("PRAGMA user_version").fetchone()==(17,)
+            assert db.execute("PRAGMA user_version").fetchone()==(18,)
             assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
-    print("0.18.0 -> 0.18.1 preserved revision, decision and pending delegation, no replay")
+        backups = list(home.glob("before-v019-*.sqlite3"))
+        assert len(backups) == (1 if schema == 17 else 0)
+        for path in backups:
+            with sqlite3.connect(path) as backup:
+                assert backup.execute("PRAGMA user_version").fetchone() == (17,)
+                assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                assert backup.execute("SELECT json_extract(doc,'$.state') FROM missions").fetchone() == ("ask",)
+    print(f"{old.parents[3].name} -> 0.21.0 preserved revision, decision and pending delegation, no replay")
 
 if __name__=="__main__":
     test(*[Path(a).resolve() for a in sys.argv[1:3]])

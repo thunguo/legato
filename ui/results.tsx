@@ -1,11 +1,14 @@
-import {codeMetrics} from "./design";
+import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
+import { Button as ActionButton, Textarea } from "nsh-longbridge";
+
 import {diffSelection} from "./workbench";
-import {View,Text,Scroll,List,type ListRef,signal,computed,untracked,cleanup,effect,type JSX} from "nsh";
-import {DiffView,Input,type DiffViewRef} from "nsh/base";
+import { linkedSignal, View, Text, Scroll, List, type ListRef, signal, computed, untracked, cleanup, effect, type JSX } from "nsh";
+import { DiffView, type DiffViewRef } from "nsh/base";
 import {Selector} from "./navigationMenu";
-import {ring,Icon,Button,IconButton,text,muted,row,theme as t} from "./common";
+import { Icon, Button, IconButton, text, muted, row, theme as t } from "./common";
 import {type Client,type Turn,nameOf,request} from "./client";
 import {field,Note} from "./deliveryControls";
+import {Summary} from "./dispatch";
 import {Assessment} from "./assessment";
 
 type Props={c:Client};
@@ -16,28 +19,28 @@ const scopes:Record<string,string>={turn:"本轮修改",task:"本次任务",unre
 export function ResultSummary(p:Props&{turn:Turn}){
  const c=p.c,v=()=>p.turn;
  type Totals={total:number;passed:number;manual:number;failed:number;expired:number;reviewActive:number;verifying:number;extracting:number;issues:number;reviewers:number;incomplete:boolean};
- const totals=signal<Totals|null>(null);
  const key=computed(()=>[c.desk().id,c.sid(),v().turn,v().assessment,c.resultPulse(),c.data().active.filter(j=>j.session===c.sid()).map(j=>j.turn+"-"+j.state).join(",")].join("/"));
- let previous="";
+ const totals=linkedSignal<Totals|null>(()=>{key();return null});
  effect(()=>{
-   const stamp=key();
-   if(previous===stamp||!v().assessment)return;
-   previous=stamp;totals.set(null);
+   key();
+   if(!v().assessment)return;
+   let live=true;
    const args={session:c.sid(),turn:v().turn,_space:c.desk().id,action:"summary"};
-   untracked(()=>void request<Totals>("outcome",args).then(x=>{if(previous===stamp)totals.set(x)}).catch(()=>{if(previous===stamp)totals.set(null)}));
+   void request<Totals>("outcome",args).then(x=>{if(live)totals.set(x)}).catch(()=>{if(live)totals.set(null)});
+   return ()=>{live=false};
  });
  const validation=()=>{
    const r=totals();
-   if(!r)return v().criteria?v().criteria+" 项验收":"验收";
+   if(!r)return v().criteria?v().criteria+" 项验收":"未验证";
    if(r.verifying)return "正在验证 "+r.verifying+" 项";
    if(r.extracting)return "提取标准中";
-   if(!r.total)return "验收";
+   if(!r.total)return "未验证";
    return "验收 "+(r.passed+r.manual)+"/"+r.total+(r.expired?" · "+r.expired+" 项需复验":r.failed?" · "+r.failed+" 项失败":r.manual?" · 含人工确认":"");
  };
  const reviewLabel=()=>{
-   const r=totals();if(!r)return "审查";
+   const r=totals();if(!r)return "审查…";
    if(r.reviewActive)return "审查中";
-   return r.incomplete?"审查待核对":r.issues?r.issues+" 条待处理":r.reviewers?"查看审查":"审查";
+   return r.incomplete?"审查待核对":r.issues?r.issues+" 条待处理":r.reviewers?"查看审查":"审查…";
  };
  const files=computed(()=>new Set(c.changes().filter(e=>e.turn===v().turn).map(e=>e.data.path)).size||v().written||0);
  const count=computed(()=>{
@@ -48,44 +51,49 @@ export function ResultSummary(p:Props&{turn:Turn}){
   return {plus,minus};
  });
  return <View style={{...row,gap:6,flexWrap:"wrap",paddingVertical:5}}>
-   <View focusVisibleStyle={ring(true)} role="button" testID={"turn-changes-"+v().turn} accessibilityLabel="查看修改和检查记录" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
-     style={{...row,gap:6,paddingVertical:5,paddingHorizontal:6,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+   <ActionButton variant="ghost" size="sm" testID={"turn-changes-"+v().turn} accessibilityLabel="查看修改和检查记录" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
+      style={[actionLayout.row, {...row,gap:6,paddingVertical:5,paddingHorizontal:6}]}>
     <Icon name={files()?"file_diff":"terminal"} size={14}/>
-    <View focusVisibleStyle={ring(true)} testID={"diff-"+v().turn} role="button" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}><Text style={text(12,550,t().copy)}>{files()?files()+" 个文件":v().checks?v().checks+" 条命令":"任务 #"+v().turn}</Text></View>
+    <ActionButton variant="ghost" size="sm" testID={"diff-"+v().turn} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
+      style={actionLayout.stack}><Text style={text(12,550,t().copy)}>{files()?files()+" 个文件":v().checks?v().checks+" 条命令":"任务 #"+v().turn}</Text></ActionButton>
     <If when={count().plus+count().minus>0}>
-      <Text style={text(12,550,t().green)}>+{count().plus}</Text><Text style={text(12,550,t().orange)}>−{count().minus}</Text>
+      <Text style={text(12,550,t().success)}>+{count().plus}</Text><Text style={text(12,550,t().warning)}>−{count().minus}</Text>
     </If>
-   </View>
+   </ActionButton>
    <If when={c.cwd()}>
-    <View focusVisibleStyle={ring(true)} role="button" testID={"outcome-"+v().turn} onPress={()=>c.openResult(v().turn,"验收")} style={{...row,gap:4,padding:5,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
-      <Text style={text(12,500,totals()?.expired||totals()?.failed||v().checks&&v().passed!==v().checks?t().orange:t().muted)}>{[v().checks?"当时 "+v().passed+"/"+v().checks+" 条命令成功":"",validation()].filter(Boolean).join(" · ")}</Text>
-    </View>
-    <View focusVisibleStyle={ring(true)} role="button" testID={"audit-"+v().turn} onPress={()=>c.openResult(v().turn,"审查")} style={{...row,padding:5,gap:3,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+    <ActionButton variant="ghost" size="sm" testID={"outcome-"+v().turn} onPress={()=>c.openResult(v().turn,"验收")}
+      style={[actionLayout.row, {...row,gap:4,padding:5}]}>
+      <Text style={text(12,500,totals()?.expired||totals()?.failed||v().checks&&v().passed!==v().checks?t().warning:t().muted)}>{[v().checks?"当时 "+v().passed+"/"+v().checks+" 条命令成功":"",validation()].filter(Boolean).join(" · ")}</Text>
+    </ActionButton>
+    <ActionButton variant="ghost" size="sm" testID={"audit-"+v().turn} onPress={()=>c.openResult(v().turn,"审查")}
+      style={[actionLayout.row, {...row,padding:5,gap:3}]}>
      <Text style={muted(12,500)}>{reviewLabel()}</Text><Icon name="chevron_right" size={11}/>
-    </View>
+    </ActionButton>
    </If>
  </View>;
 }
 export function Results(p:Props&{children:JSX.Element}){
  const c=p.c,place=c.resultPlace;
  const turn=computed(()=>c.stream().find(x=>x.turn===place().turn)?.turn||c.changes().at(-1)?.turn||c.stream().filter(v=>v.state==="done").at(-1)?.turn||0);
- const tabs=["修改","审查","验收"];
+ const anchor=()=>c.coordination().runs.find(m=>m.session===c.sid()&&(m.origin===turn()||m.steps?.some(i=>i.turn===turn())))?.criteria?.[0]?.anchor||turn();
+ const tabs=()=>c.coordination().runs.some(m=>m.session===c.sid()&&(m.origin===turn()||m.steps?.some(i=>i.turn===turn())))?["概览","修改","审查","验收"]:["修改","审查","验收"];
  return <If when={c.cwd()&&turn()} else={p.children}>
   <View style={{flex:1,minHeight:0}}>
    <View style={{...row,gap:4,paddingHorizontal:12,paddingVertical:9,borderBottomWidth:1,borderColor:t().line}}>
-    <Each of={tabs}>{name=>
-      <View focusVisibleStyle={ring(true)} testID={"result-"+name()} role="button" accessibilityState={{selected:place().tab===name()}} onPress={()=>c.rememberResult({turn:turn(),tab:name()})}
-       style={{paddingHorizontal:11,paddingVertical:6,backgroundColor:place().tab===name()?t().fill:"transparent",borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
+    <Each of={tabs()}>{name=>
+      <ActionButton variant="ghost" size="sm" testID={"result-"+name()} onPress={()=>c.rememberResult({turn:turn(),tab:name()})} selected={place().tab===name()}
+      style={[actionLayout.stack, {paddingHorizontal:11,paddingVertical:6,backgroundColor:place().tab===name()?t().fill:"transparent"}]}>
        <Text style={text(13,place().tab===name()?600:450,place().tab===name()?t().ink:t().muted)}>{name()}</Text>
-      </View>
+      </ActionButton>
     }</Each>
     <View style={{flex:1}}/>
     <Selector id="result-turn" plain label={"#"+turn()} title="查看哪一轮" options={()=>c.stream().filter(v=>["done","failed","unknown","cancelled"].includes(v.state)).reverse().map(v=>({label:"#"+v.turn+"  "+v.prompt.slice(0,40),checked:v.turn===turn(),onSelect:()=>c.openResult(v.turn,place().tab)}))}/>
    </View>
    <Each of={[c.sid()+"-"+turn()+"-"+place().tab]} key={x=>x}>{_=>
-    <If when={place().tab==="修改"} else={<Assessment c={c} turn={turn()} review={place().tab==="审查"}/>}>
+    <If when={place().tab!=="概览"} else={<Summary c={c} turn={turn()}/>}>
+    <If when={place().tab==="修改"} else={<Assessment c={c} turn={place().tab==="验收"?anchor():turn()} review={place().tab==="审查"}/>}>
       <DiffReader c={c} turn={turn()}>{p.children}</DiffReader>
-    </If>
+    </If></If>
    }</Each>
   </View>
  </If>;
@@ -137,16 +145,14 @@ function FileTree(p:{files:Entry[];focus:number;open:(e:Entry)=>void}){
  });
  return <List ref={r=>ref=r} testID="diff-files" each={rows()} keyExtractor={f=>f.key}
    estimatedItemSize={31} style={{height:Math.min(rows().length,4)*31+8,flexShrink:0}} contentStyle={{paddingHorizontal:9,paddingBottom:8}}>
-   {f=><View focusVisibleStyle={ring(true)} testID={"result-"+f().key} role="button" tooltip={f().folder||f().entry?.path}
-      onPress={()=>{if(f().folder)toggle(f().folder!);else p.open(f().entry!)}}
-      style={{...row,gap:6,height:31,paddingRight:8,paddingLeft:8+Math.min(f().depth,6)*12,borderRadius:8,backgroundColor:f().entry?.written===p.focus?t().faint:"transparent"}}
-      hoverStyle={{backgroundColor:t().hover}}>
-      <If when={f().folder} else={<Icon size={14} name={f().entry?.seen?"check":"file_diff"} color={f().entry?.seen?t().green:t().muted}/>}>
+   {f=><ActionButton variant="ghost" size="sm" testID={"result-"+f().key} tooltip={f().folder||f().entry?.path} onPress={()=>{if(f().folder)toggle(f().folder!);else p.open(f().entry!)}}
+      style={[actionLayout.row, {...row,gap:6,height:31,paddingRight:8,paddingLeft:8+Math.min(f().depth,6)*12,backgroundColor:f().entry?.written===p.focus?t().faint:"transparent"}]}>
+      <If when={f().folder} else={<Icon size={14} name={f().entry?.seen?"check":"file_diff"} color={f().entry?.seen?t().success:t().muted}/>}>
        <Icon size={12} name={collapsed().has(f().folder!)?"chevron_right":"chevron_down"}/><Icon size={14} name="folder"/>
       </If>
       <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{f().title}</Text>
       <If when={f().entry}>{e=><Text style={muted(11)}>#{e().turn} · {nameOf(e().harness)}</Text>}</If>
-   </View>}
+   </ActionButton>}
  </List>;
 }
 function DiffReader(p:Props&{turn:number;children:JSX.Element}){
@@ -250,15 +256,15 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
  const choices=()=>Object.entries(scopes).map(([id,label])=>({label,checked:place().scope===id,onSelect:()=>void load(id)}));
  return <View style={{flex:1,minHeight:0}}>
    <View style={{...row,paddingHorizontal:11,paddingVertical:7,gap:4}}>
-    <Selector id="result-scope" plain label={scopes[place().scope]} options={choices}/>
+    <Selector choice id="result-scope" plain label={scopes[place().scope]} options={choices}/>
     <Text style={{...muted(11),flex:1}}>{files().length?files().length+" 份":""}</Text>
-    <Selector id="diff-layout" plain label={place().split?"并排":"行内"} options={()=>[
+    <Selector choice id="diff-layout" plain label={place().split?"并排":"行内"} options={()=>[
       {label:"行内",checked:!place().split,onSelect:()=>c.rememberResult({split:false})},
       {label:"并排",checked:place().split,onSelect:()=>c.rememberResult({split:true})},
       {label:"忽略空白差异",checked:whitespace(),onSelect:()=>whitespace.update(v=>!v)}]}/>
     <IconButton id="diff-refresh" icon="rotate_ccw" label="重新核对文件" action={()=>void load(place().scope)} size={14}/>
    </View>
-   <If when={error()}><Text style={{...text(12,500,t().orange),padding:10}}>{error()}</Text></If>
+   <If when={error()}><Text style={{...text(12,500,t().warning),padding:10}}>{error()}</Text></If>
    <If when={ready()&&!files().length}>
     <If when={place().scope==="turn"&&c.changes().some(a=>a.turn===turn)} else={<Text style={{...muted(),padding:16}}>{place().scope==="unread"?"没有未读的受管修改":"该范围没有受管修改"}</Text>}>{p.children}</If>
    </If>
@@ -267,10 +273,11 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
    </If>
    <If when={doc()}>{d=><View style={{flex:1,minHeight:0}}>
     <View style={{...row,gap:3,borderTopWidth:1,borderColor:t().line,paddingHorizontal:11,paddingVertical:5}}>
-     <View focusVisibleStyle={ring(true)} role="button" testID="diff-seen" onPress={()=>void update("seen")} style={{...row,flex:1,gap:5,padding:4}}>
-      <Icon name={current()?.seen?"check":"file_diff"} size={13} color={current()?.seen?t().green:t().muted}/>
+     <ActionButton variant="ghost" size="sm" testID="diff-seen" onPress={()=>void update("seen")}
+      style={[actionLayout.row, {...row,flex:1,gap:5,padding:4}]}>
+      <Icon name={current()?.seen?"check":"file_diff"} size={13} color={current()?.seen?t().success:t().muted}/>
       <Text style={muted(12)}>{current()?.seen?"已查看":"标记已查看"}</Text>
-     </View>
+     </ActionButton>
      <IconButton icon="chevron_left" label="上一处修改" action={()=>void ref?.previousHunk()}/>
      <IconButton icon="chevron_right" label="下一处修改" action={()=>void ref?.nextHunk()}/>
      <IconButton id="diff-note" icon="square_pen" label="选行评论" action={()=>{notice.set("");aggregate.set(false);comment.update(v=>!v);showPart.set(false);confirm.set(false)}}/>
@@ -282,9 +289,9 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
        <Text style={{...muted(11),flex:1}}>{aggregate()?"#"+full().turn+" 之前 → #"+current()?.turn+" · 可能包含期间其他修改":"查看 #"+current()?.turn+" 的原始差异"}</Text>
       </View>
     }</If>
-    <If when={d().undone||d().manual}><Text style={{...text(12,500,t().orange),paddingHorizontal:14,paddingBottom:8}}>{d().undone?"本轮对该文件的修改已撤销 · 以下为原始差异":"此后文件有变化 · 这里展示的是当时的修改"}</Text></If>
-    <DiffView ref={r=>{ref=r}} testID="patch" oldValue={aggregate()&&d().cumulative?d().cumulative!.before:d().before} newValue={d().after} ignoreWhitespace={whitespace()}
-      language={current()?.path} layout={place().split?"split":"unified"} lineNumbers {...codeMetrics} softWrap selectLineOnPress
+    <If when={d().undone||d().manual}><Text style={{...text(12,500,t().warning),paddingHorizontal:14,paddingBottom:8}}>{d().undone?"本轮对该文件的修改已撤销 · 以下为原始差异":"此后文件有变化 · 这里展示的是当时的修改"}</Text></If>
+    <DiffView {...codeMetrics} styles={diffStyles()} ref={r=>{ref=r}} testID="patch" oldValue={aggregate()&&d().cumulative?d().cumulative!.before:d().before} newValue={d().after} ignoreWhitespace={whitespace()}
+      language={current()?.path} layout={place().split?"split":"unified"} lineNumbers softWrap selectLineOnPress
       onScroll={e=>{if(valid()&&Math.abs((place().offset||0)-e.offset.y)>12)c.rememberResult({offset:e.offset.y})}}
       onLineSelectionChange={e=>{if(e.range)quoteLines(e.range)}}
       onLineNumberPress={e=>{if(aggregate()){notice.set("切到单轮差异后可选行评论");return}line.set(e.line.number);side.set(e.line.side);comment.set(true);showPart.set(false);confirm.set(false);if(draft())changeNote(draft())}}
@@ -292,7 +299,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
     <View style={{borderTopWidth:1,borderColor:t().line,padding:12,gap:9}}>
      <If when={comment()}>
        <Text style={muted(12,500)}>{(side()==="old"?"原文件":"修改后")+" L"+line()+" · "+current()?.path}</Text>
-       <Input testID="diff-comment" placeholder="写下问题或修改要求…" multiline value={draft()} onChange={e=>changeNote(e.value)} style={field(60)}/>
+       <Textarea accessibilityLabel="写下问题或修改要求…" testID="diff-comment" placeholder="写下问题或修改要求…" value={draft()} onChange={e=>changeNote(e.value)} style={field(60)}/>
        <View style={{...row,gap:6,flexWrap:"wrap"}}>
         <Button label="取消" action={()=>comment.set(false)}/>
         <If when={!aggregate()}><Button id="quote-diff-line" label="引用此行" action={()=>quoteLines({side:side(),start:line()-1,end:line()-1})}/></If>
@@ -305,15 +312,15 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
         <Selector id="block-picker" plain label={"修改块 "+(index()+1)+" / "+partCount()} options={()=>d().parts.map((v,i)=>({label:"修改块 "+(i+1)+"  "+v.diff.split("\n")[0].slice(0,32),hint:v.conflict?"冲突":v.kept?"已保留":"",checked:i===index(),onSelect:()=>{index.set(i);confirm.set(false);notice.set("")}}))}/>
         <View style={{flex:1}}/><IconButton icon="x" label="收起处理选项" action={()=>{showPart.set(false);confirm.set(false)}}/>
        </View>
-       <Scroll style={{maxHeight:105,backgroundColor:t().fill,borderRadius:8}} contentStyle={{padding:8}}><Note body={b().diff} mono/></Scroll>
-       <If when={b().conflict}><Text style={text(12,500,t().orange)}>与后续修改重叠，请手动核对</Text></If>
+       <Scroll style={{maxHeight:105,backgroundColor:t().fill,borderRadius:radii.field}} contentStyle={{padding:8}}><Note body={b().diff} mono/></Scroll>
+       <If when={b().conflict}><Text style={text(12,500,t().warning)}>与后续修改重叠，请手动核对</Text></If>
        <If when={confirm()} else={
         <View style={{...row,gap:6}}>
          <Button id="block-keep" label={b().kept?"撤回保留":"保留此块"} icon={b().kept?"check":undefined} disabled={busy()||b().conflict&&!b().kept} action={()=>void update("mark")}/>
          <Button id="block-undo" label="撤销此块…" reason={b().conflict?"与后续修改重叠，需先手动核对":undefined} disabled={busy()||b().conflict} action={()=>confirm.set(true)}/>
         </View>
        }>
-        <Text style={text(12,500,t().orange)}>{d().linked?"移动前后的文件需一起恢复，确认撤销？":"将恢复选中部分，保留其他修改。确认撤销？"}</Text>
+        <Text style={text(12,500,t().warning)}>{d().linked?"移动前后的文件需一起恢复，确认撤销？":"将恢复选中部分，保留其他修改。确认撤销？"}</Text>
         <View style={{...row,gap:6}}>
          <Button label="取消" action={()=>confirm.set(false)}/><Button id="block-confirm" label="确认撤销" disabled={busy()} action={()=>void update("restore")}/>
         </View>

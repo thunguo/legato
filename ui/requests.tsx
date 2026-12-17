@@ -1,15 +1,18 @@
+import { Card, Button as ActionButton } from "nsh-longbridge";
+import { actionLayout } from "./design";
+
 import {MissionCard,DecisionCard} from "./mission";
 import {StateLine,reveal} from "./surfaces";
 import {Recovery} from "./continuity";
 import {requestKey,flowKey} from "./workbench";
 import {ReviewCard} from "./review";
-import { View, Text, Scroll, effect,computed,windowSize } from "nsh";
+import { View, Text, Scroll, effect, computed, windowSize } from "nsh";
 import { Request, pendingLabel } from "./interaction";
 import { PendingMemory } from "./memory";
 import { Human } from "./workflow";
 import { RoundView } from './team';
 import { type Client, jobDestination, jobName, folderName,nameOf, states, letter } from "./client";
-import { reflow, Button, Empty, Icon, IconButton, card, column, motion, ring, row, theme as t, muted, text } from "./common";
+import { reflow, Button, Empty, Icon, IconButton, column, row, theme as t, muted, text } from "./common";
 
 type Props={c:Client};
 
@@ -34,12 +37,15 @@ export function Inbox(p:Props){
     for(const place of c.elsewhere())append("space-"+place.id,place.name,"其他工作空间 · "+place.waiting+" 项待处理");
     return [...list.values()].sort((a,b)=>Number(a.waiting)-Number(b.waiting));
   });
-  // Choose only on first entry. Never move another decision under the pointer on refresh.
-  // A completed request can disappear while the user is back in chat.
-  // Only choose a replacement on entry. Never switch cards on a live refresh.
-  if(c.inboxKey() && items().length && !items().some(i=>i.key===c.inboxKey()))c.inboxKey.set("");
-  const active=computed(()=>c.inboxKey()||items()[0]?.key||"");
-  effect(()=>{if(!c.inboxKey()&&active())c.inboxKey.set(active())});
+  // Pin the initial choice once so a refresh never swaps cards under the pointer.
+  type Selection={requested:string;key:string};
+  const selection=computed<Selection>((previous:Selection|undefined)=>{
+    const requested=c.inboxKey();
+    if(previous?.key&&previous.requested===requested)return previous;
+    const list=items();
+    return {requested,key:list.find(i=>i.key===requested)?.key||list[0]?.key||""};
+  });
+  const active=()=>selection().key;
   function select(key:string){
     if(c.pending()||!key)return;
     c.inboxResult.set("");c.inboxKey.set(key);
@@ -47,7 +53,7 @@ export function Inbox(p:Props){
   function Receipt(){
     const appear=reveal(140,3);
     return <View style={{...row,...appear(),paddingHorizontal:22,gap:9,marginBottom:6}}>
-      <Icon name="check" color={t().green}/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{c.inboxResult()}</Text>
+      <Icon name="check" color={t().success}/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{c.inboxResult()}</Text>
       <IconButton label="关闭处理结果" icon="x" action={()=>c.inboxResult.set("")}/>
     </View>;
   }
@@ -64,14 +70,14 @@ export function Inbox(p:Props){
     <View style={{flex:1,flexDirection:wide()?"row":"column"}}>
       <Scroll style={{width:wide()?254:"100%",maxHeight:wide()?"100%":123,borderRightWidth:wide()?1:0,borderBottomWidth:wide()?0:1,borderColor:t().line}} contentStyle={{paddingHorizontal:12,paddingVertical:10,gap:4}}>
         <Each of={items()} key={i=>i.key}>{i=>
-          <View role="button" testID={"request-"+i().key} focusVisibleStyle={ring(true)} accessibilityState={{selected:active()===i().key}} onPress={()=>select(i().key)}
-            style={{padding:12,gap:6,borderRadius:12,...motion(90),backgroundColor:active()===i().key?t().faint:"transparent"}} hoverStyle={{backgroundColor:active()===i().key?t().faint:t().hover}}>
+          <ActionButton variant="ghost" size="sm" testID={"request-"+i().key} onPress={()=>select(i().key)} selected={active()===i().key}
+      style={[actionLayout.stack, {padding:12,gap:6,backgroundColor:active()===i().key?t().faint:"transparent"}]}>
             <Text style={{...text(14,530),numberOfLines:wide()?2:1,lineHeight:20}}>{i().count>1?(i().pending<i().count?i().pending+" / "+i().count+" 待答":i().count+" 项")+" · "+i().title:i().title}</Text>
             <View style={{...row,gap:6}}>
-             <Icon name={i().waiting?"clock_3":i().key.startsWith("mission-")?"git_branch":i().key.startsWith("decision-")?"layers":"inbox"} size={13} color={active()===i().key?t().blue:t().muted}/>
+             <Icon name={i().waiting?"clock_3":i().key.startsWith("mission-")?"git_branch":i().key.startsWith("decision-")?"layers":"inbox"} size={13} color={active()===i().key?t().primary:t().muted}/>
              <Text style={{...muted(12),numberOfLines:1,flex:1}}>{i().waiting?"等待回复 · ":""}{i().source}</Text>
             </View>
-          </View>
+          </ActionButton>
         }</Each>
       </Scroll>
       <If when={!items().some(i=>i.key===active())}>
@@ -92,18 +98,18 @@ export function Inbox(p:Props){
         <Each of={c.attention().filter(r=>key()==="mission-"+r.id)} key={r=>r.id}>{r=><MissionCard c={c} run={r()} inbox/>}</Each>
         <Each of={c.coordination().pending.filter(d=>key()==="decision-"+d.id)} key={d=>d.id}>{d=><DecisionCard c={c} item={d()} inbox/>}</Each>
         <Each of={(c.data().rescues||[]).filter(r=>key()==="rescue-"+r.turn)} key={r=>r.turn}>{r=>
-          <View style={{...card(),gap:10}}>
+          <Card style={{padding:16,gap:10}}>
             <Text style={text(15,550)}>{r().prompt}</Text>
             <Text style={muted(13)}>{nameOf(r().harness)} · {r().reason}</Text>
             <Recovery c={c} session={r().session} turn={r().turn} harness={r().harness} target={r().target} access={r().access}/>
-          </View>
+          </Card>
         }</Each>
         <Each of={c.data().inbox.filter(q=>requestKey(q)===key())} key={q=>[q.session,q.turn,q.id].join("/")}>{q=><Request c={c} q={q()}/>}</Each>
         <Each of={c.data().pendingMemory.filter(m=>key()==="memory-"+m.id)} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
         <Each of={c.data().work.inbox.filter(q=>key()===flowKey(q))} key={q=>q.node}>{q=><Human c={c} q={q()}/>}</Each>
         <Each of={c.decisions().filter(r=>key()==="review-"+r.id)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()} inbox/>}</Each>
         <Each of={c.data().decisions.filter(g=>key()==="team-"+g.anchor)} key={g=>g.anchor}>{g=>
-          <View style={card()}><RoundView c={c} g={g()} inbox/></View>
+          <Card style={{gap:12,padding:16}}><RoundView c={c} g={g()} inbox/></Card>
         }</Each>
       </View>
       </Scroll>
@@ -125,23 +131,24 @@ export function Running(p:Props){
     <Scroll style={{flex:1}} contentStyle={{padding:28}}>
       <View style={{...column,gap:10}}>
         <Each of={c.data().work.running} key={w=>w.flow}>{w=>
-          <View style={{...card(),...row}}><Icon name="git_branch" color={t().blue}/>
+          <Card style={{padding:16,gap:12,...row}}><Icon name="git_branch" color={t().primary}/>
             <View style={{flex:1,gap:4}}>
               <Text style={{...text(14,550),numberOfLines:1}}>{w().title}</Text>
               <Text style={muted()}>工作流 · {status(w().flow,w().paused)}</Text>
             </View>
             <If when={c.data().inbox.some(q=>q.flow===w().flow)}><Button label="去处理" action={()=>c.openInbox({turn:c.data().inbox.find(q=>q.flow===w().flow)?.turn})}/></If>
             <Button label="查看画布" action={()=>{c.switchTo(w().session);c.openFlow(w().flow)}}/>
-          </View>
+          </Card>
         }</Each>
         <Each of={c.data().active.filter(j=>!j.flow)} key={j=>j.turn}>{j=>
-          <View style={{...card(),...row}}>
+          <Card style={{padding:16,gap:12,...row}}>
             <Icon name={j().outcome==="check"?"terminal":j().harness} size={23}/>
-            <View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.openJob(j())} style={{gap:4,flex:1}}>
+            <ActionButton variant="ghost" size="sm" onPress={()=>c.openJob(j())}
+      style={[actionLayout.stack, {gap:4,flex:1}]}>
               <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
               <If when={j().staged&&j().preview}><Text style={{...muted(12),numberOfLines:1}}>{j().preview}</Text></If>
               <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{jobName(j())}{j().task?" · #"+j().task:""} · {!c.data().worker&&j().state==="running"?"本地服务已停止":j().state==="waiting"?pendingLabel(c.data().inbox,j().turn).state:states[j().state]}</Text>
-            </View>
+            </ActionButton>
             <If when={c.data().inbox.some(q=>q.turn===j().turn)} else={<Button label={"查看"+jobDestination(j())} action={()=>c.openJob(j())}/>}>
               <Button label={pendingLabel(c.data().inbox,j().turn).action} primary action={()=>c.openInbox({turn:j().turn})}/>
             </If>
@@ -150,7 +157,7 @@ export function Running(p:Props){
             }>
               <Button label="查看队列" action={()=>{c.switchTo(j().session);c.organizer.set("queue")}}/>
             </If>
-          </View>
+          </Card>
         }</Each>
       </View>
     </Scroll>

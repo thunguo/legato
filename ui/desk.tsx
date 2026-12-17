@@ -1,10 +1,14 @@
-import {formField} from "./formControls";
+import {Segments} from "./controls";
+import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
+import { Button as ActionButton } from "nsh-longbridge";
+
+import { FormEntry } from "./formControls";
 import {PageHeading,StateLine} from "./surfaces";
-import {View,Scroll,Text,signal,computed} from "nsh";
-import {Input,DiffView} from "nsh/base";
+import { View, Scroll, Text, signal, computed } from "nsh";
+import { DiffView } from "nsh/base";
 import {Selector} from "./navigationMenu";
 import {type Client,folderName,request} from "./client";
-import {ring,Button,Icon,muted,row,text,theme as t} from "./common";
+import { Button, Icon, muted, row, text, theme as t } from "./common";
 type Props={c:Client};
 type Change={root:string;path:string;diff:string;conflict:boolean;kind:string};
 const wrap={...row,flexWrap:"wrap",gap:7} as const;
@@ -12,10 +16,6 @@ const line=()=>({gap:8,borderBottomWidth:1,borderColor:t().line,paddingVertical:
 const time=(s:number)=>{const d=new Date(s*1000);return (d.getMonth()+1)+" 月 "+d.getDate()+" 日   "+d.getHours()+":"+String(d.getMinutes()).padStart(2,"0")};
 const tabs=["项目","分支","检查点","搜索","空间"];
 const kinds:Record<string,string>={dialog:"对话分支",work:"工作分支",history:"历史分支"};
-function Field(p:{id:string;hint:string;value:string;set:(x:string)=>void;submit:()=>void}){
- return <Input testID={p.id} value={p.value} placeholder={p.hint} onChange={e=>p.set(e.value)} onSubmit={()=>p.submit()}
-  focusStyle={{borderColor:t().blue}} style={{...formField(),flex:1,minWidth:0}}/>;
-}
 export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
  const name=signal(""),renaming=signal(false);
  function save(){if(!name().trim())return;c.deskAction(renaming()?"renameSpace":"createSpace",{name:name()},()=>{name.set("");renaming.set(false)})}
@@ -24,7 +24,7 @@ export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
   <Text style={{...muted(13),lineHeight:20}}>每个空间单独保留会话、记忆、执行者设置和权限。切换时，后台任务仍在原目录运行。</Text>
   <Each of={c.desk().places} key={item=>item.id}>{item=>
    <View style={{...line(),...row,gap:12}}>
-    <Icon name="layers" color={item().id===c.desk().id?t().blue:t().muted}/>
+    <Icon name="layers" color={item().id===c.desk().id?t().primary:t().muted}/>
     <View style={{flex:1,gap:4}}>
       <Text style={text(15,570)}>{item().name}</Text>
       <Text style={muted(12)}>{item().id===c.desk().id?"当前空间  ·  本机":"本机"}{item().waiting?"  ·  "+item().waiting+" 项待处理":""}</Text>
@@ -35,7 +35,7 @@ export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
    </View>
   }</Each>
   <View style={{...row,gap:8,marginTop:10}}>
-    <Field id="space-name" value={name()} hint="例如，设计团队" set={name.set} submit={save}/>
+    <FormEntry inline id="space-name" value={name()} placeholder="例如，设计团队" change={name.set} submit={save}/>
     <If when={renaming()}><Button label="取消" action={()=>{name.set("");renaming.set(false)}}/></If>
     <Button primary id="space-create" label={renaming()?"保存名称":"新建工作空间"} action={save} disabled={!name().trim()}/>
   </View>
@@ -63,29 +63,30 @@ function Projects(p:Props){const c=p.c;
   <Text style={{...muted(13),lineHeight:20}}>主会话可参考所有关联项目。直接对话在主要项目中执行，工作流按节点选择目录。每个项目保留自己的权限。</Text>
   <If when={branch()}>{b=>
     <View style={wrap}>
-     <Icon name="git_branch" color={t().blue}/><Text style={{...text(13,550,t().blue),flex:1}}>{kinds[b().kind]} · {b().kind==="dialog"?"共享原目录":"分支起点使用独立副本"}</Text>
+     <Icon name="git_branch" color={t().primary}/><Text style={{...text(13,550,t().primary),flex:1}}>{kinds[b().kind]} · {b().kind==="dialog"?"共享原目录":"分支起点使用独立副本"}</Text>
      <Button label="返回原会话" action={()=>c.switchTo(b().parent)}/>
     </View>
   }</If>
   <Each of={c.desk().projects} key={x=>x}>{(path,i)=>
    <View style={{...line(),...row,gap:11}}>
-    <Icon name="folder" color={i()?t().muted:t().blue} size={19}/>
+    <Icon name="folder" color={i()?t().muted:t().primary} size={19}/>
     <View style={{flex:1,gap:4}}>
      <Text style={text(15,550)}>{folderName(path())}</Text><Text style={muted(12)}>{path()}</Text>
     </View>
     <If when={i()===0} else={<View style={wrap}>
       <Button id={"primary-"+i()} label="设为主要" action={()=>c.deskAction("primary",{path:path()})}/>
       <Button label="解除关联" action={()=>c.deskAction("unlink",{path:path()})}/>
-    </View>}><Text style={text(12,550,t().blue)}>主要项目</Text></If>
+    </View>}><Text style={text(12,550,t().primary)}>主要项目</Text></If>
     <Button label="项目主页" action={()=>c.openProject(path())}/>
    </View>
   }</Each>
   <If when={available().length>0}>
     <Text style={{...muted(12,550),marginTop:18}}>从当前空间关联</Text>
     <Each of={available()} key={x=>x}>{path=>
-     <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel={path()} onPress={()=>void link(path())} style={{...row,gap:10,padding:10,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}}>
+     <ActionButton variant="ghost" size="sm" accessibilityLabel={path()} onPress={()=>void link(path())}
+      style={[actionLayout.row, {...row,gap:10,padding:10}]}>
        <Icon name="plus"/><Text style={{...text(13),flex:1}}>{path()}</Text>
-     </View>
+     </ActionButton>
     }</Each>
   </If>
  </View>;
@@ -112,26 +113,27 @@ function Branch(p:Props){const c=p.c;
   </View>
   <Text style={{...muted(13),lineHeight:20,numberOfLines:3}}>{messages().find(m=>m.seq===seq())?.body||"仅带入当前项目，不重放任务和审批。"}</Text>
   <Each of={Object.keys(kinds)}>{k=>
-    <View focusVisibleStyle={ring(true)} role="button" testID={"kind-"+k()} onPress={()=>manual.set(k())} style={{...row,gap:12,padding:14,borderRadius:12,backgroundColor:k()===mode()?t().faint:t().fill}}>
-      <Icon name={k()==="dialog"?"square_pen":k()==="work"?"git_branch":"rotate_ccw"} color={k()===mode()?t().blue:t().muted}/>
+    <ActionButton variant="ghost" size="sm" testID={"kind-"+k()} onPress={()=>manual.set(k())}
+      style={[actionLayout.row, {...row,gap:12,padding:14,backgroundColor:k()===mode()?t().faint:t().fill}]}>
+      <Icon name={k()==="dialog"?"square_pen":k()==="work"?"git_branch":"rotate_ccw"} color={k()===mode()?t().primary:t().muted}/>
       <View style={{flex:1,gap:4}}>
        <Text style={text(14,570)}>{kinds[k()]}{k()===recommendation()?"  ·  推荐":""}</Text>
        <Text style={muted(12)}>{k()==="dialog"?"继承对话，共享当前目录。":k()==="work"?"复制当前项目，包含可复制的未提交文件，跳过隐藏项和依赖。":"从同一时点的检查点还原受管文本，原目录保持不变。"}</Text>
       </View>
-      <If when={k()===mode()}><Icon name="check" color={t().blue}/></If>
-    </View>
+      <If when={k()===mode()}><Icon name="check" color={t().primary}/></If>
+    </ActionButton>
   }</Each>
   <If when={mode()==="history"}>
-    <If when={chosen()} else={<Text style={text(13,500,t().orange)}>此处没有对应的检查点。可从「检查点」选择其他时刻。</Text>}>{pt=>
+    <If when={chosen()} else={<Text style={text(13,500,t().warning)}>此处没有对应的检查点。可从「检查点」选择其他时刻。</Text>}>{pt=>
       <View style={{gap:6}}>
         <Selector id="branch-snapshot" label={pt().title+" · "+time(pt().at)} options={()=>points().map(x=>({label:x.title+" · "+time(x.at),checked:x.id===pt().id,onSelect:()=>c.point.set(x.id)}))}/>
         <Text style={muted(12)}>记录 {pt().files} 个文本文件，跳过 {pt().skipped} 项 · {pt().roots.map(folderName).join("、")}</Text>
-        <If when={disabled()}><Text style={text(12,500,t().orange)}>项目不一致，缺少 {missing().join("、")||"对应的关联目录"}。未引入当前文件。</Text></If>
+        <If when={disabled()}><Text style={text(12,500,t().warning)}>项目不一致，缺少 {missing().join("、")||"对应的关联目录"}。未引入当前文件。</Text></If>
       </View>
     }</If>
   </If>
   <View style={{...row,gap:9,marginTop:4}}>
-    <Field id="branch-name" hint="分支名称（可选）" value={name()} set={name.set} submit={create}/>
+    <FormEntry inline id="branch-name" placeholder="分支名称（可选）" value={name()} change={name.set} submit={create}/>
     <Button primary id="branch-create" label="创建分支" disabled={disabled()||c.pending()} action={create}/>
   </View>
   <If when={branch()}>{b=><Button label={"返回原会话  ·  "+kinds[b().kind]+"  #"+b().seq} action={()=>c.switchTo(b().parent)}/>}</If>
@@ -140,7 +142,6 @@ function Branch(p:Props){const c=p.c;
   }</Each>
  </View>;
 }
-
 
 function History(p:Props){const c=p.c;
  const name=signal(""),preview=signal<Change[]>([]),opened=signal(0),notice=signal("");
@@ -154,10 +155,10 @@ function History(p:Props){const c=p.c;
   <PageHeading title="检查点"/>
   <Text style={{...muted(13),lineHeight:20}}>自动记录受管写入前和关键节点完成时的文件。手动记录覆盖所有关联项目的 UTF-8 文本，每份不超过 192 KiB。隐藏项、依赖、链接与二进制文件等会跳过。</Text>
   <View style={{...row,gap:8}}>
-    <Field id="point-name" hint="例如，接口定稿" value={name()} set={name.set} submit={create}/>
+    <FormEntry inline id="point-name" placeholder="例如，接口定稿" value={name()} change={name.set} submit={create}/>
     <Button primary id="point-create" label="创建检查点" disabled={!name().trim()||!c.cwd()} action={create}/>
   </View>
-  <If when={notice()}><Text style={text(13,500,t().green)}>{notice()}</Text></If>
+  <If when={notice()}><Text style={text(13,500,t().success)}>{notice()}</Text></If>
   <Each of={c.desk().points} key={x=>x.id}>{pt=>
     <View style={line()}>
       <View style={wrap}>
@@ -182,10 +183,10 @@ function History(p:Props){const c=p.c;
           <Text style={text(13,550)}>{x().kind}   {folderName(x().root)} / {x().path}</Text>
           <Text style={muted(11)}>{x().root}</Text>
           <If when={x().diff.startsWith("---")} else={<Text style={muted()}>{x().diff}</Text>}>
-           <DiffView patch={x().diff} fontFamily="Menlo" lineNumbers layout="unified" fontSize={12} lineHeight={20} softWrap style={{height:Math.max(110,Math.min(330,x().diff.split("\n").length*21)),borderRadius:9}}/>
+           <DiffView {...codeMetrics} styles={diffStyles()} patch={x().diff} lineNumbers layout="unified" softWrap style={{height:Math.max(110,Math.min(330,x().diff.split("\n").length*21)),borderRadius:radii.field}}/>
           </If>
           <View style={wrap}><If when={x().conflict} else={<Button label="仅恢复此文件" action={()=>restore([x()])}/>}>
-             <Text style={text(12,550,t().orange)}>有未记录的修改，保留当前内容。可在历史分支中对照。</Text>
+             <Text style={text(12,550,t().warning)}>有未记录的修改，保留当前内容。可在历史分支中对照。</Text>
           </If></View>
         </View>
        }</Each>
@@ -206,14 +207,15 @@ function Search(p:Props){const c=p.c;
  return <View style={{gap:12}}>
   <Text style={text(22,620)}>搜索「{c.here()}」</Text>
   <View style={{...row,gap:8}}>
-   <Field id="desk-query" hint="会话标题、项目路径或消息内容" value={query()} set={query.set} submit={find}/>
+   <FormEntry inline id="desk-query" placeholder="会话标题、项目路径或消息内容" value={query()} change={query.set} submit={find}/>
    <Button icon="search" label="搜索" action={find}/>
   </View>
   <If when={searched()&&!hits().length}><Text style={muted()}>没有匹配的会话</Text></If>
   <Each of={hits()} key={x=>x.session}>{h=>
-   <View focusVisibleStyle={ring(true)} style={line()} role="button" onPress={()=>h().turn?c.jumpTurn(h().session,h().turn!,h().matches,query()):c.switchTo(h().session)}>
+   <ActionButton variant="ghost" size="sm" onPress={()=>h().turn?c.jumpTurn(h().session,h().turn!,h().matches,query()):c.switchTo(h().session)}
+      style={[actionLayout.row, line()]}>
     <Text style={text(14,550)}>{h().title}</Text><Text style={{...muted(13),numberOfLines:3}}>{h().text}</Text>
-   </View>
+   </ActionButton>
   }</Each>
  </View>;
 }
@@ -221,14 +223,10 @@ export function Desk(p:Props){const c=p.c;
  const tab=c.deskTab;
  return <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:36,paddingVertical:22}}>
   <View style={{alignSelf:"center",width:"100%",maxWidth:720,gap:24}}>
-    <View style={{...wrap,gap:3,borderBottomWidth:1,borderColor:t().line,paddingBottom:11}}>
-      <Each of={tabs}>{label=>
-       <View focusVisibleStyle={ring(true)} role="button" testID={"desk-"+tabs.indexOf(label())} accessibilityLabel={label()} onPress={()=>c.manage(label())}
-         style={{height:31,borderRadius:8,paddingHorizontal:13,justifyContent:"center",backgroundColor:tab()===label()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
-        <Text style={text(13,tab()===label()?600:450,tab()===label()?t().blue:t().copy)}>{label()}</Text>
-       </View>
-      }</Each>
-    </View>
+    <If when={tab()!=="空间"&&tab()!=="搜索"}><View style={{width:"100%",maxWidth:295}}>
+      <Segments tabs compact id="desk" label="会话工作区" options={tabs.slice(0,3)}
+        selected={tabs.indexOf(tab())} change={i=>c.manage(tabs[i])}/>
+    </View></If>
     <If when={tab()==="空间"}><Spaces c={c}/></If>
     <If when={tab()==="项目"}><Projects c={c}/></If>
     <If when={tab()==="搜索"}><Search c={c}/></If>

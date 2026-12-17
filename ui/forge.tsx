@@ -1,7 +1,9 @@
-import {View,Text,signal,untracked,cleanup} from "nsh";
-import {Input,DiffView} from "nsh/base";
+import { codeMetrics, diffStyles } from "./design";
+import { Textarea, Input } from "nsh-longbridge";
+import { View, Text, signal, untracked, cleanup } from "nsh";
+import { DiffView } from "nsh/base";
 import {request,type Client,nameOf} from "./client";
-import {motion,ring,fieldFocus,Button,IconButton,text,muted,row,theme as t} from "./common";
+import { Button, IconButton, text, muted, row, theme as t } from "./common";
 import {Note,field,Option} from "./deliveryControls";
 
 type Connection={provider:string;host:string;repo:string;default:string;account:string;authenticated:boolean};
@@ -74,7 +76,7 @@ export function Forge(p:{c:Client;root:string;branch:string}){
   })
  }
  return <View style={{gap:12}}>
-  <If when={error()}><Text style={text(13,500,t().orange)}>{error()}</Text></If>
+  <If when={error()}><Text style={text(13,500,t().warning)}>{error()}</Text></If>
   <If when={busy()}><Text style={muted(12)}>正在核对连接与版本…</Text></If>
   <If when={note()}><Note body={note()}/></If>
   <If when={edit()}>
@@ -82,9 +84,9 @@ export function Forge(p:{c:Client;root:string;branch:string}){
    <View style={{...row,gap:6}}>
     <Each of={["github","gitlab"]}>{x=><Button label={x()==="github"?"GitHub":"GitLab"} primary={provider()===x()} action={()=>{provider.set(x());host.set(x()+".com");token.set("")}}/>}</Each>
    </View>
-   <If when={provider()==="gitlab"}><Input focusStyle={fieldFocus()} testID="forge-host" placeholder="gitlab.com 或自建实例域名" style={field()} value={host()} onChange={e=>{host.set(e.value);token.set("")}}/></If>
-   <Input focusStyle={fieldFocus()} testID="forge-repo" value={repo()} placeholder="组织 / 仓库，例如 team/legato" style={field()} onChange={e=>repo.set(e.value)}/>
-   <Input focusStyle={fieldFocus()} testID="forge-token" masked autoComplete="off" autoCorrect={false} value={token()} placeholder="访问令牌 · 公开只读可留空" style={field()} onChange={e=>token.set(e.value)}/>
+   <If when={provider()==="gitlab"}><Input accessibilityLabel="实例域名" cleanable={false} testID="forge-host" placeholder="gitlab.com 或自建实例域名" style={field()} value={host()} onChange={e=>{host.set(e.value);token.set("")}}/></If>
+   <Input accessibilityLabel="仓库" cleanable={false} testID="forge-repo" value={repo()} placeholder="组织 / 仓库，例如 team/legato" style={field()} onChange={e=>repo.set(e.value)}/>
+   <Input accessibilityLabel="访问令牌" cleanable={false} testID="forge-token" masked autoComplete="off" autoCorrect={false} value={token()} placeholder="访问令牌 · 公开只读可留空" style={field()} onChange={e=>token.set(e.value)}/>
    <Text style={{...muted(12),lineHeight:19}}>仅连接你信任的 HTTPS 实例。令牌只在本次应用进程中使用，退出后需要重新输入。</Text>
    <View style={{...row,gap:8}}>
     <Button id="forge-connect" label="连接" primary disabled={!repo().trim()||busy()} action={()=>void go(async()=>bind(await call<Connection>("connect",{config:{host:host(),repo:repo(),provider:provider()},token:token()})))}/>
@@ -116,7 +118,7 @@ export function Forge(p:{c:Client;root:string;branch:string}){
        <If when={d().sha}><Text style={muted(12)}>{d().sha.slice(0,9)} → {d().base}</Text></If>
        <Note body={d().body||"没有描述"}/>
        <Button primary label={issue()?"从 Issue 创建会话":"创建审查工作流"} action={()=>start(d(),issue()?"帮我处理这条 Issue，先核对验收标准。":"请针对下列变更规划只读审查工作流，核对兼容性和测试证据。",!issue())}/>
-       <If when={d().patch}><DiffView patch={d().patch} layout="unified" fontFamily="Menlo" fontSize={11} softWrap lineNumbers style={{height:200}}/></If>
+       <If when={d().patch}><DiffView {...codeMetrics} styles={diffStyles()} patch={d().patch} layout="unified" softWrap lineNumbers style={{height:200}}/></If>
        <If when={!issue()}>
         <Text style={muted(12,550)}>{d().warning||("持续集成 · "+d().checks.length+" 项检查")}</Text>
         <Each of={d().checks}>{job=>
@@ -140,17 +142,17 @@ export function Forge(p:{c:Client;root:string;branch:string}){
     <If when={creating()||reply()}>
      <If when={!ready()}>
       <If when={creating()}>
-       <Input focusStyle={fieldFocus()} placeholder="标题" style={field()} value={title()} onChange={e=>title.set(e.value)}/>
+       <Input accessibilityLabel="标题" cleanable={false} placeholder="标题" style={field()} value={title()} onChange={e=>title.set(e.value)}/>
        <View style={{...row,gap:5}}>
-        <Input focusStyle={fieldFocus()} placeholder="远端源分支" value={head()} style={{...field(),flex:1}} onChange={e=>head.set(e.value)}/>
+        <Input accessibilityLabel="远端源分支" cleanable={false} placeholder="远端源分支" value={head()} style={{...field(),flex:1}} onChange={e=>head.set(e.value)}/>
         <Text style={muted()}>→</Text>
-        <Input focusStyle={fieldFocus()} placeholder="目标分支" value={base()} style={{...field(),flex:1}} onChange={e=>base.set(e.value)}/>
+        <Input accessibilityLabel="目标分支" cleanable={false} placeholder="目标分支" value={base()} style={{...field(),flex:1}} onChange={e=>base.set(e.value)}/>
        </View>
        <Button label={"请 "+nameOf(c.target())+" 拟写描述"} action={generate}/>
        <Button label="填入最近回答" action={()=>body.set(c.stream().at(-1)?.messages.find(x=>x.role==="assistant")?.body||body())}/>
       </If>
       <If when={reply()}>{n=><Note body={n().author+"\n"+n().body}/>}</If>
-      <Input focusStyle={fieldFocus()} placeholder={creating()?"描述":"回复正文"} multiline style={field(125)} value={body()} onChange={e=>body.set(e.value)}/>
+      <Textarea accessibilityLabel={creating()?"描述":"回复正文"} placeholder={creating()?"描述":"回复正文"} style={field(125)} value={body()} onChange={e=>body.set(e.value)}/>
       <View style={{...row,gap:8}}>
        <Button label="取消" action={()=>{creating.set(false);reply.set(null)}}/>
        <Button label="核对发送内容" primary disabled={busy()||!body().trim()} action={()=>writing(creating()?"create":"reply")}/>

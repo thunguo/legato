@@ -1,10 +1,12 @@
-import {formField,QuietButton as Chip} from "./formControls";
+import {radii} from "./design";
+import {Checkbox} from "nsh-longbridge";
+import { FormEntry, QuietButton as Chip } from "./formControls";
 import {PageHeading} from "./surfaces";
 import {AgentChecks,AgentRow,Quiet} from "./agentChecks";
-import {View,Text,Scroll,signal,computed,effect,cleanup} from "nsh";
-import {Input} from "nsh/base";
+import { View, Text, Scroll, signal, computed, effect, cleanup } from "nsh";
+
 import {type Client,type Profile,request,folderName,nameOf} from "./client";
-import {Button,Icon,row,text,muted,theme as t} from "./common";
+import { Button, Icon, row, text, muted, theme as t } from "./common";
 
 type Props={c:Client};
 type Extension={name:string;kind:"skill"|"mcp";targets:string[];on:boolean;path:string;args:string[]};
@@ -19,11 +21,6 @@ const line=()=>({gap:8,paddingVertical:13,borderBottomWidth:1,borderColor:t().li
 const names:Record<string,string>={rule:"路由规则",skill:"Skill",mcp:"MCP",profile:"执行者配置",routing:"自动路由",undo:"撤销上次修改"};
 const toggle=(a:string[],x:string)=>a.includes(x)?a.filter(i=>i!==x):[...a,x];
 function Help(p:{value:string}){return <Text style={{...muted(12),lineHeight:18}}>{p.value}</Text>}
-function Field(p:{id:string;value:string;placeholder:string;set:(x:string)=>void;large?:boolean}){
- return <Input testID={p.id} value={p.value} placeholder={p.placeholder} multiline={!!p.large} submitBehavior={p.large?"newline":"submit"}
-  style={formField(p.large?78:34,!!p.large)}
-  focusStyle={{borderColor:t().blue}} onChange={e=>p.set(e.value)}/>;
-}
 function Agents(p:Props){
  const selected=signal("");
  const agent=computed(()=>p.c.data().hub.find(a=>a.id===selected()));
@@ -46,9 +43,9 @@ function AgentList(p:Props&{open:(id:string)=>void}){
    </View>
    <If when={inspect()}>
     <View style={{...line(),gap:10}}>
-     <Field id="acp-title" value={title()} set={v=>title.set(v)} placeholder="执行者名称"/>
-     <Field id="acp-path" value={path()} set={v=>path.set(v)} placeholder="可执行程序的绝对路径"/>
-     <Field id="acp-args" large value={args()} set={v=>args.set(v)} placeholder="启动参数，每行一个。无需参数时留空"/>
+     <FormEntry id="acp-title" value={title()} change={v=>title.set(v)} placeholder="执行者名称"/>
+     <FormEntry id="acp-path" value={path()} change={v=>path.set(v)} placeholder="可执行程序的绝对路径"/>
+     <FormEntry id="acp-args" height={78} value={args()} change={v=>args.set(v)} placeholder="启动参数，每行一个。无需参数时留空"/>
      <Help value="仅添加可信任的程序。连接时会在本机启动它，可使用本机登录和网络。参数保存在本地，请勿在此填写密钥。"/>
      <View style={wrap}><Button id="confirm-acp" primary label="添加入口" disabled={!title().trim()||!path().trim()||c.pending()} action={add}/><Chip label="取消" action={()=>inspect.set(false)}/></View>
     </View>
@@ -65,7 +62,7 @@ function summary(v:Change){
 }
 function Manage(p:Props&{tab:string;root:string}){
  const {c}=p,info=signal<Settings|null>(null),form=signal(""),change=signal<Change>({op:""}),preview=signal<Preview|null>(null);
- const data=()=>info()!.config.doc, scope=()=>p.root||"全局",working=()=>c.pending(),rev=signal(0);
+ const data=()=>info()!.config.doc,working=()=>c.pending(),rev=signal(0);
  let alive=true;
  cleanup(()=>{alive=false});
  effect(()=>{
@@ -110,9 +107,9 @@ function Manage(p:Props&{tab:string;root:string}){
       </View>
      }</Each>
      <If when={v().before}><Help value={"原配置 · "+(v().before?.targets?.map(nameOf).join("、")||"仅替换本条")}/></If>
-     <If when={v().skill}><Scroll style={{maxHeight:184,borderRadius:9,backgroundColor:t().fill}} contentStyle={{padding:12}}><Text style={{...text(13,400,t().copy),lineHeight:20}}>{v().skill}</Text></Scroll></If>
+     <If when={v().skill}><Scroll style={{maxHeight:184,borderRadius:radii.field,backgroundColor:t().fill}} contentStyle={{padding:12}}><Text style={{...text(13,400,t().copy),lineHeight:20}}>{v().skill}</Text></Scroll></If>
      <If when={v().restore}><Help value={"恢复到上次修改之前 · "+[...v().restore!.profiles,...(v().restore!.rules||[]),...v().restore!.extensions].map(x=>x.name).join("、")}/></If>
-     <Each of={v().conflicts}>{x=><Text style={text(13,500,t().orange)}>{x()}</Text>}</Each>
+     <Each of={v().conflicts}>{x=><Text style={text(13,500,t().warning)}>{x()}</Text>}</Each>
      <Help value="仅更新 Legato 内的分配。不会覆盖或删除原生配置文件。"/>
      <View style={wrap}><Button id="hub-apply" label={v().conflicts.length?"确认冲突并应用":"确认应用"} primary disabled={working()} action={apply}/><Chip label="返回" action={()=>preview.set(null)}/></View>
     </View>
@@ -130,16 +127,16 @@ function Manage(p:Props&{tab:string;root:string}){
        </View>
       }</Each>
       <Help value="分类由你手动发起，只发送当前正文和候选 ID。只读任务遇到明确额度限制或发送前入口失效，且未发生工具操作时，才会尝试一次备用派发。结果未知时停止。"/>
-      <If when={change().fallback}><Chip label={change().allowFallback?"✓ 已单独授权备用派发":"允许在上述条件下调用备用执行者"} on={change().allowFallback} action={()=>patch({allowFallback:!change().allowFallback})}/></If>
+      <If when={change().fallback}><Checkbox testID="allow-fallback" checked={!!change().allowFallback} onChange={e=>patch({allowFallback:e.checked})}>允许在上述条件下调用备用执行者</Checkbox></If>
      </View>
     }>
-      <Field id="hub-name" value={change().name||""} placeholder={form()==="rule"?"消息关键词，如 审查":"名称"} set={name=>patch({name})}/>
+      <FormEntry id="hub-name" value={change().name||""} placeholder={form()==="rule"?"消息关键词，如 审查":"名称"} change={name=>patch({name})}/>
       <If when={form()==="skill"||form()==="mcp"} else={
        <View style={wrap}><Each of={c.agents()}>{h=><Chip id={"choose-"+h()} label={nameOf(h())} on={change().target===h()} action={()=>patch({target:h(),model:"",effort:"",access:"read",only:undefined})}/>}</Each></View>
       }>
-       <Field id="hub-path" value={change().path||""} placeholder={form()==="skill"?"SKILL.md 的绝对路径":"可信任的本地 MCP 程序绝对路径"} set={path=>patch({path})}/>
+       <FormEntry id="hub-path" value={change().path||""} placeholder={form()==="skill"?"SKILL.md 的绝对路径":"可信任的本地 MCP 程序绝对路径"} change={path=>patch({path})}/>
        <If when={form()==="mcp"}>
-        <Field id="hub-args" large value={change().args?.join("\n")||""} placeholder="每行一个启动参数，不要填写密钥" set={value=>patch({args:value.split("\n")})}/>
+        <FormEntry id="hub-args" height={78} value={change().args?.join("\n")||""} placeholder="每行一个启动参数，不要填写密钥" change={value=>patch({args:value.split("\n")})}/>
         <Help value="仅用于询问权限。Codex 与 Claude Code 每次调用前询问，ACP 将服务交给所选原生工具。仅启用你信任的程序。"/>
        </If>
        <View style={wrap}><Each of={c.agents().filter(h=>form()!=="mcp"||h!=="pi")}>{h=>
@@ -147,8 +144,8 @@ function Manage(p:Props&{tab:string;root:string}){
        }</Each></View>
       </If>
       <If when={form()==="profile"}>
-       <Field id="profile-prompt" large placeholder="此配置的工作要求" value={change().prompt||""} set={prompt=>patch({prompt})}/>
-       <Field id="profile-model" placeholder="可选模型 ID，留空使用原生默认值" value={change().model||""} set={model=>patch({model})}/>
+       <FormEntry id="profile-prompt" height={78} placeholder="此配置的工作要求" value={change().prompt||""} change={prompt=>patch({prompt})}/>
+       <FormEntry id="profile-model" placeholder="可选模型 ID，留空使用原生默认值" value={change().model||""} change={model=>patch({model})}/>
        <If when={["codex","claude"].includes(change().target||"")}><View style={wrap}><Each of={["","low","medium","high","xhigh","max"]}>{e=><Chip label={e()||"默认强度"} on={(change().effort||"")===e()} action={()=>patch({effort:e()})}/>}</Each></View></If>
        <View style={wrap}><Each of={change().target==="pi"?["read"]:["read","ask"]}>{k=><Chip label={k()==="read"?"只读":"写入前询问"} on={change().access===k()} action={()=>patch({access:k()})}/>}</Each></View>
        <View style={wrap}><Chip label="全部已分配扩展" on={!change().only} action={()=>patch({only:undefined})}/>

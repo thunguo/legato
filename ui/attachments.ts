@@ -1,6 +1,7 @@
+import type {InputPastedFile} from "nsh-longbridge";
 import {Picker} from "nsh";
 import {request,type Client,type Material} from "./client";
-type Incoming=File|{path:string;name:string}|{failure:string;name:string};
+type Incoming=File|InputPastedFile|{path:string;name:string}|{failure:string;name:string};
 let sequence=0;
 const max=4*1024*1024;
 async function read(space:string,item:Incoming){
@@ -10,7 +11,7 @@ async function read(space:string,item:Incoming){
     return {...result,parent:item.path.split("/").at(-2)};
   }
   if(item.size>max)throw Error("单张图片上限 4 MiB，文本上限 192 KiB");
-  const bytes=new Uint8Array(await item.arrayBuffer());
+  const bytes="data" in item?item.data:new Uint8Array(await item.arrayBuffer());
   let binary="";
   for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
   return request<Material>("media",{_space:space,name:item.name||"剪贴板图片.png",base64:btoa(binary)});
@@ -60,7 +61,7 @@ export function chooseFiles(c:Client){
   return picks.map(p=>p.file||{name:p.name,failure:"超过上限，请缩小文件后重新选择"});
  });
 }
-export function receiveFiles(c:Client,files:File[],uris:string[],oversize:boolean){
+export function receiveFiles(c:Client,files:(File|InputPastedFile)[],uris:string[],oversize:boolean){
  if(!oversize&&!files.length&&!uris.length)return;
  void addAttachments(c,async()=>{
    const skipped=oversize?[{name:"未导入的附件",failure:"图片上限 4 MiB，文本上限 192 KiB，请缩小后重新选择"}]:[];

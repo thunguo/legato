@@ -38,7 +38,7 @@ test("reference modes, review policy, issue locations, editor and inbox",async()
   await wait("id:editor-reload");
   await press("id:work");
   await press("收件箱");await press("id:review-stop-1");await wait("没有待处理的请求");
-  await press("id:home-Frontend");await press("id:project-持续审查");await wait("id:reviews-enable");
+  await press("id:home-Frontend");await press("id:project-项目设置");await press("id:project-持续审查");await wait("id:reviews-enable");
   await press("id:reviews-enable");await press("id:reviews-less");await press("id:reviews-command");
   await press("id:reviews-command-option-3");await wait("id:reviews-grant");await app.wait(500);await press("id:reviews-save");await wait("设置已保存");await shot("REVIEWS");
   await press("id:session-1");

@@ -35,7 +35,9 @@ You can write prompts in English. One signed-in agent is enough to start. No Leg
 
 ### Build the Mac app
 
-Legato pairs a native [TSX interface](ui) with a local [Rust runtime](runtime). Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.9.0](https://nsh.dev/docs/installation/).
+Legato pairs a native [TSX interface](ui) with a local [Rust runtime](runtime). Install Xcode Command Line Tools, [Rust](https://rustup.rs/), [Node.js with npm](https://nodejs.org/en/download), and [Native Shell 0.10.0](https://nsh.dev/docs/installation/).
+
+The app and its local component gallery share [nsh-longbridge](https://github.com/longbridge/nsh-longbridge). Run `python3 scripts/setup-nsh.py` before using the NSH CLI directly. This applies project-local focus and reactive state fixes for NSH 0.10.0 and the pinned Longbridge controls. See [UI development and regression checks](docs/design/longbridge.md).
 
 ```sh
 git clone https://github.com/thunguo/legato.git
@@ -55,9 +57,11 @@ open .nsh/out/Legato.app
 
 In conversations you start in Legato, the next agent receives completed messages and relevant tool results. Press <kbd>⇧ ⌘ I</kbd> to inspect the context or leave something out for one turn.
 
-[Legato 0.18.1](docs/product/v0.18.md) lets Codex and Claude Code request a read-only consultation or independent review. Choose **＋ → 调度与自主执行…** before sending or **运行设置** on a workflow. Delegation needs confirmation by default. To inspect, replace or withdraw a decision, open the context inspector. Before upgrading, finish your work and stop the previous Runtime. The first open backs up each older workspace and upgrades its database to schema 17.
+[Legato 0.21.0](docs/product/v0.21.md) lets you leave parallel answers open, invite another Harness to answer, or adopt a branch later. Use **＋** for files and references. Enter sends ordinary text to your current selection. Choose **根据输入拟定…** beside Send to have the selected Harness draft a workflow, automation, instruction, review policy or memory. Check the draft before saving it.
 
-[Legato 0.17](docs/product/v0.17.md) keeps multiple tasks in one conversation. Open **＋ → 会话任务…** to group finished turns or workflows. Each task has its own draft. Codex and Claude Code can retrieve permitted originals after compression.
+Before upgrading, finish active work, stop the previous Runtime and quit the old app. Version 0.21 uses the same database schema (18) as 0.19 and 0.20. See the [macOS guide](docs/macos.md) for older versions.
+
+[Legato 0.17](docs/product/v0.17.md) keeps multiple tasks in one conversation. Open **… → 任务与进度…** to group finished turns or workflows. Each task has its own draft. Codex and Claude Code can retrieve permitted originals after compression.
 
 [Legato 0.16](docs/product/v0.16.md) brings model and effort controls into the composer, shows context usage for each recipient and keeps approval decisions separate. The [native Playground](docs/design/v0.16/playground.md) runs on synthetic data in a separate app.
 

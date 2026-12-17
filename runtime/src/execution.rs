@@ -60,7 +60,7 @@ pub(crate) fn argv(line: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-fn program(line: &str, args: &[String]) -> Result<Command> {
+pub(crate) fn program(line: &str, args: &[String]) -> Result<Command> {
     if let Ok(c) = workspace::program(line) {
         return Ok(c);
     }
@@ -220,7 +220,7 @@ pub(crate) fn digest(root: &Path, dir: &Path, cmd: &Command) -> Result<String> {
     }
     Ok(format!("{:x}", h.finalize()))
 }
-fn grant(
+pub(crate) fn grant(
     db: &Connection,
     root: &str,
     dir: &str,

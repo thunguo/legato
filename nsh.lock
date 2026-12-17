@@ -6,6 +6,14 @@
       "version": "0.1.0",
       "path": "ext/legato-native",
       "module": "legato-native"
+    },
+    {
+      "name": "nsh-longbridge",
+      "version": "0.1.0",
+      "source": "git+https://github.com/longbridge/nsh-longbridge?rev=4b5e446fa9901750c9c475d2860ede3a1d526951",
+      "commit": "4b5e446fa9901750c9c475d2860ede3a1d526951",
+      "dir": "github.com/longbridge/nsh-longbridge/4b5e446fa990",
+      "module": "nsh-longbridge"
     }
   ]
 }

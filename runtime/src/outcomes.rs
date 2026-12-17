@@ -73,7 +73,7 @@ fn item<'a>(d: &'a Value, v: &Value) -> Result<&'a Value> {
         .find(|i| i["id"] == v["item"])
         .context("标准已变更")
 }
-fn mutate(d: &mut Value, v: &Value) -> Result<()> {
+pub(crate) fn mutate(d: &mut Value, v: &Value) -> Result<()> {
     let items = d["items"].as_array_mut().unwrap();
     match s(&v["action"]) {
         "add" => {
@@ -136,6 +136,7 @@ pub(crate) fn job_data(db: &Connection, d: &Value) -> Result<Vec<Value>> {
         "SELECT json_object('kind','sign','point',point,'meta',json_object('item',item,'revision',revision),'note',note,'state','done') FROM outcome_signoffs WHERE anchor=? ORDER BY id",
         [n(&d["anchor"])],
     )?;
+    data.extend(rows(db,"SELECT json_object('turn',turn,'point',point,'kind','check','meta',json(meta),'test',json(receipt),'state','done','harness','local') FROM delivery_results WHERE anchor=? ORDER BY turn",[n(&d["anchor"])])?);
     data.append(&mut decisions);
     changes::verify_checks(db, n(&d["owner"]), &mut data)?;
     for j in &mut data {
@@ -148,7 +149,9 @@ pub(crate) fn job_data(db: &Connection, d: &Value) -> Result<Vec<Value>> {
         if j["kind"] == "sign" {
             continue;
         }
-        if j["meta"]["members"] != d["members"] || j["meta"]["items"] != d["items"] {
+        if j["meta"]["mission"].is_null()
+            && (j["meta"]["members"] != d["members"] || j["meta"]["items"] != d["items"])
+        {
             j["oldSpec"] = json!(true);
         }
         if j["state"] != "done" {
@@ -207,14 +210,14 @@ pub(crate) fn job_data(db: &Connection, d: &Value) -> Result<Vec<Value>> {
     }
     Ok(data)
 }
-fn describe(db: &Connection, d: &Value) -> Result<Value> {
+pub(crate) fn describe(db: &Connection, d: &Value) -> Result<Value> {
     let jobs = job_data(db, d)?;
     let mut items = d["items"].clone();
     for it in items.as_array_mut().unwrap() {
         let last = jobs
             .iter()
             .filter(|j| j["meta"]["item"] == it["id"] && matches!(s(&j["kind"]), "check" | "sign"))
-            .max_by_key(|j| n(&j["point"]));
+            .max_by_key(|j| (n(&j["point"]), n(&j["turn"])));
         it["status"] = json!(match last {
             None => "open",
             Some(j) if j["stale"] == true || j["meta"]["revision"] != it["rev"] => "stale",

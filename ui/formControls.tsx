@@ -1,17 +1,10 @@
-import {design,inputStyle} from "./design";
-import {View,Text} from "nsh";
-import {theme as t,motion,ring,row,text} from "./common";
+import {Text} from "nsh";
+import { design, inputStyle } from "./design";
+import { Button, Field, FieldLabel, Input, Textarea } from "nsh-longbridge";
 
-// Keep the controller, IME and submit policy on the native Input.
-export function formField(height=34, multiline=false) {
-  return {...inputStyle(height),borderWidth:1,borderColor:t().border,
-    backgroundColor:t().paper,paddingVertical:multiline?design.space.row:0,
-    lineHeight:20,...motion(design.motion.hover,"borderColor, backgroundColor")};
-}
-
-export const inlineField=(height=32)=>({
-  ...inputStyle(height),flex:1,minWidth:0,...motion(design.motion.hover)
-});
+// Inputs own their chrome and focus ring. Forms only constrain the layout.
+export const formField=(height=32,multiline=false)=>({height:multiline?height:Math.max(32,height)});
+export const inlineField=(height=32)=>({...inputStyle(height),flex:1,minWidth:0});
 
 export const searchText=(height:number,size:number=design.type.body)=>({
   ...inlineField(height),paddingHorizontal:0,borderWidth:0,backgroundColor:"transparent",fontSize:size
@@ -19,17 +12,27 @@ export const searchText=(height:number,size:number=design.type.body)=>({
 
 // Secondary commands and mutually selectable choices share focus and press feedback.
 // Accent is an action emphasis. Only "on" represents a selected value.
-export function QuietButton(p:{label:string;action:()=>void;id?:string;on?:boolean;accent?:boolean;compact?:boolean}){
-  const fill=()=>p.on?t().faint:"transparent";
-  return <View testID={p.id} role="button" accessibilityLabel={p.label}
-    accessibilityState={{selected:p.on}} focusVisibleStyle={ring(true)}
-    onPress={()=>p.action()} tooltip={p.label.length>22?p.label:undefined}
-    style={{...row,justifyContent:"center",maxWidth:"100%",paddingHorizontal:p.compact?6:design.space.row,
-      minHeight:p.compact?26:design.control,borderRadius:design.radius.button,
-      backgroundColor:fill(),...motion(design.motion.hover)}}
-    hoverStyle={{backgroundColor:p.on?t().faint:t().hover}}
-    activeStyle={{backgroundColor:t().pressed,...motion(design.motion.press)}}>
-      <Text style={{...text(p.compact?design.type.detail:design.type.body,p.on?560:480,
-        p.on||p.accent?t().blue:p.compact?t().muted:t().copy),flexShrink:1,numberOfLines:2}}>{p.label}</Text>
-  </View>;
+export function QuietButton(p:{label:string;action:()=>void;id?:string;on?:boolean;accent?:boolean;primary?:boolean;compact?:boolean;disabled?:boolean}){
+  return <Button testID={p.id} size={p.compact?"xs":"sm"} variant={p.on?"secondary":p.primary?"default":p.accent?"outline":"ghost"}
+    selected={p.on} disabled={p.disabled} accessibilityLabel={p.label} onPress={()=>p.action()} style={{maxWidth:"100%"}}>{p.label}</Button>;
+}
+
+// A form entry owns the visible label, accessible name and keyboard policy.
+// Inline rows give their remaining width to the editor, never to the submit button.
+export function FormEntry(p:{
+  id?:string;label?:string;placeholder:string;value:string;height?:number;
+  inline?:boolean;blur?:boolean;change:(value:string)=>void;submit?:()=>void
+}){
+  const name=()=>p.label||p.placeholder;
+  return <Field style={p.inline?{flex:1,minWidth:0}:undefined}>
+    <If when={p.label}><FieldLabel><Text>{p.label}</Text></FieldLabel></If>
+    <If when={!!p.height} else={
+      <Input cleanable={false} testID={p.id} accessibilityLabel={name()} value={p.value}
+        placeholder={p.placeholder} submitBehavior={p.blur?"blurAndSubmit":"submit"}
+        onChange={e=>p.change(e.value)} onSubmit={()=>p.submit?.()}/>
+    }>
+      <Textarea testID={p.id} accessibilityLabel={name()} value={p.value} placeholder={p.placeholder}
+        submitBehavior="newline" style={{height:p.height}} onChange={e=>p.change(e.value)}/>
+    </If>
+  </Field>;
 }

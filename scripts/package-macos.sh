@@ -2,6 +2,7 @@
 # Local Apple Silicon / Intel development package. Run on the target architecture.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 scripts/setup-nsh.py
 out="${1:-.nsh/out}"
 cargo build --release --locked --manifest-path runtime/Cargo.toml
 if ! test -f runtime/bridge/node_modules/@anthropic-ai/claude-agent-sdk/package.json; then

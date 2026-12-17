@@ -1,5 +1,8 @@
-import { View, Scroll, Text, Overlay, signal, computed, effect, keymap, cleanup, windowSize, type ScrollRef, type ViewRef } from "nsh";
-import { fadeOut, Icon, Hint, flyout, muted, row, center, motion, quiet, ring, text, theme as t } from "./common";
+import { radii, actionLayout } from "./design";
+import { Button as ActionButton, Separator, Select, Button, DropdownMenu, DropdownMenuLabel, DropdownMenuItem, DropdownMenuShortcut } from "nsh-longbridge";
+
+import { View, Scroll, Text, Overlay, signal, computed, keymap, cleanup, windowSize, type ScrollRef, type ViewRef } from "nsh";
+import { fadeOut, Icon, Hint, flyout, muted, row, center, motion, quiet, text, theme as t, singleLine } from "./common";
 
 export function menuTrigger(){
   const open=signal(false);
@@ -103,30 +106,30 @@ export function NavigationMenu(p:Props){
   function Item(q:{item:MenuRow;fixed?:boolean}){
     const focused=()=>keyboard()&&active()===q.item.id;
     const full=()=>q.item.tooltip||q.item.label;
-    return <View role={enabled(q.item)?"menuitem":undefined} testID={q.item.id}
+    return <Button variant="ghost" size="sm" role={enabled(q.item)?"menuitem":undefined} testID={q.item.id}
       ref={v=>refs.set(q.item.id,v)} disabled={!enabled(q.item)}
       accessibilityLabel={[q.item.label,q.item.detail,q.item.hint].filter(Boolean).join(" · ")}
-      accessibilityState={{selected:q.item.selected,hasPopup:!!q.item.children}}
+      selected={q.item.selected} hasPopup={!!q.item.children}
       tooltip={q.item.tooltip||q.item.label.length>14?<Hint label={full()}/>:undefined}
       onFocus={()=>firstResponder.set(q.item.id)} onMouseEnter={()=>hover(q.item)} onPress={()=>press(q.item)}
-      style={{...row,height:rowHeight(q.item),gap:9,paddingHorizontal:10,borderRadius:9,
-        backgroundColor:q.item.selected?t().blue+"0d":"transparent",opacity:q.item.disabled?0.52:1,
-        outlineWidth:focused()?1.5:0,outlineColor:t().blue,outlineOffset:-1.5}}
-      focusVisibleStyle={{outlineWidth:1.5,outlineColor:t().blue,outlineOffset:-1.5}}
+      style={{...row,height:rowHeight(q.item),gap:8,paddingHorizontal:8,borderRadius:radii.small,
+        backgroundColor:q.item.selected?t().primary+"0d":"transparent",opacity:q.item.disabled?0.52:1,
+        outlineWidth:focused()?1.5:0,outlineColor:t().primary,outlineOffset:-1.5}}
+      focusVisibleStyle={{outlineWidth:1.5,outlineColor:t().primary,outlineOffset:-1.5}}
       hoverStyle={{backgroundColor:q.fixed?t().hover:undefined}} activeStyle={{backgroundColor:t().pressed}}>
       <If when={q.item.icon}><View style={{...center,width:18}}>
-        <Icon name={q.item.icon!} size={q.item.detail?18:16} color={q.item.selected?t().blue:t().muted}/>
+        <Icon name={q.item.icon!} size={q.item.detail?18:16} color={q.item.selected?t().primary:t().muted}/>
       </View></If>
-      <View style={{flex:1,minWidth:0,gap:3}}>
-        <Text style={{...text(13,q.item.selected?560:460),numberOfLines:1}}>{q.item.label}</Text>
-        <If when={q.item.detail}><Text style={{...muted(),numberOfLines:1}}>{q.item.detail}</Text></If>
+      <View style={{flex:1,minWidth:0,gap:3,overflow:"hidden"}}>
+        <Text style={{...text(13,q.item.selected?560:460),numberOfLines:1}}>{singleLine(q.item.label)}</Text>
+        <If when={q.item.detail}><Text style={{...muted(),numberOfLines:1}}>{singleLine(q.item.detail)}</Text></If>
       </View>
-      <If when={q.item.hint}><Text style={{...muted(12),maxWidth:Math.min(100,width()*0.35),numberOfLines:1}}>{q.item.hint}</Text></If>
-      <If when={q.item.selected}><Icon name="check" color={t().blue} size={16}/></If>
+      <If when={q.item.hint}><Text style={{...muted(12),maxWidth:Math.min(100,width()*0.35),numberOfLines:1}}>{singleLine(q.item.hint)}</Text></If>
+      <If when={q.item.selected}><Icon name="check" color={t().primary} size={16}/></If>
       <If when={q.item.children}><Icon name="chevron_right" size={14}/></If>
-    </View>;
+    </Button>;
   }
-  function Divider(){return <View style={{height:1,marginVertical:5,marginHorizontal:7,backgroundColor:t().line}}/>}
+  function Divider(){return <Separator style={{marginVertical:5}}/>}
   return <>
     <Overlay testID="menu-shield" focusable={false} onPress={back}
       style={{position:"absolute",top:0,bottom:0,left:0,right:0}}/>
@@ -138,17 +141,17 @@ export function NavigationMenu(p:Props){
       <If when={current()} else={<If when={p.title}><View style={{...row,paddingHorizontal:10,height:30}}>
         <Text style={{...muted(12,520),numberOfLines:1,flex:1}}>{p.title}</Text>
       </View></If>}>
-        <View role="button" testID="menu-back" onPress={back} accessibilityLabel="返回上一级"
-          style={{...row,height:32,borderRadius:8,gap:6,paddingHorizontal:7}} hoverStyle={{backgroundColor:t().hover}} focusVisibleStyle={ring(true)}>
-          <Icon name="chevron_left" size={14}/><Text style={{...text(13,540),flex:1,numberOfLines:1}}>{current()?.label}</Text>
-        </View>
+        <ActionButton variant="ghost" size="sm" testID="menu-back" onPress={back} accessibilityLabel="返回上一级"
+      style={[actionLayout.row, {...row,height:32,gap:6,paddingHorizontal:7}]}>
+          <Icon name="chevron_left" size={14}/><Text style={{...text(13,540),flex:1,numberOfLines:1}}>{singleLine(current()?.label)}</Text>
+        </ActionButton>
       </If>
       <If when={items().length} else={<View style={{padding:12}}><Text style={muted()}>暂无可选项</Text></View>}>
         <Scroll ref={v=>list=v} onScroll={e=>{offset=e.offset.y;hot.set("")}} style={{height:height()}}>
           <View onMouseLeave={()=>hot.set("")}>
             <View testID="menu-highlight" style={{position:"absolute",top:0,left:0,right:0,pointerEvents:"none",
               height:hovered()?.h??36,transform:[{translateY:hovered()?.y??0}],backgroundColor:t().hover,
-              borderRadius:9,opacity:hovered()?1:0,...motion(slide()?140:90,slide()?"transform, opacity":"opacity")}}/>
+              borderRadius:radii.field,opacity:hovered()?1:0,...motion(slide()?140:90,slide()?"transform, opacity":"opacity")}}/>
             <Each of={items()} key={item=>item.id}>{item=>
               <View><If when={item().divider}><Divider/></If><Item item={item()}/></View>
             }</Each>
@@ -165,36 +168,59 @@ type SelectorProps={
   id:string;label:string;options:()=>Option[];icon?:string;title?:string;plain?:boolean;wide?:boolean;
   width?:number;align?:"start"|"end";empty?:()=>void;onOpenChange?:(open:boolean)=>void;
 };
-export function Selector(p:SelectorProps){
-  const trigger=menuTrigger(),options=signal<Option[]>([]),page=signal(0);
-  effect(()=>p.onOpenChange?.(trigger.open()));
-  const size=36;
-  function toggle(){
-    if(trigger.open()){trigger.close();return}
-    const list=p.options();
-    if(!list.length){p.empty?.();return}
-    page.set(Math.max(0,Math.floor(list.findIndex(v=>v.checked)/size)));
-    options.set(list);trigger.toggle();
+// Keep the visible selection and its action paired even if device state changes
+// while the menu is open. Commands without a current value use DropdownMenu.
+function FixedChoice(p:SelectorProps){
+  const frozen=signal<Option[]|null>(null);
+  const options=computed(()=>frozen()??p.options());
+  const key=(item:Option,i:number)=>item.id??String(i);
+  const selected=computed(()=>{
+    const list=options();
+    const idx=list.findIndex(item=>item.checked??(item.label===p.label));
+    return idx<0?null:key(list[idx],idx);
+  });
+  return <Select triggerTestID={p.id} accessibilityLabel={p.title||p.label} size="sm"
+    style={{flexShrink:1,minWidth:0,maxWidth:"100%",flex:p.wide?1:undefined}}
+    variant={p.plain?"unstyled":"default"} value={selected()} placeholder={p.label}
+    items={options().map((item,i)=>({value:key(item,i),title:singleLine(item.label)}))}
+    renderValue={()=><View style={{...row,gap:6,minWidth:0}}>
+      <If when={p.icon}><Icon name={p.icon!} size={14}/></If>
+      <Text style={{flexShrink:1,numberOfLines:1}}>{singleLine(p.label)}</Text>
+    </View>}
+    onOpenChange={e=>{frozen.set(e.open?p.options():null);p.onOpenChange?.(e.open)}}
+    onChange={e=>options().find((item,i)=>key(item,i)===e.value)?.onSelect()}/>;
+}
+export function Selector(p:SelectorProps & {choice?:boolean}){
+  if(p.choice)return <FixedChoice {...p}/>;
+
+  const open=signal(false), options=signal<Option[]>([]);
+  // Freeze the list for the lifetime of an open menu. Background updates
+  // must not move an action underneath the pointer.
+  function change(next:boolean){
+    if(next){
+      const list=p.options();
+      if(!list.length){p.empty?.();return}
+      options.set(list);
+    }
+    open.set(next);
+    p.onOpenChange?.(next);
   }
-  function rows():MenuRow[]{
-    const base=page()*size,list=options();
-    const entries:MenuRow[]=list.slice(base,base+size).map((item,i)=>({
-      id:item.id??p.id+"-option-"+(base+i),label:item.label,hint:item.hint,tooltip:item.tooltip||item.label,selected:item.checked,action:item.onSelect
-    }));
-    if(base>0)entries.unshift({id:p.id+"-prev",label:"上一页",icon:"chevron_left",stay:true,action:()=>page.update(v=>v-1)});
-    if(base+size<list.length)entries.push({id:p.id+"-next",label:"下一页",icon:"chevron_right",stay:true,action:()=>page.update(v=>v+1)});
-    return entries;
-  }
-  return <View ref={trigger.ref} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{expanded:trigger.open()}}
-    style={{...row,flexShrink:1,flex:p.wide?1:undefined,height:30,paddingHorizontal:p.plain?5:10,borderRadius:9,gap:6,
-      backgroundColor:trigger.open()?t().faint:p.plain?"transparent":t().fill,...motion(100)}} onPress={toggle} focusVisibleStyle={ring()} activeStyle={{backgroundColor:t().pressed}} hoverStyle={{backgroundColor:t().hover}}>
-    <If when={p.icon}><Icon name={p.icon!} size={14}/></If>
-    <Text style={{...text(13,500),flexShrink:1,numberOfLines:1}}>{p.label}</Text>
-    <Icon name="chevron_down" size={12}/>
-    <If when={trigger.open()}><Each of={[page()]} key={v=>v}>{_=>
-      <NavigationMenu trigger={trigger} title={p.title} align={p.align} width={Math.min(p.width||258,windowSize().width-30)} items={rows()}/>
-    }</Each></If>
-  </View>
+  return <DropdownMenu open={open()} onOpenChange={e=>change(e.open)} align={p.align??"start"}
+    contentStyle={{width:Math.min(p.width||258,windowSize().width-24)}}
+    trigger={<Button testID={p.id} variant={p.plain?"ghost":"outline"} size="sm"
+      style={{flexShrink:1,flex:p.wide?1:undefined}} accessibilityLabel={p.label} iconEnd="chevron-down">
+      <If when={p.icon}><Icon name={p.icon!} size={14}/></If>
+      <Text style={{flexShrink:1,numberOfLines:1}}>{singleLine(p.label)}</Text>
+    </Button>}>
+    <If when={p.title}><DropdownMenuLabel><Text>{p.title}</Text></DropdownMenuLabel></If>
+    <Each of={options()} key="index">{(item,i)=>
+      <DropdownMenuItem testID={item().id??p.id+"-option-"+i()} onSelect={()=>item().onSelect()}
+        tooltip={item().tooltip} icon={item().checked?"check":undefined}>
+        <Text style={{flexShrink:1,numberOfLines:1}}>{singleLine(item().label)}</Text>
+        <If when={item().hint}><DropdownMenuShortcut><Text>{item().hint}</Text></DropdownMenuShortcut></If>
+      </DropdownMenuItem>
+    }</Each>
+  </DropdownMenu>;
 }
 export function projectOptions(paths:string[],selected:string,choose:(p:string)=>void):Option[]{
   const name=(path:string)=>path.split("/").filter(Boolean).at(-1)||path;

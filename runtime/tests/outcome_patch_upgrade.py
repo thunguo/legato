@@ -1,4 +1,4 @@
-"""Exercise 0.15.0 to 0.18.1 upgrades in isolated stores without a worker."""
+"""Exercise 0.15.0 to 0.21.0 upgrades in isolated stores without a worker."""
 import json
 import os
 import sqlite3
@@ -10,7 +10,7 @@ from pathlib import Path
 from outcome_ui import create
 
 if not __debug__ or len(sys.argv) != 3:
-    raise SystemExit('Pass the 0.15.0 and 0.18.1 runtime executables')
+    raise SystemExit('Pass the 0.15.0 and 0.21.0 runtime executables')
 old, new = (Path(v).resolve(strict=True) for v in sys.argv[1:])
 
 
@@ -58,7 +58,7 @@ def check(base, ambiguous):
         entries = json.loads(payload)['entries']
         assert len(entries) == (0 if ambiguous else 1)
     backup, = home.glob('before-v0151-*.sqlite3')
-    for name, version in [(backup, 14), (file, 17)]:
+    for name, version in [(backup, 14), (file, 18)]:
         with sqlite3.connect(name) as db:
             assert db.execute('pragma user_version').fetchone() == (version,)
             assert db.execute('pragma integrity_check').fetchone() == ('ok',)
@@ -73,4 +73,4 @@ def check(base, ambiguous):
 for duplicate in (False, True):
     with tempfile.TemporaryDirectory(prefix='legato-patch-') as tmp:
         check(Path(tmp).resolve(), duplicate)
-print('0.15.0 -> 0.18.1: isolated backup, unique and ambiguous merges, notes and signoffs preserved')
+print('0.15.0 -> 0.21.0: isolated backup, unique and ambiguous merges, notes and signoffs preserved')

@@ -54,7 +54,8 @@ export function modelSummary(members:Instance[],catalog:Catalog,separator=" · "
   const items=members.map(p=>{
     const m=modelFor(p,catalog);
     const level=p.effort||m?.defaultEffort||"";
-    return {name:m?.title||p.model,id:m?.id||p.model,level:level||(!m?.levels.length?"":"default")};
+    const local=m?.id==="default"&&/^Default/i.test(m.title);
+    return {name:local?(p.model?"执行者推荐":"本机默认"):m?.title||p.model,id:m?.id||p.model,level:level==="default"||!level?"":level};
   });
   const first=items[0];
   if(!first?.name||items.some(item=>!item.name))return items.length>1?"分别设置":"默认";

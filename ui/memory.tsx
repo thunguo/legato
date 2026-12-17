@@ -1,13 +1,16 @@
-import {formField,QuietButton as Link} from "./formControls";
+import { Card, Checkbox, Button as ActionButton, Textarea } from "nsh-longbridge";
+import { actionLayout } from "./design";
+
+import { formField, QuietButton as Link } from "./formControls";
 import {DecisionPanel} from "./mission";
 import {PageHeading,StateLine} from "./surfaces";
 import {Budget} from "./budget";
 import {Settings} from "./settings";
 import {ReviewSettings} from "./review";
-import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
-import {Input} from "nsh/base";
+import { View, Text, Scroll, signal, computed } from "nsh";
+
 import {type Client,type MemoryEntry,type Scope,type InputItem,nameOf,folderName} from "./client";
-import {ring,Icon,IconButton,Button,muted,text,row,card,theme as t} from "./common";
+import { Icon, Button, muted, text, row, theme as t } from "./common";
 type Props={c:Client};
 const title:Record<Scope,string>={workspace:"工作空间记忆",user:"个人记忆",project:"项目记忆",instruction:"项目指令",session:"会话记忆"};
 const roles:Record<string,string>={user:"用户",guidance:"运行中补充",assistant:"回复",tool:"工具",answer:"回答",question:"问题",excerpt:"早期摘录",workflow:"工作流",progress:"进度",instruction:"项目指令",project:"项目记忆",session:"会话记忆"};
@@ -23,9 +26,9 @@ function Editor(p:Props&{scope:Scope;entry?:MemoryEntry;done:()=>void;seed?:stri
  const rev=p.entry?.rev;
  const save=()=>p.c.memory(p.entry?"edit":"add",{scope:p.scope,body:value(),id:p.entry?.id,rev,seq:p.seq},p.done);
  return <View style={{gap:9}}>
-   <Input autoFocus testID="memory-body" value={value()} multiline submitBehavior="newline" placeholder={p.scope==="instruction"?"写下所有执行者都应遵守的项目规则…":"记录一条可重复使用的信息…"}
+   <Textarea accessibilityLabel={p.scope==="instruction"?"写下所有执行者都应遵守的项目规则…":"记录一条可重复使用的信息…"} autoFocus testID="memory-body" value={value()} submitBehavior="newline" placeholder={p.scope==="instruction"?"写下所有执行者都应遵守的项目规则…":"记录一条可重复使用的信息…"}
      style={formField(p.scope==="instruction"?148:86,true)}
-     focusStyle={{borderColor:t().blue}} onChange={e=>value.set(e.value)}/>
+     onChange={e=>value.set(e.value)}/>
    <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <Text style={{...muted(12),flex:1}}>{p.scope==="user"?p.entry?.state==="pending"?"保存后仍待确认":"适用于所有项目":p.scope==="session"?"仅用于此会话":p.scope==="workspace"?"仅用于当前工作空间":"仅用于此项目"}</Text>
      <Link compact label="取消" action={p.done}/>
@@ -46,8 +49,8 @@ function Origin(p:Props&{m:MemoryEntry}){
 export function PendingMemory(p:Props&{m:MemoryEntry}){
  const {c}=p;
  const act=(action:string)=>c.memory(action,{session:0,cwd:p.m.root,id:p.m.id,rev:p.m.rev});
- return <View style={card()} testID={"pending-note-"+p.m.id}>
-   <View style={{...row,gap:8}}><Icon name="layers" color={t().blue}/>
+ return <Card style={{gap:12,padding:16}} testID={"pending-note-"+p.m.id}>
+   <View style={{...row,gap:8}}><Icon name="layers" color={t().primary}/>
      <Text style={text(14,600)}>{p.m.scope==="user"?"将这条偏好用于所有项目？":"将这条有冲突的记忆加入项目？"}</Text>
    </View>
    <If when={p.m.root}><CopyText small body={p.m.root!}/></If>
@@ -57,7 +60,7 @@ export function PendingMemory(p:Props&{m:MemoryEntry}){
      <Button label="不采用" action={()=>act("remove")}/>
      <Button id={"approve-memory-"+p.m.id} primary label={p.m.scope==="user"?"确认跨项目使用":"确认加入"} action={()=>act("approve")}/>
    </View>
- </View>;
+ </Card>;
 }
 function Entry(p:Props&{m:MemoryEntry}){
  const {c}=p,edit=signal(false),more=signal(false),remove=signal(false);
@@ -70,8 +73,8 @@ function Entry(p:Props&{m:MemoryEntry}){
        <View style={{...row,flexWrap:"wrap",gap:4}}>
         <Text style={muted(12)}>共享到</Text>
         <Each of={c.desk().places.filter(x=>x.id!==c.desk().id)} key={x=>x.id}>{x=>
-         <Link compact id={"share-"+p.m.id+"-"+x().id} label={(p.m.shared?.includes(x().id)?"✓ ":"＋ ")+x().name}
-           action={()=>c.deskAction("share",{memory:p.m.id,rev:p.m.rev,spaces:p.m.shared?.includes(x().id)?p.m.shared.filter(i=>i!==x().id):[...(p.m.shared||[]),x().id]},()=>void c.readLibrary())}/>
+         <Checkbox testID={"share-"+p.m.id+"-"+x().id} checked={!!p.m.shared?.includes(x().id)}
+           onChange={e=>c.deskAction("share",{memory:p.m.id,rev:p.m.rev,spaces:e.checked?[...(p.m.shared||[]),x().id]:(p.m.shared||[]).filter(i=>i!==x().id)},()=>void c.readLibrary())}>{x().name}</Checkbox>
         }</Each>
        </View>
        <Text style={muted(11)}>更改对后续派发生效，已发出的原文仍在历史中。</Text>
@@ -132,9 +135,12 @@ function Policy(p:Props){
    <If when={proposed()&&c.unavailable(proposed()!)}><CopyText small body={c.unavailable(proposed()!)}/></If>
  </View>;
 }
+import {ProjectRules} from "./dispatch";
 export function MemoryPage(p:Props){
  const {c}=p;
  const tab=signal(c.projectTabs.get(c.projectRoot())||"概览");
+ const settings=["项目指令","记忆","执行规范","持续审查"];
+ const pickTab=(v:string)=>{tab.set(v);c.projectTabs.set(c.projectRoot(),v)};
  // App keys the two views separately, so the project page keeps its own tabs.
  if(c.page()==="personal")return <Settings c={c}>
   <View style={{gap:18}}>
@@ -158,29 +164,37 @@ export function MemoryPage(p:Props){
        </View>
        <CopyText small body={c.projectRoot()}/>
        <View style={{...row,gap:4,flexWrap:"wrap",borderBottomWidth:1,borderColor:t().line,paddingBottom:10}}>
-        <Each of={["概览","会话","工作流","记忆","项目指令","持续审查"]}>{v=>
-          <Link compact id={"project-"+v()} label={v()} on={tab()===v()} action={()=>{tab.set(v());c.projectTabs.set(c.projectRoot(),v())}}/>
+        <Each of={["概览","会话",...(c.library().flows.length||tab()==="工作流"?["工作流"]:[]),"项目设置"]}>{v=>
+          <Link compact id={"project-"+v()} label={v()} on={v()==="项目设置"?settings.includes(tab()):tab()===v()} action={()=>pickTab(v()==="项目设置"?"项目指令":v())}/>
         }</Each>
        </View>
+       <If when={settings.includes(tab())}>
+        <View style={{...row,gap:4,flexWrap:"wrap"}}>
+         <Each of={settings}>{v=><Link compact id={"project-"+v()} label={v()==="执行规范"?"执行默认值":v()} on={tab()===v()} action={()=>pickTab(v())}/>}</Each>
+        </View>
+       </If>
+       <If when={tab()==="执行规范"}><ProjectRules c={c} session={sessions()[0]?.session||0}/></If>
        <If when={tab()==="概览"||tab()==="会话"}>
         <View style={{gap:5}}>
-         <Section label={"会话 · "+sessions().length}/>
-         <Each of={sessions().slice(0,tab()==="概览"?5:undefined)} key={s=>s.session}>{s=>
-           <View focusVisibleStyle={ring(true)} role="button" style={{...row,padding:9,gap:9,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>c.switchTo(s().session)}>
+         <Section label={tab()==="概览"?"继续最近的会话":"会话 · "+sessions().length}/>
+         <Each of={sessions().slice(0,tab()==="概览"?1:undefined)} key={s=>s.session}>{s=>
+           <ActionButton variant="ghost" size="sm" onPress={()=>c.switchTo(s().session)}
+      style={[actionLayout.row, {...row,padding:9,gap:9}]}>
             <Icon name="corner_down_right" size={14}/><Text style={{...text(14,500),flex:1,numberOfLines:1}}>{s().title}</Text><Icon name="chevron_right" size={13}/>
-           </View>
+           </ActionButton>
          }</Each>
          <If when={!sessions().length}><CopyText small body="还没有会话，可在此项目中开始对话。"/></If>
         </View>
        </If>
-       <If when={tab()==="概览"||tab()==="工作流"}>
+       <If when={tab()==="工作流"}>
         <View style={{gap:5}}>
          <Section label={"工作流 · "+c.library().flows.length}/>
-         <Each of={c.library().flows.slice(0,tab()==="概览"?4:undefined)} key={f=>f.id}>{f=>
-           <View focusVisibleStyle={ring(true)} role="button" style={{...row,padding:9,gap:9,borderRadius:9}} hoverStyle={{backgroundColor:t().hover}} onPress={()=>{c.switchTo(f().session);c.openFlow(f().id)}}>
+         <Each of={c.library().flows} key={f=>f.id}>{f=>
+           <ActionButton variant="ghost" size="sm" onPress={()=>{c.switchTo(f().session);c.openFlow(f().id)}}
+      style={[actionLayout.row, {...row,padding:9,gap:9}]}>
              <Icon name="git_branch"/><Text style={{...text(14,500),flex:1}}>{f().title}</Text>
              <Text style={muted(12)}>{f().active?"运行中":f().runs+" 次运行"}</Text><Icon name="chevron_right" size={13}/>
-           </View>
+           </ActionButton>
          }</Each>
          <If when={!c.library().flows.length}><CopyText small body="还没有工作流。在会话中按 ⌘⇧W 打开画布。"/></If>
         </View>
@@ -194,9 +208,10 @@ export function MemoryPage(p:Props){
            <CopyText small body="只读显示根目录中的 AGENTS.md 和 CLAUDE.md。各执行者自行决定是否读取。"/>
            <Each of={c.library().native}>{f=>
             <View style={{gap:6}}>
-             <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.set(open()===f().name?"":f().name)} style={{...row,gap:6,paddingVertical:8}}>
+             <ActionButton variant="ghost" size="sm" onPress={()=>open.set(open()===f().name?"":f().name)}
+      style={[actionLayout.row, {...row,gap:6,paddingVertical:8}]}>
               <Icon name={open()===f().name?"chevron_down":"chevron_right"} size={13}/><Text style={text(13,550)}>{f().name}</Text>
-             </View>
+             </ActionButton>
              <If when={open()===f().name}><CopyText body={f().body||f().error||"文件为空"}/></If>
             </View>
            }</Each>
@@ -207,16 +222,16 @@ export function MemoryPage(p:Props){
  </Scroll>;
 }
 
-
 function Material(p:Props&{id:string;label:string;value:string;detail?:string;readonly?:boolean}){
  const {c}=p,expanded=signal(false);
  const used=()=>!c.excluded().includes(p.id);
  return <View style={{paddingVertical:8,borderBottomWidth:1,borderColor:t().line,gap:6}}>
    <View style={{...row,gap:4}}>
-     <View focusVisibleStyle={ring(true)} role="button" testID={"detail-"+p.id} accessibilityLabel={p.label} onPress={()=>expanded.set(!expanded())} style={{...row,height:30,flex:1,gap:6}}>
+     <ActionButton variant="ghost" size="sm" testID={"detail-"+p.id} accessibilityLabel={p.label} onPress={()=>expanded.set(!expanded())}
+      style={[actionLayout.row, {...row,height:30,flex:1,gap:6}]}>
        <Icon name={expanded()?"chevron_down":"chevron_right"} size={13}/>
        <Text style={{...text(13,500,used()||p.readonly?t().ink:t().muted),flex:1,numberOfLines:1}}>{p.label}</Text>
-     </View>
+     </ActionButton>
      <If when={!p.readonly}><Link compact id={"toggle-"+p.id} label={used()?"本轮排除":"恢复使用"} on={!used()} action={()=>c.exclude(p.id)}/></If>
    </View>
    <If when={expanded()&&p.detail}><CopyText small body={p.detail||""}/></If>
@@ -227,7 +242,7 @@ function Inputs(p:Props){
  const {c}=p;
  const latest=computed(()=>c.current()?.turns.slice().reverse().find(t=>c.owner(t.turn)===c.goalId()&&!c.excluded().includes("t:"+t.turn)&&t.state==="done"&&!t.round));
  const note=computed(()=>c.library().jobs[0]);
- const ask=signal(false),full=signal(false);
+ const ask=signal(false),full=signal(false),manage=signal(false);
  const rounds=computed(()=>c.stream().filter(t=>c.owner(t.turn)===c.goalId()&&t.state==="done"&&(!t.round||t.round.state==="done")).slice().reverse());
  const detail=(m:InputItem)=>{
    if(m.role==="automation")return "自动化规则 · V"+m.rev+" · 启动时快照";
@@ -240,9 +255,7 @@ function Inputs(p:Props){
       <Icon name={c.target()} size={18}/><Text style={text(13,550)}>{c.multi()?"各实例共享材料":nameOf(c.target())}</Text>
       <View style={{flex:1}}/><Text style={muted(11)}>可用历史约 {size(c.library().bytes)}</Text>
     </View>
-    <DecisionPanel c={c}/>
-    <Budget c={c}/>
-    <CopyText small body={c.library().compressed?"完整重建时将摘录早期内容，原文仍可回看。":"预览按当前记录计算。已有线程只补发缺少的材料，排队任务会在执行时重新核对。"}/>
+    <If when={c.library().compressed}><CopyText small body="完整重建时将摘录早期内容，原文仍可回看。"/></If>
     <If when={c.excluded().length}>
       <CopyText small body="本轮将使用新线程重建历史。本轮暂停自动提取。排除仅针对勾选的条目，历史消息中的相同内容需另行排除。已发内容无法撤回。"/>
       <Button label="还原本轮选择" action={()=>{c.excluded.set([]);void c.readLibrary()}}/>
@@ -257,10 +270,14 @@ function Inputs(p:Props){
          <Material c={c} id={m().key} label={m().title||m().role} detail={detail(m())} value={m().body}/>
        }</Each>
     </If>
+    <Budget c={c}/>
+    <DecisionPanel c={c}/>
     <View style={{...row,flexWrap:"wrap",gap:5}}>
+      <Link compact id="context-memory" label={manage()?"收起记忆":"管理会话记忆"} action={()=>manage.update(v=>!v)}/>
       <Link compact label="个人记忆" action={()=>c.go("personal")}/>
       <If when={c.cwd()}><Link compact label="项目主页" id="context-project" action={()=>c.openProject(c.cwd()!)}/></If>
     </View>
+    <If when={manage()}>
     <If when={c.sid()}><List c={c} scope="session"/></If>
     <If when={latest()}>
       <View style={{gap:6}}>
@@ -276,6 +293,7 @@ function Inputs(p:Props){
          </If>
        </If>
       </View>
+    </If>
     </If>
     <If when={rounds().length}>
       <Section label={"会话历史 · "+rounds().length+" 轮"}/>

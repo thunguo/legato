@@ -1,6 +1,7 @@
 //! Local desktop client. The process holding worker.lock is the only executor.
-use crate::{adapter, db::Store, default_home, service};
+use crate::{adapter, db::{self, Store}, default_home, service};
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -183,15 +184,6 @@ impl Client {
         let mut view = Value::Null;
         if sid > 0 {
             view = db.show(sid)?;
-            for turn in view["turns"].as_array_mut().unwrap() {
-                if matches!(turn["state"].as_str(), Some("running" | "waiting")) {
-                    let (partial,cursor):(String,i64)=db.db.query_row(
-                        "SELECT coalesce(group_concat(piece,''),''),coalesce(max(id),0) FROM (SELECT id,json_extract(data,'$') AS piece FROM events WHERE turn=? AND kind='delta' ORDER BY id)",
-                        [turn["turn"].as_i64().unwrap()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                    turn["partial"] = json!(partial);
-                    turn["streamCursor"] = json!(cursor);
-                }
-            }
         }
         if sid > 0
             && !sessions
@@ -211,7 +203,7 @@ impl Client {
             }
             sessions.as_array_mut().unwrap().push(v);
         }
-        let data = json!({"coordination":crate::mission::view(&db.db,sid)?, "rescues":crate::continuity::pending(&db.db)?,"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.decisions()?,
+        let data = json!({"coordination":crate::mission::view(&db.db,sid)?, "rescues":crate::continuity::pending(&db.db)?,"reviews":crate::review::snapshot(&db.db,sid)?,"desk":crate::spaces::info(db,sid)?,"opened":opened,"automation":crate::automation::snapshot(&db.db)?,"pendingMemory":crate::memory::pending(&db.db)?,"work":db.flows(sid)?,"sessions":sessions,"current":view,"active":active,"inbox":db.inbox()?,"decisions":db.pending_rounds()?,
             "worker":stamp.2,"draining":stamp.3,"tools":crate::hub::tools(&db.db)?,"hub":crate::hub::registry(&db.db)?});
         self.previous = Some(stamp);
         Ok(data)
@@ -258,7 +250,16 @@ impl Client {
         if op == "mission" {
             if matches!(
                 v["action"].as_str(),
-                Some("approve" | "resume" | "retry" | "extend" | "clarify" | "repair")
+                Some(
+                    "approve"
+                        | "resume"
+                        | "retry"
+                        | "extend"
+                        | "clarify"
+                        | "repair"
+                        | "recover"
+                        | "signDelivery"
+                )
             ) {
                 start(&self.store)?;
             }
@@ -285,8 +286,38 @@ impl Client {
             let sid = number(v, "session")?;
             let turn = number(v, "turn")?;
             let cursor = number(v, "cursor")?;
-            let stream:Value=self.store.db.query_row("SELECT json_object('state',(SELECT state FROM turns WHERE id=?1 AND session=?2),'cursor',coalesce(max(id),?3),'text',coalesce(group_concat(piece,''),'')) FROM (SELECT id,json_extract(data,'$') AS piece FROM events WHERE turn=?1 AND id>?3 AND kind='delta' AND EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session=?2) ORDER BY id)",rusqlite::params![turn,sid,cursor],|r|r.get(0))?;
-            return Ok(stream);
+            let state: Option<String> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT state FROM turns WHERE id=? AND session=?",
+                    params![turn, sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut text = String::new();
+            let mut marks = Vec::new();
+            let mut next = cursor;
+            if state.is_some() {
+                let mut stmt = self.store.db.prepare(
+                    "SELECT id, kind, data FROM events WHERE turn=? AND id>? AND kind IN ('delta','action','tool','diff') ORDER BY id",
+                )?;
+                let mut rows = stmt.query(params![turn, cursor])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let kind: String = row.get(1)?;
+                    let raw: String = row.get(2)?;
+                    next = id;
+                    if kind == "delta" {
+                        if let Ok(piece) = serde_json::from_str::<String>(&raw) {
+                            text.push_str(&piece);
+                        }
+                    } else if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                        marks.push(json!({"id":id,"kind":kind,"at":db::utf16_len(&text),"data":data}));
+                    }
+                }
+            }
+            return Ok(json!({"state":state,"cursor":next,"text":text,"marks":marks}));
         }
         if op == "snapshot" {
             return self.snapshot(number(v, "session")?, v["force"] == true);
@@ -406,7 +437,7 @@ impl Client {
             "auto" => {
                 if matches!(
                     v["action"].as_str(),
-                    Some("run" | "resume" | "resumeAll" | "plan")
+                    Some("run" | "resume" | "resumeAll" | "plan" | "compose")
                 ) || (v["action"] == "save" && v["enabled"] == true)
                 {
                     start(db)?;
@@ -707,6 +738,40 @@ mod tests {
         assert_eq!(done["current"]["messages"][3]["body"], "继续兼容");
         assert_eq!(done["active"], json!([]));
         assert!(done["current"]["turns"][0].get("partial").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tail_marks_the_delta_offset_where_a_tool_ran() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut ui = Client {
+            store: Store::open(tmp.path())?,
+            previous: None,
+            probes: Default::default(),
+        };
+        let mut worker = Store::open(tmp.path())?;
+        worker.create("测试", None)?;
+        worker.enqueue(1, "codex", "读取", "a", false, true)?;
+        let job = worker.claim()?.unwrap();
+        worker.event(job.id, "delta", &json!("先看"))?;
+        worker.event(job.id, "action", &json!({"label":"读取文件","key":"a"}))?;
+        worker.event(job.id, "delta", &json!("文件"))?;
+        let snap = ui.snapshot(1, true)?;
+        let turn = &snap["current"]["turns"][0];
+        assert_eq!(turn["partial"], "先看文件");
+        assert_eq!(turn["deltaChars"], 4);
+        assert_eq!(turn["cuts"][0]["at"], 2);
+        let cursor = turn["streamCursor"].as_i64().unwrap();
+        worker.event(
+            job.id,
+            "tool",
+            &json!({"label":"读取文件","key":"a","ok":true,"body":"ok"}),
+        )?;
+        let tail = ui.handle(&json!({"op":"tail","session":1,"turn":job.id,"cursor":cursor}))?;
+        assert_eq!(tail["text"], "");
+        assert_eq!(tail["marks"][0]["kind"], "tool");
+        assert_eq!(tail["marks"][0]["at"], 0);
+        assert!(tail["cursor"].as_i64().unwrap() > cursor);
         Ok(())
     }
 

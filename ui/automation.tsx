@@ -1,15 +1,18 @@
-import {formField,QuietButton as Chip} from "./formControls";
+import { radii, actionLayout } from "./design";
+import { Button as ActionButton } from "nsh-longbridge";
+
+import { FormEntry, QuietButton as Chip } from "./formControls";
 import {SwitchRow as Toggle} from "./patterns";
 import {PageHeading,StateLine} from "./surfaces";
-import {View,Text,Scroll,signal,computed,effect,cleanup,windowSize} from "nsh";
-import {Input} from "nsh/base";
+import { linkedSignal, View, Text, Scroll, signal, computed, effect, cleanup, windowSize } from "nsh";
+
 import {Selector,projectOptions} from "./navigationMenu";
 import {type Client,type Harness,type State,states,folderName,nameOf,request} from "./client";
 import {type Graph,kinds} from "./flow";
-import {ring,Button,Icon,IconButton,row,theme as t,text,muted,Empty} from "./common";
+import { Button, Icon, row, theme as t, text, muted, Empty } from "./common";
 
 type Trigger="manual"|"daily"|"weekly"|"interval"|"git"|"files";
-type Spec={profile?:string;includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
+export type Spec={profile?:string;includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
   policy:"merge"|"each"|"skip";memory:string;carry:boolean;parallel:boolean;syncMemory:boolean;
   team:Harness[];mode:"compare"|"talk";graph?:Graph|null;commands:string[];dirs:string[];access:"read"|"ask"|"scope"};
 type Rule={id:number;undoMemory?:number;rev:number;spec:Spec;enabled:number;active:number;count:number;last?:State;waiting:number;next?:number;problem?:string};
@@ -45,11 +48,6 @@ function Help(p:{value:string}){
 function Label(p:{title:string}){
  return <Text style={text(13,600)}>{p.title}</Text>;
 }
-function Field(p:{id:string;value:string;placeholder:string;change:(s:string)=>void;height?:number}){
- return <Input testID={p.id} value={p.value} placeholder={p.placeholder} multiline={!!p.height} submitBehavior={p.height?"newline":"submit"}
-  style={formField(p.height||34,!!p.height)}
-  focusStyle={{borderColor:t().blue}} onChange={e=>p.change(e.value)}/>;
-}
 function Background(p:Props){
  const {c}=p,more=signal(false), settings=()=>c.data().automation;
  return <View style={{gap:7,paddingTop:14,borderTopWidth:1,borderColor:t().line}}>
@@ -79,11 +77,12 @@ export function Notifications(p:Props){
     </View>
     <If when={!notes().length}><View style={{height:220}}><Empty icon="bell" title="暂无通知" detail="自动化报告和异常会保存在这里。需要你决定的事项在收件箱。"/></View></If>
     <View><Each of={notes()} key={e=>e.id}>{e=>
-     <View focusVisibleStyle={ring(true)} role="button" testID={"notice-"+e().id} onPress={()=>open(e())} style={{...line(),...row,gap:13,paddingHorizontal:10}} hoverStyle={{backgroundColor:t().hover}}>
-      <View style={{width:7,height:7,borderRadius:4,backgroundColor:e().seen?"transparent":t().blue}}/>
+     <ActionButton variant="ghost" size="sm" testID={"notice-"+e().id} onPress={()=>open(e())}
+      style={[actionLayout.row, {...line(),...row,gap:13,paddingHorizontal:10}]}>
+      <View style={{width:7,height:7,borderRadius:radii.round,backgroundColor:e().seen?"transparent":t().primary}}/>
       <View style={{...flex,gap:6}}><Text style={text(14,e().seen?450:590)}>{e().title}</Text><Help value={e().body}/></View>
       <Text style={muted(12)}>{format(e().when)}</Text><Icon name="chevron_right" size={14}/>
-     </View>
+     </ActionButton>
     }</Each></View>
     <Background c={c}/>
   </View>
@@ -102,7 +101,7 @@ function RuleList(p:Props&{add:()=>void;show:(id:number)=>void}){
    </View>
    <If when={data().paused}><StateLine tone="waiting" icon="timer" title="暂停期间不补跑" detail="当前任务继续，恢复后只接收新事件。"/></If>
    <If when={!data().rules.length}><View style={{gap:12,marginTop:34,marginBottom:38,maxWidth:570}}>
-     <Icon name="timer" size={28} color={t().blue}/>
+     <Icon name="timer" size={28} color={t().primary}/>
      <Text style={text(19,600)}>让重复的工作按时进行</Text>
      <Text style={{...text(14,400,t().copy),lineHeight:23}}>例如，每天上午九点检查昨天的提交，跟进上次审查中尚未解决的问题。</Text>
      <Help value="从会话发送 /auto 和你的要求，或手动创建规则。每次执行独立保存在运行历史中。"/>
@@ -115,7 +114,8 @@ function RuleList(p:Props&{add:()=>void;show:(id:number)=>void}){
       <Text style={{...muted(12),width:124}}>运行状态</Text><View style={{width:23}}/>
      </View>
      <Each of={data().rules} key={r=>r.id}>{r=>
-      <View focusVisibleStyle={ring(true)} role="button" testID={"rule-"+r().id} onPress={()=>p.show(r().id)} style={{...row,...line(),gap:12,paddingHorizontal:10}} hoverStyle={{backgroundColor:t().hover}}>
+      <ActionButton variant="ghost" size="sm" testID={"rule-"+r().id} onPress={()=>p.show(r().id)}
+      style={[actionLayout.row, {...row,...line(),gap:12,paddingHorizontal:10}]}>
         <Icon name={r().spec.graph?"git_branch":r().spec.harness} size={21}/>
         <View style={{...flex,gap:6}}>
           <Text style={{...text(15,560),numberOfLines:1}}>{r().spec.name}</Text>
@@ -123,11 +123,11 @@ function RuleList(p:Props&{add:()=>void;show:(id:number)=>void}){
         </View>
         <If when={wide()}><View style={{width:165,gap:6}}><Text style={text(13,450)}>{timeline(r().spec)}</Text><Text style={muted(11)}>{r().enabled&&r().next&&!data().paused?"下次 "+format(r().next):perms[r().spec.access]}</Text></View></If>
         <View style={{width:124,gap:6}}>
-         <Text style={text(13,500,r().problem||r().last==="waiting"||r().last==="failed"?t().orange:r().active?t().blue:t().copy)}>{status(r())}</Text>
+         <Text style={text(13,500,r().problem||r().last==="waiting"||r().last==="failed"?t().warning:r().active?t().primary:t().copy)}>{status(r())}</Text>
          <Text style={muted(11)}>{r().waiting?"后续 "+r().waiting+" 次待运行":r().count+" 次记录"}</Text>
         </View>
         <View style={{width:23}}><Icon name="chevron_right" size={15}/></View>
-      </View>
+      </ActionButton>
      }</Each>
     </View>
    </If>
@@ -154,14 +154,15 @@ function RunHistory(p:Props&{r:Rule}){
     <If when={!items().length}><Help value="还没有执行记录。可先手动运行一次，检查材料和权限。"/></If>
     <Each of={items()} key={v=>v.session}>{v=>
       <View style={{...line(),gap:9}}>
-       <View focusVisibleStyle={ring(true)} role="button" testID={"run-"+v().session} style={{...row,gap:9}} onPress={()=>inspect(v())}>
+       <ActionButton variant="ghost" size="sm" testID={"run-"+v().session} onPress={()=>inspect(v())}
+      style={[actionLayout.row, {...row,gap:9}]}>
         <Icon name={selected()===v().session?"chevron_down":"chevron_right"} size={14}/>
         <View style={{...flex,gap:5}}>
          <Text style={text(14,550)}>{format(v().started)} · {states[v().state]}</Text>
          <Text style={{...muted(12),numberOfLines:1}}>V{v().rev} · {v().cause.map(triggerText).join("、")}</Text>
         </View>
         <If when={v().ended}><Text style={muted(12)}>{v().ended!-v().started} 秒 · {v().calls} 次派发 · {v().tokens==null?"用量未知":v().tokens+" tokens"}</Text></If>
-       </View>
+       </ActionButton>
        <If when={selected()===v().session?detail():null}>{info=>
         <View style={{gap:7,paddingLeft:23}} selectable>
           <Help value={info().cause.map(x=>triggerText(x)+" · "+format(x.at)+(x.through&&x.through!==x.at?" 至 "+format(x.through):"")+(x.commit?"\n"+x.commit+"\n"+(x.stat||""):"")+(x.patch?"\n"+x.patch:"")).join("\n")}/>
@@ -194,14 +195,14 @@ function RuleDetail(p:Props&{r:Rule;back:()=>void;edit:()=>void}){
    </View>
    <View style={{...line(),gap:10}}>
     <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title={d().name}/></View>
-     <Text style={text(13,550,t().blue)}>{status(p.r)}{p.r.waiting?" · 后续 "+p.r.waiting+" 次待运行":""}</Text>
+     <Text style={text(13,550,t().primary)}>{status(p.r)}{p.r.waiting?" · 后续 "+p.r.waiting+" 次待运行":""}</Text>
     </View>
     <Help value={(d().cwd||"独立会话")+"  ·  V"+p.r.rev}/>
     <Text style={{...text(14,400,t().copy),lineHeight:21}}>{d().prompt}</Text>
     <Text style={muted(13)}>{target(d())}　·　{timeline(d())}　·　{d().parallel?"允许并发":"串行"}　·　{policy[d().policy]}</Text>
     <If when={d().trigger==="git"&&d().includePatch}><Help value="已开启附带提交补丁"/></If>
     <If when={p.r.enabled&&p.r.next}><Help value={"下次运行 "+format(p.r.next)+" · 本机时间"}/></If>
-    <If when={p.r.problem}><Text style={text(13,520,t().orange)}>{p.r.problem}</Text></If>
+    <If when={p.r.problem}><Text style={text(13,520,t().warning)}>{p.r.problem}</Text></If>
     <If when={d().graph}>{g=><Each of={g().nodes}>{node=><Help value={node().title+" · "+kinds[node().kind]+" · "+node().prompt}/>}</Each>}</If>
     <View style={wrap}>
       <Icon name="shield_check" size={15}/><Label title={perms[d().access]}/>
@@ -221,7 +222,8 @@ function RuleDetail(p:Props&{r:Rule;back:()=>void;edit:()=>void}){
 const fresh=(c:Client):Spec=>({name:"",prompt:"",harness:c.target(),trigger:"daily",time:"09:00",day:1,minutes:60,watch:"",cwd:c.cwd()||"",memory:"",carry:true,parallel:false,team:[],mode:"compare",graph:null,commands:[],dirs:[],access:"read",policy:"merge",syncMemory:false});
 function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
  const {c}=p,initial=p.r,base=fresh(c);
- const d=signal<Spec>(initial?{...base,...initial.spec}:{...base,prompt:c.autoSeed()||""}),busy=signal(false);
+ const d=signal<Spec>(initial?{...base,...initial.spec}:{...base,prompt:c.autoSeed()||"",...(c.autoSeed()!==null?{trigger:"manual" as const,team:c.team().map(m=>m.harness),mode:c.mode(),harness:c.team()[0]?.harness||c.target(),...c.proposalSeed()}:{} )}),busy=signal(false);
+ const more=signal(false);
  const dirText=signal(d().dirs.join("\n")), discard=signal(false),tab=signal("任务");
  const patch=(v:Partial<Spec>)=>d.set({...d(),...v});
  const toggle=(a:string[],v:string)=>a.includes(v)?a.filter(x=>x!==v):[...a,v];
@@ -266,29 +268,33 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
      <Button label="保存并启用" id="rule-enable" disabled={disabled()} primary action={()=>save(true)}/>
     </View>
     <View style={{...wrap,...line()}}>
+     <Text style={{...muted(12),numberOfLines:1}}>{timeline(d())+" · "+target(d())+" · "+perms[d().access]}</Text>
      <Each of={["任务","触发条件","记忆与权限"]}>{key=><Chip id={"config-"+key()} label={key()} on={tab()===key()} action={()=>tab.set(key())}/>}</Each>
     </View>
     <If when={tab()==="任务"}>
      <View style={{gap:9}}>
-      <Label title="任务描述"/>
-      <Field id="auto-prompt" height={90} value={d().prompt} placeholder="每天九点用 Codex 审查代码变更，跟进昨天的问题…" change={v=>patch({prompt:v})}/>
-      <View style={wrap}>
+      <FormEntry label="任务描述" id="auto-prompt" height={90} value={d().prompt} placeholder="每天九点用 Codex 审查代码变更，跟进昨天的问题…" change={v=>patch({prompt:v})}/>
+      <If when={!d().team.length&&!d().graph}><View style={wrap}>
        <Each of={c.choices()}>{h=><Chip label={nameOf(h())} id={"auto-"+h()} on={h()===d().harness} action={()=>patch({harness:h(),profile:""})}/>}</Each>
        <View style={flex}/>
        <Button id="rule-plan" label={busy()?"正在拟定…":"用 "+nameOf(d().harness)+" 拟定规则"} disabled={busy()||c.pending()||!d().prompt.trim()} action={plan}/>
-      </View>
+      </View></If>
       <If when={!d().team?.length&&!d().graph&&d().cwd===(c.cwd()||"")&&c.profiles().length}>
        <View style={wrap}>
         <Each of={c.profiles()}>{v=><Chip label={v().name} on={d().profile===v().name} action={()=>patch({profile:d().profile===v().name?"":v().name,harness:v().target})}/>}</Each>
        </View>
       </If>
-      <Help value="拟定会调用所选执行者，可能消耗额度。新草稿默认只读，核对任务、触发条件和权限后再启用。"/>
-      <Label title="名称"/>
-      <Field id="auto-name" value={d().name} placeholder="每日代码审查" change={v=>patch({name:v})}/>
+      <If when={!d().team.length&&!d().graph}><Help value="拟定会调用所选执行者，可能消耗额度。"/></If>
+      <FormEntry label="名称" id="auto-name" value={d().name} placeholder="每日代码审查" change={v=>patch({name:v})}/>
       <View style={wrap}><Label title="项目"/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{d().cwd||"独立会话"}</Text>
        <If when={!initial}><Selector id="rule-folder" icon="folder" title="选择项目" label="选择" options={folders}/></If>
       </View>
-      <Label title="执行方式"/>
+      <View style={wrap}>
+       <If when={!d().team.length&&!d().graph} else={<Label title="执行方式"/>}>
+        <Button id="rule-options" label={more()?"收起执行方式":"并行、讨论与工作流…"} action={()=>more.update(v=>!v)}/>
+       </If>
+      </View>
+      <If when={more()||d().team.length||d().graph}>
       <View style={wrap}>
        <Chip label="单个执行者" on={!d().graph&&!d().team.length} action={()=>patch({team:[],graph:null})}/>
        <Each of={["compare","talk"] as const}>{key=><Chip label={key()==="talk"?"协作讨论":"并行比较"} on={!d().graph&&!!d().team.length&&d().mode===key()} action={()=>patch({mode:key(),team:d().team.length?d().team:["codex","claude"],graph:null})}/>}</Each>
@@ -296,11 +302,11 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       </View>
       <If when={!d().graph&&d().team.length}>
        <View style={wrap}>
-        <Each of={d().team} key="index">{(member,i)=><Chip on label={nameOf(member())+" ×"} action={()=>patch({team:d().team.length<=2?[]:d().team.filter((_,k)=>k!==i())})}/>}</Each>
-        <If when={d().team.length<4}><Each of={c.choices()}>{h=><Button label={"+ "+nameOf(h())} action={()=>patch({team:[...d().team,h()]})}/>}</Each></If>
+        <Each of={d().team} key="index">{(member,i)=><Chip on label={nameOf(member())+" ×"} action={()=>patch(d().team.length<=2?{harness:d().team[1-i()],team:[],profile:""}:{team:d().team.filter((_,k)=>k!==i())})}/>}</Each>
+        <If when={d().team.length<4}><Each of={c.agents()}>{h=><Button label={"+ "+nameOf(h())} action={()=>patch({team:[...d().team,h()]})}/>}</Each></If>
        </View>
       </If>
-      <If when={d().graph} else={<Help value="可从已有工作流的会话创建规则，或描述多个步骤让执行者拟图。"/>}>{g=>
+      <If when={d().graph} else={<If when={!d().team.length}><Help value="可从已有工作流的会话创建规则，或描述多个步骤让执行者拟图。"/></If>}>{g=>
        <View style={{gap:8}}>
         <Label title={"工作流快照 · "+g().title}/>
         <Each of={g().nodes}>{node=>
@@ -311,6 +317,7 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
         }</Each>
        </View>
       }</If>
+      </If>
      </View>
     </If>
     <If when={tab()==="触发条件"}>
@@ -321,11 +328,11 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       </View>
       <If when={d().trigger==="weekly"}><View style={wrap}><Each of={day} key="index">{(v,i)=><Chip label={"周"+v()} on={d().day===i()} action={()=>patch({day:i()})}/>}</Each></View></If>
       <If when={d().trigger==="daily"||d().trigger==="weekly"}>
-       <Label title="本机时间 · 24 小时制"/><Field id="rule-time" value={d().time} placeholder="09:00" change={v=>patch({time:v})}/>
+       <FormEntry label="本机时间 · 24 小时制" id="rule-time" value={d().time} placeholder="09:00" change={v=>patch({time:v})}/>
       </If>
-      <If when={d().trigger==="interval"}><Label title="每隔多少分钟"/><Field id="rule-minutes" value={d().minutes?String(d().minutes):""} placeholder="60" change={v=>patch({minutes:Number(v)})}/></If>
+      <If when={d().trigger==="interval"}><FormEntry label="每隔多少分钟" id="rule-minutes" value={d().minutes?String(d().minutes):""} placeholder="60" change={v=>patch({minutes:Number(v)})}/></If>
       <If when={d().trigger==="files"}>
-       <Label title="项目中的相对目录"/><Field id="rule-watch" value={d().watch} placeholder="留空监听整个项目" change={v=>patch({watch:v})}/>
+       <FormEntry label="项目中的相对目录" id="rule-watch" value={d().watch} placeholder="留空监听整个项目" change={v=>patch({watch:v})}/>
        <Help value="默认合并连续保存。不会跟进符号链接、隐藏文件或依赖和构建目录。"/>
       </If>
       <If when={d().trigger==="git"}>
@@ -346,21 +353,18 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       <Label title="执行权限"/>
       <View style={wrap}><Each of={["read","ask","scope"] as const}>{key=><Chip label={perms[key()]} on={d().access===key()} id={"grant-"+key()} action={()=>patch({access:key()})}/>}</Each></View>
       <If when={d().access==="scope"}>
-       <Label title="允许修改的目录 · 每行一个项目相对路径"/>
-       <Field id="grant-dirs" value={dirText()} height={62} placeholder="docs" change={v=>dirText.set(v)}/>
+       <FormEntry label="允许修改的目录 · 每行一个项目相对路径" id="grant-dirs" value={dirText()} height={62} placeholder="docs" change={v=>dirText.set(v)}/>
        <Label title="允许执行的检查"/>
        <View style={wrap}><Each of={cmds}>{cmd=><Chip label={cmd()} on={d().commands.includes(cmd())} action={()=>patch({commands:toggle(d().commands,cmd())})}/>}</Each></View>
        <Help value="范围外的操作逐次申请。预授权命令在限制联网与项目写入的环境执行，仍可读取本机文件。请仅对可信项目授权。"/>
       </If>
-      <Label title="规则专属记忆"/>
-      <Field id="rule-memory" value={d().memory} height={78} placeholder="每次都要核对兼容性，优先跟进未解决的风险。" change={v=>patch({memory:v})}/>
+      <FormEntry label="规则专属记忆" id="rule-memory" value={d().memory} height={78} placeholder="每次都要核对兼容性，优先跟进未解决的风险。" change={v=>patch({memory:v})}/>
       <Toggle id="carry" label="沿用上次有效结果" on={d().carry} action={()=>patch({carry:!d().carry})}/>
       <Toggle id="sync-memory" label="允许更新项目记忆" on={d().syncMemory} action={()=>patch({syncMemory:!d().syncMemory})}/>
       <Help value={"完成后额外调用 "+nameOf(d().harness)+" 提取项目事实，可能产生费用。与既有指令冲突时请你确认。"}/>
      </View>
     </If>
     <View style={{gap:7,paddingTop:12,borderTopWidth:1,borderColor:t().line}}>
-     <Text style={text(13,520)}>{timeline(d())}　·　{target(d())}　·　{perms[d().access]}</Text>
      <Help value="每次执行都可能消耗账号额度。保存草稿后可以手动试跑一次。"/>
      <If when={initial?.waiting}><Toggle id="discard-old" label="保存时放弃旧版本尚未派发的触发记录" on={discard()} action={()=>discard.set(!discard())}/></If>
     </View>
@@ -368,8 +372,7 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
  </Scroll>;
 }
 export function Automation(p:Props){
- const {c}=p,selected=signal(0),editing=c.ruleEditing;
- effect(()=>{if(c.autoSeed()!==null){selected.set(0);editing.set(true)}});
+ const {c}=p,selected=linkedSignal(()=>{c.autoSeed();return 0}),editing=c.ruleEditing;
  const current=computed(()=>c.data().automation.rules.find(r=>r.id===selected()));
  return <If when={editing()} else={
   <If when={current()} else={<RuleList c={c} add={()=>editing.set(true)} show={id=>selected.set(id)}/>}>{v=>

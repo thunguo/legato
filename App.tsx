@@ -32,14 +32,14 @@ function App(){
       <Header c={c} nav={nav}/>
       <If when={c.error()}>
         <View role="alert" style={{...row,paddingHorizontal:22,paddingVertical:4,gap:8}}>
-          <Icon name="circle_alert" color={theme().orange}/>
-          <Text style={{...text(13,400,theme().orange),flex:1}}>{c.error()}</Text>
+          <Icon name="circle_alert" color={theme().warning}/>
+          <Text style={{...text(13,400,theme().warning),flex:1}}>{c.error()}</Text>
           <IconButton icon="x" label="关闭提示" action={()=>c.error.set("")}/>
         </View>
       </If>
       <If when={c.ready()&&!c.data().worker&&c.data().active.some(j=>j.state!=="blocked")}>
         <View style={{...row,paddingHorizontal:22,paddingVertical:5,gap:8}}>
-          <Text style={{...text(13,400,theme().orange),flex:1}}>本地服务已停止，任务状态需要核对。</Text>
+          <Text style={{...text(13,400,theme().warning),flex:1}}>本地服务已停止，任务状态需要核对。</Text>
           <Button label="启动服务" action={()=>void c.act("start")}/>
         </View>
       </If>

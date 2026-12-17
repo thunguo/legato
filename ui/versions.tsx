@@ -1,8 +1,10 @@
-import {View,Text,signal,computed,Scroll} from "nsh";
-import {Input} from "nsh/base";
+import {radii} from "./design";
+import { Textarea } from "nsh-longbridge";
+import { View, Text, signal, computed, Scroll } from "nsh";
+
 import {revisionPrefs} from "./workbench";
 import {type Client,type Turn,nameOf,accessName} from "./client";
-import {motion,ring,fieldFocus,muted,text,row,IconButton,Button,theme as t} from "./common";
+import { motion, muted, text, row, IconButton, Button, theme as t } from "./common";
 
 export function Versions(p:{c:Client;turn:Turn}){
  const c=p.c;
@@ -60,10 +62,10 @@ export function Versions(p:{c:Client;turn:Turn}){
      <If when={p.turn.state==="done"&&(!p.turn.round||p.turn.round.state==="done")}><IconButton id={"edit-turn-"+id()} icon="square_pen" label="编辑并创建新版本" size={13} action={start}/></If>
    </View>
    <If when={current()}>{e=>
-     <View style={{borderColor:t().border,borderWidth:1,borderRadius:15,padding:12,gap:9}}>
+     <View style={{borderColor:t().border,borderWidth:1,borderRadius:radii.sheet,padding:12,gap:9}}>
        <Text style={text(13,600)}>编辑历史消息 · 原对话保留</Text>
-       <Input focusStyle={fieldFocus()} testID="edit-text" multiline autoFocus value={e().text} onChange={v=>c.editing.set({...e(),text:v.value})}
-          style={{...text(15),...motion(95),height:86,padding:9,borderRadius:10,backgroundColor:t().fill,borderWidth:0,caretColor:t().blue}}/>
+       <Textarea accessibilityLabel="编辑消息" testID="edit-text" autoFocus value={e().text} onChange={v=>c.editing.set({...e(),text:v.value})}
+          style={{...text(15),...motion(95),height:86,padding:9,borderRadius:radii.sheet,backgroundColor:t().fill,borderWidth:0}}/>
        <If when={e().restored}><Text style={muted(12)}>已撤销本轮修改 · 将基于当前目录发送</Text></If>
        <If when={c.cwd()&&!e().restored}>
         <View style={{...row,gap:5,flexWrap:"wrap"}}>

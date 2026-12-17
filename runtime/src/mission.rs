@@ -12,6 +12,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+pub(crate) mod delivery;
 mod schedule;
 pub(crate) use schedule::{advance, authorize, can_schedule, guard, permitted, reserve};
 
@@ -22,7 +23,7 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 fn policy(input: &Value, lead: &str) -> Result<Value> {
-    let mut p = json!({"mode":"suggest","continuous":false,"rounds":6,"minutes":30,"calls":6,"fixes":0,"independent":false,"background":false,"allowed":["codex","claude"],"reviewer":"","access":"read","path":"","command":""});
+    let mut p = json!({"depth":"","profileRoot":"","profileRev":0,"inherit":true,"checks":[],"parallel":false,"mode":"suggest","continuous":false,"rounds":6,"minutes":30,"calls":6,"fixes":0,"independent":false,"background":false,"allowed":["codex","claude"],"reviewer":"","access":"read","path":"","command":""});
     if let Some(map) = input.as_object() {
         for (k, v) in map {
             ensure!(!p[k].is_null(), "未知的执行策略设置");
@@ -49,6 +50,7 @@ fn policy(input: &Value, lead: &str) -> Result<Value> {
     for key in ["continuous", "independent", "background"] {
         ensure!(p[key].is_boolean(), "执行策略开关无效");
     }
+    delivery::validate(&mut p)?;
     let allowed = list(&p["allowed"]);
     ensure!(
         allowed.contains(&json!(lead)) && allowed.iter().all(|h| hub::native(s(h))),
@@ -68,7 +70,10 @@ fn policy(input: &Value, lead: &str) -> Result<Value> {
     );
     let command = s(&p["command"]);
     ensure!(
-        p["command"].is_string() && (command.is_empty() || workflow::graph::valid_command(command)),
+        p["command"].is_string()
+            && (command.is_empty()
+                || !list(&p["checks"]).is_empty()
+                || workflow::graph::valid_command(command)),
         "请选择允许的项目检查"
     );
     let reviewer = s(&p["reviewer"]);
@@ -80,7 +85,12 @@ fn policy(input: &Value, lead: &str) -> Result<Value> {
         p["allowed"].is_array() && p["reviewer"].is_string(),
         "执行者设置无效"
     );
+    ensure!(
+        !(p["continuous"] == true && matches!(s(&p["depth"]), "chat" | "execute")),
+        "执行深度冲突"
+    );
     if p["continuous"] != true {
+        p["checks"] = json!([]);
         p["independent"] = json!(false);
         p["command"] = json!("");
         p["fixes"] = json!(0);
@@ -153,7 +163,11 @@ pub(crate) fn attach(
     if let Some(map) = requested.as_object_mut() {
         map.entry("access").or_insert_with(|| json!(access));
     }
-    let p = policy(&requested, h)?;
+    let p = delivery::resolve(db, sid, &requested, h)?;
+    ensure!(
+        p["depth"] != "chat" || access == "read",
+        "对话深度只允许读取"
+    );
     if p["continuous"] == true {
         ensure!(
             context::public(db, sid)?
@@ -179,12 +193,13 @@ pub(crate) fn attach(
     Ok(())
 }
 pub(crate) fn attach_flow(db: &Connection, f: &Value, v: &Value) -> Result<()> {
-    if v["policy"]["continuous"] != true {
+    ensure!(v["policy"]["depth"] != "chat", "对话模式只能讨论计划");
+    if v["policy"]["continuous"] != true && v["policy"]["depth"] != "deliver" {
         return Ok(());
     }
     let lead = s(&v["lead"]);
-    let p = policy(&v["policy"], lead)?;
     let sid = n(&f["session"]);
+    let p = delivery::resolve(db, sid, &v["policy"], lead)?;
     let run = list(&f["runs"]).last().context("未创建运行")?;
     let goal = db
         .query_row(
@@ -201,7 +216,12 @@ pub(crate) fn attach_flow(db: &Connection, f: &Value, v: &Value) -> Result<()> {
         }
         if node["kind"] == "check" {
             ensure!(
-                node["command"] == p["command"],
+                node["command"] == p["command"]
+                    || list(&p["checks"])
+                        .iter()
+                        .any(|r| r["line"] == node["command"]
+                            && s(&r["dir"]).is_empty()
+                            && s(&r["env"]).is_empty()),
                 "工作流检查与本次允许的命令不一致"
             );
             continue;
@@ -254,6 +274,7 @@ fn propose(db: &Connection, j: &Job, args: &Value) -> Result<Value> {
         target.is_empty() || hub::native(target),
         "该执行者不支持受控委派"
     );
+    ensure!(j.options["policy"]["depth"] != "chat", "讨论计划不会派发");
     let p = policy(&j.options["policy"], &j.harness)?;
     let goal = objectives::assigned(db, j.id)?;
     let id = if let Some(mid) = db
@@ -339,6 +360,7 @@ pub fn tool(ctx: &mut ContextRun<'_>, key: &str, name: &str, args: &Value) -> Re
             return Ok(saved);
         }
         let v = match name {
+            "legato_task" => delivery::task(&tx, j, args)?,
             "legato_progress" => progress(&tx, j, args)?,
             "legato_delegate" => propose(&tx, j, args)?,
             "legato_decision" => mandates::propose(&tx, j, args)?,
@@ -355,7 +377,7 @@ pub fn tool(ctx: &mut ContextRun<'_>, key: &str, name: &str, args: &Value) -> Re
         Ok(v) => (true, v.to_string()),
         Err(e) => (false, e.to_string()),
     };
-    ctx.event("tool",&json!({"label":match name{"legato_delegate"=>"提出委派","legato_progress"=>"执行进度",_=>"记录决定"},"ok":ok,"body":text}))?;
+    ctx.event("tool",&json!({"label":match name{"legato_task"=>"任务与计划","legato_delegate"=>"提出委派","legato_progress"=>"执行进度",_=>"记录决定"},"ok":ok,"body":text}))?;
     Ok(json!({"ok":ok,"text":text}))
 }
 
@@ -383,6 +405,14 @@ pub fn view(db: &Connection, sid: i64) -> Result<Value> {
          WHERE s.mission=? ORDER BY s.turn",
     )?;
     for m in &mut runs {
+        m["plan"] = db
+            .query_row(
+                "SELECT doc FROM delivery_plans WHERE turn=? AND goal=?",
+                params![m["origin"], m["goal"]],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(Value::Null);
         let entries = query
             .query_map([n(&m["id"])], |row| row.get::<_, Value>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -395,7 +425,9 @@ pub fn view(db: &Connection, sid: i64) -> Result<Value> {
             [&m["decisions"]]
         )?);
     }
-    Ok(json!({"runs":runs,"records":records,"pending":pending}))
+    let plan:Option<Value>=db.query_row("SELECT json_set(doc,'$.turn',turn) FROM delivery_plans WHERE goal=? AND goal IN (SELECT id FROM goals WHERE owner=?) ORDER BY turn DESC LIMIT 1",params![goal,sid],|r|r.get(0)).optional()?;
+    let criteria = delivery::criteria(db, sid, goal)?;
+    Ok(json!({"runs":runs,"records":records,"pending":pending,"plan":plan,"criteria":criteria}))
 }
 pub(crate) fn flow_control(db: &Connection, flow: i64, run: i64, op: &str) -> Result<()> {
     let Some(id) = db
@@ -432,6 +464,7 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
             )?;
             json!(true)
         }
+        "profile" | "saveProfile" => delivery::settings(&db, sid, v)?,
         "list" => view(&db, sid)?,
         "record" | "edit" | "withdraw" | "confirm" | "reject" => mandates::act(&db, sid, v)?,
         _ => {
@@ -444,6 +477,11 @@ pub fn action(store: &mut Store, v: &Value) -> Result<Value> {
                 && matches!(s(&v["action"]), "stop" | "pause" | "resume")
             {
                 workflow::mission_control(&db, flow, n(&m["run"]), s(&v["action"]))?;
+            }
+            if v["action"] == "previewRecovery" {
+                let snapshot = schedule::preview(&db, &m)?;
+                db.commit()?;
+                return Ok(snapshot);
             }
             schedule::change(&db, &mut m, v)?;
             save(&db, &m)?;

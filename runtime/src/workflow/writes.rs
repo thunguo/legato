@@ -95,6 +95,9 @@ pub(crate) fn post_check(ctx: &mut ContextRun<'_>) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
+    if ctx.job.options["deliveryBatch"] == true {
+        return crate::mission::delivery::batch(ctx).map(Some);
+    }
     ensure!(graph::valid_command(&line), "检查命令不在允许列表内");
     let field = json!({"kind":"command","id":"decision","question":format!("是否运行 {line}？"),"cwd":ctx.job.cwd,"patch":if candidate.is_some(){"在候选副本检查，可能执行项目脚本。"}else{"在当前目录执行可信项目脚本，可能修改文件或使用网络。"},"options":[{"label":"批准"},{"label":"拒绝"}],"free":false,"multi":false});
     let t = ctx.job.id;

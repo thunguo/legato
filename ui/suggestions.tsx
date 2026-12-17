@@ -1,16 +1,21 @@
-import {View,Text,signal,computed,effect,keymap,type InputRef} from "nsh";
+import { radii, actionLayout } from "./design";
+import { Button as ActionButton, type TextareaRef } from "nsh-longbridge";
+
+import { linkedSignal, View, Text, signal, computed, effect, keymap } from "nsh";
 import {type Client,request,nameOf} from "./client";
 import {matchScore,triggerWord} from "./workbench";
 import {References} from "./references";
-import {motion,ring,muted,text,theme as t,row} from "./common";
+import { muted, text, theme as t, row, singleLine } from "./common";
 
 type Suggestion={name:string;help:string;run:()=>void;score:number};
-export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>boolean){
-  const composing=signal(false),cursor=signal(-1),current=signal(0),files=signal<string[]>([]);
-  const dismissed=signal(""),word=computed(()=>triggerWord(c.draft(),cursor()<0?c.draft().length:cursor()));
+export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=>boolean){
+  const composing=signal(false),cursor=linkedSignal(()=>{c.sid();return -1});
+  const dismissed=linkedSignal(()=>{c.sid();return ""}),word=computed(()=>triggerWord(c.draft(),cursor()<0?c.draft().length:cursor()));
   const signature=()=>c.sid()+"|"+c.draft()+"|"+cursor();
   const open=()=>!!word()&&!composing()&&dismissed()!==signature();
   const visible=computed(()=>open()&&word()?.tag==="@"?c.cwd():null);
+  const current=linkedSignal(()=>{word();return 0});
+  const files=linkedSignal<string[]>(()=>{visible();c.sid();return []});
   let browsing=-1,original="";
   function change(value:string){
     browsing=-1;dismissed.set("");cursor.set(value.length);c.draft.set(value);c.queue.set(false);
@@ -26,7 +31,7 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
     place(w.start+value.length);
   }
   effect(()=>{
-    const root=visible(),session=c.sid();files.set([]);
+    const root=visible(),session=c.sid();
     if(!root)return;
     const args={root,cwd:root,_space:c.desk().id,session};
     let active=true;
@@ -51,7 +56,7 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
       for(const skill of c.skills())add("$"+skill,"技能",()=>replace("请使用「"+skill+"」技能 "),skill);
       if(!c.skills().length)add("管理技能","Skills 与 MCP",()=>{replace();c.go("hub")},"");
     }else if(tag==="/"){
-      add("/plan",c.choice().plan?"退出计划模式":"计划模式",()=>{
+      if(!c.multi()&&!c.policy()&&!c.staging())add("/plan",c.choice().plan?"退出计划模式":"Codex 计划模式",()=>{
         replace();c.togglePlan();
       });
       if(c.cwd()){
@@ -66,10 +71,11 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
         for(const m of (c.current()?.messages||[]).slice().reverse()){
           if(!["user","assistant"].includes(m.role)||c.owner(m.turn)!==c.goalId()||c.excluded().includes("t:"+m.turn))continue;
           const title=(m.role==="user"?"提问":"回答")+" #"+m.turn;
-          add(title+" · "+m.body.slice(0,36),"引用原文",()=>{
+          const preview=singleLine(m.body);
+          add(title+" · "+preview.slice(0,36),"引用原文",()=>{
             c.selection("reply-"+m.seq,title+" · 消息 "+m.seq,m.body,m.turn);
             if(c.materials().some(a=>a.selection==="reply-"+m.seq))replace();
-          },title+" "+m.body.slice(0,200));
+          },title+" "+preview.slice(0,200));
         }
       }
       if(!c.cwd())return rows.sort((a,b)=>a.score-b.score).slice(0,24);
@@ -85,7 +91,6 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
     }
     return rows.sort((a,b)=>a.score-b.score).slice(0,24);
   });
-  effect(()=>{word();current.set(0)});
   function recall(delta:number){
     const rows=c.current()?.turns||[];
     if(!rows.length||browsing<0&&delta<0)return;
@@ -95,7 +100,7 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
     const value=browsing<0?original:(turn.options.submitted||turn.prompt).split("\n\n[Legato 附件 · ")[0];
     c.draft.set(value);c.queue.set(false);place(value.length);
   }
-  effect(()=>{c.sid();browsing=-1;cursor.set(-1);dismissed.set("")});
+  effect(()=>{c.sid();browsing=-1});
   effect(()=>{
     if(!focused()||composing()||c.launcher()||c.queue()||c.pending()||c.modelOpen())return;
     const n=options().length;
@@ -115,13 +120,13 @@ export function suggestions(c:Client,input:()=>InputRef|undefined,focused:()=>bo
   const from=()=>Math.max(0,Math.min(current()-2,options().length-4));
   function Choices(){
     return <If when={open()&&(options().length||word()?.tag==="@")}>
-      <View style={{gap:2,padding:5,borderRadius:14,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
+      <View style={{gap:2,padding:5,borderRadius:radii.sheet,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
         <Each of={options().slice(from(),from()+4)}>{(v,i)=>
-          <View role="button" focusVisibleStyle={ring(true)} testID={"suggest-"+(from()+i())} onPress={()=>v().run()} accessibilityState={{selected:from()+i()===current()}}
-            style={{...row,...motion(90),paddingHorizontal:10,height:32,gap:8,borderRadius:9,backgroundColor:current()===from()+i()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
-            <Text style={{...text(13,500),flex:1,numberOfLines:1}}>{v().name}</Text>
+          <ActionButton variant="ghost" size="sm" testID={"suggest-"+(from()+i())} onPress={()=>v().run()} selected={from()+i()===current()}
+      style={[actionLayout.row, {...row,paddingHorizontal:10,height:32,gap:8,overflow:"hidden",backgroundColor:current()===from()+i()?t().faint:"transparent"}]}>
+            <Text style={{...text(13,500),flex:1,minWidth:0,numberOfLines:1}}>{singleLine(v().name)}</Text>
             <Text style={muted(12)}>{v().help}{current()===from()+i()?"   ↵":""}</Text>
-          </View>
+          </ActionButton>
         }</Each>
         <If when={word()?.tag==="@"}><References c={c} query={word()?.query} clear={()=>replace()}/></If>
       </View>

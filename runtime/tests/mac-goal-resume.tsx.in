@@ -8,7 +8,7 @@ test("restore tasks and remove selected material",async()=>{
  expect(app.value("id:composer")).toBe("记录登录接口的返回值");
  await click("goal-switch");await click("goal-switch-option-0");
  expect(app.shows("id:cite-issue-5-0")).toBe(false);
- await click("references");await click("stage-message");await click("send");
+ await click("send-options");await click("stage-message");await click("send");
  await click("goal-issue-3-0");await click("send");
  await click("add-to-queue");
  await app.type("id:composer","解释这行代码");await app.wait(450);

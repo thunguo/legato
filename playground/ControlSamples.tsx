@@ -1,8 +1,9 @@
-import {composerBody} from "../ui/design";
-import {Input} from "nsh/base";
-import {CapacityRing,composerSurface,PageHeading,StateLine} from "../ui/surfaces";
+import {actionLayout} from "../ui/design";
+import {Button as ActionButton} from "nsh-longbridge";
+import {InputGroup,InputGroupAddon,Textarea} from "nsh-longbridge";
+import {CapacityRing,PageHeading,StateLine} from "../ui/surfaces";
 import {View,Text,Overlay,signal,computed,cleanup,windowSize,type ViewRef} from "nsh";
-import {Icon,Button,IconButton,theme as t,muted,text,row,center,ring,motion} from "../ui/common";
+import { Icon, Button, IconButton, theme as t, muted, text, row, center } from "../ui/common";
 import {Segments,ObjectPreview} from "../ui/controls";
 import {menuTrigger,NavigationMenu} from "../ui/navigationMenu";
 import {lookup,SearchPanel,type SearchItem} from "../ui/searchPanel";
@@ -17,15 +18,13 @@ function MenuSample(p:Props & {id:string;corner?:boolean}){
   const names=()=>["我的工作空间",p.long?"Legato · 国际化与旧版桌面客户端兼容性验证":"Legato 设计组","个人研究"];
   const select=(index:number)=>{value.set(index);p.scene.record("切换",names()[index])};
   return <View style={{maxWidth:"100%",alignItems:"center"}}>
-    <View role="button" ref={menu.ref} testID={p.id} accessibilityLabel="切换工作空间"
-      accessibilityState={{expanded:menu.open(),hasPopup:true}}
-      onPress={menu.toggle} focusVisibleStyle={ring()} hoverStyle={{backgroundColor:t().hover}}
-      style={{...row,gap:10,maxWidth:"100%",height:36,borderRadius:10,paddingHorizontal:12,
-        backgroundColor:menu.open()?t().faint:t().raised,borderWidth:1,borderColor:t().border,...motion(100)}}>
+    <ActionButton variant="ghost" size="sm" ref={menu.ref} testID={p.id} accessibilityLabel="切换工作空间" onPress={menu.toggle} expanded={menu.open()} hasPopup={true}
+      style={[actionLayout.row, {...row,gap:10,maxWidth:"100%",height:36,paddingHorizontal:12,
+        backgroundColor:menu.open()?t().faint:t().raised,borderWidth:1,borderColor:t().border}]}>
       <Icon name="layers" size={16} color={t().copy}/>
       <If when={!p.corner}><Text style={{...text(13,530),flexShrink:1,numberOfLines:1}}>{names()[value()]}</Text>
         <Icon name="chevron_down" size={13}/></If>
-    </View>
+    </ActionButton>
     <If when={menu.open()}>
       <NavigationMenu trigger={menu} title="工作空间" width={277} items={[
         ...names().map((name,i)=>({id:"place-"+i,label:name,icon:i===1?"folder":"layers",selected:value()===i,
@@ -76,7 +75,7 @@ function Strips(p:Props){
       <Segments id="tabs" label="审查结果" tabs options={titles} selected={page()}
         change={i=>{page.set(i);p.scene.record("页签",titles[i])}}/>
       <View role="tabpanel" style={{...row,gap:7,paddingHorizontal:4}}>
-        <Icon name={["shield_check","file_diff","check"][page()]} size={15} color={t().green}/>
+        <Icon name={["shield_check","file_diff","check"][page()]} size={15} color={t().success}/>
         <Text style={text(13,450,t().copy)}>{["已完成兼容性审查","2 个文件有变更","8 项检查全部通过"][page()]}</Text>
       </View>
     </View>
@@ -144,12 +143,11 @@ function Search(p:Props){
   return <View style={{width:"100%",height:opened()?room():undefined,alignItems:"center",gap:18}}>
     <If when={opened()} else={
       <View style={{...center,gap:16}}>
-        <View role="button" ref={v=>anchor=v} testID="start-search" onPress={()=>opened.set(true)}
-          focusVisibleStyle={ring()} hoverStyle={{backgroundColor:t().fill}}
-          style={{...row,width:278,height:43,gap:9,paddingHorizontal:13,borderRadius:12,backgroundColor:t().raised,
-            borderWidth:1,borderColor:t().border,boxShadow:t().shadow}}>
+        <ActionButton variant="ghost" size="sm" ref={v=>anchor=v} testID="start-search" onPress={()=>opened.set(true)}
+      style={[actionLayout.square, {...row,width:278,height:43,gap:9,paddingHorizontal:13,backgroundColor:t().raised,
+            borderWidth:1,borderColor:t().border,boxShadow:t().shadow}]}>
           <Icon name="search" size={16}/><Text style={{...muted(13),flex:1}}>搜索会话、项目或消息</Text><Text style={muted()}>↵</Text>
-        </View>
+        </ActionButton>
         <View style={{...row,gap:8}}>
           <Button id="race" label="模拟乱序返回" action={race}/>
           <Button id="fail-search" label="模拟失败" action={()=>{fail.set(true);opened.set(true);query.set("兼容")}}/>
@@ -171,18 +169,16 @@ function Composition(p:Props){
   return <View style={{width:"100%",maxWidth:522,gap:14}}>
     <Segments compact id="sample-capacity" label="模拟容量" options={["正常","接近","超出","未知"]} selected={selection()}
       change={i=>{selection.set(i);p.scene.record("容量",meter().total+" / "+(meter().limit||"未知"))}}/>
-    <View style={composerSurface(focused(),false)}>
-      <View style={composerBody()}>
-        <Input multiline testID="sample-input" value={draft()} onChange={e=>draft.set(e.value)}
+    <InputGroup>
+        <Textarea accessibilityLabel="想从哪里开始？" testID="sample-input" value={draft()} onChange={e=>draft.set(e.value)}
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} placeholder="想从哪里开始？"
-          style={{height:54,...text(15),placeholderColor:t().muted,backgroundColor:"transparent",padding:6}}/>
-        <View style={{...row,gap:8,paddingHorizontal:4}}>
+          class="text-base" style={{minHeight:72,maxHeight:156}}/>
+        <InputGroupAddon align="blockEnd">
           <Icon name="codex" size={18}/><Text style={{...text(13,530),flex:1,numberOfLines:1}}>{p.long?"Codex · 兼容性检查与持续审查":"Codex"}</Text>
           <Text style={muted()}>{meter().total} / {meter().limit||"未知"}</Text>
           <CapacityRing total={meter().total} limit={meter().limit} unknown={!meter().limit}/>
-        </View>
-      </View>
-    </View>
+        </InputGroupAddon>
+    </InputGroup>
     <If when={selection()===2}><StateLine tone="waiting" title="预计超出 12 tokens" detail="核对固定材料和压缩范围"/></If>
   </View>;
 }

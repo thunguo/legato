@@ -9,9 +9,10 @@ test("review choices, task-local draft and explicit references",async()=>{
  await app.type("id:composer","只修第二条，保留旧接口");
  await click("send");await wait("goal-issue-3-0");await wait("goal-issue-5-0");await snap("Choices");
  await click("goal-issue-3-0");expect(app.value("id:composer")).toBe("只修第二条，保留旧接口");
- await click("references");await click("session-goals");
+ await click("more-options");await click("session-goals");
  await wait("goal-title");await app.wait(420);await app.type("id:goal-title","补写文档");await snap("Tasks");expect(app.value("id:goal-title")).toBe("补写文档");await click("goal-create");
  await wait("goal-switch");expect(app.value("id:composer")).toBe("");
+ await click("goal-edit");await wait("goal-title");await app.type("id:goal-title","接口文档");await click("goal-rename");await app.waitFor("接口文档");
  await app.type("id:composer","记录登录接口的返回值");await snap("Writing");
  await click("goal-switch");await click("goal-switch-option-0");
  expect(app.value("id:composer")).toBe("只修第二条，保留旧接口");

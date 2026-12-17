@@ -1,12 +1,16 @@
-import { View, Text, Canvas, signal, computed, effect, cleanup, openUrl, windowSize } from "nsh";
+import {radii} from "./design";
+import {Progress} from "nsh-longbridge";
+import { actionLayout } from "./design";
+import { Button as ActionButton } from "nsh-longbridge";
+import { View, Text, signal, computed, effect, cleanup, openUrl, windowSize } from "nsh";
 import { request, type Agent, type Capabilities, type Client, type Model, type QuotaWindow } from "./client";
-import {ring, center, dark, Icon, muted, row, text, theme as t } from "./common";
+import { center, Icon, muted, row, text, theme as t } from "./common";
 import { AgentMark } from "./agentMark";
 import { Score, StatusMark } from "./agentScore";
 import { money, quotaView, windowName } from "./quota";
 
 type Props={c:Client;agent:Agent;back:()=>void};
-const accent=()=>dark()?"#efa077":"#bc6035";
+const accent=()=>t().ink;
 const plan=(a:Agent)=>a.id==="codex"?["path","service","initialize","account","models"]:
   a.id==="claude"?["path","environment","bridge","account","models"]:
   a.protocol==="rpc"?["path","service","state","available","models"]:["path","service","acp","session","models"];
@@ -61,13 +65,12 @@ const elapsed=(n:number)=>n<1000?n+" ms":(n/1000).toFixed(2)+" s";
 
 export function Quiet(p:{id?:string;label:string;icon?:string;action:()=>void;primary?:boolean;disabled?:boolean}){
   const color=()=>p.primary?t().paper:t().muted;
-  return <View focusVisibleStyle={ring(true)} testID={p.id} role="button" accessibilityLabel={p.label} disabled={p.disabled} onPress={()=>p.action()}
-    style={{...row,...center,gap:6,height:p.primary?35:32,paddingHorizontal:p.primary?16:8,borderRadius:18,
-      backgroundColor:p.primary?t().ink:"transparent",opacity:p.disabled?0.5:1}}
-    hoverStyle={{backgroundColor:p.primary?t().copy:t().hover}}>
+  return <ActionButton variant={p.primary?"default":"ghost"} size="sm" testID={p.id} accessibilityLabel={p.label} disabled={p.disabled} onPress={()=>p.action()}
+      style={[actionLayout.square, {...row,...center,gap:6,height:p.primary?35:32,paddingHorizontal:p.primary?16:8,
+      backgroundColor:p.primary?t().ink:"transparent",opacity:p.disabled?0.5:1}]}>
     <If when={p.icon}><Icon name={p.icon!} size={14} color={color()}/></If>
     <Text style={text(13,p.primary?510:430,color())}>{p.label}</Text>
-  </View>;
+  </ActionButton>;
 }
 
 function liveQuota(read:()=>Capabilities|undefined){
@@ -90,19 +93,10 @@ function Balance(p:{windows:QuotaWindow[];compact?:boolean;listWidth?:number}){
         return <View style={{...row,gap:large()?7:5}}>
           <Text style={muted(large()?13:12,450)}>{windowName(q().minutes)}</Text>
           <If when={bar()>0}>
-            <Canvas style={{width:bar(),height:large()?15:12}} draw={(g,{width,height})=>{
-              const ticks=large()?18:12, pitch=width/ticks, fill=ticks*q().remaining/100;
-              const shade=low()?t().orange:dark()?"#c9ced6":"#555f70";
-              for(let j=0;j<ticks;j++){
-                const portion=Math.min(1,Math.max(0,fill-j));
-                const h=height-(j%3===0?0:2);
-                g.beginPath();g.roundRect(j*pitch+.45,(height-h)/2,pitch-.95,h,1.4);
-                g.fillStyle=t().border;g.fill();
-                if(portion>0){g.globalAlpha=portion;g.fillStyle=shade;g.fill();g.globalAlpha=1}
-              }
-            }}/>
+            <Progress value={q().remaining} accessibilityLabel={windowName(q().minutes)+"剩余 "+q().remaining+"%"}
+              style={{width:bar()}} indicatorStyle={{backgroundColor:low()?t().warning:t().primary}}/>
           </If>
-          <Text style={text(large()?15:p.listWidth?14:12,550,low()?t().orange:t().ink)}>{q().remaining+"%"}</Text>
+          <Text style={text(large()?15:p.listWidth?14:12,550,low()?t().warning:t().ink)}>{q().remaining+"%"}</Text>
         </View>
       }}</Each>
   </View>;
@@ -111,9 +105,9 @@ function Balance(p:{windows:QuotaWindow[];compact?:boolean;listWidth?:number}){
 function Credits(p:{view:ReturnType<typeof quotaView>;list?:boolean}){
   return <View style={{...row,gap:10,maxWidth:"100%",flexWrap:p.list?"nowrap":"wrap"}}>
     <Each of={p.view.balances}>{b=>
-      <Text style={{...text(p.list?15:14,550,!b().amount||p.view.unavailable?t().orange:t().ink),numberOfLines:1,flexShrink:1}}>{money(b())}</Text>
+      <Text style={{...text(p.list?15:14,550,!b().amount||p.view.unavailable?t().warning:t().ink),numberOfLines:1,flexShrink:1}}>{money(b())}</Text>
     }</Each>
-    <If when={!p.list&&p.view.unavailable}><Text style={text(12,470,t().orange)}>不可用</Text></If>
+    <If when={!p.list&&p.view.unavailable}><Text style={text(12,470,t().warning)}>不可用</Text></If>
   </View>;
 }
 
@@ -129,8 +123,8 @@ export function AgentRow(p:{agent:Agent;open:()=>void;width:number}){
   const hint=()=>kind()==="client"?"已安装桌面应用，缺少命令行工具":kind()==="found"?"已发现本机入口，点击检查连接":a().cap?.reason||label();
   const quota=liveQuota(()=>kind()==="ready"?a().cap:undefined);
   const description=()=>[a().title,label(),quota().hint].filter(Boolean).join("，");
-  return <View focusVisibleStyle={ring(true)} testID={"agent-"+a().id} role="button" accessibilityLabel={description()} onPress={()=>p.open()}
-    style={{...row,paddingHorizontal:narrow()?7:11,height:windowSize().height<680?46:56,borderRadius:12}} hoverStyle={{backgroundColor:t().hover}}>
+  return <ActionButton variant="ghost" size="sm" testID={"agent-"+a().id} accessibilityLabel={description()} onPress={()=>p.open()}
+      style={[actionLayout.row, {...row,paddingHorizontal:narrow()?7:11,height:windowSize().height<680?46:56}]}>
     <View style={{...row,gap:narrow()?8:12,flex:1,minWidth:0}}>
       <AgentMark id={a().id} size={24}/>
       <Text style={{...text(14,520),numberOfLines:1,flex:1}}>{a().title}</Text>
@@ -145,18 +139,18 @@ export function AgentRow(p:{agent:Agent;open:()=>void;width:number}){
     <View style={{...row,justifyContent:"flex-end",gap:narrow()?8:12,...(narrow()?{width:102}:{flex:1})}}>
       <View testID={"status-"+a().id} tooltip={hint()} style={{...row,gap:narrow()?5:7,height:32}}>
         <StatusMark kind={kind()}/>
-        <Text style={{...text(13,460,kind()==="ready"?t().green:t().muted),width:56,numberOfLines:1}}>{label()}</Text>
+        <Text style={{...text(13,460,kind()==="ready"?t().success:t().muted),width:56,numberOfLines:1}}>{label()}</Text>
       </View>
       <Icon name="chevron_right" size={14}/>
     </View>
-  </View>;
+  </ActionButton>;
 }
 
 function ModelTags(p:{models:Model[]}){
   const models=computed(()=>displayModels(p.models)),all=signal(false);
   return <View testID="agent-models" style={{...row,flexWrap:"wrap",gap:7,paddingLeft:38,paddingBottom:10,paddingTop:1}}>
     <Each of={all()?models():models().slice(0,12)} key={m=>m.id}>{m=>
-      <View tooltip={m().id} style={{paddingHorizontal:11,paddingVertical:5,borderRadius:14,backgroundColor:t().fill,maxWidth:"100%"}}>
+      <View tooltip={m().id} style={{paddingHorizontal:11,paddingVertical:5,borderRadius:radii.sheet,backgroundColor:t().fill,maxWidth:"100%"}}>
         <Text style={{...text(12,440,t().copy),lineHeight:16}}>{m().title||m().id}</Text>
       </View>
     }</Each>
@@ -213,22 +207,22 @@ function Logs(p:{a:Agent;cap:Capabilities;back:()=>void}){
       <Each of={plan(p.a)}>{k=>{
         const entry=()=>steps().find(s=>s.key===k()),shown=()=>open().includes(k());
         return <View style={{borderTopWidth:1,borderColor:t().line}}>
-          <View focusVisibleStyle={ring(true)} testID={"log-"+k()} role="button" disabled={!entry()} onPress={()=>open.set(shown()?open().filter(x=>x!==k()):[...open(),k()])}
-            style={{...row,height:50,gap:10}}>
+          <ActionButton variant="ghost" size="sm" testID={"log-"+k()} disabled={!entry()} onPress={()=>open.set(shown()?open().filter(x=>x!==k()):[...open(),k()])}
+      style={[actionLayout.row, {...row,height:50,gap:10}]}>
             <If when={entry()} else={<View style={{width:15,height:1,backgroundColor:t().border}}/>}>
-              <Icon name={entry()?.ok?"check":"circle_alert"} size={15} color={entry()?.ok?t().green:accent()}/>
+              <Icon name={entry()?.ok?"check":"circle_alert"} size={15} color={entry()?.ok?t().success:accent()}/>
             </If>
             <Text style={{...text(14,510,entry()?t().ink:t().muted),flex:1}}>{titles[k()][0]}</Text>
             <Text style={muted(12)}>{entry()?elapsed(entry()!.ms):"未执行"}</Text>
             <If when={entry()}><Icon name={shown()?"chevron_down":"chevron_right"} size={13}/></If>
-          </View>
+          </ActionButton>
           <If when={shown()?entry():undefined}>{step=>
             <View style={{marginLeft:25,paddingBottom:19,gap:12}}>
               <View style={{borderLeftWidth:1,borderColor:t().border,paddingLeft:14,gap:8}}>
                 <Each of={step().output?["执行","返回"]:["执行"]}>{label=>
                   <View style={{...row,alignItems:"flex-start",gap:12}}>
                     <Text style={{...muted(),lineHeight:19}}>{label()}</Text>
-                    <Text style={{...text(12,400,label()==="执行"?t().copy:step().ok?t().green:accent()),fontFamily:"Menlo",lineHeight:19,flex:1}}>
+                    <Text style={{...text(12,400,label()==="执行"?t().copy:step().ok?t().success:accent()),fontFamily:"Menlo",lineHeight:19,flex:1}}>
                       {label()==="执行"?step().command:JSON.stringify(step().output,null,2)}
                     </Text>
                   </View>
@@ -257,7 +251,7 @@ export function AgentChecks(p:Props){
   const logs=signal(false), remove=signal(false),width=signal(640);
   const busy=()=>cap().state==="checking",ready=()=>cap().state==="ready";
   const kind=()=>ready()&&limited()?"limited":cap().issue==="missing"?"missing":cap().state;
-  const color=()=>kind()==="ready"?t().green:busy()?t().blue:kind()==="limited"?t().orange:accent();
+  const color=()=>kind()==="ready"?t().success:busy()?t().primary:kind()==="limited"?t().warning:accent();
   const stepHeight=()=>windowSize().height<680?44:50;
   const stages=plan(p.agent);
   let alive=true, timer:number|undefined;
@@ -295,13 +289,13 @@ export function AgentChecks(p:Props){
             <If when={ready()}><Quiet id={"probe-"+id} label="重新检查" icon="rotate_ccw" action={()=>void check()}/></If>
             <Quiet id="agent-logs-open" label="检查日志" icon="file_diff" disabled={busy()||!cap().steps?.length} action={()=>logs.set(true)}/>
           </View>
-          <View style={{...row,gap:15,marginVertical:7}}>
+          <View style={{...row,gap:16,marginVertical:20}}>
             <AgentMark id={id} size={width()<470?36:44}/>
             <View style={{gap:7,maxWidth:"54%"}}>
               <Text style={{...text(width()<470?23:29,560),letterSpacing:-.85,numberOfLines:1}}>{p.agent.title}</Text>
               <View style={{...row,gap:6}}><StatusMark kind={kind()}/><Text style={text(13,480,color())}>{kind()==="limited"?labels.limited:status(cap())}</Text></View>
             </View>
-            <Score id={id}/>
+            <Score done={stages.filter(k=>cap().steps?.some(step=>step.key===k)).length} total={stages.length} pending={busy()}/>
           </View>
           <Each of={stages}>{(k,i)=>{
             const entry=()=>cap().steps?.find(x=>x.key===k());
@@ -312,17 +306,17 @@ export function AgentChecks(p:Props){
             return <View testID={"check-"+k()}>
               <If when={i()<stages.length-1}>
                 <View style={{position:"absolute",left:11,width:1,top:stepHeight()/2+15,bottom:15-stepHeight()/2,
-                  backgroundColor:ok()?(dark()?"#345e50":"#c2e6d8"):t().border}}/>
+                  backgroundColor:ok()?(t().success+"44"):t().border}}/>
               </If>
               <View style={{...row,height:stepHeight(),gap:15}}>
                 <View style={{...center,width:23}}>
                   <If when={ok()} else={
-                    <View style={{...center,width:15,height:15,borderRadius:8,borderWidth:1,borderColor:failed()?accent():running()?t().blue:t().border}}>
-                      <If when={running()||failed()}><View style={{width:9,height:9,borderRadius:5,backgroundColor:failed()?accent():t().blue}}/></If>
+                    <View style={{...center,width:15,height:15,borderRadius:radii.field,borderWidth:1,borderColor:failed()?accent():running()?t().primary:t().border}}>
+                      <If when={running()||failed()}><View style={{width:9,height:9,borderRadius:radii.round,backgroundColor:failed()?accent():t().primary}}/></If>
                     </View>
                   }>
-                    <View style={{...center,width:20,height:20,borderRadius:10,backgroundColor:dark()?"#203f35":"#e6f5ed"}}>
-                      <Icon name="check" size={13} color={t().green}/>
+                    <View style={{...center,width:20,height:20,borderRadius:radii.sheet,backgroundColor:t().success+"18"}}>
+                      <Icon name="check" size={13} color={t().success}/>
                     </View>
                   </If>
                 </View>

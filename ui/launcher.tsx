@@ -1,5 +1,5 @@
-import {signal,computed,windowSize} from "nsh";
-import {Dialog} from "nsh/base";
+import { signal, computed, windowSize } from "nsh";
+import { Dialog, DialogContent } from "nsh-longbridge";
 import {type Client,request,folderName} from "./client";
 import {SearchPanel,lookup,type SearchItem} from "./searchPanel";
 
@@ -10,6 +10,7 @@ export function Launcher(p:{c:Client}){
  const search=computed(()=>c.launcher()==="search");
  const args={root,cwd:root,_space:space,session};
  const close=()=>c.launcher.set("");
+ const nested=signal(false);
  const repo=(name:string,oid="")=>{c.go("chat");c.repoPage.set(name);c.commitJump.set(oid);c.show("git")};
  const files=lookup<string>(()=>!search()&&root?root:"",async()=>{
    try{return await request<string[]>("git",{...args,action:"files"})}
@@ -33,7 +34,18 @@ export function Launcher(p:{c:Client}){
     else list.push({id,title,kind,run});
   };
   if(!only()&&!search()){
-   add("新会话","⌘N",()=>c.switchTo(0,root));
+   add("新会话","⌘N",()=>c.switchTo(0,null));
+   if(root)add("在当前项目新建会话","项目",()=>c.switchTo(0,root));
+   if(session){
+    add("任务与进度","当前会话",()=>{c.go("chat");c.organizer.set("goals")});
+    add("查看步骤与接管设置","当前会话",()=>{c.go("chat");c.organizer.set("tasks")});
+    add("消息队列","当前会话",()=>{c.go("chat");c.organizer.set("queue")});
+    add("分支与检查点","恢复",()=>c.manage("检查点"));
+    add("关联项目","当前会话",()=>c.manage());
+   }
+   add("创建自动化草稿","自动化",c.createRule);
+   add("刷新本机工具","执行者",()=>void c.refresh(true));
+   add("本轮上下文","⇧⌘I",()=>{c.go("chat");c.inspector()});
    add("收件箱","⌘I",()=>c.go("inbox"));
    add("新建工作流","画布",()=>c.planWith(0));
    if(root){
@@ -72,13 +84,14 @@ export function Launcher(p:{c:Client}){
    for(const source of [messages,files,history])if(source.failed())source.retry();
  }
  // Dialog traps Tab and restores the previous focus. The search field owns Escape during IME.
- return <Dialog accessibilityLabel={search()?"搜索":"命令面板"} closeOnEscape={false}
-   animation="none" onOpenChange={e=>{if(!e.open)close()}} backdropStyle={{backgroundColor:"#00000025"}}
-   style={{position:"absolute",top:Math.min(128,windowSize().height*0.13),left:12,right:12,alignItems:"center"}}>
-   <SearchPanel id={search()?"query":"palette-query"} query={query} items={items()} close={close}
+ return <Dialog accessibilityLabel={search()?"搜索":"命令面板"} closeOnEscape={!nested()}
+   open onOpenChange={e=>{if(!e.open)close()}}>
+   <DialogContent placement="top" showCloseButton={false} style={{width:Math.min(554,windowSize().width-24),padding:0}}>
+   <SearchPanel id={search()?"query":"palette-query"} query={query} items={items()} close={close} nested={nested.set}
      placeholder={only()?"搜索项目文件":search()?"搜索会话、项目或消息":"搜索命令、会话、文件或提交"}
      scopes={only()?[]:search()?["会话","项目","消息"]:["命令","会话","项目","消息","工作流",...(root?["文件","提交"]:[])]}
      empty={only()?root?"暂无可打开的文件":"请先选择项目":undefined}
      busy={messages.busy()||files.busy()||history.busy()} error={error()} retry={retry}/>
+   </DialogContent>
  </Dialog>;
 }

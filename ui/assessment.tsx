@@ -1,10 +1,13 @@
+import { radii, actionLayout } from "./design";
+import { Checkbox, Button as ActionButton, Textarea, Input } from "nsh-longbridge";
+
 import {StateLine} from "./surfaces";
-import {View,Text,Scroll,signal,computed,untracked,cleanup,effect,type ScrollRef} from "nsh";
-import {Input} from "nsh/base";
+import { View, Text, Scroll, signal, computed, untracked, cleanup, effect, type ScrollRef } from "nsh";
+
 import {type Client,nameOf,request,states,type State,folderName} from "./client";
 import {Answer} from "./team";
 import {Selector} from "./navigationMenu";
-import {ring,Button,Icon,IconButton,muted,row,text,theme as t} from "./common";
+import { Button, Icon, IconButton, muted, row, text, theme as t } from "./common";
 import {Note,field,Option} from "./deliveryControls";
 
 type Profile={lead:string;rev:number;team:{harness:string;role:string}[]};
@@ -16,7 +19,7 @@ type Evidence={kind:string;turn:number;harness:string;state:State;point:number;s
 type History={rev:number;items:Standard[];members:number[];flags:Record<string,{state:string;turn?:number}>};
 type Report={doc:History;profile:Profile;items:Standard[];jobs:Evidence[];checks:{label:string;ok:number;turn:number;point:number;stale:boolean}[]};
 const labels:Record<string,string>={stale:"需复验",open:"待验证",manual:"人工确认",running:"验证中",unknown:"未能验证",failed:"验证失败",passed:"检查通过"};
-const statusColor=(status:string)=>["passed","manual"].includes(status)?t().green:["failed","stale","unknown"].includes(status)?t().orange:t().muted;
+const statusColor=(status:string)=>["passed","manual"].includes(status)?t().success:["failed","stale","unknown"].includes(status)?t().warning:t().muted;
 const running=(j:Evidence)=>["queued","running","waiting","blocked"].includes(j.state);
 const group=(jobs:Evidence[],batch:string)=>{
  const slots=new Map<number,Evidence>();
@@ -30,11 +33,12 @@ function Reviewer(p:{c:Client;id:string;current:string;set:(v:string)=>void}){
 function Raw(p:{job:Evidence}){
  const open=signal(false);
  return <View style={{gap:5}}>
-   <If when={p.job.error}><Text style={text(12,500,t().orange)}>{p.job.error}</Text></If>
+   <If when={p.job.error}><Text style={text(12,500,t().warning)}>{p.job.error}</Text></If>
    <If when={p.job.reply}>
-    <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.update(v=>!v)} style={{...row,gap:4,paddingVertical:4}}>
+    <ActionButton variant="ghost" size="sm" onPress={()=>open.update(v=>!v)}
+      style={[actionLayout.row, {...row,gap:4,paddingVertical:4}]}>
      <Icon name={open()?"chevron_down":"chevron_right"} size={12}/><Text style={muted(12)}>#{p.job.turn} 原文 · 检查点 {p.job.point}</Text>
-    </View>
+    </ActionButton>
     <If when={open()}><Note body={p.job.reply||""}/></If>
    </If>
  </View>;
@@ -63,7 +67,13 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
  const total=computed(()=>items().filter(i=>i.status==="passed"||i.status==="manual").length);
  const opts=()=>({_space:space,session:sid,turn});
  const status=(j:Evidence)=>running(j)?states[j.state]:j.state!=="done"?states[j.state]:j.stale||j.oldSpec?"依据已变化":j.pass===true?"未发现问题":j.pass===false?"有意见":"待核对原文";
+ const reviewing=()=>jobs().some(j=>j.kind==="review"&&running(j));
  const activeEntry=computed(()=>data()?.doc.members||[turn]);
+ const other=computed(()=>{
+   const authors=activeEntry().map(id=>c.current()?.turns.find(v=>v.turn===id)?.harness);
+   if(authors.some(h=>!h))return "";
+   return c.agents().find(h=>!authors.includes(h)&&!c.unavailable(h))||"";
+ });
  const related=computed(()=>c.stream().filter(x=>["done","failed","cancelled","unknown"].includes(x.state)&&x.turn!==turn).reverse());
  let closed=false,serial=0,scroll:ScrollRef|undefined;
  const top=()=>requestAnimationFrame(()=>scroll?.scrollTo({y:0,animated:false}));
@@ -82,7 +92,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
     const first=!data();data.set(res);err.set("");
     if(first||reset)profile.set(res.profile);
     if(!batch()||reset)batch.set(batches()[0]||"");
-    if(first)config.set(!batches().length);
+    if(first)config.set(false);
    }catch(e){if(ticket===serial)err.set((e as Error).message)}
  }
  async function act(action:string,extra:object={},done?:()=>void){
@@ -141,10 +151,11 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
  cleanup(()=>{closed=true;serial++;clearInterval(poll)});
  return <View style={{flex:1,minHeight:0}}>
    <View style={{...row,gap:6,paddingHorizontal:13,paddingVertical:9}}>
-     <View focusVisibleStyle={ring(true)} role="button" testID="outcome-members" onPress={()=>links.update(v=>!v)} style={{...row,gap:4,flex:1,padding:4}}>
+     <ActionButton variant="ghost" size="sm" testID="outcome-members" onPress={()=>links.update(v=>!v)}
+      style={[actionLayout.row, {...row,gap:4,flex:1,padding:4}]}>
       <Text style={{...muted(12,500),flexShrink:1,numberOfLines:1}}>{folderName(c.cwd()||"")+" · "+activeEntry().length+" 轮材料"}</Text><Icon name="chevron_down" size={12}/>
-     </View>
-     <If when={p.review}><Button id="review-config" label={config()?"收起配置":"配置审查"} action={()=>configure()}/></If>
+     </ActionButton>
+     <If when={p.review}><Button id="review-config" label={config()?"收起分工":"分工审查…"} action={()=>configure()}/></If>
      <IconButton id="outcome-refresh" icon="rotate_ccw" label="重新核对当前版本" size={14} action={()=>{message.set("");if(!busy()){if(data())c.resultPulse.update(v=>v+1);else void read()}}}/>
    </View>
    <If when={links()}>
@@ -155,7 +166,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
      <Each of={activeEntry().filter(x=>x!==turn)}>{x=><Option label={"#"+x()+"  "+c.stream().find(v=>v.turn===x())?.prompt.slice(0,54)} hint="移除" action={()=>toggleLink(x())}/>}</Each>
     </Scroll>
    </If>
-   <If when={err()||message()}><Text style={{...text(12,500,err()?t().orange:t().muted),paddingHorizontal:16,paddingBottom:8}}>{err()||message()}</Text></If>
+   <If when={err()||message()}><Text style={{...text(12,500,err()?t().warning:t().muted),paddingHorizontal:16,paddingBottom:8}}>{err()||message()}</Text></If>
    <If when={jobs().some(j=>j.state==="waiting")}><Button label="前往收件箱处理" action={()=>c.openInbox({turn:jobs().find(j=>j.state==="waiting")?.turn})}/></If>
    <Scroll ref={r=>scroll=r} style={{flex:1}} contentStyle={{paddingHorizontal:16,paddingBottom:28,gap:13}}>
     <If when={data()}>{report=><View style={{gap:13}}>
@@ -166,17 +177,18 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
       </View>
       <If when={!items().length}><Text style={{...muted(13),lineHeight:20}}>写下你希望验证的结果，或请主执行者从本次需求中提取。任务清单的勾选只记录进度。</Text></If>
       <If when={editor()}>
-       <Input testID="standard-input" multiline value={input()} onChange={e=>input.set(e.value)} placeholder="例如，旧客户端仍可登录" style={field(68)}/>
+       <Textarea accessibilityLabel="验收标准" testID="standard-input" value={input()} onChange={e=>input.set(e.value)} placeholder="例如，旧客户端仍可登录" style={field(68)}/>
        <View style={{...row,gap:6,justifyContent:"flex-end"}}><Button label="取消" action={()=>editor.set("")}/><Button primary id="standard-save" label="保存" disabled={busy()||!input().trim()} action={saveItem}/></View>
       </If>
       <Each of={items()} key={i=>i.id}>{it=>
         <View style={{gap:8,borderBottomWidth:1,borderColor:t().line,paddingBottom:12}}>
-         <View focusVisibleStyle={ring(true)} role="button" testID={"standard-"+it().id} onPress={()=>toggle(it().id)} style={{...row,gap:8,paddingVertical:4}}>
+         <ActionButton variant="ghost" size="sm" testID={"standard-"+it().id} onPress={()=>toggle(it().id)}
+      style={[actionLayout.row, {...row,gap:8,paddingVertical:4}]}>
           <Icon name={["passed","manual"].includes(it().status)?"check":"circle_alert"} size={14} color={statusColor(it().status)}/>
           <Text style={{...text(13,500),lineHeight:20,flex:1}}>{it().title}</Text>
           <Text style={text(11,500,statusColor(it().status))}>{label(it())}</Text>
           <Icon name={detail()===it().id?"chevron_down":"chevron_right"} size={12}/>
-         </View>
+         </ActionButton>
          <If when={it().status==="stale"}><StateLine icon="circle_alert" tone="waiting" title="需要复验" detail="标准或文件已变化，请按当前版本重新检查。"/></If>
          <If when={detail()===it().id}>
           <View style={{...row,gap:5,flexWrap:"wrap"}}>
@@ -190,10 +202,10 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
            <Button id="verify-run" label="补充验证" disabled={!command()||busy()||it().status==="running"} action={()=>void act("check",{item:it().id,command:command()})}/>
           </View>
           <Text style={{...muted(11),lineHeight:17}}>在当前项目中执行，按权限申请批准。检查通过仅代表所选命令成功，请核对测试覆盖范围。</Text>
-          <Input testID="sign-reason" value={criteriaNote()} placeholder="也可记录手工验收依据…" onChange={e=>criteriaNote.set(e.value)} style={field()}/>
+          <Input accessibilityLabel="手工验收依据" cleanable={false} testID="sign-reason" value={criteriaNote()} placeholder="也可记录手工验收依据…" onChange={e=>criteriaNote.set(e.value)} style={field()}/>
           <Button id="sign-standard" label="记录人工确认" disabled={!criteriaNote().trim()||busy()||it().status==="running"} action={()=>void act("sign",{item:it().id,note:criteriaNote()},()=>criteriaNote.set(""))}/>
           <Each of={result(it())} key={v=>v.point}>{job=>
-           <View style={{gap:5,padding:10,borderRadius:9,backgroundColor:t().fill}}>
+           <View style={{gap:5,padding:10,borderRadius:radii.field,backgroundColor:t().fill}}>
             <Text style={muted(11,550)}>V{job().meta.revision} · 检查点 {job().point} · {job().stale||it().rev!==job().meta.revision?"历史依据":job().kind==="sign"?"人工确认":job().empty?"未发现用例":states[job().state]}</Text>
             <Note body={job().note||job().test?.body||job().error||job().meta.command||""}/>
            </View>
@@ -208,7 +220,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
       <If when={items().length}>
         <Option id="by-standard" label="按这些标准继续…" hint={nameOf(leader())} action={()=>proceed.update(v=>!v)}/>
         <If when={proceed()}>
-         <Input testID="next-requirement" value={instruction()} onChange={e=>instruction.set(e.value)} style={field()} placeholder="补充本轮要求…"/>
+         <Input accessibilityLabel="补充本轮要求…" cleanable={false} testID="next-requirement" value={instruction()} onChange={e=>instruction.set(e.value)} style={field()} placeholder="补充本轮要求…"/>
          <View style={{...row,gap:6,flexWrap:"wrap"}}>
           <Button label="只读讨论" disabled={busy()||!instruction().trim()} action={()=>void act("discuss",{note:instruction(),harness:leader()},()=>{instruction.set("");proceed.set(false)})}/>
           <Button label="继续实施 · 询问" disabled={busy()} action={()=>void act("fix",{note:instruction().trim()||"请核对并完成未满足的要求。",harness:leader()},()=>{instruction.set("");proceed.set(false)})}/>
@@ -229,12 +241,25 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
       }</Each>
       <If when={report().checks.length}>
        <Text style={text(14,550)}>原始命令记录</Text>
-       <Each of={report().checks}>{v=><Text style={text(12,500,v().stale||!v().ok?t().orange:t().green)}>{v().stale?"需复验 · ":""}{v().ok?"当时成功":"当时失败"} · {v().label}</Text>}</Each>
+       <Each of={report().checks}>{v=><Text style={text(12,500,v().stale||!v().ok?t().warning:t().success)}>{v().stale?"需复验 · ":""}{v().ok?"当时成功":"当时失败"} · {v().label}</Text>}</Each>
       </If>
       <Option id="outcome-history" label="查看验收历史" hint={"V"+report().doc.rev} action={()=>void historyList()}/>
       <If when={showOld()}><Each of={history()}>{h=><Note body={"V"+h().rev+" · "+h().members.map(v=>"#"+v).join("、")+"\n"+h().items.map(i=>i.title).join("\n")}/>}</Each></If>
      </If>
      <If when={p.review}>
+      <If when={!config()&&!team().length&&data()}>
+       <View style={{gap:9,paddingVertical:8}}>
+        <Text style={text(15,600)}>审查当前版本</Text>
+        <If when={other()} else={<Text style={muted(13)}>没有可直接选用的其他执行者。可在分工审查中自行指定。</Text>}>
+         <Text style={{...muted(12),lineHeight:18}}>{"第 "+activeEntry().join("、")+" 轮的需求、修改和验证记录 · 只读 · 1 次调用"}</Text>
+         <View style={row}>
+          <Button id="quick-review" label={"让 "+nameOf(other())+" 审查"} primary disabled={busy()||reviewing()} action={()=>{
+           const h=other();if(h&&!reviewing())void act("review",{profile:{...profile(),lead:h,team:[{harness:h,role:"兼容性、行为变化与测试缺口"}]}},()=>chooseGroup(""));
+          }}/>
+         </View>
+        </If>
+       </View>
+      </If>
       <If when={config()}>
        <Text style={text(16,600)}>分工审查</Text>
        <Text style={{...muted(12),lineHeight:18}}>各自只读审查相同版本的需求、修改与验证记录。汇总时再调用主执行者，原始意见始终可查。</Text>
@@ -245,7 +270,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
           <View style={{flex:1}}/>
           <If when={profile().team.length>1}><IconButton icon="x" label="移除审查方" action={()=>profile.update(x=>({...x,team:x.team.filter((_,i)=>i!==k())}))}/></If>
          </View>
-         <Input testID={"review-role-"+k()} value={member().role} placeholder="审查重点" onChange={e=>setMember(k(),{role:e.value})} style={field()}/>
+         <Input accessibilityLabel="审查重点" cleanable={false} testID={"review-role-"+k()} value={member().role} placeholder="审查重点" onChange={e=>setMember(k(),{role:e.value})} style={field()}/>
         </View>
        }</Each>
        <View style={{...row,gap:5,flexWrap:"wrap"}}>
@@ -256,7 +281,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
        <View style={{...row,gap:6,flexWrap:"wrap",paddingBottom:14,borderBottomWidth:1,borderColor:t().line}}>
         <Button id="save-reviewers" label="保存到项目" disabled={busy()} action={()=>void act("profile",{profile:profile()},()=>message.set("已保存分工，持续审查设置保持不变"))}/>
         <View style={{flex:1}}/>
-        <Button id="start-reviewers" label={"发起 "+profile().team.length+" 份审查"} primary disabled={busy()||jobs().some(j=>j.kind==="review"&&running(j))} action={()=>void act("review",{profile:profile()},()=>{config.set(false);chooseGroup("")})}/>
+        <Button id="start-reviewers" label={"发起 "+profile().team.length+" 份审查"} primary disabled={busy()||reviewing()} action={()=>void act("review",{profile:profile()},()=>{config.set(false);chooseGroup("")})}/>
        </View>
       </If>
       <Each of={c.data().reviews.filter(r=>activeEntry().includes(r.origin)&&r.owner===sid)}>{r=>
@@ -271,7 +296,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
         <Text style={{...muted(12),flex:1}}>{outdated()?"代码或要求已变化，请重新审查后再修复":incomplete()?"等待各方有效结果，已有原文仍可查看":displayed().length+" 条原始意见"}</Text>
         <Button id="merge-reviews" label={"请 "+nameOf(team()[0]?.meta.lead||"")+" 汇总"} disabled={busy()||incomplete()} action={()=>void act("merge",{batch:batch()})}/>
        </View>}>{m=>
-        <View style={{gap:7,padding:12,borderRadius:10,backgroundColor:t().fill}}>
+        <View style={{gap:7,padding:12,borderRadius:radii.sheet,backgroundColor:t().fill}}>
           <Text style={text(13,550)}>{nameOf(m().harness)} · {m().stale||m().oldSpec?"历史汇总":running(m())?"正在汇总":"汇总与分歧"}</Text>
           <If when={m().reply}><Answer body={m().reply||""}/></If>
           <If when={m().error}><Note body={m().error||""}/><Button label="重试汇总" disabled={busy()||incomplete()} action={()=>void act("merge",{batch:batch()})}/></If>
@@ -281,25 +306,21 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
         <View style={{gap:8,paddingTop:13,borderTopWidth:1,borderColor:t().line}}>
          <View style={{...row,gap:7}}>
           <Icon name={j().harness} size={17}/><Text style={{...text(13,600),flex:1}}>{nameOf(j().harness)}</Text>
-          <Text style={text(11,500,j().pass===true&&!j().oldSpec&&!j().stale?t().green:t().muted)}>{status(j())}</Text>
+          <Text style={text(11,500,j().pass===true&&!j().oldSpec&&!j().stale?t().success:t().muted)}>{status(j())}</Text>
          </View>
          <Text style={muted(12)}>{j().meta.role}</Text>
          <If when={j().summary}><Note body={j().summary||""}/></If>
          <Each of={j().issues||[]} key={i=>i.id}>{i=>{
            const flag=()=>report().doc.flags[i().id];
            return <View style={{gap:6,paddingVertical:5}}>
-            <View focusVisibleStyle={ring(true)} role="button" testID={"issue-pick-"+i().id} onPress={()=>toggleIssue(i().id)} style={{...row,gap:8,alignItems:"flex-start"}}>
-              <View style={{height:15,width:15,marginTop:2,borderRadius:4,borderWidth:1,borderColor:t().border,backgroundColor:selected().includes(i().id)?t().blue:t().paper}}>
-               <If when={selected().includes(i().id)}><Icon name="check" size={13} color={t().paper}/></If>
-              </View>
-              <Text style={{...text(13,450),lineHeight:20,flex:1}}>{i().message}</Text>
-            </View>
+            <Checkbox testID={"issue-pick-"+i().id} checked={selected().includes(i().id)} onChange={()=>toggleIssue(i().id)}>{i().message}</Checkbox>
             <View style={{...row,marginLeft:23,gap:6,flexWrap:"wrap"}}>
-              <Text style={text(11,500,t().orange)}>{i().severity||"意见"} · {i().id}</Text>
+              <Text style={text(11,500,t().warning)}>{i().severity||"意见"} · {i().id}</Text>
               <If when={i().version&&i().line}>
-               <View focusVisibleStyle={ring(true)} role="button" onPress={()=>c.locate(c.cwd()!,i().path,i().line,i().version,i().message)} style={{flexShrink:1}}>
-                <Text style={{...text(12,500,t().blue),numberOfLines:1}}>{i().path} · L{i().line} ↗</Text>
-               </View>
+               <ActionButton variant="ghost" size="sm" onPress={()=>c.locate(c.cwd()!,i().path,i().line,i().version,i().message)}
+      style={[actionLayout.stack, {flexShrink:1}]}>
+                <Text style={{...text(12,500,t().primary),numberOfLines:1}}>{i().path} · L{i().line} ↗</Text>
+               </ActionButton>
               </If>
               <Selector id={"flag-"+i().id} plain label={flag()?.state==="ignore"?"已忽略":flag()?.state==="resolved"?"人工关闭":flag()?.state==="fix"?"修复 #"+flag()?.turn:"待处理"} options={()=>[["open","重新打开"],["ignore","忽略"],["resolved","人工关闭"]].map(([state,label])=>({label,onSelect:()=>void act("flag",{issue:i().id,state})}))}/>
             </View>
@@ -324,8 +345,8 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
         <Reviewer c={c} id="issue-target" current={target()} set={target.set}/>
         <IconButton label="取消选择" icon="x" action={()=>pickIssues([])}/>
       </View>
-      <If when={visible().some(closedIssue)}><Text style={text(12,500,t().orange)}>已忽略或关闭的意见可继续讨论，修复前请重新打开。</Text></If>
-      <Input testID="issue-note" value={question()} onChange={e=>question.set(e.value)} placeholder="补充要求或提出疑问…" style={field()}/>
+      <If when={visible().some(closedIssue)}><Text style={text(12,500,t().warning)}>已忽略或关闭的意见可继续讨论，修复前请重新打开。</Text></If>
+      <Input accessibilityLabel="补充要求或提出疑问…" cleanable={false} testID="issue-note" value={question()} onChange={e=>question.set(e.value)} placeholder="补充要求或提出疑问…" style={field()}/>
       <View style={{...row,gap:6,justifyContent:"flex-end"}}>
        <Button label="只读讨论" id="issue-discuss" disabled={busy()} action={()=>send(false)}/>
        <Button label="修复所选 · 询问" id="issue-fix" primary disabled={busy()||outdated()||visible().some(closedIssue)} action={()=>send(true)}/>

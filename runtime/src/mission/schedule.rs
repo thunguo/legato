@@ -14,8 +14,14 @@ pub(crate) fn can_schedule(db: &Connection, flow: i64, run: i64) -> Result<bool>
         |r| r.get(0),
     )?)
 }
-fn current(db: &Connection, m: &Value) -> Result<()> {
+pub(super) fn current(db: &Connection, m: &Value) -> Result<()> {
     let sid = n(&m["session"]);
+    if m["criteria"].is_array() && m["policy"]["depth"] == "deliver" {
+        ensure!(
+            json!(delivery::scoped(db, m)?) == m["criteria"],
+            "验收标准已变化，需重新核对"
+        );
+    }
     if let Some(origin) = m["origin"].as_i64() {
         ensure!(
             objectives::assigned(db, origin)? == n(&m["goal"]),
@@ -103,7 +109,15 @@ pub(crate) fn reserve(db: &Connection, j: &Job) -> Result<bool> {
         Some(("paused", "窗口已关闭，等待继续"))
     } else if !list(&p["allowed"]).contains(&json!(j.harness)) && call {
         Some(("blocked", "执行者不在本次范围内"))
-    } else if j.options["check"].is_string() && j.options["check"] != p["command"] {
+    } else if j.options["check"].is_string()
+        && j.options["check"] != p["command"]
+        && !(kind == "node"
+            && list(&p["checks"]).iter().any(|r| {
+                r["line"] == j.options["check"]
+                    && s(&r["dir"]).is_empty()
+                    && s(&r["env"]).is_empty()
+            }))
+    {
         Some(("blocked", "检查命令超出范围"))
     } else if call
         && !matches!(s(&j.options["access"]), "read" | "")
@@ -212,8 +226,15 @@ fn evidence(db: &Connection, m: &Value) -> Result<Value> {
     } else {
         s(&m["title"]).to_owned()
     };
+    let plan: Option<Value> = db
+        .query_row(
+            "SELECT doc FROM delivery_plans WHERE turn=? AND goal=?",
+            params![m["origin"], m["goal"]],
+            |r| r.get(0),
+        )
+        .optional()?;
     Ok(
-        json!({"goal":goal,"constraints":decisions,"changes":edits,"work":m["implementation"],"check":m["check"],"previousReview":m["review"]}),
+        json!({"goal":goal,"plan":plan,"amendment":m["amendment"],"criteria":m["criteria"],"constraints":decisions,"changes":edits,"work":m["implementation"],"check":m["check"],"previousReview":m["review"]}),
     )
 }
 fn dispatch(db: &Connection, m: &mut Value, kind: &str, target: &str, task: &str) -> Result<()> {
@@ -224,8 +245,11 @@ fn dispatch(db: &Connection, m: &mut Value, kind: &str, target: &str, task: &str
     }
     current(db, m)?;
     let sid = n(&m["session"]);
-    let p = &m["policy"];
     let check = kind == "check";
+    if check && m["criteria"].is_null() {
+        delivery::bind(db, m)?;
+    }
+    let p = &m["policy"];
     if !check {
         ensure!(
             list(&p["allowed"]).contains(&json!(target)),
@@ -289,6 +313,9 @@ fn dispatch(db: &Connection, m: &mut Value, kind: &str, target: &str, task: &str
     )?;
     m["turn"] = json!(turn);
     m["phase"] = json!(kind);
+    if check && !list(&m["policy"]["checks"]).is_empty() {
+        db.execute("UPDATE run_options SET settings=json_set(settings,'$.deliveryBatch',json('true')) WHERE turn=?",[turn])?;
+    }
     if kind == "repair" {
         m["fixes"] = json!(n(&m["fixes"]) + 1);
     }
@@ -306,6 +333,7 @@ fn dispatch(db: &Connection, m: &mut Value, kind: &str, target: &str, task: &str
     Ok(())
 }
 fn next(db: &Connection, m: &mut Value) -> Result<()> {
+    m["reportBlocked"] = json!(m["report"]["status"] == "blocked");
     let p = &m["policy"];
     let lead = s(&m["lead"]).to_owned();
     if m["report"]["status"] == "blocked" {
@@ -396,6 +424,23 @@ fn next(db: &Connection, m: &mut Value) -> Result<()> {
     }
     if !list(&m["deferred"]).is_empty() {
         state(m, "blocked", "仍有暂缓的意见，请确认是否完成");
+        return Ok(());
+    }
+    if m["policy"]["depth"] == "deliver" {
+        current(db, m)?;
+        let gaps = delivery::unmet(db, m)?;
+        if !gaps.is_empty() {
+            state(m, "blocked", &format!("待验收 · {}", gaps.join("、")));
+            return Ok(());
+        }
+        if m["review"]["pass"] != true
+            && delivery::scoped(db, m)?.is_empty()
+            && m["manual"].is_null()
+        {
+            state(m, "blocked", "尚无验收依据，请核对成果");
+            return Ok(());
+        }
+        state(m, "done", "已交付 · 当前必过项均已满足");
         return Ok(());
     }
     let conclusion =
@@ -498,9 +543,31 @@ fn tick(db: &Connection, m: &mut Value) -> Result<()> {
             [n(&m["id"])]
         )?);
         let last:Option<Value>=db.query_row("SELECT e.data FROM events e JOIN mission_steps s ON s.turn=e.turn WHERE s.mission=? AND e.kind='check' AND NOT EXISTS(SELECT 1 FROM events x JOIN mission_steps a ON a.turn=x.turn WHERE a.mission=s.mission AND x.kind='diff' AND x.id>e.id) ORDER BY e.id DESC LIMIT 1",[n(&m["id"])],|r|r.get(0)).optional()?;
-        if let Some(check) = last {
+        if let Some(check) = last
+            && list(&m["policy"]["checks"]).is_empty()
+        {
             m["verified"] = json!(check["ok"] == true && check["empty"] != true);
             m["check"] = check;
+        }
+        if m["policy"]["depth"] == "deliver"
+            && m["outcomeAnchor"].is_null()
+            && !list(&m["policy"]["checks"]).is_empty()
+        {
+            let sid = n(&m["session"]);
+            db.execute("INSERT INTO turns(session,client_key,harness,prompt,state,ended) VALUES(?,?,?,?,'done',unixepoch())",params![sid,format!("flow-delivery-{}",m["id"]),m["lead"],format!("工作流交付 · {}",s(&m["title"]))])?;
+            let t = db.last_insert_rowid();
+            objectives::assign(db, t, n(&m["goal"]))?;
+            db.execute(
+                "INSERT INTO messages(turn,role,body) VALUES(?,'assistant',?)",
+                params![
+                    t,
+                    format!(
+                        "工作流 #{} 第 {} 次运行已返回，开始核对交付条件。",
+                        m["flow"], m["run"]
+                    )
+                ],
+            )?;
+            m["outcomeAnchor"] = json!(t);
         }
         point(db, m, None)?;
     } else {
@@ -540,6 +607,7 @@ fn tick(db: &Connection, m: &mut Value) -> Result<()> {
                     );
                     m["reviewed"] = json!(false);
                     m["check"] = Value::Null;
+                    m["receipts"] = Value::Null;
                 }
             }
             "check" => {
@@ -547,7 +615,24 @@ fn tick(db: &Connection, m: &mut Value) -> Result<()> {
                 m["check"] = check;
                 m["checkTurn"] = json!(t);
                 current(db, m)?;
-                ensure!(m["check"]["empty"] != true, "未发现用例，不能判定通过");
+                delivery::record(db, m, t)?;
+                if m["check"]["skipped"] == true
+                    || m["check"]["empty"] == true
+                    || m["check"]["unmatched"] == true
+                {
+                    state(
+                        m,
+                        "blocked",
+                        if m["check"]["skipped"] == true {
+                            "检查未获批准"
+                        } else if m["check"]["unmatched"] == true {
+                            "未找到匹配的用例"
+                        } else {
+                            "未发现用例，不能判定通过"
+                        },
+                    );
+                    return Ok(());
+                }
                 m["verified"] = json!(m["check"]["ok"] == true);
                 m["needsFix"] = json!(m["verified"] != true);
             }
@@ -623,10 +708,192 @@ pub(crate) fn advance(store: &mut Store) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn preview(db: &Connection, m: &Value) -> Result<Value> {
+    ensure!(
+        m["policy"]["continuous"] == true
+            && matches!(
+                s(&m["state"]),
+                "paused" | "blocked" | "failed" | "changed" | "stale" | "limited"
+            ),
+        "请先暂停运行"
+    );
+    let sid = n(&m["session"]);
+    let ticket: Option<String> = db
+        .query_row("SELECT state FROM turns WHERE id=?", [&m["turn"]], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    ensure!(
+        !matches!(ticket.as_deref(), Some("running" | "waiting" | "unknown")),
+        "上一个操作尚无确定回执，请先核对"
+    );
+    ensure!(m["phase"] != "flow", "请先在画布核对节点");
+    let valid = current(db, m).is_ok() && m["state"] != "changed";
+    let basis = timeline::capture(db, sid, "mission", "恢复预览", None)?;
+    let criteria = delivery::scoped(db, m)?;
+    let decisions = mandates::materials(db, sid, n(&m["goal"]), &m["exclude"])?;
+    let keep = if valid {
+        list(&m["receipts"])
+            .iter()
+            .filter(|r| r["ok"] == true)
+            .count()
+    } else {
+        0
+    };
+    let snapshot = json!({"basis":basis,"criteria":criteria,"decisions":decisions.iter().map(|d|&d["rev"]).collect::<Vec<_>>(),"ticket":ticket,"keep":keep,"valid":valid});
+    db.execute(
+        "UPDATE missions SET doc=json_set(doc,'$.preview',json(?)) WHERE id=?",
+        params![snapshot, m["id"]],
+    )?;
+    Ok(snapshot)
+}
+fn recover(db: &Connection, m: &mut Value, v: &Value) -> Result<()> {
+    let old = m["preview"].clone();
+    ensure!(
+        v["confirm"] == true && v["basis"].is_i64() && old["basis"] == v["basis"],
+        "请先核对影响"
+    );
+    let new = preview(db, m)?;
+    ensure!(
+        old["ticket"] == new["ticket"]
+            && old["criteria"] == new["criteria"]
+            && old["decisions"] == new["decisions"]
+            && old["valid"] == new["valid"],
+        "依据已变化，请重新核对"
+    );
+    if n(&old["basis"]) > 0 {
+        let mut points = [json!({"point":old["basis"]})];
+        crate::changes::verify_checks(db, n(&m["session"]), &mut points)?;
+        ensure!(points[0]["stale"] == false, "文件已变化，请刷新预览");
+    }
+    let extra = s(&v["instruction"]).trim();
+    let lead = v["lead"].as_str().unwrap_or(s(&m["lead"])).to_owned();
+    let was_queued = matches!(s(&old["ticket"]), "queued" | "blocked");
+    ensure!(!was_queued || m["phase"] != "main", "请从原任务恢复首轮");
+    ensure!(
+        m["implementation"].is_string() || m["implementation"].is_array() || !extra.is_empty(),
+        "请明确说明下一步，不能自动重试未确认的写入"
+    );
+    if was_queued {
+        db.execute("UPDATE turns SET state='cancelled',cancel=1,ended=unixepoch() WHERE id=? AND state IN ('queued','blocked')",[&m["turn"]])?;
+    }
+    let mut p = m["policy"].clone();
+    for field in [
+        "rounds", "calls", "minutes", "fixes", "reviewer", "checks", "parallel",
+    ] {
+        if !v[field].is_null() {
+            p[field] = v[field].clone();
+        }
+    }
+    if v["checks"].is_array() {
+        ensure!(p["depth"] == "deliver", "只有交付任务可以变更检查");
+        p["command"] = json!("");
+        if !list(&v["checks"]).is_empty() {
+            delivery::project(db, n(&m["session"]))?;
+        }
+    }
+    if m["lead"] != lead {
+        ensure!(
+            !extra.is_empty() && list(&p["allowed"]).contains(&json!(lead)),
+            "请核对接收者和后续指令"
+        );
+        let mut authors = list(&m["authors"]).to_vec();
+        if !authors.contains(&m["lead"]) {
+            authors.push(m["lead"].clone())
+        }
+        m["authors"] = json!(authors);
+        m["lead"] = json!(lead);
+        p["reviewer"] = json!("");
+        trace(m, &format!("用户调整后续执行者为 {lead}"));
+    }
+    ensure!(
+        n(&p["minutes"]) >= n(&m["policy"]["minutes"]),
+        "不能追溯缩短原截止时间"
+    );
+    let mut p = policy(&p, &lead)?;
+    ensure!(
+        n(&p["rounds"]) > n(&m["used"])
+            && n(&p["calls"]) >= n(&m["calls"])
+            && n(&p["fixes"]) >= n(&m["fixes"]),
+        "请核对剩余额度"
+    );
+    if n(&p["minutes"]) > n(&m["policy"]["minutes"]) {
+        m["deadline"] = json!(
+            n(&m["deadline"]).max(now()) + 60 * (n(&p["minutes"]) - n(&m["policy"]["minutes"]))
+        );
+    }
+    ensure!(n(&m["deadline"]) > now(), "请延长运行时间");
+    let reset = old["valid"] != true
+        || !extra.is_empty()
+        || p["checks"] != m["policy"]["checks"]
+        || m["check"]["unmatched"] == true;
+    if reset {
+        m["receipts"] = Value::Null;
+        m["check"] = Value::Null;
+        m["verified"] = json!(false);
+        m["review"] = Value::Null;
+        m["reviewed"] = json!(false);
+        m["criteria"] = Value::Null;
+        for r in p["checks"].as_array_mut().into_iter().flatten() {
+            if !s(&r["title"]).is_empty() && v["checks"].is_null() {
+                // Rebind only the exact same criterion after the preview.
+                for binding in r["bindings"].as_array_mut().into_iter().flatten() {
+                    if let Some(fresh) = list(&old["criteria"]).iter().find(|i| {
+                        i["anchor"] == binding["anchor"]
+                            && i["item"] == binding["item"]
+                            && i["title"] == binding["title"]
+                    }) {
+                        binding["revision"] = fresh["revision"].clone();
+                    }
+                }
+            }
+        }
+    }
+    m["policy"] = p;
+    m["approved"] = Value::Null;
+    m["preview"] = Value::Null;
+    m["needsFix"] =
+        json!(!reset && n(&m["policy"]["fixes"]) > n(&m["fixes"]) && m["needsFix"] == true);
+    m["report"] = Value::Null;
+    m["pendingNext"] = json!(false);
+    point(db, m, None)?;
+    current(db, m)?;
+    trace(
+        m,
+        if reset {
+            "已核对新依据，重新验证"
+        } else {
+            "已确认从未通过的步骤继续"
+        },
+    );
+    state(m, "working", "正在恢复");
+    if !extra.is_empty() {
+        ensure!(
+            extra.len() <= 4096 && limit(m, true).is_none(),
+            "指令过长或执行额度不足"
+        );
+        trace(m, extra);
+        m["amendment"] = json!(extra);
+        dispatch(db, m, "continue", &lead, extra)
+    } else {
+        ensure!(m["reportBlocked"] != true, "请补充下一步要求");
+        next(db, m)
+    }
+}
 pub(super) fn change(db: &Connection, m: &mut Value, v: &Value) -> Result<()> {
     let phase = s(&m["state"]).to_owned();
     let op = s(&v["action"]);
     match op {
+        "recover" => recover(db, m, v)?,
+        "signDelivery" if phase == "blocked" && m["reason"] == "尚无验收依据，请核对成果" =>
+        {
+            current(db, m)?;
+            let note = s(&v["note"]).trim();
+            ensure!(!note.is_empty() && note.len() <= 2000, "请填写核对依据");
+            m["manual"] = json!(note);
+            trace(m, &format!("人工验收 · {note}"));
+            next(db, m)?;
+        }
         "repair" if phase == "triage" => {
             current(db, m)?;
             let issues = list(&m["issues"]);
@@ -657,6 +924,10 @@ pub(super) fn change(db: &Connection, m: &mut Value, v: &Value) -> Result<()> {
                 && m["review"]["pass"] == true =>
         {
             current(db, m)?;
+            ensure!(
+                m["policy"]["depth"] != "deliver" || delivery::unmet(db, m)?.is_empty(),
+                "必过项仍待验收"
+            );
             trace(m, "用户确认暂缓其余意见");
             state(m, "done", "已通过复审，用户确认暂缓其他意见");
         }

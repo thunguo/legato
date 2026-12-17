@@ -176,7 +176,7 @@ fn bounded_retries_user_decision_and_stop() -> Result<()> {
     Ok(())
 }
 #[test]
-fn stale_evidence_rejected_and_policy_disable_cancels_pending() -> Result<()> {
+fn saving_future_defaults_preserves_the_active_review_and_manual_stop() -> Result<()> {
     let (_tmp, mut db, root) = start()?;
     let mut policy = rule(&mut db, &root, 1, "")?;
     change(&mut db)?;
@@ -194,7 +194,21 @@ fn stale_evidence_rejected_and_policy_disable_cancels_pending() -> Result<()> {
     db.advance()?;
     policy["enabled"] = json!(false);
     db.review(&json!({"action":"save","root":root,"policy":policy}))?;
-    assert!(db.claim()?.is_none());
+    let pending = db
+        .claim()?
+        .expect("saving defaults must not cancel the previous review");
+    let active = &review::snapshot(&db.db, 1)?[0];
+    assert_eq!(active["policy"]["enabled"], true);
+    assert_eq!(active["state"], "active");
+    assert!(!review::granted(
+        &db.db,
+        pending.id,
+        "command",
+        "python3 -m unittest"
+    )?);
+    db.review(&json!({"action":"stop","id":1,"revision":active["revision"]}))?;
+    assert!(db.commit(&pending, "a", "id", "过期结果").is_err());
+    db.advance()?;
     assert_eq!(review::snapshot(&db.db, 1)?[0]["state"], "stopped");
     db.enqueue(1, "claude", "新修改", "new", false, false)?;
     let other = db.claim()?.unwrap();

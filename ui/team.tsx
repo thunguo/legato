@@ -1,13 +1,16 @@
-import {formField,QuietButton as Link} from "./formControls";
+import { Card, Button as ActionButton, Textarea } from "nsh-longbridge";
+import { actionLayout, markdownOptions, markdownStyles, codeMetrics, diffStyles } from "./design";
+
+import { formField, QuietButton as Link } from "./formControls";
 import {Identity} from "./patterns";
 import {Evidence,FailureDetail} from "./executionView";
 import {commandRetries,progressLabel} from "./execution";
 import {Segments} from "./controls";
 import {Pin} from "./references";
-import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
-import {Input,TextView,DiffView} from "nsh/base";
+import { View, Text, Scroll, signal, computed, windowSize } from "nsh";
+import { TextView, DiffView } from "nsh/base";
 import {type Client,type Harness,type Group,type Member,nameOf,states,letter} from "./client";
-import {Icon,IconButton,Button,muted,text,theme as t,row,card,motion,ring} from "./common";
+import { Icon, Button, muted, text, theme as t, row } from "./common";
 
 type Props={c:Client};
 type GroupProps=Props&{g:Group;inbox?:boolean};
@@ -25,18 +28,16 @@ function Tabs(p:{anchor:number;prefix?:string;members:Member[];selected:number;c
     change={i=>{if(p.members[i])p.choose(p.members[i])}}/>;
 }
 
-export function Answer(p:{body:string}){
-  return <TextView markdown={p.body} selectable links="report" options={{html:false,links:false,images:false,preserveLineBreaks:true}}
+export function Answer(p:{body:string;streaming?:boolean}){
+  return <TextView markdown={p.body} selectable links="report" options={markdownOptions(!!p.streaming)}
     codeBlockLanguageLabel codeBlockScrollbar tableScrollbar
-    styles={{root:{...text(14,400,t().copy),lineHeight:23},paragraph:{...text(14,400,t().copy),lineHeight:23},
-    heading:{...text(15,600),lineHeight:23},code:{fontFamily:"Menlo",fontSize:12,color:t().blue},
-    codeBlock:{backgroundColor:t().fill,padding:10,borderRadius:10},codeBlockCode:{...text(12),fontFamily:"Menlo",lineHeight:19}}}/>;
+    styles={markdownStyles(true)}/>;
 }
 
 function ActionInput(p:{value:string;set:(s:string)=>void;placeholder:string}){
-  return <Input testID="round-input" multiline submitBehavior="newline" value={p.value} onChange={e=>p.set(e.value)}
+  return <Textarea accessibilityLabel={p.placeholder} testID="round-input" submitBehavior="newline" value={p.value} onChange={e=>p.set(e.value)}
     style={formField(60,true)}
-    focusStyle={{borderColor:t().blue}} placeholder={p.placeholder}/>;
+    placeholder={p.placeholder}/>;
 }
 
 function Discussion(p:GroupProps){
@@ -50,7 +51,7 @@ function Discussion(p:GroupProps){
   });
   return <View style={{gap:12}}>
     <Each of={p.g.lines} key="index">{line=>
-      <View style={{gap:6,borderLeftWidth:2,borderColor:line().slot===0?t().blue:t().border,paddingLeft:12}}>
+      <View style={{gap:6,borderLeftWidth:2,borderColor:line().slot===0?t().primary:t().border,paddingLeft:12}}>
         <View style={{...row,gap:6}}>
           <If when={line().harness}><Icon name={line().harness!} size={16}/></If>
           <Text style={text(12,550)}>{line().slot<0?"你的补充":slotName(p.g.members[line().slot])+(line().slot===0?" · 主持":"")}</Text>
@@ -59,9 +60,12 @@ function Discussion(p:GroupProps){
       </View>
     }</Each>
     <If when={active()}>{m=>
-      <View style={{gap:6}}>
-        <Text style={text(12,500,t().blue)}>{slotName(m())} · {m().state==="waiting"?"等待你的回答":"正在发言…"}</Text>
-        <If when={m().reply}><Text style={{...text(14),lineHeight:22}}>{m().reply}</Text></If>
+      <View style={{gap:6,borderLeftWidth:2,borderColor:t().primary,paddingLeft:12}}>
+        <View style={{...row,gap:6}}>
+          <Icon name={m().prefs.harness} size={16}/>
+          <Text style={text(12,550)}>{slotName(m())} · {m().state==="waiting"?"等待你的回答":"正在发言…"}</Text>
+        </View>
+        <If when={clean(m().reply)}><Answer body={clean(m().reply)} streaming/></If>
       </View>
     }</If>
     <If when={p.g.state==="running"||p.g.state==="paused"}>
@@ -94,7 +98,7 @@ function Compare(p:GroupProps){
   const mixing=signal(false);
   const {c}=p;
   const accept=signal(0),picked=signal<number[]>([]),detail=signal(0);
-  const tool=signal<"fuse"|"review"|"follow"|null>(null),note=signal(""),handler=signal(0);
+  const tool=signal<"fuse"|"review"|"invite"|"follow"|null>(null),note=signal(""),handler=signal(0);
   const executor=signal<Harness|null>(null),write=signal(false),history=signal(false);
   const project=computed(()=>!!c.data().sessions.find(s=>s.session===p.g.session)?.cwd);
   const synced=()=>!p.inbox&&c.compareId()===p.g.anchor&&c.panel()&&c.tab()==="diff";
@@ -116,7 +120,7 @@ function Compare(p:GroupProps){
   const short=computed(()=>p.g.members.length<=2 && (p.inbox||!c.visiblePanel()) &&
     windowSize().width-(c.visibleSide()?244:0)>(p.inbox?952:698) &&
     p.g.members.every(m=>m.reply.length<300&&m.reply.split("\n").length<=7&&!m.reply.includes("```")));
-  const action=(op:"fuse"|"review"|"follow")=>{
+  const action=(op:"fuse"|"review"|"invite"|"follow")=>{
     tool.set(op);accept.set(0);note.set("");handler.set(0);executor.set(null);write.set(project()&&p.g.members[0]?.prefs.access!=="read");
     picked.set(op==="follow"?[main()!.session]:ready().map(m=>m.session));
   };
@@ -153,14 +157,14 @@ function Compare(p:GroupProps){
     <View style={{flexDirection:short()?"row":"column",gap:10}}>
       <Each of={short()?p.g.members:p.g.members.filter(m=>m.session===main()?.session)} key={m=>m.session}>{m=>{
         const retried=computed(()=>commandRetries(m().checks,m().state==="done"));
-        return <View style={{...card(),padding:14,gap:9,borderRadius:14,minWidth:0,flex:short()?1:undefined,
-          borderColor:p.g.picked===m().session?t().blue:t().border}}>
+        return <Card style={{padding:16,gap:8,minWidth:0,flex:short()?1:undefined,
+          borderColor:p.g.picked===m().session?t().primary:t().border}}>
           <Identity icon={m().prefs.harness} title={slotName(m())} accepted={p.g.picked===m().session}
             state={m().state} label={p.g.picked===m().session?"已采纳":m().state==="idle"?"待开始":states[m().state as keyof typeof states]}/>
           <If when={m().prefs.model||m().prefs.effort||m().kind!=="original"}>
-            <Text style={{...muted(11),numberOfLines:1}}>{[m().kind==="fuse"?"融合方案":m().kind==="review"?"交叉审查":"",m().prefs.model,m().prefs.effort].filter(Boolean).join(" · ")}</Text>
+            <Text style={{...muted(11),numberOfLines:1}}>{[m().kind==="fuse"?"融合方案":m().kind==="review"?"交叉审查":m().kind==="guest"?"受邀回答":"",m().prefs.model,m().prefs.effort].filter(Boolean).join(" · ")}</Text>
           </If>
-          <If when={m().reply}><Answer body={m().reply}/></If>
+          <If when={m().reply}><Answer body={m().reply} streaming={["running","queued","waiting","blocked"].includes(m().state)}/></If>
           <If when={m().error}><FailureDetail error={m().error||""}/></If>
           <If when={m().state==="running"&&m().activity}><Evidence label={m().activity||""} summary={progressLabel(m().activity||"")}/></If>
           <If when={p.g.state==="running"&&["waiting","running","queued"].includes(m().state)}>
@@ -173,13 +177,14 @@ function Compare(p:GroupProps){
             }</Each>
           </If>
           <If when={m().patches.length}>
-            <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} testID={"round-diff-"+m().slot} style={{...row,...motion(90),gap:5,padding:5,borderRadius:8}} onPress={()=>{
+            <ActionButton variant="ghost" size="sm" testID={"round-diff-"+m().slot} onPress={()=>{
               if(p.inbox)detail.set(detail()===m().session?0:m().session);else {c.compareFiles(p.g,m());}
-            }}>
-              <Icon name="file_diff" size={14} color={t().blue}/>
-              <Text style={text(12,500,t().blue)}>{m().patches.length} 个文件 · 查看变更</Text>
-              <Icon name="chevron_right" color={t().blue} size={12}/>
-            </View>
+            }}
+      style={[actionLayout.row, {...row,gap:5,padding:5}]}>
+              <Icon name="file_diff" size={14} color={t().primary}/>
+              <Text style={text(12,500,t().primary)}>{m().patches.length} 个文件 · 查看变更</Text>
+              <Icon name="chevron_right" color={t().primary} size={12}/>
+            </ActionButton>
             <If when={detail()===m().session}><InlineDiff m={m()}/></If>
           </If>
           <If when={m().state==="done"}>
@@ -195,7 +200,7 @@ function Compare(p:GroupProps){
               </If>
             </View>
           </If>
-        </View>
+        </Card>
       }}</Each>
     </View>
     <If when={p.g.meta.mix?.length}><Text style={muted(12)}>已组合 · {p.g.meta.mix?.join(" / ")}</Text></If>
@@ -205,11 +210,14 @@ function Compare(p:GroupProps){
         <If when={ready().length>=2}><Button label="融合方案" id="fusion" action={()=>action("fuse")}/></If>
         <Button label="交叉审查" id="cross-review" action={()=>action("review")}/>
         <View style={{flex:1}}/>
-        <Link compact label="暂不采纳" action={()=>c.decide(p.g,{action:"dismiss"})}/>
+        <If when={p.g.mode==="compare"&&!p.g.flow&&!p.g.meta.flow&&p.g.members.length<12}><Link compact id="invite-answer" label="邀请回答…" action={()=>action("invite")}/></If>
+        <If when={p.g.mode!=="compare"||c.data().decisions.some(g=>g.anchor===p.g.anchor)}>
+          <Link compact label="结束且不采纳" action={()=>c.decide(p.g,{action:"dismiss"})}/>
+        </If>
       </View>
       <If when={mixing()&&!confirm()&&!tool()}><Mixed c={c} g={p.g} close={()=>mixing.set(false)}/></If>
       <If when={confirm()}>{m=>
-        <View style={{...card(),gap:10}}>
+        <Card style={{padding:16,gap:10}}>
           <Text style={text(14,550)}>合入 {letter(m().slot)} 的 {m().patches.length} 个文件</Text>
           <Text style={muted(12)}>{p.g.cwd}</Text>
           <InlineDiff m={m()}/>
@@ -218,39 +226,39 @@ function Compare(p:GroupProps){
             <Button label="取消" action={()=>accept.set(0)}/>
             <Button primary id="confirm-merge" label="确认合入" disabled={c.pending()} action={()=>c.decide(p.g,{action:"adopt",member:m().session,turn:m().turn,merge:true})}/>
           </View>
-        </View>
+        </Card>
       }</If>
       <If when={tool()}>
-        <View style={{...card(),gap:10}}>
+        <Card style={{padding:16,gap:10}}>
           <View style={{...row,gap:6,flexWrap:"wrap"}}>
-            <Text style={muted(12)}>{tool()==="follow"?"追问对象":"选择材料"}</Text>
+            <Text style={muted(12)}>{tool()==="follow"?"追问对象":tool()==="invite"?"勾选随原问题转交的回答、变更与检查结果":"选择材料"}</Text>
             <Each of={ready()} key={m=>m.session}>{m=>
-              <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} accessibilityState={{selected:picked().includes(m().session)}} onPress={()=>picked.update(a=>tool()==="follow"?[m().session]:a.includes(m().session)?a.filter(s=>s!==m().session):[...a,m().session])}
-                style={{...row,...motion(90),gap:5,padding:6,borderRadius:8,backgroundColor:picked().includes(m().session)?t().faint:t().fill}}>
-                <If when={picked().includes(m().session)}><Icon name="check" size={13} color={t().blue}/></If>
-                <Text style={text(12,500)}>{letter(m().slot)}</Text>
-              </View>
+              <ActionButton variant="ghost" size="sm" onPress={()=>picked.update(a=>tool()==="follow"?[m().session]:a.includes(m().session)?a.filter(s=>s!==m().session):[...a,m().session])} selected={picked().includes(m().session)}
+      style={[actionLayout.row, {...row,gap:5,padding:6,backgroundColor:picked().includes(m().session)?t().faint:t().fill}]}>
+                <If when={picked().includes(m().session)}><Icon name="check" size={13} color={t().primary}/></If>
+                <Text style={text(12,500)}>{slotName(m())}</Text>
+              </ActionButton>
             }</Each>
           </View>
           <If when={tool()!=="follow"}>
-            <Text style={muted(12)}>执行配置 · {tool()==="review"||!write()?"只读":"写入前询问"}</Text>
-            <Tabs anchor={p.g.anchor} prefix="executor-tab-" members={p.g.members} selected={executor()?0:p.g.members[handler()]?.session} choose={m=>{handler.set(m.slot);executor.set(null)}}/>
+            <Text style={muted(12)}>{tool()==="invite"?"邀请谁":"执行配置"} · {tool()!=="fuse"||!write()?"只读":"写入前询问"}</Text>
+            <If when={tool()!=="invite"}><Tabs anchor={p.g.anchor} prefix="executor-tab-" members={p.g.members} selected={executor()?0:p.g.members[handler()]?.session} choose={m=>{handler.set(m.slot);executor.set(null)}}/></If>
             <View style={{...row,flexWrap:"wrap",gap:3}}>
               <Each of={c.agents()}>{h=>
-                <If when={!c.unavailable(h())}><Link compact label={nameOf(h())+" 默认"} accent={executor()===h()} action={()=>executor.set(h())}/></If>
+                <If when={!c.unavailable(h())}><Link compact id={"extra-"+h()} label={nameOf(h())+(tool()==="invite"?"":" 默认")} accent={executor()===h()} action={()=>executor.set(h())}/></If>
               }</Each>
               <If when={tool()==="fuse"&&project()}>
                 <Link compact label={write()?"改为只读":"允许申请写入"} action={()=>write.set(!write())}/>
               </If>
             </View>
           </If>
-          <ActionInput value={note()} set={s=>note.set(s)} placeholder={tool()==="follow"?"想继续问它什么？":tool()==="fuse"?"例如，采用 A 的架构和 B 的测试，在新副本中实现…":"说明需要特别关注的问题…"}/>
+          <ActionInput value={note()} set={s=>note.set(s)} placeholder={tool()==="follow"?"想继续问它什么？":tool()==="invite"?"补充问题，留空会请它独立回答原问题…":tool()==="fuse"?"例如，采用 A 的架构和 B 的测试，在新副本中实现…":"说明需要特别关注的问题…"}/>
           <View style={{...row,gap:7,justifyContent:"flex-end"}}>
             <Button label="取消" action={()=>tool.set(null)}/>
-            <Button primary id="run-extra" disabled={c.pending()||sources().length<(tool()==="fuse"?2:1)||(tool()==="follow"&&!note().trim())}
-              label={tool()==="fuse"?"生成新候选":tool()==="review"?"开始审查":"发送追问"} action={execute}/>
+            <Button primary id="run-extra" disabled={c.pending()||(tool()==="invite"&&!executor())||sources().length<(tool()==="fuse"?2:1)||(tool()==="follow"&&!note().trim())}
+              label={tool()==="fuse"?"生成新候选":tool()==="review"?"开始审查":tool()==="invite"?"邀请回答":"发送追问"} action={execute}/>
           </View>
-        </View>
+        </Card>
       </If>
     </If>
   </View>;
@@ -258,7 +266,7 @@ function Compare(p:GroupProps){
 function InlineDiff(p:{m:Member}){
   return <Each of={p.m.patches} key={d=>d.path}>{d=>
     <View style={{gap:5}}><Text style={muted(12)}>{d().path}　{stat(d().patch)}</Text>
-      <DiffView patch={d().patch} language={d().path} fontSize={12} layout="unified" softWrap lineNumbers style={{height:Math.min(235,Math.max(86,d().patch.split("\n").length*19))}}/>
+      <DiffView {...codeMetrics} styles={diffStyles()} patch={d().patch} language={d().path} layout="unified" softWrap lineNumbers style={{height:Math.min(235,Math.max(86,d().patch.split("\n").length*19))}}/>
     </View>
   }</Each>;
 }
@@ -274,15 +282,15 @@ export function RoundView(p:GroupProps){
       <Text style={{...text(14),lineHeight:21,numberOfLines:4}}>{p.g.prompt}</Text>
     </If>
     <View style={{...row,gap:7}}>
-      <Icon name={p.g.mode==="talk"?"circle_help":"activity"} size={15} color={t().blue}/>
+      <Icon name={p.g.mode==="talk"?"circle_help":"activity"} size={15} color={t().primary}/>
       <Text style={text(13,550)}>{modeName[p.g.mode]}</Text>
-      <Text style={muted(12)}>{phase[p.g.state]}{p.g.mode==="talk"?" · "+p.g.meta.steps+"/"+p.g.meta.limit+" 次发言":""}</Text>
+      <Text style={muted(12)}>{p.g.mode==="compare"&&p.g.state==="choice"&&!c.data().decisions.some(g=>g.anchor===p.g.anchor)?"可继续提问 · 采纳后带入主线":phase[p.g.state]}{p.g.mode==="talk"?" · "+p.g.meta.steps+"/"+p.g.meta.limit+" 次发言":""}</Text>
       <View style={{flex:1}}/>
       <If when={p.g.state==="queued"||(p.g.mode!=="talk"&&p.g.state==="running")}>
         <Link compact label="停止本组" action={()=>c.decide(p.g,{action:"dismiss"})}/>
       </If>
     </View>
-    <If when={p.g.problem}><Text style={text(13,450,t().orange)}>{p.g.problem}</Text></If>
+    <If when={p.g.problem}><Text style={text(13,450,t().warning)}>{p.g.problem}</Text></If>
     <If when={p.g.members.length&&p.g.mode==="talk"}><Discussion c={c} g={p.g} inbox={p.inbox}/></If>
     <If when={p.g.members.length&&p.g.mode!=="talk"}><Compare c={c} g={p.g} inbox={p.inbox}/></If>
   </View>;
@@ -300,14 +308,15 @@ export function ComparisonPanel(p:{c:Client;g:Group}){
     <View style={{paddingHorizontal:12}}><Tabs anchor={p.g.anchor} prefix="diff-tab-" members={p.g.members} selected={which().session} choose={m=>c.selectAnswer(p.g,m.session)}/></View>
     <Scroll style={{maxHeight:130,flexShrink:0}} contentStyle={{paddingHorizontal:10,gap:3}}>
       <Each of={which().patches} key={d=>d.path}>{d=>
-        <View role="button" focusVisibleStyle={ring(true)} hoverStyle={{backgroundColor:t().hover}} accessibilityState={{selected:d().path===diff()?.path}} onPress={()=>file.set(d().path)} style={{...row,...motion(90),borderRadius:8,padding:9,backgroundColor:d().path===diff()?.path?t().fill:"transparent"}}>
+        <ActionButton variant="ghost" size="sm" onPress={()=>file.set(d().path)} selected={d().path===diff()?.path}
+      style={[actionLayout.row, {...row,padding:9,backgroundColor:d().path===diff()?.path?t().fill:"transparent"}]}>
           <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{d().path}</Text>
-          <Text style={text(11,550,t().green)}>{stat(d().patch)}</Text>
-        </View>
+          <Text style={text(11,550,t().success)}>{stat(d().patch)}</Text>
+        </ActionButton>
       }</Each>
     </Scroll>
     <If when={diff()} else={<Text style={{...muted(13),padding:15}}>这份候选没有文件修改。</Text>}>{d=>
-      <DiffView patch={d().patch} language={d().path} fontFamily="Menlo" fontSize={12} lineHeight={21} layout="unified" lineNumbers softWrap style={{flex:1}}/>
+      <DiffView {...codeMetrics} styles={diffStyles()} patch={d().patch} language={d().path} layout="unified" lineNumbers softWrap style={{flex:1}}/>
     }</If>
     <View style={{paddingHorizontal:14,paddingBottom:16}}>
       <Text style={muted(12)}>{p.g.picked===which().session?"已采纳此方案":"独立副本 · 未写入项目"}</Text>

@@ -1,19 +1,21 @@
+import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
+import { Button as ActionButton, Checkbox } from "nsh-longbridge";
+
 import {ExecutionLog} from "./executionView";
 import {reveal} from "./surfaces";
-import {ring,motion} from "./common";
+import { Button, Icon, IconButton, Empty, row, theme as t, text, muted } from "./common";
 import {Results} from "./results";
 import {barHeight,controlsInset} from "./windowBar";
 import {FlowPanel} from "./workflow";
 import {Inspector} from "./memory";
 import {tools} from "./workbench";
 import {menuTrigger,NavigationMenu,type MenuRow} from "./navigationMenu";
-import { View, Text, Scroll, signal, computed, untracked, PanResponder, windowSize } from "nsh";
+import { View, Text, Scroll, signal, computed, PanResponder } from "nsh";
 import { ComparisonPanel } from "./team";
 import { Files } from "./editor";
 import { DiffView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { type Client, type Activity, type Tab, request, nameOf, folderName } from "./client";
-import { Button, Icon, IconButton, Empty, row, theme as t, text, muted } from "./common";
+import { type Client, type Activity, type Tab, nameOf, folderName } from "./client";
 
 type Props={c:Client};
 const patchOf=(a:Activity)=>a.data.body.slice(a.data.body.indexOf("\n")+1);
@@ -39,28 +41,26 @@ function Changes(props:Props){
     <View style={{flex:1,minHeight:0}}>
       <View style={{...row,paddingHorizontal:17,paddingVertical:10}}>
         <Text style={{...muted(12,500),flex:1}}>本会话 · {c.changes().length} 次修改</Text>
-        <View focusVisibleStyle={ring(true)} role="button" onPress={()=>split.update(v=>!v)} style={{padding:4}}>
+        <ActionButton variant="ghost" size="sm" onPress={()=>split.update(v=>!v)}
+      style={[actionLayout.stack, {padding:4}]}>
           <Text style={muted(12)}>{split()?"切换到单栏":"并排查看"}</Text>
-        </View>
+        </ActionButton>
       </View>
       <Scroll style={{maxHeight:142,flexShrink:0}} contentStyle={{paddingHorizontal:9,paddingBottom:10}}>
         <Each of={c.changes()} key={a=>a.id}>{a=>
-          <View style={{...row,height:34,gap:6,borderRadius:8,paddingHorizontal:7,backgroundColor:a().id===file().id?t().faint:"transparent"}}>
-            <View focusVisibleStyle={ring(true)} role="button" accessibilityLabel={"选择 "+a().data.path} onPress={()=>{
-              checked.update(items=>items.includes(a().id)?items.filter(x=>x!==a().id):[...items,a().id]);
-            }} style={{width:15,height:15,borderRadius:4,borderWidth:1,borderColor:t().border,backgroundColor:checked().includes(a().id)?"#345ddd":t().raised}}>
-              <If when={checked().includes(a().id)}><Icon name="check" color="#ffffff" size={13}/></If>
-            </View>
-            <View focusVisibleStyle={ring(true)} role="button" onPress={()=>focus.set(a().id)} tooltip={a().data.path} style={{...row,gap:6,flex:1,height:32}}>
+          <View style={{...row,height:34,gap:6,borderRadius:radii.field,paddingHorizontal:7,backgroundColor:a().id===file().id?t().faint:"transparent"}}>
+            <Checkbox checked={checked().includes(a().id)} accessibilityLabel={"选择 "+a().data.path}
+              onChange={({checked:on})=>checked.update(items=>on?[...items,a().id]:items.filter(x=>x!==a().id))}/>
+            <ActionButton variant="ghost" size="sm" onPress={()=>focus.set(a().id)} tooltip={a().data.path}
+      style={[actionLayout.row, {...row,gap:6,flex:1,height:32}]}>
               <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{a().data.path}</Text>
-              <Text style={muted(11)}>#{a().turn}</Text><Text style={text(11,550,t().green)}>{stats(patchOf(a()))}</Text>
-            </View>
+              <Text style={muted(11)}>#{a().turn}</Text><Text style={text(11,550,t().success)}>{stats(patchOf(a()))}</Text>
+            </ActionButton>
           </View>
         }</Each>
       </Scroll>
       <View style={{height:1,backgroundColor:t().line}}/>
-      <DiffView testID="patch" patch={patchOf(file())} language={file().data.path} layout={split()?"split":"unified"} lineNumbers
-        fontFamily="Menlo" fontSize={12} lineHeight={21} softWrap style={{flex:1}}/>
+      <DiffView {...codeMetrics} styles={diffStyles()} testID="patch" patch={patchOf(file())} language={file().data.path} layout={split()?"split":"unified"} lineNumbers softWrap style={{flex:1}}/>
       <View style={{...row,padding:14,borderTopWidth:1,borderColor:t().line,gap:8}}>
         <Text style={{...muted(),flex:1}}>{chosen().length} 份补丁 · 只读</Text>
         <IconButton label="打开对应文件" icon="square_pen" action={()=>c.locate(file().data.root||c.cwd()!,file().data.path)}/>
@@ -99,12 +99,14 @@ function Contents(props:Props){
   return <View style={{...appear(),flex:1,minWidth:0,backgroundColor:t().paper}}>
     <View desktop={{windowDrag:true}} style={{...row,height:c.floating()?44:barHeight,
       paddingLeft:!c.floating()&&!c.visibleSide()&&(c.compactPanel()||c.dockLeft())?controlsInset(88):10,paddingRight:9,gap:2,borderBottomWidth:1,borderColor:t().line}}>
-      <If when={last()}><View testID="tool-back" focusVisibleStyle={ring()} role="button" accessibilityLabel={"返回"+previous()} onPress={c.returnTool} style={{...row,padding:5,gap:4,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}}>
+      <If when={last()}><ActionButton variant="ghost" size="sm" testID="tool-back" accessibilityLabel={"返回"+previous()} onPress={c.returnTool}
+      style={[actionLayout.row, {...row,padding:5,gap:4}]}>
         <Icon name="chevron_left" size={15}/><Text style={muted(12,500)}>返回{previous()}</Text>
-      </View></If>
-      <View role="button" testID="tool-switch" focusVisibleStyle={ring()} accessibilityState={{expanded:menu.open()}} ref={menu.ref} onPress={menu.toggle} accessibilityLabel="切换工具" style={{...row,height:32,gap:6,paddingHorizontal:8,borderRadius:9,backgroundColor:menu.open()?t().faint:"transparent",...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
-        <Icon name={active().icon} color={t().ink}/><Text style={text(13,550)}>{active().label}</Text><Icon name="chevron_down" size={12}/>
-      </View>
+      </ActionButton></If>
+      <ActionButton variant="ghost" size="sm" testID="tool-switch" ref={menu.ref} onPress={menu.toggle} accessibilityLabel="切换工具" expanded={menu.open()}
+      style={[actionLayout.row, {...row,height:32,gap:6,paddingHorizontal:8,backgroundColor:menu.open()?t().faint:"transparent"}]}>
+        <Icon name={active().icon} color={t().ink}/><Text style={text(13,550)}>{c.tab()==="diff"&&!c.nodePatch()&&c.resultPlace().turn?"任务结果":active().label}</Text><Icon name="chevron_down" size={12}/>
+      </ActionButton>
       <If when={menu.open()}><NavigationMenu trigger={menu} items={toolsMenu()} width={224}/></If>
       <View style={{flex:1}}/>
       <If when={!c.floating()}><IconButton id="expand-panel" icon={c.maximized()?"shrink":"expand"} label={c.maximized()?"还原工作面板":"放大工作面板"} action={()=>c.maximized.update(v=>!v)}/></If>
@@ -120,7 +122,7 @@ function Contents(props:Props){
               <Text style={{...text(13,540),flex:1,numberOfLines:1}}>{change().title} · {change().path}</Text>
               <If when={change().path&&change().root}><Button id="patch-file" label="打开文件" action={()=>c.locate(change().root!,change().path)}/></If>
             </View>
-            <DiffView testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers fontFamily="Menlo" fontSize={12} lineHeight={21} softWrap style={{flex:1}}/>
+            <DiffView {...codeMetrics} styles={diffStyles()} testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers softWrap style={{flex:1}}/>
           </View>
         }</If>
       </If>
@@ -136,7 +138,10 @@ export function Panel(props:Props){
   const actual=c.paneSize;
   let start=412;
   const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=actual()},
-    onPanResponderMove:(_,s)=>width.set(Math.max(328,start+(c.dockLeft()?s.dx:-s.dx)))});
+    onPanResponderMove:(_,s)=>{
+      const {minPanel,maxPanel}=c.splitRoom();
+      width.set(Math.min(maxPanel,Math.max(minPanel,start+(c.dockLeft()?s.dx:-s.dx))));
+    }});
   return <View style={{display:c.visiblePanel()?"flex":"none",width:actual(),flexDirection:c.dockLeft()?"row-reverse":"row"}}>
     <If when={c.visiblePanel()}>
       <If when={!c.compactPanel()}><View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center",backgroundColor:t().paper}} hoverStyle={{backgroundColor:t().faint}}>

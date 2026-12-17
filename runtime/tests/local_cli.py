@@ -194,7 +194,8 @@ def desktop():
     team='--team-ui' in sys.argv
     flow='--flow-ui' in sys.argv
     memory='--memory-ui' in sys.argv
-    auto='--auto-ui' in sys.argv
+    intent='--intent-ui' in sys.argv
+    auto='--auto-ui' in sys.argv or intent
     command='--command-ui' in sys.argv
     retry='--retry-ui' in sys.argv
     rescue="--rescue-ui" in sys.argv
@@ -254,9 +255,11 @@ def desktop():
         if rescue:
             case=(root/'tests/mac-rescue.tsx.in').read_text().replace('MARKER',marker).replace('SHOTS',json.dumps(os.environ.get('LEGATO_TEST_SHOTS','')))
         if os.environ.get('LEGATO_TEST_SHOTS'):
-            for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','COMMAND','SAVED','RESTORE','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','TALK'):
+            for tag in ('RULE','GRANT','AUTOLIST','AUTOHISTORY','NOTICES','PERSONAL','MEMPROJECT','INSPECTOR','RECEIPT','CONFIRM','GRAPH','STEP','IMPACT','DECIDE','FINISH','TIME','SESSION','INBOX','PATCH','APPROVAL','COMMAND','SAVED','RESTORE','REVIEW','ACCESS','NARROW','MULTI','GROUPED','COMPARE','DIFF','MERGE','LONG','INVITE','TALK'):
                 name=str(Path(os.environ['LEGATO_TEST_SHOTS']).resolve()/(tag+'.png'))
                 case=case.replace('// '+tag+'SHOT','await app.screenshot('+json.dumps(name)+');')
+        if intent:
+            case=(root/'tests/mac-intent.tsx.in').read_text().replace('MARKER',marker).replace('SHOTS',json.dumps(os.environ.get('LEGATO_TEST_SHOTS','')))
         tmp.write_text(case)
         srv.tool=('request_user_input',{'questions':[{'id':'choice','header':'兼容性','question':'保留哪个版本？','options':[
             {'label':'v1','description':'保留旧版'},{'label':'v2','description':'升级'}]}]})
@@ -327,6 +330,21 @@ def desktop():
             assert picture.is_file(), "the original file must survive"
             print('Versions, context, keyboard, clipboard, file drop, reopen and last image removal OK')
             return
+        if intent:
+            assert run.returncode==0
+            rule=cli('auto',encode(dict(action='list')))['rules'][0]
+            spec=rule['spec']
+            assert not rule['enabled'] and spec['team']==['claude','codex'] and spec['time']=='15:00' and spec['day']==5
+            assert spec['access']=='read' and '决定' in spec['prompt'] and len(cli('list'))==1
+            notes=cli('memory',encode(dict(action='list',session=1)))
+            assert {(m['scope'],m['body']) for m in notes['entries']}=={('instruction','使用 pnpm 10\n使用 pnpm'),('session','保留旧版客户端')},notes
+            import sqlite3
+            with sqlite3.connect(home/'runtime/legato.sqlite3') as conn:
+                jobs=conn.execute("SELECT harness FROM turns JOIN auto_drafts d ON d.turn=turns.id ORDER BY turns.id").fetchall()
+                assert jobs==[('codex',)]*4+[('claude',)],jobs
+                assert not conn.execute("SELECT 1 FROM auto_runs").fetchone()
+            print("Scoped instructions, session memory, review preview and Friday dual review saved disabled OK")
+            return
         if auto:
             assert run.returncode==0
             rules=cli('auto',encode(dict(action='list')))
@@ -371,10 +389,11 @@ def desktop():
             assert len(cli('list'))==2
             second=cli('show',cli('list')[0]['session'])['turns']
             pair=second[0]['round']['members']
-            assert len(pair)==2 and pair[0]['session']!=pair[1]['session']
+            assert len(pair)==3 and pair[0]['session']!=pair[1]['session'] and pair[2]['kind']=='guest'
+            assert second[1]['harness']=='claude' and second[1]['state']=='done' and second[0]['round']['picked']==pair[0]['session']
             native=[cli('show',m['session'])['turns'][0]['native'] for m in pair]
             assert native[0] and native[0]!=native[1]
-            assert len(second[1]['round']['lines'])==3 and second[1]['round']['state']=='done',second[1]['round']['state']
+            assert len(second[2]['round']['lines'])==3 and second[2]['round']['state']=='done',second[2]['round']['state']
             print('desktop parallel, fusion, merge, duplicate instances and discussion OK',flush=True)
             return
         if command:

@@ -1,9 +1,11 @@
+import { radii, actionLayout, design } from "./design";
+import { Button as ActionButton } from "nsh-longbridge";
 import {NodeFace} from "./patterns";
 import {zoomOffset} from "./workbench";
-import {batch,Canvas,View,Text,signal,computed,PanResponder,effect,untracked} from "nsh";
-import {type Client,type Harness,nameOf} from "./client";
+import { linkedSignal, batch, Canvas, View, Text, signal, computed, PanResponder, effect, untracked } from "nsh";
+import { type Client, nameOf } from "./client";
 import {type Graph,type Node,kinds,phase,conditions} from "./flow";
-import {Button,Icon,IconButton,row,muted,text,theme as t,center,ring,motion,quiet} from "./common";
+import { Button, IconButton, row, muted, text, theme as t, center, ring, motion, quiet } from "./common";
 
 const W=202,H=82,GAP=42;
 export function arrange(g:Graph){
@@ -31,7 +33,7 @@ function MoveNode(p:Props&{n:Node;pos:Point;zoom:number;move:(x:number,y:number)
  const wf=p.c.wf;
  const active=()=>wf.selection()===p.n.id;
  const state=()=>wf.run()?.version===wf.number()?wf.run()?.steps[p.n.id]:undefined;
- const tone=()=>state()?.state==="failed"||state()?.pass===false?t().danger:state()?.state==="done"&&state()?.pass!==false?t().green:state()?.state==="active"&&state()?.phase!=="choice"&&state()?.phase!=="waiting"?t().blue:state()&&state()?.state!=="skipped"?t().orange:t().muted;
+ const tone=()=>state()?.state==="failed"||state()?.pass===false?t().danger:state()?.state==="done"&&state()?.pass!==false?t().success:state()?.state==="active"&&state()?.phase!=="choice"&&state()?.phase!=="waiting"?t().primary:state()&&state()?.state!=="skipped"?t().warning:t().muted;
  const named=()=>p.n.kind==="compare"?p.n.team?.map(m=>nameOf(m.harness)||"待绑定").join(" + "):p.n.kind==="human"?"由你决定":p.n.kind==="check"?"本机命令":nameOf(p.n.harness)||"待绑定";
  const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)+Math.abs(e.dy)>4,
    onPanResponderMove:(_,e)=>p.move(e.dx/p.zoom,e.dy/p.zoom),onPanResponderRelease:()=>p.end(),onPanResponderTerminate:()=>p.end()});
@@ -42,9 +44,9 @@ function MoveNode(p:Props&{n:Node;pos:Point;zoom:number;move:(x:number,y:number)
  return <View {...pan.panHandlers} role="button" testID={"node-"+p.n.id} onPress={choose} focusVisibleStyle={ring()} accessibilityState={{selected:active()}}
    accessibilityLabel={[p.n.title,named(),state()?phase(state()):kinds[p.n.kind]].join(" · ")}
    tooltip={p.n.prompt||"编辑步骤"} style={{position:"absolute",left:p.pos.x,top:p.pos.y,
-    width:W*p.zoom,height:H*p.zoom,padding:11*p.zoom,gap:6*p.zoom,backgroundColor:active()?t().faint:t().raised,borderRadius:14*p.zoom,...motion(100,"backgroundColor, borderColor"),
-    borderColor:active()||wf.source()===p.n.id?t().blue:t().border,borderWidth:active()?1.5:1,boxShadow:active()?"0 0 0 3px "+t().blue+"18":"0 2px 6px #0000000a"}}
-   hoverStyle={{borderColor:t().blue}}>
+    width:W*p.zoom,height:H*p.zoom,padding:11*p.zoom,gap:6*p.zoom,backgroundColor:active()?t().faint:t().raised,borderRadius:design.radius.composer*p.zoom,...motion(100,"backgroundColor, borderColor"),
+    borderColor:active()||wf.source()===p.n.id?t().primary:t().border,borderWidth:active()?1.5:1,boxShadow:active()?t().focusShadow:t().shadow}}
+   hoverStyle={{borderColor:t().primary}}>
     <NodeFace icon={p.n.kind==="compare"?"git_branch":p.n.kind==="human"?"inbox":p.n.kind==="check"?"terminal":p.n.harness||"circle_alert"}
       title={p.n.title||"未命名"} agent={named()||'待绑定'} zoom={p.zoom} color={tone()}
       status={state()?phase(state()):kinds[p.n.kind]} condition={p.n.deps.length?conditions[p.n.condition||"all"]:"起点"}/>
@@ -53,7 +55,10 @@ function MoveNode(p:Props&{n:Node;pos:Point;zoom:number;move:(x:number,y:number)
 
 export function GraphCanvas(p:Props){
  const {c}=p,w=c.wf;
- const width=signal(480),height=signal(470),scale=signal(0),offset=signal({x:0,y:0}),drag=signal({id:"",x:0,y:0});
+ const width=signal(480),height=signal(470),drag=signal({id:"",x:0,y:0});
+ const key=computed(()=>[c.sid(),w.fid(),w.number(),w.run()?.id||0].join("/"));
+ const scale=linkedSignal(()=>w.viewports.get(key())?.scale||0);
+ const offset=linkedSignal(()=>w.viewports.get(key())?.offset||{x:0,y:0});
  const layout=computed(()=>arrange(w.graph()));
  const bounds=computed(()=>{
    const xs=layout().map(n=>n.x),ys=layout().map(n=>n.y);
@@ -61,12 +66,8 @@ export function GraphCanvas(p:Props){
    return {x:left,y:top,w:Math.max(...xs,0)+W-left,h:Math.max(...ys,0)+H-top};
  });
  const zoom=computed(()=>scale()||Math.max(.36,Math.min(1,(width()-42)/bounds().w,(height()-74)/bounds().h)));
- const follow=signal(false);
+ const follow=linkedSignal(()=>!!w.viewports.get(key())?.follow);
  function fit(){follow.set(false);scale.set(0);offset.set({x:0,y:0});}
- const key=()=>[c.sid(),w.fid(),w.number(),w.run()?.id||0].join("/");
- effect(()=>{
-   const saved=w.viewports.get(key());follow.set(!!saved?.follow);scale.set(saved?.scale||0);offset.set(saved?.offset||{x:0,y:0});
- });
  effect(()=>{w.viewports.set(key(),{scale:scale(),offset:offset(),follow:follow()})});
  const canFollow=()=>!w.draft()&&w.run()?.version===w.number()&&w.run()?.state==="running";
  effect(()=>{
@@ -77,7 +78,7 @@ export function GraphCanvas(p:Props){
    const x=(box.x+box.w/2-node.x-W/2)*z,y=(box.y+box.h/2-node.y-H/2)*z;
    const prev=untracked(offset);
    if(prev.x===x&&prev.y===y)return;
-   if(quiet()){offset.set({x,y});return}
+   if(quiet()){untracked(()=>offset.set({x,y}));return}
    // Pan the nodes and their canvas edges together. A new step or manual gesture
    // cancels this effect at its current frame, with no delayed recenter.
    let frame=0;
@@ -122,7 +123,7 @@ export function GraphCanvas(p:Props){
       for(const n of w.graph().nodes)for(const parent of n.deps){
         if(!points().has(parent))continue;
         const a=pos(parent),b=pos(n.id),x=a.x+W*z/2,y=a.y+H*z,u=b.x+W*z/2,v=b.y;
-        const color=w.selection()===n.id||w.selection()===parent?t().blue:w.stateOf(parent)?.state==="done"?t().green:t().muted+"80";
+        const color=w.selection()===n.id||w.selection()===parent?t().primary:w.stateOf(parent)?.state==="done"?t().success:t().muted+"80";
         cx.strokeStyle=color;cx.lineWidth=1.3;cx.beginPath();cx.moveTo(x,y);cx.bezierCurveTo(x,y+Math.max(18,(v-y)/2),u,v-Math.max(18,(v-y)/2),u,v);cx.stroke();
         cx.beginPath();cx.moveTo(u-3,v-5);cx.lineTo(u,v-1);cx.lineTo(u+3,v-5);cx.stroke();
       }
@@ -130,9 +131,11 @@ export function GraphCanvas(p:Props){
    <Each of={w.graph().nodes} key={n=>n.id}>{n=>
      <MoveNode c={c} n={n()} pos={pos(n().id)} zoom={zoom()} move={(x,y)=>{follow.set(false);drag.set({id:n().id,x,y})}} end={moveEnd}/>
    }</Each>
-   <View style={{position:"absolute",bottom:10,alignSelf:"center",...row,gap:3,backgroundColor:t().raised,borderRadius:12,padding:3,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
-     <View role="button" testID="zoom-out" focusVisibleStyle={ring()} hoverStyle={{backgroundColor:t().hover}} accessibilityLabel="缩小" onPress={()=>setZoom(zoom()/1.2)} style={{...center,borderRadius:9,width:30,height:30}}><Text style={text(18)}>−</Text></View>
-     <View role="button" testID="zoom-fit" focusVisibleStyle={ring()} style={{...center,width:44,height:30,borderRadius:8}} hoverStyle={{backgroundColor:t().hover}} onPress={fit} accessibilityLabel="适合窗口" tooltip="适合窗口"><Text style={muted(12,550)}>{Math.round(zoom()*100)}%</Text></View>
+   <View style={{position:"absolute",bottom:10,alignSelf:"center",...row,gap:3,backgroundColor:t().raised,borderRadius:radii.sheet,padding:3,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
+     <ActionButton variant="ghost" size="sm" testID="zoom-out" accessibilityLabel="缩小" onPress={()=>setZoom(zoom()/1.2)}
+      style={[actionLayout.square, {...center,width:30,height:30}]}><Text style={text(18)}>−</Text></ActionButton>
+     <ActionButton variant="ghost" size="sm" testID="zoom-fit" onPress={fit} accessibilityLabel="适合窗口" tooltip="适合窗口"
+      style={[actionLayout.square, {...center,width:44,height:30}]}><Text style={muted(12,550)}>{Math.round(zoom()*100)}%</Text></ActionButton>
      <IconButton id="zoom-in" icon="plus" label="放大" size={14} action={()=>setZoom(zoom()*1.2)}/>
      <IconButton disabled={!w.undoList().length} icon="rotate_ccw" label="撤销编辑" size={14} action={w.undo}/>
      <IconButton icon="git_branch" label="自动排列" size={15} action={()=>{w.change({...w.graph(),nodes:w.graph().nodes.map(n=>({...n,x:undefined,y:undefined}))});fit()}}/>

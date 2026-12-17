@@ -5,7 +5,7 @@ test("automation from a conversation, scopes, history and notifications",async()
  const press=async(s:string)=>{await wait(s);await app.press(s);};
  await wait("MARKER");await press("id:session-1");
  await app.type("id:composer","每天上午九点，审查昨天的代码变更，跟进上次的兼容性问题。");
- await press("id:send");await press("id:rule-plan");
+ await press("id:intent-suggestion");
  await app.waitUntil(()=>app.value("id:auto-name")==="每日兼容性审查",{timeout:22000});
  await app.wait(300);
  // RULESHOT

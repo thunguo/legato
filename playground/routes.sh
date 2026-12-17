@@ -3,6 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
+python3 "$root/scripts/setup-nsh.py"
 nsh=${NSH_BIN:-$(command -v nsh || echo "$root/../../work/nsh/bin/nsh")}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/.nsh/target}"
 export CARGO_BUILD_JOBS=2 CARGO_PROFILE_RUNNER_LTO=false CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16 CARGO_PROFILE_RUNNER_OPT_LEVEL=2
@@ -10,6 +11,7 @@ mkdir -p "$here/.nsh/routes"
 stage=$(mktemp -d "$here/.nsh/routes/app.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage"/{docs/design/reference,assets,ui}
+cp "$root/ui/theme.json" "$stage/ui/"
 cp "$here"/{nsh.json,tsconfig.json} "$root/App.tsx" "$stage/"
 cp "$root/ui/"*.{ts,tsx} "$stage/ui/"
 cp -R "$root/ui/icons" "$stage/ui/"

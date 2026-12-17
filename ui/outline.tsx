@@ -1,15 +1,17 @@
-import {List, Text, View, computed, effect, keymap, signal, windowSize,type ListRef} from "nsh";
-import {Input} from "nsh/base";
-import {type Client,nameOf} from "./client";
-import {motion,ring,flyout,Icon,muted,row,text,theme as t} from "./common";
+import { actionLayout } from "./design";
+import { Button as ActionButton, Input } from "nsh-longbridge";
 
+import { List, Text, View, computed, effect, keymap, signal, windowSize, type ListRef } from "nsh";
+
+import {type Client,nameOf} from "./client";
+import { flyout, Icon, muted, row, text, theme as t } from "./common";
 
 export function Outline(p:{c:Client}){
  const {c}=p;
- return <View role="button" focusVisibleStyle={ring(true)} testID="outline" onPress={()=>c.launcher.set("outline")} tooltip="会话目录" accessibilityLabel="会话目录"
-   style={{...row,...motion(90),height:26,gap:4,paddingHorizontal:6,borderRadius:7}} hoverStyle={{backgroundColor:t().hover}}>
+ return <ActionButton variant="ghost" size="sm" testID="outline" onPress={()=>c.launcher.set("outline")} tooltip="会话目录" accessibilityLabel="会话目录"
+      style={[actionLayout.row, {...row,height:26,gap:4,paddingHorizontal:6}]}>
    <Text style={muted(12)}>{c.stream().length} 轮</Text><Icon name="chevron_down" size={11}/>
- </View>
+ </ActionButton>
 }
 
 export function OutlinePanel(p:{c:Client}){
@@ -38,24 +40,24 @@ export function OutlinePanel(p:{c:Client}){
      return keymap.bind({escape:close,up:()=>move(choice()-1),down:()=>move(choice()+1)},{when:"always",forFocus:true});
    });
    return <View style={{position:"absolute",top:0,bottom:0,left:0,right:0,alignItems:"center",paddingTop:Math.min(128,windowSize().height*0.13)}}>
-    <View onPress={close} style={{position:"absolute",top:0,bottom:0,left:0,right:0,backgroundColor:"#00000025"}}/>
+    <View onPress={close} style={{position:"absolute",top:0,bottom:0,left:0,right:0,backgroundColor:t().overlay}}/>
     <View style={flyout(Math.min(windowSize().width-30,510))}>
     <View style={{...row,height:38,gap:7,paddingHorizontal:9}}>
      <Icon name="search" size={15}/>
-     <Input testID="outline-query" autoFocus autoCorrect={false} value={query()} placeholder="筛选问题或输入轮次"
+     <Input accessibilityLabel="筛选问题或输入轮次" cleanable={false} testID="outline-query" autoFocus autoCorrect={false} value={query()} placeholder="筛选问题或输入轮次"
       onCompositionChange={e=>composing.set(e.composing)} onChange={e=>{query.set(e.value);move(0)}} onSubmit={()=>jump(choice())}
-      style={{...text(13),backgroundColor:"transparent",borderWidth:0,padding:0,flex:1,caretColor:t().blue}}/>
+      style={{...text(13),backgroundColor:"transparent",borderWidth:0,padding:0,flex:1}}/>
      <Text style={muted(12)}>{matches().length} 轮</Text>
     </View>
     <If when={matches().length} else={<Text style={{...muted(),margin:14}}>没有匹配的问题</Text>}>
      <List ref={v=>list=v} each={matches()} keyExtractor={v=>String(v.id)} estimatedItemSize={38}
        style={{height:Math.min(matches().length*38,380,windowSize().height-186)}}>
-       {(v,i)=><View role="button" focusVisibleStyle={ring(true)} testID={"outline-turn-"+v().id} onPress={()=>jump(i())} accessibilityState={{selected:choice()===i()}}
-        style={{...row,...motion(90),gap:9,height:38,paddingHorizontal:9,borderRadius:9,backgroundColor:choice()===i()?t().faint:"transparent"}} hoverStyle={{backgroundColor:t().hover}}>
+       {(v,i)=><ActionButton variant="ghost" size="sm" testID={"outline-turn-"+v().id} onPress={()=>jump(i())} selected={choice()===i()}
+      style={[actionLayout.row, {...row,gap:9,height:38,paddingHorizontal:9,backgroundColor:choice()===i()?t().faint:"transparent"}]}>
         <Text style={muted(12)}>{v().index}</Text>
         <Text style={{...text(13),flex:1,numberOfLines:1}}>{v().label}</Text>
         <Text style={muted(11)}>{v().by}</Text>
-       </View>}
+       </ActionButton>}
      </List>
     </If>
     </View>
