@@ -1,3 +1,4 @@
+import {NodeFace} from "./patterns";
 import {zoomOffset} from "./workbench";
 import {batch,Canvas,View,Text,signal,computed,PanResponder,effect,untracked} from "nsh";
 import {type Client,type Harness,nameOf} from "./client";
@@ -30,7 +31,7 @@ function MoveNode(p:Props&{n:Node;pos:Point;zoom:number;move:(x:number,y:number)
  const wf=p.c.wf;
  const active=()=>wf.selection()===p.n.id;
  const state=()=>wf.run()?.version===wf.number()?wf.run()?.steps[p.n.id]:undefined;
- const tone=()=>state()?.state==="done"&&state()?.pass!==false?t().green:state()?.state==="active"&&state()?.phase!=="choice"&&state()?.phase!=="waiting"?t().blue:state()&&state()?.state!=="skipped"?t().orange:t().muted;
+ const tone=()=>state()?.state==="failed"||state()?.pass===false?t().danger:state()?.state==="done"&&state()?.pass!==false?t().green:state()?.state==="active"&&state()?.phase!=="choice"&&state()?.phase!=="waiting"?t().blue:state()&&state()?.state!=="skipped"?t().orange:t().muted;
  const named=()=>p.n.kind==="compare"?p.n.team?.map(m=>nameOf(m.harness)||"待绑定").join(" + "):p.n.kind==="human"?"由你决定":p.n.kind==="check"?"本机命令":nameOf(p.n.harness)||"待绑定";
  const pan=PanResponder.create({onMoveShouldSetPanResponder:(_,e)=>Math.abs(e.dx)+Math.abs(e.dy)>4,
    onPanResponderMove:(_,e)=>p.move(e.dx/p.zoom,e.dy/p.zoom),onPanResponderRelease:()=>p.end(),onPanResponderTerminate:()=>p.end()});
@@ -44,17 +45,9 @@ function MoveNode(p:Props&{n:Node;pos:Point;zoom:number;move:(x:number,y:number)
     width:W*p.zoom,height:H*p.zoom,padding:11*p.zoom,gap:6*p.zoom,backgroundColor:active()?t().faint:t().raised,borderRadius:14*p.zoom,...motion(100,"backgroundColor, borderColor"),
     borderColor:active()||wf.source()===p.n.id?t().blue:t().border,borderWidth:active()?1.5:1,boxShadow:active()?"0 0 0 3px "+t().blue+"18":"0 2px 6px #0000000a"}}
    hoverStyle={{borderColor:t().blue}}>
-    <View style={{...row,gap:5*p.zoom}}>
-      <Icon name={p.n.kind==="compare"?"git_branch":p.n.kind==="human"?"inbox":p.n.kind==="check"?"terminal":p.n.harness||"circle_alert"} size={16*p.zoom}/>
-      <Text style={{...text(13*p.zoom,600),flex:1,numberOfLines:1}}>{p.n.title||"未命名"}</Text>
-      <View style={{width:6*p.zoom,height:6*p.zoom,borderRadius:5,backgroundColor:tone()}}/>
-    </View>
-    <Text style={{...muted(11*p.zoom),numberOfLines:1}}>{named()}</Text>
-    <View style={{...row,gap:5}}>
-      <Text style={text(11*p.zoom,500,tone())}>{state()?phase(state()):kinds[p.n.kind]}</Text>
-      <View style={{flex:1}}/>
-      <Text style={muted(10*p.zoom)}>{p.n.deps.length?conditions[p.n.condition||"all"]:"起点"}</Text>
-    </View>
+    <NodeFace icon={p.n.kind==="compare"?"git_branch":p.n.kind==="human"?"inbox":p.n.kind==="check"?"terminal":p.n.harness||"circle_alert"}
+      title={p.n.title||"未命名"} agent={named()||'待绑定'} zoom={p.zoom} color={tone()}
+      status={state()?phase(state()):kinds[p.n.kind]} condition={p.n.deps.length?conditions[p.n.condition||"all"]:"起点"}/>
  </View>;
 }
 

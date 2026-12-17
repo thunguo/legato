@@ -52,7 +52,8 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
           <Icon name="paperclip" size={16}/><Text style={text(13,500)}>添加图片或文件…</Text>
         </View>
         <If when={!p.clear&&!c.lineDraft()}>
-          <View focusVisibleStyle={ring(true)} testID="mission-settings" role="button" onPress={()=>{close();c.missionOpen.set(true)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
+          {/* Replace the sheet in one commit. A global exit animation can intercept the first press on its replacement. */}
+          <View focusVisibleStyle={ring(true)} testID="mission-settings" role="button" onPress={()=>{open.set(false);c.missionOpen.set(true)}} style={itemStyle()} hoverStyle={{backgroundColor:t().hover}}>
             <Icon name="layers" size={16}/><Text style={text(13,500)}>调度与自主执行…</Text>
           </View>
         </If>

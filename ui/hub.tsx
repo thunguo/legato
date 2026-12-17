@@ -1,9 +1,10 @@
+import {formField,QuietButton as Chip} from "./formControls";
 import {PageHeading} from "./surfaces";
 import {AgentChecks,AgentRow,Quiet} from "./agentChecks";
 import {View,Text,Scroll,signal,computed,effect,cleanup} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type Profile,request,folderName,nameOf} from "./client";
-import {ring,Button,Icon,row,text,muted,theme as t} from "./common";
+import {Button,Icon,row,text,muted,theme as t} from "./common";
 
 type Props={c:Client};
 type Extension={name:string;kind:"skill"|"mcp";targets:string[];on:boolean;path:string;args:string[]};
@@ -18,16 +19,9 @@ const line=()=>({gap:8,paddingVertical:13,borderBottomWidth:1,borderColor:t().li
 const names:Record<string,string>={rule:"路由规则",skill:"Skill",mcp:"MCP",profile:"执行者配置",routing:"自动路由",undo:"撤销上次修改"};
 const toggle=(a:string[],x:string)=>a.includes(x)?a.filter(i=>i!==x):[...a,x];
 function Help(p:{value:string}){return <Text style={{...muted(12),lineHeight:18}}>{p.value}</Text>}
-function Chip(p:{id?:string;label:string;active?:boolean;action:()=>void}){
- return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
-   style={{borderRadius:8,backgroundColor:p.active?t().faint:"transparent",paddingHorizontal:9,height:30,justifyContent:"center"}}
-   hoverStyle={{backgroundColor:p.active?t().faint:t().hover}}>
-    <Text style={text(13,p.active?570:450,p.active?t().blue:t().copy)}>{p.label}</Text>
- </View>;
-}
 function Field(p:{id:string;value:string;placeholder:string;set:(x:string)=>void;large?:boolean}){
  return <Input testID={p.id} value={p.value} placeholder={p.placeholder} multiline={!!p.large} submitBehavior={p.large?"newline":"submit"}
-  style={{...text(14),lineHeight:20,height:p.large?78:36,borderWidth:1,borderColor:t().border,borderRadius:9,paddingHorizontal:10,paddingVertical:8,backgroundColor:t().raised,placeholderColor:t().muted}}
+  style={formField(p.large?78:34,!!p.large)}
   focusStyle={{borderColor:t().blue}} onChange={e=>p.set(e.value)}/>;
 }
 function Agents(p:Props){
@@ -130,18 +124,18 @@ function Manage(p:Props&{tab:string;root:string}){
       <Each of={["preferred","classifier","fallback"] as const}>{key=>
        <View style={{gap:3}}>
         <Text style={text(13,570)}>{key()==="preferred"?"默认首选":key()==="classifier"?"可选分类执行者":"只读任务的备用执行者"}</Text>
-        <View style={wrap}><Chip label="关闭" active={!change()[key()]} action={()=>patch({[key()]:""})}/>
-         <Each of={c.agents()}>{h=><Chip id={key()+"-"+h()} label={nameOf(h())} active={change()[key()]===h()} action={()=>patch({[key()]:h()})}/>}</Each>
+        <View style={wrap}><Chip label="关闭" on={!change()[key()]} action={()=>patch({[key()]:""})}/>
+         <Each of={c.agents()}>{h=><Chip id={key()+"-"+h()} label={nameOf(h())} on={change()[key()]===h()} action={()=>patch({[key()]:h()})}/>}</Each>
         </View>
        </View>
       }</Each>
       <Help value="分类由你手动发起，只发送当前正文和候选 ID。只读任务遇到明确额度限制或发送前入口失效，且未发生工具操作时，才会尝试一次备用派发。结果未知时停止。"/>
-      <If when={change().fallback}><Chip label={change().allowFallback?"✓ 已单独授权备用派发":"允许在上述条件下调用备用执行者"} active={change().allowFallback} action={()=>patch({allowFallback:!change().allowFallback})}/></If>
+      <If when={change().fallback}><Chip label={change().allowFallback?"✓ 已单独授权备用派发":"允许在上述条件下调用备用执行者"} on={change().allowFallback} action={()=>patch({allowFallback:!change().allowFallback})}/></If>
      </View>
     }>
       <Field id="hub-name" value={change().name||""} placeholder={form()==="rule"?"消息关键词，如 审查":"名称"} set={name=>patch({name})}/>
       <If when={form()==="skill"||form()==="mcp"} else={
-       <View style={wrap}><Each of={c.agents()}>{h=><Chip id={"choose-"+h()} label={nameOf(h())} active={change().target===h()} action={()=>patch({target:h(),model:"",effort:"",access:"read",only:undefined})}/>}</Each></View>
+       <View style={wrap}><Each of={c.agents()}>{h=><Chip id={"choose-"+h()} label={nameOf(h())} on={change().target===h()} action={()=>patch({target:h(),model:"",effort:"",access:"read",only:undefined})}/>}</Each></View>
       }>
        <Field id="hub-path" value={change().path||""} placeholder={form()==="skill"?"SKILL.md 的绝对路径":"可信任的本地 MCP 程序绝对路径"} set={path=>patch({path})}/>
        <If when={form()==="mcp"}>
@@ -149,16 +143,16 @@ function Manage(p:Props&{tab:string;root:string}){
         <Help value="仅用于询问权限。Codex 与 Claude Code 每次调用前询问，ACP 将服务交给所选原生工具。仅启用你信任的程序。"/>
        </If>
        <View style={wrap}><Each of={c.agents().filter(h=>form()!=="mcp"||h!=="pi")}>{h=>
-        <Chip id={"assign-"+h()} label={nameOf(h())} active={change().targets?.includes(h())} action={()=>patch({targets:toggle(change().targets||[],h())})}/>
+        <Chip id={"assign-"+h()} label={nameOf(h())} on={change().targets?.includes(h())} action={()=>patch({targets:toggle(change().targets||[],h())})}/>
        }</Each></View>
       </If>
       <If when={form()==="profile"}>
        <Field id="profile-prompt" large placeholder="此配置的工作要求" value={change().prompt||""} set={prompt=>patch({prompt})}/>
        <Field id="profile-model" placeholder="可选模型 ID，留空使用原生默认值" value={change().model||""} set={model=>patch({model})}/>
-       <If when={["codex","claude"].includes(change().target||"")}><View style={wrap}><Each of={["","low","medium","high","xhigh","max"]}>{e=><Chip label={e()||"默认强度"} active={(change().effort||"")===e()} action={()=>patch({effort:e()})}/>}</Each></View></If>
-       <View style={wrap}><Each of={change().target==="pi"?["read"]:["read","ask"]}>{k=><Chip label={k()==="read"?"只读":"写入前询问"} active={change().access===k()} action={()=>patch({access:k()})}/>}</Each></View>
-       <View style={wrap}><Chip label="全部已分配扩展" active={!change().only} action={()=>patch({only:undefined})}/>
-        <Each of={info()?.effective.doc.extensions.filter(x=>x.targets.includes(change().target||""))||[]}>{e=><Chip label={e().name} active={change().only?.includes(e().name)} action={()=>patch({only:toggle(change().only||[],e().name)})}/>}</Each>
+       <If when={["codex","claude"].includes(change().target||"")}><View style={wrap}><Each of={["","low","medium","high","xhigh","max"]}>{e=><Chip label={e()||"默认强度"} on={(change().effort||"")===e()} action={()=>patch({effort:e()})}/>}</Each></View></If>
+       <View style={wrap}><Each of={change().target==="pi"?["read"]:["read","ask"]}>{k=><Chip label={k()==="read"?"只读":"写入前询问"} on={change().access===k()} action={()=>patch({access:k()})}/>}</Each></View>
+       <View style={wrap}><Chip label="全部已分配扩展" on={!change().only} action={()=>patch({only:undefined})}/>
+        <Each of={info()?.effective.doc.extensions.filter(x=>x.targets.includes(change().target||""))||[]}>{e=><Chip label={e().name} on={change().only?.includes(e().name)} action={()=>patch({only:toggle(change().only||[],e().name)})}/>}</Each>
        </View>
       </If>
     </If>
@@ -178,7 +172,7 @@ function Manage(p:Props&{tab:string;root:string}){
      return <View style={line()}>
       <View style={wrap}>
        <Text style={{...text(14,560),flex:1}}>{x().name}</Text>
-       <If when={newOp()==="skill"}><Chip id={"toggle-"+entry().name} label={entry().on?"已启用":"已停用"} active={entry().on} action={()=>check({op:op(),name:x().name,toggle:true})}/></If>
+       <If when={newOp()==="skill"}><Chip id={"toggle-"+entry().name} label={entry().on?"已启用":"已停用"} on={entry().on} action={()=>check({op:op(),name:x().name,toggle:true})}/></If>
        <Chip label="编辑" action={()=>open(op(),{...entry()})}/><Chip label="移除" action={()=>check({op:op(),name:x().name,remove:true})}/>
       </View>
       <Help value={[names[op()],entry().targets?.map(nameOf).join("、")||nameOf(entry().target),entry().model,entry().path].filter(Boolean).join(" · ")}/>
@@ -206,7 +200,7 @@ export function HubSection(p:Props&{tab:string}){
  const folder=computed(()=>local()&&c.cwd()||"");
  return <If when={tab()==="执行者"} else={
      <View style={{gap:10}}>
-       <If when={c.cwd()}><View style={wrap}><Chip label="全局" active={!local()} action={()=>local.set(false)}/><Chip label={"当前项目 · "+folderName(c.cwd()||"")} active={local()} action={()=>local.set(true)}/></View></If>
+       <If when={c.cwd()}><View style={wrap}><Chip label="全局" on={!local()} action={()=>local.set(false)}/><Chip label={"当前项目 · "+folderName(c.cwd()||"")} on={local()} action={()=>local.set(true)}/></View></If>
        <Each of={[tab()+"@"+folder()]} key={x=>x}>{_key=><Manage c={c} tab={tab()} root={folder()}/>}</Each>
      </View>
    }><Agents c={c}/></If>;
@@ -217,7 +211,7 @@ export function Hub(p:Props){
   <View style={{width:"100%",maxWidth:722,alignSelf:"center",gap:18}}>
    <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title="执行者与扩展"/></View><Chip label="个人记忆" action={()=>c.go("personal")}/></View>
    <View style={{...wrap,paddingBottom:9,borderBottomWidth:1,borderColor:t().line}}>
-    <Each of={tabs}>{v=><Chip id={"hub-"+v()} label={v()} active={tab()===v()} action={()=>tab.set(v())}/>}</Each>
+    <Each of={tabs}>{v=><Chip id={"hub-"+v()} label={v()} on={tab()===v()} action={()=>tab.set(v())}/>}</Each>
    </View>
    <HubSection c={c} tab={tab()}/>
   </View>

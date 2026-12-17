@@ -92,6 +92,10 @@ test("P03–05 · draft, instance identity, model scope, cancellation and first 
   await tap("target");await tap("toggle-multi");await tap("duplicate-0");await app.keyboard.press("escape");
   expect(app.shows("id:team-summary")).toBe(false);
   await tap("target");await tap("toggle-multi");await tap("duplicate-0");await tap("add-recipient");await tap("add-claude");
+  await app.hover("id:recipient-2");
+  await app.wait(150);
+  expect(app.layout("id:recipient-2")!.width>=136).toBe(true);
+  expect(app.layout("id:remove-2")!.clipped).toBe(false);
   await snap("recipients");
   await closePicker(app);await tap("models");await app.hover("id:uniform");await tap("bulk-high");
   await app.hover("id:recipient-1");await app.waitFor("id:model-b");await app.hover("id:model-b");
@@ -218,7 +222,12 @@ test("P07 · inspect another candidate and its diff, keep both recipients",async
   const {app,tap}=await project(4,1340);
   await tap("candidate-tab-0");await tap("candidate-tab-1");await tap("round-diff-1");
   await app.waitFor("id:diff-tab-1");await capture(app,"parallel");
-  expect(app.shows("id:team-mode")).toBe(true);
+  await app.waitFor("id:team-summary");
+  await tap("target");
+  await app.waitFor("id:team-mode");
+  expect(app.shows("id:recipient-0")).toBe(true);
+  expect(app.shows("id:recipient-1")).toBe(true);
+  await app.keyboard.press("escape");
   expect(app.shows("id:confirm-merge")).toBe(false);
 },50000);
 test("P09 · panel round trip restores graph selection and zoom, preview only",async()=>{
@@ -315,6 +324,8 @@ test("P03 · keyboard selects an installed recipient and model",async()=>{
   const {app,tap}=await project(0);
   await tap("target");await app.keyboard.press("down");await app.keyboard.press("enter");
   await app.waitUntil(()=>!app.shows("id:toggle-multi"));
+  await app.wait(410);
+  expect(app.shows("id:model-picker")).toBe(false);
   expect(app.shows("Claude Code")).toBe(true);
   await tap("target");await tap("pick-codex");
   await tap("models");await app.waitFor("id:model-a");await app.wait(250);
@@ -335,3 +346,49 @@ test("P11 · settings search preserves separate memory and conversation drafts",
   await capture(app,"memory");await tap("back");await app.waitFor("id:composer");
   expect(app.value("id:composer")).toBe("给执行者的草稿");
 },40000);
+
+test("filter a long execution by evidence without losing the other actions",async()=>{
+ const {app,tap}=await executionExample(["读取文档","运行 pnpm test","修改 login.ts","检查入口"].map((label,i)=>({
+  id:i+1,turn:8,kind:i===2?"diff":"tool",data:{key:"t"+i,label,ok:i!==1,path:"login.ts",body:"record"}
+ })));
+ await tap("details-8");await tap("activity-filter-8-2");
+ expect(app.shows("id:operation-2")).toBe(true);
+ expect(app.shows("id:operation-3")).toBe(false);
+ await tap("activity-filter-8-1");
+ expect(app.shows("id:operation-3")).toBe(true);
+ expect(app.shows("id:operation-2")).toBe(false);
+ await tap("activity-filter-8-0");
+ expect(app.shows("id:operation-2")).toBe(true);
+ await capture(app,"execution-trail");
+},30000);
+
+test("Gallery · run controls stay reachable and cancel without applying",async()=>{
+  const {app,tap}=await project(0,900,"macos");
+  await app.type("id:composer","保留我的草稿");
+  await tap("references");await tap("mission-settings");
+  expect(app.shows("id:mission-independent")).toBe(false);
+  await tap("mission-continuous");
+  await tap("mission-independent");
+  await tap("mission-background");
+  expect(app.layout("id:mission-save")!.clipped).toBe(false);
+  await capture(app,"run-controls");
+  await tap("mission-close");
+  expect(app.shows("id:mission-edit")).toBe(false);
+  expect(app.value("id:composer")).toBe("保留我的草稿");
+},30000);
+
+test("Gallery · settings search clears in place and model visibility is reversible",async()=>{
+  const {app,tap}=await project(0,910,"macos");
+  await tap("settings");await app.waitFor("id:settings-search");
+  await app.type("id:settings-search","快捷键");
+  await tap("settings-clear");
+  expect(app.value("id:settings-search")).toBe("");
+  await tap("settings-general");await tap("toggle-model-label");
+  await tap("back");await app.waitFor("id:composer");
+  expect(app.shows("模型甲 默认")).toBe(false);
+  expect(app.shows("模型")).toBe(true);
+  await tap("settings");await tap("settings-general");await tap("toggle-model-label");
+  await tap("back");await app.waitFor("id:composer");
+  expect(app.shows("id:models")).toBe(true);
+  await app.waitFor("模型甲 默认");
+},30000);

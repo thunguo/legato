@@ -1,6 +1,7 @@
 import { View, Text, Scroll, Canvas, signal } from "nsh";
 import { Button, Icon, IconButton, row, center, text, muted, theme as t, dark } from "../ui/common";
 import { StatusMark } from "../ui/agentScore";
+import {Specimens,isSpecimen} from "./Specimens";
 import { ControlSamples } from "./ControlSamples";
 import { scripted, descriptions, type Scene, type State } from "./scenario";
 
@@ -85,7 +86,9 @@ export function Preview(p:{scene:Scene; primary:boolean; long:boolean; reduced:b
       style={{width:"100%",maxWidth:p.width||undefined,flex:1,alignItems:"center",justifyContent:"center",
         borderColor:t().line,borderLeftWidth:p.width?1:0,borderRightWidth:p.width?1:0}}>
       <If when={scripted(s.subject())} else={
-        <If when={s.subject()==="palette"} else={<ControlSamples scene={s} long={p.long}/>}><Palette/></If>
+        <If when={isSpecimen(s.subject())} else={<If when={s.subject()==="palette"} else={<ControlSamples scene={s} long={p.long}/>}><Palette/></If>}>
+          <Each of={[s.subject()]} key={v=>v}>{k=><Specimens scene={s} kind={k()} long={p.long}/>}</Each>
+        </If>
       }>
         <View style={{...center,width:"100%",paddingHorizontal:18,gap:18}}>
           <If when={p.compare}><Example scene={s} reduced={true} long={p.long} primary={p.primary} baseline/></If>

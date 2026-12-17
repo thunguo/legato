@@ -1,3 +1,5 @@
+import {formField,QuietButton as Chip} from "./formControls";
+import {SwitchRow as Toggle} from "./patterns";
 import {PageHeading,StateLine} from "./surfaces";
 import {View,Text,Scroll,signal,computed,effect,cleanup,windowSize} from "nsh";
 import {Input} from "nsh/base";
@@ -43,23 +45,9 @@ function Help(p:{value:string}){
 function Label(p:{title:string}){
  return <Text style={text(13,600)}>{p.title}</Text>;
 }
-function Chip(p:{label:string;on?:boolean;id?:string;action:()=>void}){
- return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{selected:!!p.on}} onPress={()=>p.action()}
-  style={{...row,borderRadius:8,paddingHorizontal:10,height:29,backgroundColor:p.on?t().faint:"transparent"}} hoverStyle={{backgroundColor:p.on?t().faint:t().hover}}>
-  <Text style={text(13,p.on?570:450,p.on?t().blue:t().copy)}>{p.label}</Text>
- </View>;
-}
-function Toggle(p:{id:string;label:string;on:boolean;action:()=>void}){
- return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} accessibilityState={{selected:p.on}} style={{...row,gap:9,minHeight:30,paddingHorizontal:2}} onPress={()=>p.action()}>
-  <View style={{width:29,height:17,borderRadius:9,padding:2,backgroundColor:p.on?"#4264df":t().border,alignItems:p.on?"flex-end":"flex-start"}}>
-    <View style={{width:13,height:13,borderRadius:7,backgroundColor:"#fff"}}/>
-  </View>
-  <Text style={text(13,450)}>{p.label}</Text>
- </View>;
-}
 function Field(p:{id:string;value:string;placeholder:string;change:(s:string)=>void;height?:number}){
  return <Input testID={p.id} value={p.value} placeholder={p.placeholder} multiline={!!p.height} submitBehavior={p.height?"newline":"submit"}
-  style={{...text(14),height:p.height||36,paddingHorizontal:11,paddingVertical:8,backgroundColor:t().raised,borderColor:t().border,borderWidth:1,borderRadius:10,placeholderColor:t().muted}}
+  style={formField(p.height||34,!!p.height)}
   focusStyle={{borderColor:t().blue}} onChange={e=>p.change(e.value)}/>;
 }
 function Background(p:Props){

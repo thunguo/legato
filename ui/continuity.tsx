@@ -1,3 +1,4 @@
+import {inlineField} from "./formControls";
 import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type QueueItem,type Todo,nameOf,states} from "./client";
@@ -7,7 +8,7 @@ import {levelName,modelFor} from "./workbench";
 
 type Props={c:Client};
 const wrap={...row,gap:5,flexWrap:"wrap"} as const;
-const field=()=>({...text(13),flex:1,minWidth:90,height:31,borderRadius:8,paddingHorizontal:9,backgroundColor:t().fill,placeholderColor:t().muted,caretColor:t().blue});
+const field=()=>({...inlineField(),minWidth:90});
 const progress=(s:string)=>s==="completed"?"完成":s==="inProgress"?"进行中":"待办";
 const modes=["manual","suggest","auto"];
 const labels=["手动选择","推荐后确认","按规则自动接管"];

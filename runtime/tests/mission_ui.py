@@ -18,7 +18,7 @@ def test():
         with sqlite3.connect(home/'legato.sqlite3') as db:
             db.execute("UPDATE mission_steps SET claimed=1 WHERE turn=2")
             db.execute("UPDATE missions SET doc=json_set(doc,'$.used',1,'$.calls',1)")
-            db.execute("update turns set state='done' where id=2")
+            db.execute("update turns set state='done',started=created,ended=created+8 where id=2")
             db.execute("insert into messages(turn,role,body) values(2,'assistant','已核对登录逻辑。')")
             db.execute("insert into mandates(owner,goal,root,topic,body,source,quote,confidence,state) values(1,0,'','审查范围','复核登录模块',2,'检查登录模块','high','pending')")
             assert not db.execute("select * from turns where state='queued'").fetchall()

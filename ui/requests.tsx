@@ -65,9 +65,12 @@ export function Inbox(p:Props){
       <Scroll style={{width:wide()?254:"100%",maxHeight:wide()?"100%":123,borderRightWidth:wide()?1:0,borderBottomWidth:wide()?0:1,borderColor:t().line}} contentStyle={{paddingHorizontal:12,paddingVertical:10,gap:4}}>
         <Each of={items()} key={i=>i.key}>{i=>
           <View role="button" testID={"request-"+i().key} focusVisibleStyle={ring(true)} accessibilityState={{selected:active()===i().key}} onPress={()=>select(i().key)}
-            style={{padding:12,gap:5,borderRadius:11,...motion(90),backgroundColor:active()===i().key?t().faint:"transparent"}} hoverStyle={{backgroundColor:active()===i().key?t().faint:t().hover}}>
+            style={{padding:12,gap:6,borderRadius:12,...motion(90),backgroundColor:active()===i().key?t().faint:"transparent"}} hoverStyle={{backgroundColor:active()===i().key?t().faint:t().hover}}>
             <Text style={{...text(14,530),numberOfLines:wide()?2:1,lineHeight:20}}>{i().count>1?(i().pending<i().count?i().pending+" / "+i().count+" 待答":i().count+" 项")+" · "+i().title:i().title}</Text>
-            <Text style={{...muted(12),numberOfLines:1}}>{i().waiting?"等待回复 · ":""}{i().source}</Text>
+            <View style={{...row,gap:6}}>
+             <Icon name={i().waiting?"clock_3":i().key.startsWith("mission-")?"git_branch":i().key.startsWith("decision-")?"layers":"inbox"} size={13} color={active()===i().key?t().blue:t().muted}/>
+             <Text style={{...muted(12),numberOfLines:1,flex:1}}>{i().waiting?"等待回复 · ":""}{i().source}</Text>
+            </View>
           </View>
         }</Each>
       </Scroll>

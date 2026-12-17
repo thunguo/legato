@@ -1,3 +1,4 @@
+import {inlineField} from "./formControls";
 import {View,Text,Scroll,signal,computed} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,type IssuePick,nameOf} from "./client";
@@ -42,7 +43,7 @@ function Editor(p:{c:Client}){
    </View>
    <View style={line}>
      <Input autoFocus autoCorrect={false} testID="goal-title" focusStyle={fieldFocus()} placeholder="新任务名称" value={title()} onChange={e=>title.set(e.value)}
-       style={{...text(13),flex:1,minWidth:72,height:32,borderRadius:8,paddingHorizontal:9,backgroundColor:t().hover,placeholderColor:t().muted,caretColor:t().blue}}/>
+       style={{...inlineField(),minWidth:72}}/>
      <Button primary id="goal-create" label={selected()?"拆为新任务":"创建任务"} disabled={!title().trim()||c.pending()} action={()=>save(selected()?"split":"create")}/>
    </View>
    <Text style={muted(11)}>{selected()?"所选记录与关联的审查、修复将一起移动。":"每个任务保留独立草稿和上下文，所有消息仍在这条时间线上。"}</Text>

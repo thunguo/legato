@@ -16,6 +16,15 @@ macOS 主窗口保留原生关闭、最小化和缩放按钮。第一个按钮�
 
 ## Design plan
 
+### Gallery 组件在主窗口的使用
+
+保留两级侧栏、中央会话和按需展开的工作区。空白会话聚焦输入框，操作入口靠近对应内容。收件箱为空时保留原有空态，执行记录为空时只提示暂无记录。常用入口仍在会话菜单和命令面板，⌘ N 新会话、⇧ ⌘ F 搜索、⌘ I 收件箱、⌥ M 模型、⇧ ⌘ W 工作流，其他快捷键见设置。选择器用方向键与回车确认，Esc 取消。保留系统窗口按钮与拖动区。
+
+日常会话保持轻量。长执行可筛选修改和待核对项。运行详情按需展开执行轨迹、委派树、时间线和事件。状态由任务记录驱动，示例数据只在 Gallery 使用。字号、圆角、焦点与减少动态效果沿用 Gallery 的控件规范。
+
+组件基准见 [legato-gallery](https://github.com/thunguo/legato-gallery/tree/1fc43453ce4120aee8f1d703f0c4f8835a0b733e)。将两个仓库放在同级目录后，运行 `bash playground/gallery-check.sh` 检查共用源码和资源，`bash playground/run.sh test` 验证组件，`bash playground/routes.sh test` 验证产品路径。macOS 上用 `bash playground/routes.sh native` 检查原生布局与点击，用 `bash playground/visual-check.sh` 比对 Gallery 截图。
+
+
 在侧栏主窗口中，执行者选择始终从会话输入框打开。单选时点执行者直接切换，右上角「多选」进入临时选择。多选时一行代表一个实例，勾选或取消、复制、完成都在原浮层内操作。未选时禁用「完成」，最多四个实例。Esc 或点外部丢弃本次选择。模型和强度保留独立入口 ⌥M。普通对话保持轻量，按需展开。
 
 ## 从审查意见到代码

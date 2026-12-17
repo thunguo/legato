@@ -1,9 +1,10 @@
+import {design} from "./design";
 import {commandMenu} from "./navigationMenu";
 import {maskExcerpt,terminalReply} from "./workbench";
 import {View,Text,Scroll,signal,computed,cleanup,untracked,effect,PanResponder,windowSize} from "nsh";
 import {Terminal,type TerminalRef,Input} from "nsh/base";
 import {Window} from "nsh/desktop";
-import {fieldFocus,IconButton,Button,ring,motion,text,muted,row,theme as t} from "./common";
+import {fieldFocus,Icon,IconButton,Button,ring,motion,text,muted,row,theme as t} from "./common";
 import {type Client,request,folderName,nameOf} from "./client";
 import {field} from "./deliveryControls";
 
@@ -60,7 +61,8 @@ function ProjectConsole(p:{c:Client;root:string}){
    <Text style={{...muted(12,550),maxWidth:110,numberOfLines:1}} tooltip={root}>{folderName(root)}</Text>
    <Scroll horizontal style={{height:30,flex:1}} contentStyle={{...row,gap:5}}>
     <Each of={tabs()} key={v=>v.id}>{(tab,i)=>
-     <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{selected:index()===i()}} testID={"pty-tab-"+tab().n} onPress={()=>choose(i())} style={{borderRadius:8,...motion(90),backgroundColor:index()===i()?t().faint:"transparent",paddingHorizontal:9,paddingVertical:5}} hoverStyle={{backgroundColor:t().hover}}>
+     <View role="button" focusVisibleStyle={ring(true)} accessibilityState={{selected:index()===i()}} testID={"pty-tab-"+tab().n} onPress={()=>choose(i())} style={{...row,gap:5,borderRadius:design.radius.tag,...motion(90),backgroundColor:index()===i()?t().faint:"transparent",paddingHorizontal:9,paddingVertical:5}} hoverStyle={{backgroundColor:t().hover}}>
+      <Icon name="terminal" size={12} color={index()===i()?t().blue:t().muted}/>
       <Text style={text(12,500,index()===i()?t().ink:t().muted)}>终端 {tab().n}</Text>
      </View>}
     </Each>
@@ -146,7 +148,7 @@ function Console(p:{c:Client;root:string;item:Tab}){
   <If when={proc()}>{st=>
    <Scroll style={{flex:1}} contentStyle={{gap:7}}>
     <Text style={muted(12)}>仅分享下列内容、目录和进程组 · {st().dir} · {st().pid}</Text>
-    <Input focusStyle={fieldFocus()} testID="pty-share-text" placeholder="粘贴已选输出，移除令牌和个人信息…" value={input()} onChange={e=>input.set(e.value)} onSelectionChange={e=>range.set({start:e.start,end:e.end})} multiline style={{...field(),height:56}}/>
+    <Input focusStyle={fieldFocus()} testID="pty-share-text" placeholder="粘贴已选输出，移除令牌和个人信息…" value={input()} onChange={e=>input.set(e.value)} onSelectionChange={e=>range.set({start:e.start,end:e.end})} multiline style={field(56)}/>
     <If when={hand()}><Input focusStyle={fieldFocus()} placeholder="希望执行者检查什么？" value={ask()} onChange={e=>ask.set(e.value)} style={field()}/></If>
     <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <Button id="pty-mask" label="遮盖选中内容" disabled={range().start===range().end} action={()=>{

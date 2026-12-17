@@ -1,3 +1,4 @@
+import {formField,QuietButton as Link} from "./formControls";
 import {DecisionPanel} from "./mission";
 import {PageHeading,StateLine} from "./surfaces";
 import {Budget} from "./budget";
@@ -11,13 +12,6 @@ type Props={c:Client};
 const title:Record<Scope,string>={workspace:"工作空间记忆",user:"个人记忆",project:"项目记忆",instruction:"项目指令",session:"会话记忆"};
 const roles:Record<string,string>={user:"用户",guidance:"运行中补充",assistant:"回复",tool:"工具",answer:"回答",question:"问题",excerpt:"早期摘录",workflow:"工作流",progress:"进度",instruction:"项目指令",project:"项目记忆",session:"会话记忆"};
 const size=(n:number)=>n<1024?n+" B":(n/1024).toFixed(1)+" KiB";
-function Link(p:{id?:string;label:string;action:()=>void;on?:boolean}){
- return <View focusVisibleStyle={ring(true)} role="button" testID={p.id} accessibilityLabel={p.label} onPress={()=>p.action()}
-   style={{...row,paddingHorizontal:8,height:28,borderRadius:7,backgroundColor:p.on?t().faint:"transparent"}}
-   hoverStyle={{backgroundColor:t().hover}}>
-   <Text style={text(12,500,p.on?t().blue:t().copy)}>{p.label}</Text>
- </View>;
-}
 function CopyText(p:{body:string;small?:boolean;lines?:number}){
  return <View selectable><Text style={{...text(p.small?12:14,400,p.small?t().muted:t().copy),lineHeight:p.small?18:22,numberOfLines:p.lines}}>{p.body}</Text></View>;
 }
@@ -30,11 +24,11 @@ function Editor(p:Props&{scope:Scope;entry?:MemoryEntry;done:()=>void;seed?:stri
  const save=()=>p.c.memory(p.entry?"edit":"add",{scope:p.scope,body:value(),id:p.entry?.id,rev,seq:p.seq},p.done);
  return <View style={{gap:9}}>
    <Input autoFocus testID="memory-body" value={value()} multiline submitBehavior="newline" placeholder={p.scope==="instruction"?"写下所有执行者都应遵守的项目规则…":"记录一条可重复使用的信息…"}
-     style={{...text(14),height:p.scope==="instruction"?148:86,borderRadius:10,borderColor:t().border,borderWidth:1,backgroundColor:t().paper,padding:10,placeholderColor:t().muted}}
+     style={formField(p.scope==="instruction"?148:86,true)}
      focusStyle={{borderColor:t().blue}} onChange={e=>value.set(e.value)}/>
    <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <Text style={{...muted(12),flex:1}}>{p.scope==="user"?p.entry?.state==="pending"?"保存后仍待确认":"适用于所有项目":p.scope==="session"?"仅用于此会话":p.scope==="workspace"?"仅用于当前工作空间":"仅用于此项目"}</Text>
-     <Link label="取消" action={p.done}/>
+     <Link compact label="取消" action={p.done}/>
      <Button primary id="memory-save" label="保存" action={save} disabled={!value().trim()||p.c.pending()}/>
    </View>
  </View>;
@@ -45,7 +39,7 @@ function Origin(p:Props&{m:MemoryEntry}){
    <If when={p.m.source.quote}><CopyText small body={"原文 · "+p.m.source.quote}/></If>
    <View style={{...row,flexWrap:"wrap",gap:5}}>
      <Text style={muted(11)}>{p.m.source.manual?"手动记录":p.m.source.extractor?nameOf(p.m.source.extractor)+" 提取":"自动提取"}{p.m.source.edited?" · 已编辑":""} · V{p.m.rev}</Text>
-     <If when={p.m.source.session}><Link label={p.m.source.automation?"自动化 #"+p.m.source.automation+" · 来源会话 #"+p.m.source.session:"来源会话 #"+p.m.source.session+" · 第 "+p.m.source.turn+" 轮"} action={()=>c.switchTo(p.m.source.session!)}/></If>
+     <If when={p.m.source.session}><Link compact label={p.m.source.automation?"自动化 #"+p.m.source.automation+" · 来源会话 #"+p.m.source.session:"来源会话 #"+p.m.source.session+" · 第 "+p.m.source.turn+" 轮"} action={()=>c.switchTo(p.m.source.session!)}/></If>
    </View>
  </View>;
 }
@@ -76,7 +70,7 @@ function Entry(p:Props&{m:MemoryEntry}){
        <View style={{...row,flexWrap:"wrap",gap:4}}>
         <Text style={muted(12)}>共享到</Text>
         <Each of={c.desk().places.filter(x=>x.id!==c.desk().id)} key={x=>x.id}>{x=>
-         <Link id={"share-"+p.m.id+"-"+x().id} label={(p.m.shared?.includes(x().id)?"✓ ":"＋ ")+x().name}
+         <Link compact id={"share-"+p.m.id+"-"+x().id} label={(p.m.shared?.includes(x().id)?"✓ ":"＋ ")+x().name}
            action={()=>c.deskAction("share",{memory:p.m.id,rev:p.m.rev,spaces:p.m.shared?.includes(x().id)?p.m.shared.filter(i=>i!==x().id):[...(p.m.shared||[]),x().id]},()=>void c.readLibrary())}/>
         }</Each>
        </View>
@@ -84,15 +78,15 @@ function Entry(p:Props&{m:MemoryEntry}){
      </If>
      <If when={more()}><Origin c={c} m={p.m}/></If>
      <View style={{...row,gap:3,flexWrap:"wrap"}}>
-       <Link id={"origin-"+p.m.id} label={more()?"收起详情":p.m.state==="deleted"?"已移除":p.m.source.extractor?nameOf(p.m.source.extractor)+" · 来源":"详情 · V"+p.m.rev} action={()=>more.set(!more())}/>
+       <Link compact id={"origin-"+p.m.id} label={more()?"收起详情":p.m.state==="deleted"?"已移除":p.m.source.extractor?nameOf(p.m.source.extractor)+" · 来源":"详情 · V"+p.m.rev} action={()=>more.set(!more())}/>
        <View style={{flex:1}}/>
        <If when={p.m.state!=="deleted"}>
          <If when={p.m.state==="pending"}><Button primary id={"approve-memory-"+p.m.id} label={p.m.scope==="user"?"确认跨项目使用":"确认加入"} action={()=>act("approve")}/></If>
-         <Link label="编辑" id={"edit-memory-"+p.m.id} action={()=>edit.set(true)}/>
-         <Link label={remove()?"确认移除":"移除"} id={"remove-memory-"+p.m.id} action={()=>remove()?act("remove"):remove.set(true)}/>
-         <If when={remove()}><Link label="取消" action={()=>remove.set(false)}/></If>
+         <Link compact label="编辑" id={"edit-memory-"+p.m.id} action={()=>edit.set(true)}/>
+         <Link compact label={remove()?"确认移除":"移除"} id={"remove-memory-"+p.m.id} action={()=>remove()?act("remove"):remove.set(true)}/>
+         <If when={remove()}><Link compact label="取消" action={()=>remove.set(false)}/></If>
        </If>
-       <If when={p.m.undo}><Link id={"undo-"+p.m.id} label={p.m.state==="deleted"?"恢复":"撤销"} action={()=>act("undo")}/></If>
+       <If when={p.m.undo}><Link compact id={"undo-"+p.m.id} label={p.m.state==="deleted"?"恢复":"撤销"} action={()=>act("undo")}/></If>
      </View>
    </View>}>
     <Editor c={c} scope={p.m.scope} entry={p.m} done={()=>edit.set(false)}/>
@@ -117,7 +111,7 @@ function List(p:Props&{scope:Scope}){
     </If>
     <Each of={current()} key={m=>m.id}>{m=><Entry c={c} m={m()}/>}</Each>
     <If when={removed().length}>
-      <View style={row}><Link label={(trash()?"收起已移除":"已移除")+" · "+removed().length} action={()=>trash.set(!trash())}/></View>
+      <View style={row}><Link compact label={(trash()?"收起已移除":"已移除")+" · "+removed().length} action={()=>trash.set(!trash())}/></View>
       <If when={trash()}><Each of={removed()} key={m=>m.id}>{m=><Entry c={c} m={m()}/>}</Each></If>
     </If>
  </View>;
@@ -128,9 +122,9 @@ function Policy(p:Props){
    <Text style={text(14,600)}>自动提取</Text>
    <CopyText small body="选择后，每轮普通对话完成时会额外调用一次所选 Harness，读取本轮用户正文和已有项目规则，可能消耗额度。项目记忆可自动保存，个人偏好须确认。"/>
    <View style={{...row,gap:4,flexWrap:"wrap"}}>
-    <Link label="关闭" on={!c.library().policy} action={()=>{proposed.set(null);c.memory("policy",{harness:""})}}/>
+    <Link compact label="关闭" on={!c.library().policy} action={()=>{proposed.set(null);c.memory("policy",{harness:""})}}/>
     <Each of={c.agents()}>{h=>
-     <Link id={"policy-"+h()} label={nameOf(h())} on={c.library().policy===h()} action={()=>proposed.set(h())}/>
+     <Link compact id={"policy-"+h()} label={nameOf(h())} on={c.library().policy===h()} action={()=>proposed.set(h())}/>
     }</Each>
     <If when={proposed()}>{h=><Button primary id="confirm-policy" label={"启用 "+nameOf(h())} disabled={!!c.unavailable(h())}
         action={()=>c.memory("policy",{harness:h()},()=>proposed.set(null))}/>}</If>
@@ -165,7 +159,7 @@ export function MemoryPage(p:Props){
        <CopyText small body={c.projectRoot()}/>
        <View style={{...row,gap:4,flexWrap:"wrap",borderBottomWidth:1,borderColor:t().line,paddingBottom:10}}>
         <Each of={["概览","会话","工作流","记忆","项目指令","持续审查"]}>{v=>
-          <Link id={"project-"+v()} label={v()} on={tab()===v()} action={()=>{tab.set(v());c.projectTabs.set(c.projectRoot(),v())}}/>
+          <Link compact id={"project-"+v()} label={v()} on={tab()===v()} action={()=>{tab.set(v());c.projectTabs.set(c.projectRoot(),v())}}/>
         }</Each>
        </View>
        <If when={tab()==="概览"||tab()==="会话"}>
@@ -223,7 +217,7 @@ function Material(p:Props&{id:string;label:string;value:string;detail?:string;re
        <Icon name={expanded()?"chevron_down":"chevron_right"} size={13}/>
        <Text style={{...text(13,500,used()||p.readonly?t().ink:t().muted),flex:1,numberOfLines:1}}>{p.label}</Text>
      </View>
-     <If when={!p.readonly}><Link id={"toggle-"+p.id} label={used()?"本轮排除":"恢复使用"} on={!used()} action={()=>c.exclude(p.id)}/></If>
+     <If when={!p.readonly}><Link compact id={"toggle-"+p.id} label={used()?"本轮排除":"恢复使用"} on={!used()} action={()=>c.exclude(p.id)}/></If>
    </View>
    <If when={expanded()&&p.detail}><CopyText small body={p.detail||""}/></If>
    <CopyText small={!expanded()} lines={expanded()?undefined:2} body={p.value}/>
@@ -264,8 +258,8 @@ function Inputs(p:Props){
        }</Each>
     </If>
     <View style={{...row,flexWrap:"wrap",gap:5}}>
-      <Link label="个人记忆" action={()=>c.go("personal")}/>
-      <If when={c.cwd()}><Link label="项目主页" id="context-project" action={()=>c.openProject(c.cwd()!)}/></If>
+      <Link compact label="个人记忆" action={()=>c.go("personal")}/>
+      <If when={c.cwd()}><Link compact label="项目主页" id="context-project" action={()=>c.openProject(c.cwd()!)}/></If>
     </View>
     <If when={c.sid()}><List c={c} scope="session"/></If>
     <If when={latest()}>
@@ -276,7 +270,7 @@ function Inputs(p:Props){
          <If when={ask()} else={<Button id="extract" label={"使用 "+nameOf(c.target())+" 提取…"} action={()=>ask.set(true)}/>}>
            <CopyText small body="将最近一轮用户正文和已有项目规则发给所选 Harness，可能消耗额度。个人记忆需要确认。"/>
            <View style={{...row,gap:6}}>
-            <Link label="取消" action={()=>ask.set(false)}/>
+            <Link compact label="取消" action={()=>ask.set(false)}/>
             <Button primary id="confirm-extract" label="确认提取" action={()=>c.memory("extract",{turn:latest()?.turn,harness:c.target()},()=>ask.set(false))}/>
            </View>
          </If>
@@ -292,7 +286,7 @@ function Inputs(p:Props){
         <View style={row}><Button id={"keep-"+v().turn} label={c.current()?.kept?.includes(v().turn)?"取消固定":"固定本轮原文"} action={()=>c.toggleKeep(v().turn)}/></View>
         </View>
       }</Each>
-      <If when={rounds().length>6}><Link label={full()?"收起":"显示全部历史"} action={()=>full.set(!full())}/></If>
+      <If when={rounds().length>6}><Link compact label={full()?"收起":"显示全部历史"} action={()=>full.set(!full())}/></If>
     </If>
  </View>;
 }

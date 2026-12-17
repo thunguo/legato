@@ -1,3 +1,5 @@
+import {formField,QuietButton as Link} from "./formControls";
+import {Identity} from "./patterns";
 import {Evidence,FailureDetail} from "./executionView";
 import {commandRetries,progressLabel} from "./execution";
 import {Segments} from "./controls";
@@ -15,12 +17,6 @@ const phase={running:"进行中",choice:"等待选择",done:"已完成",dismisse
 const clean=(s:string)=>s.replace(/\[LEGATO_(END|NEXT:[A-D])\]\s*$/,"").trim();
 const stat=(s:string)=>{const lines=s.split("\n").slice(2);return "+"+lines.filter(l=>l.startsWith("+")).length+"  −"+lines.filter(l=>l.startsWith("-")).length;};
 
-function Link(p:{label:string;action:()=>void;accent?:boolean;id?:string}){
-  return <View testID={p.id} focusVisibleStyle={ring()} role="button" accessibilityLabel={p.label} onPress={()=>p.action()}
-    style={{paddingVertical:5,paddingHorizontal:6,borderRadius:7,...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
-    <Text style={text(12,500,p.accent?t().blue:t().muted)}>{p.label}</Text>
-  </View>;
-}
 function Tabs(p:{anchor:number;prefix?:string;members:Member[];selected:number;choose:(m:Member)=>void}){
   const prefix=()=>p.prefix||"candidate-tab-";
   return <Segments id={prefix()+p.anchor} label="查看候选回答" tabs compact
@@ -39,7 +35,7 @@ export function Answer(p:{body:string}){
 
 function ActionInput(p:{value:string;set:(s:string)=>void;placeholder:string}){
   return <Input testID="round-input" multiline submitBehavior="newline" value={p.value} onChange={e=>p.set(e.value)}
-    style={{...text(14),height:60,borderRadius:10,borderWidth:1,borderColor:t().border,padding:10,placeholderColor:t().muted,backgroundColor:t().paper}}
+    style={formField(60,true)}
     focusStyle={{borderColor:t().blue}} placeholder={p.placeholder}/>;
 }
 
@@ -72,9 +68,9 @@ function Discussion(p:GroupProps){
       <View style={{...row,gap:4,flexWrap:"wrap"}}>
         <Text style={muted(12)}>下一位</Text>
         <Each of={p.g.members} key={m=>m.session}>{m=>
-          <Link id={"speaker-"+m().slot} label={letter(m().slot)+" "+nameOf(m().prefs.harness)} action={()=>c.chooseSpeaker(p.g,m().session)} accent={c.speaker(p.g)?.session===m().session}/>
+          <Link compact id={"speaker-"+m().slot} label={letter(m().slot)+" "+nameOf(m().prefs.harness)} action={()=>c.chooseSpeaker(p.g,m().session)} accent={c.speaker(p.g)?.session===m().session}/>
         }</Each>
-        <If when={p.g.members.length<4}><Link label="邀请" action={()=>inviting.update(v=>!v)}/></If>
+        <If when={p.g.members.length<4}><Link compact label="邀请" action={()=>inviting.update(v=>!v)}/></If>
       </View>
       <If when={inviting()}>
         <View style={{...row,gap:6}}><Each of={c.agents()}>{h=>
@@ -84,8 +80,8 @@ function Discussion(p:GroupProps){
       <If when={p.g.state==="paused"}><Text style={muted(12)}>讨论已暂停。可指定下一位发言者，也可以直接结束。</Text></If>
       <If when={!primary()}><ActionInput placeholder="补充约束或提出异议…" value={note()} set={s=>note.set(s)}/></If>
       <View style={{...row,gap:7,flexWrap:"wrap"}}>
-        <Link label="结束讨论" action={()=>send("end")}/>
-        <Link id="pause-talk" label={p.g.state==="paused"?"继续讨论":"暂停讨论"} action={()=>send(p.g.state==="paused"?"resume":"pause")}/>
+        <Link compact label="结束讨论" action={()=>send("end")}/>
+        <Link compact id="pause-talk" label={p.g.state==="paused"?"继续讨论":"暂停讨论"} action={()=>send(p.g.state==="paused"?"resume":"pause")}/>
         <View style={{flex:1}}/>
         <If when={!primary()}><Button primary label="插话" id="intervene" disabled={!note().trim()} action={()=>send("intervene")}/></If>
       </View>
@@ -142,7 +138,7 @@ function Compare(p:GroupProps){
     <If when={p.g.lines.some(l=>l.slot<0)}>
       <View style={{...row,gap:6}}>
         <Text style={{...muted(12),flex:1,numberOfLines:2}}>追问 · {p.g.lines.filter(l=>l.slot<0).at(-1)?.body}</Text>
-        <Link label={history()?"收起记录":"查看记录"} action={()=>history.set(!history())}/>
+        <Link compact label={history()?"收起记录":"查看记录"} action={()=>history.set(!history())}/>
       </View>
       <If when={history()}>
         <Each of={p.g.lines} key="index">{l=>
@@ -159,11 +155,8 @@ function Compare(p:GroupProps){
         const retried=computed(()=>commandRetries(m().checks,m().state==="done"));
         return <View style={{...card(),padding:14,gap:9,borderRadius:14,minWidth:0,flex:short()?1:undefined,
           borderColor:p.g.picked===m().session?t().blue:t().border}}>
-          <View style={{...row,gap:6}}>
-            <Icon name={m().prefs.harness} size={18}/>
-            <Text style={{...text(13,580),flex:1,numberOfLines:1}}>{slotName(m())}</Text>
-            <Text style={text(11,500,p.g.picked===m().session?t().green:t().muted)}>{p.g.picked===m().session?"已采纳":m().state==="idle"?"待开始":states[m().state as keyof typeof states]}</Text>
-          </View>
+          <Identity icon={m().prefs.harness} title={slotName(m())} accepted={p.g.picked===m().session}
+            state={m().state} label={p.g.picked===m().session?"已采纳":m().state==="idle"?"待开始":states[m().state as keyof typeof states]}/>
           <If when={m().prefs.model||m().prefs.effort||m().kind!=="original"}>
             <Text style={{...muted(11),numberOfLines:1}}>{[m().kind==="fuse"?"融合方案":m().kind==="review"?"交叉审查":"",m().prefs.model,m().prefs.effort].filter(Boolean).join(" · ")}</Text>
           </If>
@@ -171,9 +164,9 @@ function Compare(p:GroupProps){
           <If when={m().error}><FailureDetail error={m().error||""}/></If>
           <If when={m().state==="running"&&m().activity}><Evidence label={m().activity||""} summary={progressLabel(m().activity||"")}/></If>
           <If when={p.g.state==="running"&&["waiting","running","queued"].includes(m().state)}>
-            <Link label={"停止 "+letter(m().slot)} action={()=>void c.act("cancel",{id:m().turn})}/>
+            <Link compact label={"停止 "+letter(m().slot)} action={()=>void c.act("cancel",{id:m().turn})}/>
           </If>
-          <If when={m().state==="waiting"}><Link label="前往收件箱" accent action={()=>c.openInbox({turn:m().turn})}/></If>
+          <If when={m().state==="waiting"}><Link compact label="前往收件箱" accent action={()=>c.openInbox({turn:m().turn})}/></If>
           <If when={m().checks.length}>
             <Each of={m().checks} key="index">{(check,i)=>
               <Evidence id={"candidate-check-"+m().slot+"-"+i()} label={check().label} body={check().body} retried={retried().has(i())} ok={!!check().ok} status={check().ok?"通过":"未通过"}/>
@@ -195,7 +188,7 @@ function Compare(p:GroupProps){
               <If when={blocked(m())} else={<Button id={"adopt-"+m().slot} label={m().patches.length?"采纳并合入…":"采用此回答"} action={()=>choose(m())}/>}>
                 <Text style={muted(12)}>{blocked(m())}</Text>
               </If>
-              <Link label="追问" action={()=>{selectMember(m());action("follow")}}/>
+              <Link compact label="追问" action={()=>{selectMember(m());action("follow")}}/>
               </If>
               <If when={!p.inbox&&!!m().reply}>
                 <Pin c={c} label="引用" source={{kind:"result",session:c.sid(),id:m().turn}}/>
@@ -212,7 +205,7 @@ function Compare(p:GroupProps){
         <If when={ready().length>=2}><Button label="融合方案" id="fusion" action={()=>action("fuse")}/></If>
         <Button label="交叉审查" id="cross-review" action={()=>action("review")}/>
         <View style={{flex:1}}/>
-        <Link label="暂不采纳" action={()=>c.decide(p.g,{action:"dismiss"})}/>
+        <Link compact label="暂不采纳" action={()=>c.decide(p.g,{action:"dismiss"})}/>
       </View>
       <If when={mixing()&&!confirm()&&!tool()}><Mixed c={c} g={p.g} close={()=>mixing.set(false)}/></If>
       <If when={confirm()}>{m=>
@@ -244,10 +237,10 @@ function Compare(p:GroupProps){
             <Tabs anchor={p.g.anchor} prefix="executor-tab-" members={p.g.members} selected={executor()?0:p.g.members[handler()]?.session} choose={m=>{handler.set(m.slot);executor.set(null)}}/>
             <View style={{...row,flexWrap:"wrap",gap:3}}>
               <Each of={c.agents()}>{h=>
-                <If when={!c.unavailable(h())}><Link label={nameOf(h())+" 默认"} accent={executor()===h()} action={()=>executor.set(h())}/></If>
+                <If when={!c.unavailable(h())}><Link compact label={nameOf(h())+" 默认"} accent={executor()===h()} action={()=>executor.set(h())}/></If>
               }</Each>
               <If when={tool()==="fuse"&&project()}>
-                <Link label={write()?"改为只读":"允许申请写入"} action={()=>write.set(!write())}/>
+                <Link compact label={write()?"改为只读":"允许申请写入"} action={()=>write.set(!write())}/>
               </If>
             </View>
           </If>
@@ -276,7 +269,7 @@ export function RoundView(p:GroupProps){
     <If when={p.inbox}>
       <View style={{...row,gap:8}}>
         <Text style={{...text(14,600),flex:1,numberOfLines:1}}>{p.g.title}</Text>
-        <Link label="查看会话" accent action={()=>c.switchTo(p.g.session)}/>
+        <Link compact label="查看会话" accent action={()=>c.switchTo(p.g.session)}/>
       </View>
       <Text style={{...text(14),lineHeight:21,numberOfLines:4}}>{p.g.prompt}</Text>
     </If>
@@ -286,7 +279,7 @@ export function RoundView(p:GroupProps){
       <Text style={muted(12)}>{phase[p.g.state]}{p.g.mode==="talk"?" · "+p.g.meta.steps+"/"+p.g.meta.limit+" 次发言":""}</Text>
       <View style={{flex:1}}/>
       <If when={p.g.state==="queued"||(p.g.mode!=="talk"&&p.g.state==="running")}>
-        <Link label="停止本组" action={()=>c.decide(p.g,{action:"dismiss"})}/>
+        <Link compact label="停止本组" action={()=>c.decide(p.g,{action:"dismiss"})}/>
       </If>
     </View>
     <If when={p.g.problem}><Text style={text(13,450,t().orange)}>{p.g.problem}</Text></If>
@@ -302,7 +295,7 @@ export function ComparisonPanel(p:{c:Client;g:Group}){
   return <View style={{flex:1,gap:9,paddingTop:12}}>
     <View style={{...row,marginHorizontal:12}}>
       <Text style={{...text(13,550),flex:1}}>候选变更 · 同一快照</Text>
-      <Link label="已合入的变更" action={()=>c.compareId.set(0)}/>
+      <Link compact label="已合入的变更" action={()=>c.compareId.set(0)}/>
     </View>
     <View style={{paddingHorizontal:12}}><Tabs anchor={p.g.anchor} prefix="diff-tab-" members={p.g.members} selected={which().session} choose={m=>c.selectAnswer(p.g,m.session)}/></View>
     <Scroll style={{maxHeight:130,flexShrink:0}} contentStyle={{paddingHorizontal:10,gap:3}}>

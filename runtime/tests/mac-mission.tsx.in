@@ -11,7 +11,10 @@ test("configure one run, decline a delegation and confirm a decision",async()=>{
  await snap("MissionSettings");expect(app.layout("id:mission-save")!.clipped).toBe(false);await click("mission-save");await wait("mission-edit");await click("mission-remove");
  await click("session-1");await wait("mission-approve-codex");await snap("Delegation");
  await click("mission-materials");await snap("DelegationInputs");await click("mission-materials");await click("mission-details");await wait("mission-decline");await snap("DelegationDetails");
- await click("mission-decline");await app.wait(420);expect(app.shows("id:mission-approve-codex")).toBe(false);
+ await wait("ticket-2");await click("run-view-1");await wait("branch-lead");
+ await click("branch-lead");expect(app.shows("id:ticket-2")).toBe(false);
+ await click("branch-lead");await click("run-view-2");await click("ticket-2");await snap("ActualTimeline");
+ await click("mission-details");await click("mission-decline");await app.wait(420);expect(app.shows("id:mission-approve-codex")).toBe(false);
  await app.press("收件箱");await wait("decision-confirm");await snap("DecisionInbox");await click("decision-confirm");
  await click("session-1");await click("context");await wait("decision-history");await snap("DecisionInspector");
  }catch(e){await snap("MissionError");throw e}

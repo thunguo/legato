@@ -1,3 +1,4 @@
+import {formField} from "./formControls";
 import {PageHeading,StateLine} from "./surfaces";
 import {View,Scroll,Text,signal,computed} from "nsh";
 import {Input,DiffView} from "nsh/base";
@@ -13,7 +14,7 @@ const tabs=["项目","分支","检查点","搜索","空间"];
 const kinds:Record<string,string>={dialog:"对话分支",work:"工作分支",history:"历史分支"};
 function Field(p:{id:string;hint:string;value:string;set:(x:string)=>void;submit:()=>void}){
  return <Input testID={p.id} value={p.value} placeholder={p.hint} onChange={e=>p.set(e.value)} onSubmit={()=>p.submit()}
-  style={{...text(14),flex:1,height:34,paddingHorizontal:11,borderRadius:9,borderWidth:1,borderColor:t().border,backgroundColor:t().raised,placeholderColor:t().muted}}/>;
+  focusStyle={{borderColor:t().blue}} style={{...formField(),flex:1,minWidth:0}}/>;
 }
 export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
  const name=signal(""),renaming=signal(false);

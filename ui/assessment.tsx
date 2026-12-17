@@ -166,7 +166,7 @@ export function Assessment(p:{c:Client;turn:number;review:boolean}){
       </View>
       <If when={!items().length}><Text style={{...muted(13),lineHeight:20}}>写下你希望验证的结果，或请主执行者从本次需求中提取。任务清单的勾选只记录进度。</Text></If>
       <If when={editor()}>
-       <Input testID="standard-input" multiline value={input()} onChange={e=>input.set(e.value)} placeholder="例如，旧客户端仍可登录" style={{...field(),height:68}}/>
+       <Input testID="standard-input" multiline value={input()} onChange={e=>input.set(e.value)} placeholder="例如，旧客户端仍可登录" style={field(68)}/>
        <View style={{...row,gap:6,justifyContent:"flex-end"}}><Button label="取消" action={()=>editor.set("")}/><Button primary id="standard-save" label="保存" disabled={busy()||!input().trim()} action={saveItem}/></View>
       </If>
       <Each of={items()} key={i=>i.id}>{it=>

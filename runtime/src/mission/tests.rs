@@ -718,3 +718,32 @@ fn delivered_review_requires_the_bound_author_even_after_restart() -> Result<()>
     assert_ne!(result["review"]["pass"], true);
     Ok(())
 }
+
+#[test]
+fn visual_history_matches_real_tickets_and_never_contains_prompts() -> Result<()> {
+    let (_tmp, mut db) = setup()?;
+    let j = send(
+        &mut db,
+        json!({"continuous":true,"background":true,"independent":true}),
+    )?;
+    db.commit(&j, "fixture", "lead", "private-body")?;
+    db.advance()?;
+    let m = status(&db)?;
+    answer(&mut db, &m, "approve")?;
+    let pending = status(&db)?["steps"].clone();
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(pending[0]["state"], "done");
+    assert!(pending[0]["end"].is_number());
+    assert_eq!(pending[1]["kind"], "review");
+    assert!(pending[1]["start"].is_null());
+    let review = db.claim()?.unwrap();
+    let active = status(&db)?["steps"].clone();
+    assert_eq!(active[1]["turn"], review.id);
+    assert_eq!(active[1]["harness"], "codex");
+    assert_eq!(active[1]["state"], "running");
+    assert!(active[1]["start"].is_number());
+    assert!(active[1]["end"].is_null());
+    assert!(!active.to_string().contains("private-body"));
+    assert!(active[0].get("prompt").is_none());
+    Ok(())
+}

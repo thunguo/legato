@@ -19,6 +19,15 @@ const catalog = {
   compose: {title:"输入与容量",english:"Composer",icon:"paperclip",group:"任务交互",source:"ui/surfaces.tsx",hint:"切换容量，检查已知、临界、超限和未知的区别。输入后再切换，不发送任何信息。"},
   decisions: {title:"分项审批",english:"Inbox",icon:"inbox",group:"任务交互",source:"ui/surfaces.tsx",hint:"分别处理 A 与 B，查看每一条独立的回执。事件仅保存在本次预览。"},
   versions: {title:"工作流版本",english:"Workflow",icon:"workflow",group:"任务交互",source:"ui/surfaces.tsx",hint:"先查看影响，再模拟收到新版本。过期的预览不可应用。"},
+  trail: {title:"执行轨迹",english:"Execution trail",icon:"activity",group:"执行与协作",source:"ui/runViews.tsx",hint:"展开某个步骤，核对实际执行者、开始和结束时间。"},
+  tree: {title:"委派树",english:"Delegation tree",icon:"git_branch",group:"执行与协作",source:"ui/runViews.tsx",hint:"展开主持者名下的独立步骤。相同执行者的多次调用分别保留。"},
+  time: {title:"运行时间线",english:"Timeline",icon:"timer",group:"执行与协作",source:"ui/runViews.tsx",hint:"每一行共享同一时间轴。没有开始时间的步骤保持排队。"},
+  team: {title:"多执行者",english:"Parallel agents",icon:"layers",group:"执行与协作",source:"ui/patterns.tsx",hint:"切换单人、并行与同一执行者的多个实例。"},
+  choice: {title:"用户决策",english:"Decision",icon:"circle_help",group:"执行与协作",source:"ui/patterns.tsx",hint:"选择方案并补充说明，模拟提交和过期。"},
+  node: {title:"画布节点",english:"Workflow node",icon:"workflow",group:"工作区域",source:"ui/patterns.tsx",hint:"点选节点，核对等待、运行、失败和完成时的标识。"},
+  output: {title:"命令与修改",english:"Terminal & diff",icon:"terminal",group:"工作区域",source:"ui/patterns.tsx",hint:"切换输出与修改，验证过长内容、失败和未确认结果。"},
+  options: {title:"偏好与规则",english:"Settings",icon:"settings",group:"工作区域",source:"ui/patterns.tsx",hint:"切换自动化规则，比较正常与减少动效两种外观。"},
+  type: {title:"排版与动效",english:"Typography",icon:"square_pen",group:"设计规范",source:"ui/design.ts",hint:"检验字号、图标与状态颜色，切换减少动效后再次操作。"},
   status: { title: "连接状态", english: "StatusMark", icon:"activity", group:"执行者", source:"ui/agentScore.tsx", hint:"在同一位置对照发现、检查、登录与就绪标记。" }
 };
 const entries = Object.keys(catalog) as Subject[];
@@ -31,13 +40,13 @@ function Sidebar(p:{s:Scene}) {
     .toLowerCase().includes(query().trim().toLowerCase())));
   return <View style={{width:windowSize().width<980?174:204,backgroundColor:t().side,borderRightWidth:1,borderColor:t().line}}>
     <View style={{...row,height:58,justifyContent:"flex-end",paddingRight:14}}>
-      <Text style={muted(11,550)}>0.16.8</Text>
+      <Text style={muted(11,550)}>0.19</Text>
     </View>
     <View style={{...row,gap:9,paddingHorizontal:16,marginTop:4,marginBottom:20}}>
       <Image src={mark} style={{width:32,height:32,objectFit:"contain"}}/>
       <View style={{gap:2}}>
         <Text style={text(16,650)}>Legato</Text>
-        <Text style={muted(12,500)}>Playground</Text>
+        <Text style={muted(12,500)}>UI Gallery</Text>
       </View>
     </View>
     <View style={{...row,marginHorizontal:12,gap:6,height:33,paddingHorizontal:9,borderRadius:9,
@@ -143,7 +152,7 @@ function Playground(){
             <Text style={{...muted(12),lineHeight:18}}>{item().hint}</Text>
           </View>
           <QuietMotion.Provider value={reduced()}><Preview scene={s} width={width()} long={long()} reduced={reduced()} primary={primary()} compare={compare()}/></QuietMotion.Provider>
-          <If when={interactive()&&!focus()}><Events s={s}/></If>
+          <If when={interactive()&&!focus()&&windowSize().height>=740}><Events s={s}/></If>
           <If when={demo()}>
             <View style={{...row,gap:8,paddingHorizontal:16,height:56,borderTopWidth:1,borderColor:t().line}}>
               <Text testID="phase" style={text(12,550,t().copy)}>{stateNames[s.state()]}</Text>
@@ -200,7 +209,7 @@ function Playground(){
   </View>;
 }
 
-mount(()=><Window id="main" title="Legato Playground" titleBar={mainTitleBar}
+mount(()=><Window id="main" title="Legato Gallery" titleBar={mainTitleBar}
   defaultSize={{width:1140,height:760}} minSize={{width:820,height:580}} defaultPosition="center">
   <Playground/>
 </Window>);

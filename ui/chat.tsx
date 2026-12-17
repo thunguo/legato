@@ -1,6 +1,8 @@
+import {composerBody,design} from "./design";
 import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,StatusIcon} from "./executionView";
-import {operationTitle,progressLabel,resultLabel} from "./execution";
+import {Segments} from "./controls";
+import {type Operation, operationTitle,progressLabel,resultLabel} from "./execution";
 import {composerSurface,StateLine} from "./surfaces";
 import { Request, pendingLabel } from "./interaction";
 import {Goals} from "./goals";
@@ -37,6 +39,8 @@ function Composer(p:Props) {
   let input:InputRef|undefined;
   const focused=signal(false),height=signal(48);
   const focus=()=>input?.focus();
+  // The run sheet owns the next click. Do not re-focus the composer behind it.
+  effect(()=>{if(c.missionOpen())input?.blur()});
   const Picker=composerPicker(c,focus);
   const suggest=suggestions(c,()=>input,focused);
   const Choices=suggest.Choices;
@@ -143,7 +147,7 @@ function Composer(p:Props) {
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
       style={composerSurface(focused(),c.into())}>
-      <View style={{backgroundColor:t().raised,borderRadius:23,padding:13,gap:9}}>
+      <View style={composerBody()}>
         <If when={c.materials().length}><Attachments c={c} focus={focus}/></If>
         <If when={c.importIssues().length}>
           <Scroll style={{maxHeight:96}}>
@@ -169,7 +173,7 @@ function Composer(p:Props) {
           onCompositionChange={e=>suggest.composing.set(e.composing)}
           onContentSizeChange={e=>height.set(Math.max(48,Math.min(154,Math.ceil(e.size.height))))}
           onSubmit={e=>suggest.submit(e.text)}
-          style={{...text(16),height:height(),marginTop:9,marginHorizontal:9,backgroundColor:"transparent",
+          style={{...text(design.type.input),height:height(),marginTop:9,marginHorizontal:9,backgroundColor:"transparent",
             borderWidth:0,padding:0,placeholderColor:t().muted,caretColor:t().blue}}/>
         <View style={{...row,gap:c.chatWidth()<510?1:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus}/>
@@ -453,28 +457,7 @@ function Conversation(p:Props) {
               <If when={c.cwd()&&turn().state==="done"&&!turn().written&&!turn().checks&&!turn().assessment}>
                   <Button label="设定验收标准" id={"criteria-"+turn().turn} action={()=>c.openResult(turn().turn,"验收")}/>
                 </If>
-                <Each of={activityGroups(c.feedback(turn().turn)?.items||[])} key={group=>group.key}>{group=>{
-               const open=signal(false);
-               return <View style={{gap:5}}>
-                <If when={group().items.length>1}>
-                 <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.update(v=>!v)} accessibilityState={{expanded:open()}} style={{...row,gap:6,paddingVertical:4}}>
-                  <Icon name={open()?"chevron_down":"chevron_right"} size={12}/>
-                  <Text style={muted(12,500)}>{group().label} · {group().items.length} 项</Text>
-                 </View>
-                </If>
-                <Each of={open()||group().items.length===1?group().items:[]} key={e=>e.id}>{e=>
-                <View focusVisibleStyle={ring(true)} role="button" testID={"operation-"+e().id} onPress={()=>c.show(e().kind==="diff"?"diff":"log",e().id)}
-                  style={{...row,...motion(90),gap:7,borderRadius:7,padding:5}} hoverStyle={{backgroundColor:t().hover}}>
-                  <StatusIcon op={e()}/>
-                  <Text style={{...muted(12,500),numberOfLines:1,flex:1}}>{operationTitle(e())}</Text>
-                  <If when={e().data.via}><Text style={muted(11)}>{e().data.via}</Text></If>
-                  <If when={e().kind==="diff"}><Pin c={c} source={{kind:"diff",session:c.sid(),id:e().id}}/><Source c={c} label={"Diff · "+e().data.label} value={e().data.body}/></If>
-                  <Text style={muted(11)}>{e().kind==="diff"?"查看 Diff":e().result==="active"&&turn().state==="waiting"?"等待审批":resultLabel[e().result]}</Text>
-                  <Icon name="chevron_right" size={12}/>
-                </View>
-                }</Each>
-               </View>
-              }}</Each>
+                <ActivityTrail c={c} turn={turn().turn} waiting={turn().state==="waiting"}/>
                 </View>
               </If>
               <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>
@@ -514,4 +497,47 @@ export function Chat(p:Props) {
       <If when={guide()}><HarnessCallout width={form().width} open={()=>c.go("hub")} dismiss={c.dismissHarnessCallout}/></If>
     </View>
   </View>;
+}
+
+// Keep the full trail as the default. Badges and the parent summary remain
+// visible even when the user narrows a large turn to file changes.
+function ActivityTrail(p:Props & {turn:number;waiting:boolean}){
+ const {c}=p,tab=signal(0);
+ const events=computed(()=>c.feedback(p.turn)?.items||[]);
+ const problem=(e:Operation)=>["unknown","failed"].includes(e.result);
+ const changes=(e:Operation)=>e.kind==="diff";
+ const problems=computed(()=>events().filter(problem));
+ const edits=computed(()=>events().filter(changes));
+ const visible=computed(()=>tab()===1?edits():tab()===2?problems():events());
+ const showTabs=()=>events().length>=4||tab()!==0;
+ return <View style={{gap:4}}>
+   <If when={showTabs()}>
+    <Segments compact tabs id={"activity-filter-"+p.turn} label="执行轨迹" selected={tab()} change={tab.set}
+     options={["全部 "+events().length,"修改 "+edits().length,"待核对 "+problems().length]}/>
+    <If when={!visible().length}><Text style={muted(12)}>{tab()===1?"本轮没有记录到文件修改":"没有需核对的操作"}</Text></If>
+   </If>
+   <Each of={activityGroups(visible())} key={g=>g.key}>{group=>{
+    const open=signal(false);
+    return <View style={{gap:3,borderLeftWidth:1,borderColor:t().border,marginLeft:5,paddingLeft:5}}>
+     <If when={group().items.length>1}>
+      <View focusVisibleStyle={ring(true)} role="button" onPress={()=>open.update(v=>!v)} accessibilityState={{expanded:open()}}
+        style={{...row,gap:6,padding:5,borderRadius:7,...motion(95)}} hoverStyle={{backgroundColor:t().hover}}>
+       <Icon name={open()?"chevron_down":"chevron_right"} size={12}/>
+       <Text style={muted(12,500)}>{group().label} · {group().items.length} 项</Text>
+      </View>
+     </If>
+     <Each of={open()||group().items.length===1?group().items:[]} key={e=>e.id}>{e=>
+      <View focusVisibleStyle={ring(true)} role="button" testID={"operation-"+e().id} onPress={()=>c.show(e().kind==="diff"?"diff":"log",e().id)}
+        style={{...row,...motion(90),gap:7,borderRadius:7,padding:5}} hoverStyle={{backgroundColor:t().hover}}>
+       <StatusIcon op={e()}/>
+       <Text style={{...text(12,500,t().copy),numberOfLines:1,flex:1}}>{operationTitle(e())}</Text>
+       <If when={e().data.via&&c.chatWidth()>460}><Text style={{...muted(11),numberOfLines:1,maxWidth:126}}>{e().data.via}</Text></If>
+       <If when={e().kind==="diff"}><Pin c={c} source={{kind:"diff",session:c.sid(),id:e().id}}/><Source c={c} label={"Diff · "+e().data.label} value={e().data.body}/></If>
+       <Text style={text(11,480,problem(e())?t().orange:t().muted)}>{e().kind==="diff"?"查看 Diff":e().result==="active"&&p.waiting?"等待审批":resultLabel[e().result]}</Text>
+       <Icon name="chevron_right" size={12}/>
+      </View>
+     }</Each>
+    </View>;
+   }}</Each>
+ </View>;
 }

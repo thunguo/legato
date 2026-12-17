@@ -1,3 +1,4 @@
+import {composerBody} from "../ui/design";
 import {Input} from "nsh/base";
 import {CapacityRing,composerSurface,PageHeading,StateLine} from "../ui/surfaces";
 import {View,Text,Overlay,signal,computed,cleanup,windowSize,type ViewRef} from "nsh";
@@ -171,7 +172,7 @@ function Composition(p:Props){
     <Segments compact id="sample-capacity" label="模拟容量" options={["正常","接近","超出","未知"]} selected={selection()}
       change={i=>{selection.set(i);p.scene.record("容量",meter().total+" / "+(meter().limit||"未知"))}}/>
     <View style={composerSurface(focused(),false)}>
-      <View style={{borderRadius:23,padding:15,gap:14,backgroundColor:t().raised}}>
+      <View style={composerBody()}>
         <Input multiline testID="sample-input" value={draft()} onChange={e=>draft.set(e.value)}
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} placeholder="想从哪里开始？"
           style={{height:54,...text(15),placeholderColor:t().muted,backgroundColor:"transparent",padding:6}}/>

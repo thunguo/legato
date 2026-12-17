@@ -1,13 +1,16 @@
-import {View,Text,Scroll,signal,computed} from "nsh";
+import {View,Text,Scroll,signal,computed,windowSize} from "nsh";
 import {Input} from "nsh/base";
 import {type Client,nameOf,accessName} from "./client";
 import {type Policy,type Mandate,type Mission,defaults,modes,summary,needsAction} from "./coordination";
-import {Button,IconButton,fieldFocus,muted,text,row,theme as t} from "./common";
+import {Button,Icon,IconButton,fieldFocus,muted,text,row,theme as t} from "./common";
+import {SwitchRow} from "./patterns";
+import {RunViews} from "./runViews";
+import {panelStyle,inputStyle,design} from "./design";
 import {Selector} from "./navigationMenu";
 
 const line={...row,flexWrap:"wrap" as const,gap:6};
-const field=()=>({...text(13),flex:1,minWidth:92,height:31,borderRadius:8,paddingHorizontal:9,backgroundColor:t().hover,placeholderColor:t().muted,caretColor:t().blue});
-const surface=()=>({padding:10,borderRadius:12,gap:7,backgroundColor:t().fill});
+const field=()=>({...inputStyle(),flex:1,minWidth:92});
+const surface=panelStyle;
 const commands=["","npm test","npm run build","cargo test","cargo check","python3 -m unittest","git diff","git status --short"];
 const targets=["codex","claude"];
 
@@ -27,7 +30,7 @@ function Settings(p:{c:Client}){
    <Text style={{...text(13,600),flex:1}}>本次运行</Text>
    <IconButton id="mission-close" icon="x" label="取消设置" action={()=>c.missionOpen.set(false)}/>
   </View>
-  <Scroll style={{maxHeight:230}}>
+  <Scroll keyboardShouldPersistTaps="handled" style={{maxHeight:230}}>
    <View style={{gap:8}}>
     <View style={line}>
      <Selector id="mission-mode" label={modes[settings().mode]} options={()=>(Object.keys(modes) as Policy["mode"][]).map(mode=>({id:"mode-"+mode,label:modes[mode],checked:settings().mode===mode,onSelect:()=>patch({mode})}))}/>
@@ -35,14 +38,14 @@ function Settings(p:{c:Client}){
      <Text style={muted(12)}>{accessName[c.access()]}</Text>
     </View>
     <Text style={muted(12)}>{settings().mode==="auto"?"在所选范围内直接派发只读委派，写入仍需授权。":settings().mode==="manual"?"每次委派都由你指定执行者。":"主执行者提出人选，你确认后再交付材料。"}</Text>
-    <View style={line}>
-     <Button id="mission-continuous" label={settings().continuous?"自主执行 · 开":"自主执行 · 关"} action={()=>patch({continuous:!settings().continuous})}/>
-     <Button id="mission-background" label={settings().background?"允许后台继续":"关窗后暂停"} action={()=>patch({background:!settings().background})}/>
+    <View style={{...line,columnGap:design.space.panel}}>
+     <SwitchRow id="mission-continuous" label="自主执行" on={settings().continuous} action={()=>patch({continuous:!settings().continuous})}/>
+     <SwitchRow id="mission-background" label="允许后台继续" on={settings().background} action={()=>patch({background:!settings().background})}/>
     </View>
     <If when={settings().continuous}>
      <View style={line}>
       <Selector id="mission-command" label={settings().command||"不指定检查"} options={()=>commands.map(command=>({label:command||"不指定检查",checked:command===settings().command,onSelect:()=>patch({command})}))}/>
-      <Button id="mission-independent" label={settings().independent?"必须独立审查":"按需审查"} action={()=>patch({independent:!settings().independent})}/>
+      <SwitchRow id="mission-independent" label="必须独立审查" on={settings().independent} action={()=>patch({independent:!settings().independent})}/>
       <If when={c.access()==="ask"}><Selector id="mission-fixes" label={settings().fixes?"最多修复 "+settings().fixes+" 次":"不自动修复"} options={values("fixes",[0,1,2,3,5,10])}/></If>
      </View>
      <If when={c.access()==="ask"}>
@@ -77,14 +80,21 @@ export function MissionCard(p:{c:Client;run:Mission;inbox?:boolean}){
    <Text style={{...text(13,600),flex:1,numberOfLines:2}}>{r().title}</Text>
    <Button id="mission-details" label={details()?"收起":"运行记录"} action={()=>details.set(!details())}/>
   </View>
-  <Text style={text(12,500,needsAction(r())?t().orange:t().muted)}>{r().reason} · {r().used}/{r().policy.rounds} 轮 · {r().calls}/{r().policy.calls} 次调用</Text>
+  <View style={{...line,gap:8}}>
+   <Icon name={r().state==="failed"?"circle_alert":needsAction(r())?"circle_help":live()?"activity":"clock_3"} size={14}
+     color={r().state==="failed"?t().danger:needsAction(r())?t().orange:t().blue}/>
+   <Text style={{...text(13,520,r().state==="failed"?t().danger:needsAction(r())?t().orange:t().copy),flex:1,lineHeight:18}}>{r().reason}</Text>
+   <Text style={muted(11,480)}>{r().used}/{r().policy.rounds} 轮 · {r().calls}/{r().policy.calls} 次调用</Text>
+  </View>
   <If when={details()||p.inbox}>
    <Text style={muted(12)}>{nameOf(r().lead)} · {modes[r().policy.mode]} · 截止 {until()} · 修复 {r().fixes}/{r().policy.fixes}</Text>
    <Text style={muted(12)}>{r().policy.background?"允许后台继续":"关窗后暂停"} · {r().policy.access==="ask"?"询问写入 "+(r().policy.path||"项目目录"):"只读"} · {r().changes||0} 次文件改动</Text>
    <If when={r().policy.command}><Text style={text(12)}>{r().policy.command} · {r().check?.empty?"未发现用例":!r().check?"暂无回执":r().check?.ok?"通过":"未通过"}</Text></If>
    <If when={r().review}><Text style={text(12)}>{nameOf(r().reviewer||"")} · {r().review?.pass?"审查通过":"审查未通过"} · {r().review?.evidence}</Text></If>
    <If when={details()}>
-    <Each of={r().log}>{e=><Text style={muted(11)}>{new Date(e().time*1000).toLocaleTimeString()}　{e().text}</Text>}</Each>
+    <Each of={[r().id]} key={id=>id}>{_id=>
+     <RunViews lead={r().lead} steps={r().steps||[]} log={r().log}/>
+    }</Each>
    </If>
   </If>
   <If when={r().state==="triage"}>
@@ -106,7 +116,14 @@ export function MissionCard(p:{c:Client;run:Mission;inbox?:boolean}){
    </If>
   </If>
   <If when={r().state==="ask"}>
-   <Text style={text(13,550)}>{r().request?.kind==="review"?"独立审查":"只读咨询"} · {r().request?.task}</Text>
+   <View style={{...line,paddingTop:design.space.row,borderTopWidth:1,borderColor:t().line}}>
+    <Icon name={r().lead} size={16}/><Text style={muted(12,500)}>{nameOf(r().lead)}</Text><Icon name="arrow_right" size={13}/>
+    <If when={targets().includes(r().request?.target||"")} else={<Text style={muted(12)}>待指定</Text>}>
+     <Icon name={r().request?.target||"layers"} size={16}/><Text style={text(12,530)}>{nameOf(r().request?.target||"")}</Text>
+    </If>
+    <Text style={text(12,530,t().blue)}>{r().request?.kind==="review"?"独立审查":"只读咨询"}</Text>
+   </View>
+   <Text style={{...text(13,500),lineHeight:19}}>{r().request?.task}</Text>
    <If when={r().request?.reason}><Text style={muted(12)}>{r().request?.reason}</Text></If>
    <Text style={muted(12)}>共享本次目标、生效决定、执行结果、改动和检查证据。每次委派消耗 1 次调用。{r().policy.fixes&&r().request?.kind==="review"?"同意后包括修复后的复审。":"仅本次委派。"}</Text>
    <If when={r().shared?.length}>
@@ -170,7 +187,7 @@ export function MissionBar(p:{c:Client}){
      <If when={runs().length>1}><Selector id="mission-history" plain label="其他运行" options={()=>runs().map(r=>({label:"#"+r.id+" "+r.title.slice(0,26),checked:r.id===m().id,onSelect:()=>show.set(r.id)}))}/></If>
     </View>
     <If when={show()||m().state==="ask"||m().state==="triage"}>
-     <Scroll style={{maxHeight:254}}><MissionCard c={c} run={m()}/></Scroll>
+     <Scroll style={{maxHeight:Math.min(414,Math.max(208,windowSize().height-414))}}><MissionCard c={c} run={m()}/></Scroll>
     </If>
    </>}</If>
   </If>}>
@@ -186,7 +203,7 @@ export function DecisionCard(p:{c:Client;item:Mandate;inbox?:boolean}){
  return <View style={surface()}>
   <View style={line}>
    <Text style={{...text(13,600),flex:1}}>{d().topic}</Text>
-   <Text style={muted(11)}>{d().scope==="project"?"项目":"任务"} · {stateName[d().state||"pending"]}</Text>
+   <Text style={text(11,520,d().state==="pending"?t().orange:t().muted)}>{d().scope==="project"?"项目":"任务"} · {stateName[d().state||"pending"]}</Text>
   </View>
   <Text style={text(13)}>{d().body}</Text>
   <If when={d().previous&&d().state==="active"}>

@@ -1,3 +1,5 @@
+import {searchText} from "./formControls";
+import {design} from "./design";
 import {PageHeading} from "./surfaces";
 import {View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type InputRef, type JSX} from "nsh";
 import {Input, Switch} from "nsh/base";
@@ -30,9 +32,9 @@ function Option(p:{id:string;label:string;hint:string;on:boolean;disabled?:boole
   </View>
   <Switch testID={p.id} checked={p.on} disabled={p.disabled} accessibilityLabel={p.label} accessibilityHint={p.hint}
    hitSlop={5} onChange={e=>p.change(e.checked)} style={{opacity:p.disabled?0.55:1}}
-   trackStyle={{width:34,height:21,padding:2,borderRadius:11,alignItems:p.on?"flex-end":"flex-start",
-    backgroundColor:p.on?"#3c6fe8":dark()?"#51535d":"#c4c7ce"}}
-   thumbStyle={{width:17,height:17,borderRadius:9,backgroundColor:"#fff",boxShadow:"0 1px 2px #00000030"}}/>
+   trackStyle={{width:32,height:19,padding:2,borderRadius:10,alignItems:p.on?"flex-end":"flex-start",
+    backgroundColor:p.on?t().action:t().border}}
+   thumbStyle={{width:15,height:15,borderRadius:8,backgroundColor:"#fff",boxShadow:"0 1px 2px #00000030"}}/>
  </View>;
 }
 
@@ -43,7 +45,7 @@ function Appearance(){
   <Text style={{...text(14,500),flex:1}}>外观</Text>
   <View focusVisibleStyle={ring(true)} ref={menu.ref} role="button" testID="settings-theme" accessibilityLabel="选择外观"
    accessibilityState={{expanded:menu.open()}} onPress={menu.toggle}
-   style={{...row,gap:8,paddingHorizontal:10,height:30,backgroundColor:t().fill,borderRadius:8}}
+   style={{...row,gap:8,paddingHorizontal:10,height:design.control,backgroundColor:t().fill,borderRadius:design.radius.button}}
    hoverStyle={{backgroundColor:t().line}}>
    <Icon name={dark()?"moon":"sun"} size={14}/>
    <Text style={text(13,500)}>{dark()?"深色":"浅色"}</Text>
@@ -168,15 +170,15 @@ export function Settings(p:Props&{children:JSX.Element}){
  return <View style={{flex:1,width:"100%",maxWidth:958,alignSelf:"center",flexDirection:"row",
     paddingTop:narrow()?14:25,paddingHorizontal:narrow()?16:36,gap:narrow()?18:42}}>
   <View style={{width:narrow()?145:181,gap:14}}>
-   <View style={{...row,gap:7,height:33,paddingLeft:10,paddingRight:4,borderRadius:9,borderWidth:1,
+   <View style={{...row,gap:7,height:33,paddingLeft:10,paddingRight:4,borderRadius:design.radius.field,borderWidth:1,
      backgroundColor:t().fill,borderColor:focus()?t().blue:"transparent"}}>
     <Icon name="search" size={15}/>
     <Input testID="settings-search" ref={v=>search=v} accessibilityLabel="搜索设置" value={query()} placeholder="搜索设置" autoCorrect={false}
      onChange={e=>query.set(e.value)} onCompositionChange={e=>composing.set(e.composing)}
      onFocus={()=>focus.set(true)} onBlur={()=>focus.set(false)}
      onSubmit={()=>{if(!composing()&&matches()[0])choose(matches()[0].name)}}
-     style={{...text(13),height:30,flex:1,minWidth:0,padding:0,borderWidth:0,backgroundColor:"transparent",placeholderColor:t().muted,caretColor:t().blue}}/>
-    <If when={query()}><IconButton id="settings-clear" label="清除搜索" icon="x" size={13} action={()=>query.set("")}/></If>
+     style={searchText(30)}/>
+    <If when={query()}><IconButton id="settings-clear" label="清除搜索" icon="x" size={13} action={()=>{query.set("");search?.focus()}}/></If>
    </View>
    <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{gap:2,paddingBottom:24}}>
     <If when={!matches().length}><Text style={{...muted(13),padding:9}}>没有匹配的设置</Text></If>

@@ -150,7 +150,7 @@ export function Forge(p:{c:Client;root:string;branch:string}){
        <Button label="填入最近回答" action={()=>body.set(c.stream().at(-1)?.messages.find(x=>x.role==="assistant")?.body||body())}/>
       </If>
       <If when={reply()}>{n=><Note body={n().author+"\n"+n().body}/>}</If>
-      <Input focusStyle={fieldFocus()} placeholder={creating()?"描述":"回复正文"} multiline style={{...field(),height:125}} value={body()} onChange={e=>body.set(e.value)}/>
+      <Input focusStyle={fieldFocus()} placeholder={creating()?"描述":"回复正文"} multiline style={field(125)} value={body()} onChange={e=>body.set(e.value)}/>
       <View style={{...row,gap:8}}>
        <Button label="取消" action={()=>{creating.set(false);reply.set(null)}}/>
        <Button label="核对发送内容" primary disabled={busy()||!body().trim()} action={()=>writing(creating()?"create":"reply")}/>

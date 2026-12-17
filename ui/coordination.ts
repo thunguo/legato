@@ -9,7 +9,12 @@ export type Mandate={
  id:number;session:number;goal:number;scope:"task"|"project";topic:string;body:string;quote:string;source?:number;
  previous?:number;state?:string;confidence:string;created?:number;affected?:number[];
 };
+export type Ticket={
+ turn:number;harness:string;kind:string;node?:string|null;state:string;created:number;
+ start:number|null;end:number|null;claimed:number
+};
 export type Mission={
+ steps?:Ticket[];
  id:number;session:number;goal:number;title:string;policy:Policy;rev:number;state:string;reason:string;phase:string;lead:string;
  origin?:number;turn?:number;flow?:number;run?:number;used:number;calls:number;fixes:number;deadline:number;
  shared?:{id:number;topic:string;body:string}[];request?:{kind:string;reason:string;task:string;target:string};explanation?:string;log:{time:number;text:string}[];

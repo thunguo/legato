@@ -255,3 +255,33 @@ test("capacity, independent decisions and stale version controls",async()=>{
   await tap("version-preview");await tap("version-apply");expect(app.shows("运行中 · V3")).toBe(true);
   expect(app.requests()).toEqual([]);
 });
+
+import {timing} from "../ui/runViews";
+import type {Ticket} from "../ui/coordination";
+test("timeline uses actual overlapping intervals and never invents a missing receipt",()=>{
+ const job=(turn:number,start:number|null,end:number|null,state:string):Ticket=>({
+  turn,created:10,kind:"node",harness:"codex",state,claimed:1,start,end
+ });
+ const steps=[job(1,10,20,"done"),job(2,15,30,"done"),job(3,null,null,"queued"),job(4,16,null,"unknown"),job(5,15,null,"running")];
+ const clock=timing(steps,30);
+ expect(clock.duration).toBe(20);
+ expect(clock.span(steps[0])!.width).toBe(50);
+ expect(clock.span(steps[1])!.left).toBe(25);
+ expect(clock.span(steps[2])).toBe(null);
+ expect(clock.span(steps[3])).toBe(null);
+ expect(clock.span(steps[4])!.seconds).toBe(15);
+ expect(timing([],0).duration).toBe(1);
+});
+test("a blocked run does not finish on its own and updating the run keeps the selected view",async()=>{
+ const app=await start();
+ await app.type("id:find","委派树");await app.submit("id:find");
+ await app.press("id:sample-state-1");
+ await app.waitFor("id:ticket-46");
+ await app.press("id:run-view-2");
+ await app.waitFor("尚未开始");
+ await app.press("id:sample-state-2");
+ expect(app.shows("id:ticket-46")).toBe(false);
+ expect(app.shows("id:branch-lead")).toBe(false);
+ await app.press("id:run-view-1");await app.press("id:branch-lead");
+ expect(app.shows("id:ticket-42")).toBe(false);
+});

@@ -1,7 +1,7 @@
 import { batch, cleanup, computed, signal } from "nsh";
 
 type Scripted = "button" | "copy" | "status";
-export type Subject = Scripted | "palette" | "menu" | "segments" | "preview" | "search" | "compose" | "decisions" | "versions";
+export type Subject = Scripted | "palette" | "menu" | "segments" | "preview" | "search" | "compose" | "decisions" | "versions" | "trail" | "tree" | "time" | "team" | "choice" | "node" | "output" | "options" | "type";
 export const scripted=(value:Subject):value is Scripted=>value==="button"||value==="copy"||value==="status";
 export type State = "idle" | "busy" | "failed" | "done" | "disabled";
 export type Path = "pass" | "retry";

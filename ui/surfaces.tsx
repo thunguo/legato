@@ -35,9 +35,10 @@ export function reveal(duration:number,shift=0){
   });
 }
 
+import {design} from "./design";
 export const composerSurface=(focused:boolean,drop:boolean)=>({
-  padding:1,borderRadius:24,backgroundColor:drop?t().blue:t().border,
-  backgroundImage:focused&&!drop?t().focus:undefined,boxShadow:drop?"0 0 0 3px "+t().blue+"22":t().shadow,
+  padding:1,borderRadius:design.radius.composer,backgroundColor:drop?t().blue:t().border,
+  backgroundImage:focused&&!drop?t().focus:undefined,boxShadow:drop?"0 0 0 3px "+t().blue+"22":focused?t().focusShadow:t().shadow,
   ...motion(120,"backgroundColor, boxShadow")
 });
 

@@ -1,3 +1,4 @@
+import {Transcript} from "./patterns";
 import {View,Text,Scroll,signal,computed,Clipboard,cleanup,effect,type ViewRef} from "nsh";
 import {type Client,type Turn} from "./client";
 import {Icon,IconButton,row,ring,motion,text,muted,theme as t} from "./common";
@@ -40,9 +41,7 @@ function Code(p:{label:string;value:string;directory?:string}){
       <If when={failed()}><Text style={text(11,480,t().orange)}>复制失败</Text></If>
       <IconButton icon={copied()?"check":"copy"} confirmed={copied()} size={13} label={copied()?"已复制":"复制"+p.label} action={()=>void copy()}/>
     </View>
-    <Scroll style={{maxHeight:242,borderRadius:8,backgroundColor:t().paper}} contentStyle={{padding:10}}>
-      <View selectable><Text style={{...text(12,400,t().copy),fontFamily:"Menlo",lineHeight:19}}>{p.value}</Text></View>
-    </Scroll>
+    <Transcript value={p.value}/>
   </View>;
 }
 

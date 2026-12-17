@@ -372,6 +372,22 @@ pub fn view(db: &Connection, sid: i64) -> Result<Value> {
         "SELECT json_set(json_remove(doc,'$.implementation','$.exclude','$.root'),'$.id',id,'$.state',state,'$.flow',flow,'$.run',run,'$.session',owner,'$.origin',origin,'$.rev',revision,'$.goal',goal) FROM missions WHERE state IN ('ask','triage','limited','blocked','changed','paused','working') OR id IN (SELECT id FROM missions WHERE owner=? AND goal=? ORDER BY id DESC LIMIT 30) ORDER BY id DESC",
         params![sid, goal],
     )?;
+    // Only return metadata. The conversation owns text, commands and tool output.
+    // Each ticket is unique, including retries by the same harness.
+    let mut query = db.prepare(
+        "SELECT json_object('turn',t.id,'harness',t.harness,'kind',s.kind,
+            'state',t.state,'created',t.created,'start',t.started,'end',t.ended,
+            'node',f.node,'claimed',s.claimed)
+         FROM mission_steps s JOIN turns t ON t.id=s.turn
+         LEFT JOIN flow_jobs f ON f.session=t.session
+         WHERE s.mission=? ORDER BY s.turn",
+    )?;
+    for m in &mut runs {
+        let entries = query
+            .query_map([n(&m["id"])], |row| row.get::<_, Value>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        m["steps"] = Value::Array(entries);
+    }
     for m in runs.iter_mut().filter(|m| m["state"] == "ask") {
         m["shared"] = json!(rows(
             db,

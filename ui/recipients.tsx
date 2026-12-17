@@ -1,3 +1,4 @@
+import {searchText} from "./formControls";
 import { View, Text, Scroll, Overlay, signal, computed, effect, cleanup, untracked, batch, windowSize, keymap, type ViewRef, type LayoutAnimationAnimation } from "nsh";
 import { Input } from "nsh/base";
 import { type Client, type Instance, type Profile, letter, nameOf, accessName } from "./client";
@@ -8,11 +9,12 @@ import { groupTune, intensity, levelName, modelFor, modelSummary } from "./workb
 
 type Pane="models"|"profiles"|"bulk"|"mode";
 type Trigger="target"|"models";
-const cell={...row,height:30,paddingHorizontal:8,borderRadius:7,gap:7};
+import {menuRow,design} from "./design";
+const cell={...row,...menuRow};
 const header={...row,height:30,paddingHorizontal:8,gap:4};
 const oneLine={flex:1,numberOfLines:1} as const;
 const quiet={...center,width:23,height:23,borderRadius:7};
-const revealDuration=155;
+const revealDuration=design.motion.reveal;
 const reveal:LayoutAnimationAnimation={type:"bezier",duration:revealDuration,bezier:[.2,.72,.2,1]};
 const modes=[
   {id:"compare",label:"并行",hint:"执行者各自独立回答，可对比或融合结果。"},
@@ -73,8 +75,9 @@ export function composerPicker(c:Client,focus:()=>void){
   const description=(x:Instance,i:number)=>[c.multi()?letter(i):"",nameOf(x.harness),x.profile,modelSummary([x],c.catalog()),c.cwd()?accessName[x.access]:""].filter(Boolean).join(" · ");
   const allNames=()=>recipients().map(description).join("\n");
   const title=computed(()=>modelSummary(recipients(),c.catalog()," "));
-  const width=()=>Math.min(windowSize().width-20,500);
-  const railWidth=()=>Math.round(width()*.35);
+  // Reserve the duplicate/remove column without squeezing the model list.
+  const width=()=>Math.min(windowSize().width-20,multiple()?532:500);
+  const railWidth=()=>Math.round(width()*(multiple()?.39:.35));
   const height=()=>Math.min(246,windowSize().height-52);
   // Keep the right edge fixed. The shell and the clipped rail grow by the
   // same amount, so neither the model list nor the effort column moves.
@@ -99,7 +102,11 @@ export function composerPicker(c:Client,focus:()=>void){
     session=c.importScope();origin.set(from);multiple.set(c.multi());picked.set(c.recipients());mode.set(c.mode());
     member.set(c.index());over.set(-1);harness.set(c.target());adding.set(false);pendingTeam.set(false);resetPreview();
   }
+  // Removing the shield can re-enter a trigger under a stationary pointer.
+  // Explicit clicks still work throughout the dismissal animation.
+  let ignoreEnterUntil=0;
   function dismiss(restore=true){
+    ignoreEnterUntil=Date.now()+design.motion.sheet;
     clearTimers();fadeOut();open.set(false);session="";
     if(restore)focus();
   }
@@ -121,6 +128,7 @@ export function composerPicker(c:Client,focus:()=>void){
   }
   function hover(from:Trigger){
     clearTimers();
+    if(!open()&&Date.now()<ignoreEnterUntil)return;
     enter=setTimeout(()=>show(from),120);
   }
   function away(){
@@ -328,7 +336,7 @@ export function composerPicker(c:Client,focus:()=>void){
           onCancel={cancel} onPressOutside={()=>{if(!shielded())finish(false)}}
           style={{width:width(),height:height(),alignItems:"flex-end",pointerEvents:"box-none"}}>
           <View ref={v=>panelRef=v} testID="model-picker" onMouseEnter={()=>clearTimeout(leave)} onMouseLeave={away}
-            style={{...flyout(width()-(wide()?0:railWidth())),padding:0,borderRadius:14,overflow:"hidden",flexDirection:"row",flex:1}}>
+            style={{...flyout(width()-(wide()?0:railWidth())),padding:0,borderRadius:design.radius.sheet,overflow:"hidden",flexDirection:"row",flex:1}}>
             <View accessibilityElementsHidden={!wide()} style={{width:wide()?railWidth():0,overflow:"hidden",flexShrink:0,
               pointerEvents:wide()?"auto":"none",opacity:wide()?1:0,transitionProperty:"opacity",transitionDuration:reduceMotion()?0:100}}>
               <If when={wide()||collapsing()}><HarnessList/></If>
@@ -380,7 +388,7 @@ export function composerPicker(c:Client,focus:()=>void){
               onMouseEnter={()=>{over.set(i());afterMove(()=>inspectMember(i()))}} onMouseLeave={()=>{over.set(-1);clearTimeout(move)}}
               hoverStyle={{backgroundColor:t().line}}>
               <View role="button" focusVisibleStyle={ring(true)} ref={v=>refs.set("recipient-"+i(),v)} testID={"recipient-"+i()}
-                accessibilityLabel={description(m(),i())} onFocus={()=>{cursor="recipient-"+i();inspectMember(i())}}
+                accessibilityLabel={description(m(),i())} tooltip={description(m(),i())} onFocus={()=>{cursor="recipient-"+i();inspectMember(i())}}
                 onPress={()=>{inspectMember(i());if(!pendingTeam()&&c.multi())c.editInstance(i())}} style={{...row,gap:6,flex:1,paddingLeft:5,height:32}}>
                 <View style={{...center,width:17,height:17,borderRadius:5,backgroundColor:t().raised}}>
                   <Text style={muted(10.5,550)}>{letter(i())}</Text>
@@ -481,7 +489,7 @@ export function composerPicker(c:Client,focus:()=>void){
           <Icon name="search" size={13}/>
           <Input testID="picker-query" autoFocus autoCorrect={false} placeholder={"搜索"+p.label} value={query()}
             onChange={e=>query.set(e.value)} onSubmit={p.submit}
-            style={{...text(12),flex:1,height:25,padding:0,borderWidth:0,backgroundColor:"transparent",placeholderColor:t().muted,caretColor:t().blue}}/>
+            style={searchText(25,12)}/>
           <View role="button" focusVisibleStyle={ring(true)} accessibilityLabel={query()?"清空":"关闭搜索"} onPress={()=>query()?query.set(""):clearSearch()}
             style={quiet} hoverStyle={{backgroundColor:t().line}}><Icon name="x" size={12}/></View>
         </View>
@@ -500,7 +508,7 @@ export function composerPicker(c:Client,focus:()=>void){
             accessibilityState={{selected:current().model===m().id}}
             onMouseEnter={()=>afterMove(()=>inspectModel(m().id))} onMouseLeave={()=>clearTimeout(move)}
             onFocus={()=>{cursor="model-"+m().id;inspectModel(m().id)}} onPress={()=>chooseModel(m().id)}
-            style={{...cell,backgroundColor:model()===m().id?t().hover:"transparent",...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
+            style={{...cell,backgroundColor:current().model===m().id?t().faint:model()===m().id?t().hover:"transparent",...motion(90)}} hoverStyle={{backgroundColor:t().hover}}>
             <Text style={{...text(12.5,model()===m().id?510:440),...oneLine}}>{m().title}</Text>
             <If when={current().model===m().id}><Icon name="check" size={14} color={t().blue}/></If>
           </View>

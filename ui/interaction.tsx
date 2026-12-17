@@ -1,3 +1,6 @@
+import {formField} from "./formControls";
+import {codeMetrics} from "./design";
+import {OptionRow} from "./patterns";
 import { View, Scroll, Text, signal, effect } from "nsh";
 import { Input, DiffView } from "nsh/base";
 import { type Client, type Field, type Question, jobDestination, jobName, nameOf, states, letter } from "./client";
@@ -110,7 +113,7 @@ function External(p:Props){
         <If when={choices(f()).length>0} else={
           <Input focusStyle={fieldFocus()} testID={"field-"+q.id+"-"+f().id} placeholder={f().type==="string"?"输入内容":f().type==="integer"?"输入整数":"输入数字"}
             value={get(f())??""} onChange={e=>set(f(),e.value)}
-            style={{...text(14),height:38,padding:9,borderColor:t().border,borderWidth:1,borderRadius:9,backgroundColor:t().paper,placeholderColor:t().muted}}/>
+            style={formField()}/>
         }>
           <View style={{...row,gap:8,flexWrap:"wrap"}}>
             <Each of={choices(f())}>{v=>
@@ -206,29 +209,22 @@ function Questions(p:Props) {
             </View>
           </If>
           <If when={f().kind==="write"&&f().patch?.startsWith("--- ")} else={<Text style={{...text(13,450,t().orange),lineHeight:20}}>{f().patch}</Text>}>
-            <DiffView patch={f().patch} fontFamily="Menlo" lineNumbers layout="unified" fontSize={12} lineHeight={21} softWrap
+            <DiffView patch={f().patch} {...codeMetrics} lineNumbers layout="unified" softWrap
               style={{height:Math.max(112,Math.min(270,(f().patch?.split("\n").length??5)*22)),borderRadius:9}}/>
           </If>
         </If>
         <Each of={f().options}>{o=>
-          <View testID={f().kind?(o().label==="拒绝"?"reject-":o().label==="本次会话允许"?"grant-session-":o().label==="此项目始终允许"?"grant-project-":"approve-")+p.q.id:undefined} role="button" focusVisibleStyle={ring()} disabled={sending()} onPress={()=>toggle(f(),o().label)} accessibilityLabel={o().label}
-            accessibilityState={{selected:selected(f(),o().label)}} hoverStyle={{backgroundColor:t().hover}}
-            style={{...row,gap:10,borderRadius:11,paddingHorizontal:12,paddingVertical:10,borderWidth:1,...motion(100,"backgroundColor, borderColor"),
-              borderColor:selected(f(),o().label)?t().blue:t().border, backgroundColor:selected(f(),o().label)?t().faint:"transparent"}}>
-            <View style={{flex:1,gap:4}}><Text style={text(13,550)}>{o().label}</Text>
-              <If when={o().description}><Text style={muted(12)}>{o().description}</Text></If>
-            </View>
-            <If when={selected(f(),o().label)}><Icon name="check" color={t().blue}/></If>
-          </View>
+          <OptionRow id={f().kind?(o().label==="拒绝"?"reject-":o().label==="本次会话允许"?"grant-session-":o().label==="此项目始终允许"?"grant-project-":"approve-")+p.q.id:undefined}
+            label={o().label} detail={o().description} on={selected(f(),o().label)} disabled={sending()} choose={()=>toggle(f(),o().label)}/>
         }</Each>
         <If when={f().kind&&selected(f(),"拒绝")}>
           <Input focusStyle={fieldFocus()} value={feedback()} placeholder="告诉它如何调整（可选）" onChange={e=>feedback.set(e.value)}
-            style={{...text(13),height:42,padding:9,borderColor:t().border,borderWidth:1,borderRadius:10,backgroundColor:t().paper,placeholderColor:t().muted}}/>
+            style={formField(38)}/>
         </If>
         <If when={f().free||!f().options?.length}>
           <Input testID={"answer-"+p.q.id+"-"+f().id} placeholder="输入你的回答…" value={valueOf(f())}
             onChange={e=>edit(f(),e.value)} multiline submitBehavior="newline"
-            style={{...text(14),height:66,padding:11,borderColor:t().border,borderWidth:1,borderRadius:11,backgroundColor:t().paper,placeholderColor:t().muted}}
+            style={formField(66,true)}
             focusStyle={{borderColor:t().blue}}/>
         </If>
       </View>
@@ -238,7 +234,7 @@ function Questions(p:Props) {
     </View>}</Each>
     <If when={waiting()}><Text style={muted(12)}>等待执行者回复 · 尚未提交决定</Text></If>
     <If when={ask()}><View style={{...row,gap:8}}>
-      <Input focusStyle={fieldFocus()} testID={"ask-"+p.q.id} value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...text(),flex:1,height:34,backgroundColor:t().fill,borderRadius:9,paddingHorizontal:10}}/>
+      <Input focusStyle={fieldFocus()} testID={"ask-"+p.q.id} value={consult()} placeholder="只读追问，原请求继续等待" onChange={e=>consult.set(e.value)} style={{...formField(),flex:1,minWidth:0}}/>
       <Button id={"send-consult-"+p.q.id} label={"询问 "+nameOf(p.q.harness)} disabled={!consult().trim()||waiting()||c.pending()} action={askForAdvice}/>
     </View></If>
     <View style={{...row,justifyContent:"flex-end",gap:8}}><If when={!p.space}><Button id={"consult-"+p.q.id} label={ask()?"收起":"追问"} action={()=>ask.set(!ask())}/></If><Button label={sending()?"提交中":p.q.fields[0].kind?"确认决定":"提交回答"} id={"submit-"+p.q.id} primary busy={sending()} danger={p.q.fields.some(f=>!!f.kind&&selected(f,"拒绝"))} disabled={!complete()||busy()} action={()=>void submit()}/></View>

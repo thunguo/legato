@@ -1,3 +1,4 @@
+import {codeMetrics} from "./design";
 import {diffSelection} from "./workbench";
 import {View,Text,Scroll,List,type ListRef,signal,computed,untracked,cleanup,effect,type JSX} from "nsh";
 import {DiffView,Input,type DiffViewRef} from "nsh/base";
@@ -283,7 +284,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
     }</If>
     <If when={d().undone||d().manual}><Text style={{...text(12,500,t().orange),paddingHorizontal:14,paddingBottom:8}}>{d().undone?"本轮对该文件的修改已撤销 · 以下为原始差异":"此后文件有变化 · 这里展示的是当时的修改"}</Text></If>
     <DiffView ref={r=>{ref=r}} testID="patch" oldValue={aggregate()&&d().cumulative?d().cumulative!.before:d().before} newValue={d().after} ignoreWhitespace={whitespace()}
-      language={current()?.path} layout={place().split?"split":"unified"} lineNumbers fontSize={12} lineHeight={21} fontFamily="Menlo" softWrap selectLineOnPress
+      language={current()?.path} layout={place().split?"split":"unified"} lineNumbers {...codeMetrics} softWrap selectLineOnPress
       onScroll={e=>{if(valid()&&Math.abs((place().offset||0)-e.offset.y)>12)c.rememberResult({offset:e.offset.y})}}
       onLineSelectionChange={e=>{if(e.range)quoteLines(e.range)}}
       onLineNumberPress={e=>{if(aggregate()){notice.set("切到单轮差异后可选行评论");return}line.set(e.line.number);side.set(e.line.side);comment.set(true);showPart.set(false);confirm.set(false);if(draft())changeNote(draft())}}
@@ -291,7 +292,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
     <View style={{borderTopWidth:1,borderColor:t().line,padding:12,gap:9}}>
      <If when={comment()}>
        <Text style={muted(12,500)}>{(side()==="old"?"原文件":"修改后")+" L"+line()+" · "+current()?.path}</Text>
-       <Input testID="diff-comment" placeholder="写下问题或修改要求…" multiline value={draft()} onChange={e=>changeNote(e.value)} style={{...field(),height:60}}/>
+       <Input testID="diff-comment" placeholder="写下问题或修改要求…" multiline value={draft()} onChange={e=>changeNote(e.value)} style={field(60)}/>
        <View style={{...row,gap:6,flexWrap:"wrap"}}>
         <Button label="取消" action={()=>comment.set(false)}/>
         <If when={!aggregate()}><Button id="quote-diff-line" label="引用此行" action={()=>quoteLines({side:side(),start:line()-1,end:line()-1})}/></If>
