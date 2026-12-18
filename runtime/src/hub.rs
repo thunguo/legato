@@ -316,7 +316,8 @@ impl Store {
                 Ok(json!({"ok": true}))
             }
             "choices" => {
-                let cfg = effective(&self.db, &root(v)?)?;
+                let root = root(v)?;
+                let cfg = effective(&self.db, &root)?;
                 let doc = &cfg["doc"];
                 let names: Vec<_> = list(&doc["extensions"])
                     .iter()
@@ -327,7 +328,14 @@ impl Store {
                     })
                     .map(|e| &e["name"])
                     .collect();
-                Ok(json!({"profiles":doc["profiles"],"skills":names}))
+                let harnesses = if v["harnesses"].is_array() {
+                    list(&v["harnesses"]).iter().map(|item| s(item).to_string()).filter(|item| !item.is_empty() && item != "auto").collect::<Vec<_>>()
+                } else {
+                    let one = s(&v["harness"]).to_string();
+                    if one.is_empty() || one == "auto" { vec![] } else { vec![one] }
+                };
+                let mentions = resources::skill_mentions(&self.db, &root, &harnesses);
+                Ok(json!({"profiles":doc["profiles"],"skills":names,"mentions":mentions}))
             }
             "recommend" => recommend(
                 &self.db,

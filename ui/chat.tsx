@@ -22,6 +22,7 @@ import {letter,accessName} from "./client";
 import {ReviewCard} from "./review";
 
 import { Attachments,Pin,References,SentImages } from "./references";
+import { SeatChips } from "./seats";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
 import { Permission } from "./options";
@@ -128,7 +129,7 @@ function Composer(p:Props) {
       return ()=>clearTimeout(timer);
     }
   });
-  effect(()=>{c.target();c.cwd();c.sid();void c.choicesForProject();});
+  effect(()=>{c.target();c.cwd();c.sid();c.team();void c.choicesForProject();});
   const canSend=()=>!c.policyConflict()&&!c.missionOpen()&&!suggest.composing()&&!c.importing()&&!c.importIssues().length&&!c.imageWarning()&&!c.classifying()&&c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
   const running=computed(()=>c.jobs().find(j=>c.owner(j.turn)===c.goalId()&&!j.anchor&&(j.state==="running"||j.state==="waiting")));
   const stopping=()=>!!running()&&!c.draft().trim();
@@ -153,8 +154,9 @@ function Composer(p:Props) {
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
       style={{width:"100%"}}>
       <InputGroup style={{width:"100%",borderRadius:design.radius.composer,borderColor:c.into()?t().ring:undefined}}>
-        <If when={c.materials().length||c.importIssues().length}>
+        <If when={c.materials().length||c.importIssues().length||c.called().length}>
           <InputGroupAddon align="blockStart" style={{height:"auto",flexDirection:"column",alignItems:"stretch"}}>
+        <If when={c.called().length}><SeatChips c={c}/></If>
         <If when={c.materials().length}><Attachments c={c} focus={focus}/></If>
         <If when={c.importIssues().length}>
           <Scroll style={{maxHeight:96}}>

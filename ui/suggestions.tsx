@@ -3,7 +3,7 @@ import { Button as ActionButton, type TextareaRef } from "nsh-longbridge";
 
 import { linkedSignal, View, Text, signal, computed, effect, keymap } from "nsh";
 import {type Client,request,nameOf} from "./client";
-import {matchScore,triggerWord} from "./workbench";
+import {matchScore,seatAlias,seatChoices,triggerWord} from "./workbench";
 import {References} from "./references";
 import { muted, text, theme as t, row, singleLine } from "./common";
 
@@ -13,7 +13,7 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
   const dismissed=linkedSignal(()=>{c.sid();return ""}),word=computed(()=>triggerWord(c.draft(),cursor()<0?c.draft().length:cursor()));
   const signature=()=>c.sid()+"|"+c.draft()+"|"+cursor();
   const open=()=>!!word()&&!composing()&&dismissed()!==signature();
-  const visible=computed(()=>open()&&word()?.tag==="@"?c.cwd():null);
+  const visible=computed(()=>open()&&word()?.tag==="#"?c.cwd():null);
   const current=linkedSignal(()=>{word();return 0});
   const files=linkedSignal<string[]>(()=>{visible();c.sid();return []});
   let browsing=-1,original="";
@@ -49,12 +49,16 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
       const score=matchScore(key,query);
       if(Number.isFinite(score))rows.push({name,help,run,score});
     }
-    if(tag==="#"){
-      for(const h of c.agents())add("#"+nameOf(h),"切换执行者",()=>{replace();c.select(h)},nameOf(h));
-      for(const p of c.profiles())add("#"+p.name,"执行者配置",()=>{replace();c.useProfile(p)},p.name);
-    }else if(tag==="$"){
-      for(const skill of c.skills())add("$"+skill,"技能",()=>replace("请使用「"+skill+"」技能 "),skill);
-      if(!c.skills().length)add("管理技能","Skills 与 MCP",()=>{replace();c.go("hub")},"");
+    if(tag==="$"){
+      const selected=c.multi()?c.team().map(v=>v.harness):[c.target()];
+      const usable=selected.filter(id=>id&&id!=="auto");
+      for(const skill of c.mentions()){
+        const holders=skill.holders.filter(id=>usable.includes(id));
+        if(!holders.length)continue;
+        const who=holders.map(nameOf).join("、");
+        add("$"+skill.name,who+(skill.enabled?" · 每次附带":" · 这一轮"),()=>replace("$"+skill.name+" "),skill.name);
+      }
+      if(!c.mentions().length)add("管理技能","Skills 与 MCP",()=>{replace();c.go("hub")},"");
     }else if(tag==="/"){
       if(!c.multi()&&!c.policy()&&!c.staging())add("/plan",c.choice().plan?"退出计划模式":"Codex 计划模式",()=>{
         replace();c.togglePlan();
@@ -66,7 +70,7 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
       add("/inbox","收件箱",()=>{replace();c.go("inbox")});
       add("/context","本轮上下文",()=>{replace();c.inspector()});
       add("/workflow","工作流画布",()=>{replace();c.show("flow")});
-    }else if(tag==="@"){
+    }else if(tag==="#"){
       if(query){
         for(const m of (c.current()?.messages||[]).slice().reverse()){
           if(!["user","assistant"].includes(m.role)||c.owner(m.turn)!==c.goalId()||c.excluded().includes("t:"+m.turn))continue;
@@ -79,15 +83,31 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
         }
       }
       if(!c.cwd())return rows.sort((a,b)=>a.score-b.score).slice(0,24);
-
       const paths=files();
       const use=(path:string)=>{
         const before=c.draft();
         c.pin({kind:"file",session:c.sid(),root:c.cwd()!,path},()=>{if(c.draft()===before)replace()});
       };
-      for(const path of paths)add("引用 "+path,"项目文件",()=>use(path),path);
-      if(!rows.length&&query)add("引用 "+query,"按路径",()=>use(query),query);
+      for(const path of paths)add("#"+path,"项目文件",()=>use(path),path);
+      if(!rows.length&&query)add("#"+query,"按路径",()=>use(query),query);
       if(!paths.length&&!query)add("选择项目文件","浏览",()=>{replace();c.show("files")});
+    }else if(tag==="@"){
+      const names=c.agents().map(id=>({id,label:nameOf(id)}));
+      const models=Object.fromEntries(c.agents().map(id=>[id,(c.catalog()[id]||[]).map(model=>({id:model.id,title:model.title}))]));
+      for(const seat of seatChoices(names,c.target(),c.team(),c.draft(),models,query)){
+        add(seat.label,seat.help,()=>{
+          replace(seat.token);
+          if(seat.model)c.tuneSeat(seat.harness,seat.n,{model:seat.model,once:false});
+        },seat.key);
+      }
+      for(const profile of c.profiles()){
+        const alias=seatAlias(profile.target,nameOf(profile.target));
+        add(nameOf(profile.target)+" · "+profile.name,"执行者配置",()=>{
+          replace("@"+alias+" ");
+          c.tuneSeat(profile.target,1,{model:profile.model,effort:profile.effort,once:false});
+          if(c.target()===profile.target)c.useProfile(profile);
+        },profile.name+" "+alias);
+      }
     }
     return rows.sort((a,b)=>a.score-b.score).slice(0,24);
   });
@@ -119,7 +139,7 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
   }
   const from=()=>Math.max(0,Math.min(current()-2,options().length-4));
   function Choices(){
-    return <If when={open()&&(options().length||word()?.tag==="@")}>
+    return <If when={open()&&(options().length||word()?.tag==="#"||word()?.tag==="@")}>
       <View style={{gap:2,padding:5,borderRadius:radii.sheet,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
         <Each of={options().slice(from(),from()+4)}>{(v,i)=>
           <ActionButton variant="ghost" size="sm" testID={"suggest-"+(from()+i())} onPress={()=>v().run()} selected={from()+i()===current()}
@@ -128,7 +148,7 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
             <Text style={muted(12)}>{v().help}{current()===from()+i()?"   ↵":""}</Text>
           </ActionButton>
         }</Each>
-        <If when={word()?.tag==="@"}><References c={c} query={word()?.query} clear={()=>replace()}/></If>
+        <If when={word()?.tag==="#"}><References c={c} query={word()?.query} clear={()=>replace()}/></If>
       </View>
     </If>
   }

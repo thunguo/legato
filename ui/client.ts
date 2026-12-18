@@ -1,7 +1,7 @@
 import {type Policy,type Coordination,needsAction} from "./coordination";
 import {executionIndex} from "./execution";
 import {fadeOut,reflow} from "./common";
-import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,type Place,type ChangeRef} from "./workbench";
+import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,resolveMentions,seatIntent,type Place,type ChangeRef} from "./workbench";
 import { linkedSignal, windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
 import {flowState,emptyWork,plannerText,type Work} from "./flow";
 import type { AutomationData } from "./automation";
@@ -362,6 +362,18 @@ export function client() {
   const configs=signal<Record<string,{model:string;effort:string}>>({});
   const previousModel=(h:Harness)=>configs()[[sid(),cwd(),h].join(":")]??{model:"",effort:""};
   const config=computed(()=>({model:instance()?.model??configs()[key()]?.model??"",effort:instance()?.effort??configs()[key()]?.effort??""}));
+  type SeatTune={model:string;effort:string;once:boolean;base:{model:string;effort:string}};
+  const seatTunes=signal<Record<string,SeatTune>>({});
+  const seatKey=(h:Harness,n:number)=>[sid(),h,n].join(":");
+  function tuneSeat(h:Harness,n:number,next:Partial<Pick<SeatTune,"model"|"effort"|"once">>){
+    const key=seatKey(h,n);
+    const cur=seatTunes()[key]??{...previousModel(h),once:false,base:previousModel(h)};
+    const value={...cur,...next,base:cur.base};
+    seatTunes.set({...seatTunes(),[key]:value});
+    configs.set({...configs(),[[sid(),cwd(),h].join(":")]:value.once?value.base:{model:value.model,effort:value.effort}});
+    if(!value.once&&!multi()&&h===target()&&n<=1)configure(value.model,value.effort);
+  }
+  const called=computed(()=>resolveMentions(draft(),agents().map(id=>({id,label:nameOf(id)})),target(),team(),previousModel,(h,n)=>seatTunes()[seatKey(h,n)]));
   const configure=(model:string,effort="")=>multi()?tune({model,effort}):configs.set({...configs(),[key()]:{model,effort}});
   function tune(changes:Partial<Instance>){
     teams.set({...teams(),[sid()]:team().map((m,i)=>i===index()?{...m,...changes}:m)});
@@ -1038,9 +1050,15 @@ export function client() {
     else wf.add("["+title+"]\n"+body,title,target());
     wf.tab.set("map");
   }
-  const choiceScope=computed(()=>JSON.stringify([desk().id,cwd(),target()]));
+  const mentionTargets=computed(()=>{
+    const ids=(multi()?team().map(v=>v.harness):[target()]).filter(id=>id&&id!=="auto");
+    for(const seat of called())if(seat.harness&&!ids.includes(seat.harness))ids.push(seat.harness);
+    return ids;
+  });
+  const choiceScope=computed(()=>JSON.stringify([desk().id,cwd(),target(),mentionTargets()]));
   const profile=signal(""),profiles=linkedSignal<Profile[]>(()=>{choiceScope();return []});
   const skills=linkedSignal<string[]>(()=>{choiceScope();return []});
+  const mentions=linkedSignal<{name:string;holders:string[];copy?:boolean;enabled?:boolean}[]>(()=>{choiceScope();return []});
   const rec=signal<Route|null>(null),routeKey=signal(""),classifying=signal(false);
   const inputKey=()=>JSON.stringify([draft(),sid(),goalId(),cwd(),access(),materials().map(f=>[f.name,f.id,f.live])]);
   const route=computed(()=>target()==="auto"&&routeKey()===inputKey()?rec():null);
@@ -1048,11 +1066,11 @@ export function client() {
   function resetRoute(){classification++;rec.set(null);routeKey.set("");classifying.set(false)}
   let choiceSerial=0;
   async function choicesForProject(){
-    const path=cwd(),h=target(),space=desk().id,n=++choiceSerial;
-    const active=()=>!stopped&&n===choiceSerial&&path===cwd()&&h===target()&&space===desk().id;
+    const path=cwd(),h=target(),space=desk().id,n=++choiceSerial,harnesses=mentionTargets(),asked=harnesses.join("|");
+    const active=()=>!stopped&&n===choiceSerial&&path===cwd()&&h===target()&&space===desk().id&&asked===mentionTargets().join("|");
     try{
-      const v=await request<{profiles:Profile[];skills:string[]}>("hub",{action:"choices",cwd:path,harness:h,_space:space||undefined});
-      if(active()){profiles.set(v.profiles);skills.set(v.skills)}
+      const v=await request<{profiles:Profile[];skills:string[];mentions?:{name:string;holders:string[];copy?:boolean;enabled?:boolean}[]}>("hub",{action:"choices",cwd:path,harness:h==="auto"?harnesses[0]||"codex":h,harnesses,_space:space||undefined});
+      if(active()){profiles.set(v.profiles);skills.set(v.skills);mentions.set(v.mentions||[])}
     }catch(e){if(active())error.set((e as Error).message)}
   }
   function useProfile(p:Profile){
@@ -1186,6 +1204,16 @@ export function client() {
     if(policy()&&!planning()&&(stage||immediate||lineDraft()||multi()||choice().plan||!["codex","claude"].includes(target())||!["read","ask"].includes(access()))){
       error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return;
     }
+    const seats=called().filter((seat,i,all)=>all.findIndex(item=>item.harness===seat.harness&&item.n===seat.n)===i);
+    if(seats.some(seat=>seat.ambiguous)){error.set("有多位同名执行者，请写成带号码的名字，例如 @Claude 1");return}
+    const intent=seats.length?seatIntent(draft()):null;
+    const withYou=!!intent&&intent!=="sequence"&&(seats.some(seat=>seat.harness===target()&&seat.n<=1)||/你|咱们|我们/.test(draft())||(intent==="talk"&&!/让/.test(draft())));
+    const guests=seats.filter(seat=>!(seat.harness===target()&&seat.n<=1));
+    const extra=guests.length>0&&(seats.length>1||guests.length>0||withYou);
+    if(extra&&(guests.length+(withYou?1:0))>4){error.set("一次最多同时发给四位执行者");return}
+    if(policy()&&extra){error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return}
+    if(extra&&intent==="sequence"){workflow("plan",{refs:refArgs(),exclude:excluded(),text:composePrompt(),harness:target(),...config()});return}
+    if(extra&&intent==="ask"){error.set("要一起讨论，还是各自做一版？");return}
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
     if(!stage&&!policy()&&!choice().plan&&autoIntent()&&/^\s*\/auto(?:mation)?\b/i.test(draft())&&!wf.open()&&!materials().length){propose.update(v=>v+1);return;}
@@ -1199,7 +1227,10 @@ export function client() {
     }
     if (!stage&&jobs().some(j=>j.state==="blocked")) {organizer.set("queue");error.set("请先核对队列，或点「继续安排」加入新消息");return;}
     if (!stage && busy() && !confirmed) {queue.set(true);return;}
-    const session=sid(),destination=choice(),perm=policy()?.depth==="chat"?"read":access(),prefs=config();
+    const session=sid(),destination=choice(),perm=policy()?.depth==="chat"?"read":access();
+    const only=seats.length===1&&!extra?seats[0]:undefined;
+    if(only&&!only.once)configure(only.model,only.effort);
+    let prefs=only?{model:only.model,effort:only.effort}:config();
     const text=composePrompt();
     const previous=key();
     queue.set(false);
@@ -1221,6 +1252,15 @@ export function client() {
     if(!immediate&&!multi()&&current()?.turns.some(t=>owner(t.turn)===goalId()&&((t.round?.state==="choice"&&t.round.mode!=="compare")||t.round?.state==="paused"))){
       error.set("请先采纳、结束或保留上轮结果，再单独发送");return;
     }
+    if(extra&&intent){
+      const accessFor=()=>!cwd()||intent==="talk"?"read" as const:draftAccess(access());
+      const self=seats.find(seat=>seat.harness===target()&&seat.n<=1);
+      const mine={...config(),model:self?.model??config().model,effort:self?.effort??config().effort,profile:profile(),harness:target(),access:accessFor()};
+      const others=guests.map(seat=>({harness:seat.harness,model:seat.model,effort:seat.effort,access:accessFor()}));
+      const next=withYou?[mine,...others]:others;
+      if(next.length<2){error.set("还需要再指定一位执行者");return}
+      teams.set({...teams(),[sid()]:next});mode.set(intent==="talk"?"talk":"compare");
+    }
     const batchTeam=multi()?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:target(),model:prefs.model}),profile:profile(),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
     void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),profile:multi()?undefined:profile(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
       clearMatch();clearPolicy();
@@ -1235,7 +1275,7 @@ export function client() {
         delete next[previous];
         next[[v.session,cwd(),target()].join(":")]=perm==="full"?"ask":perm;
         overrides.set(next);
-        configs.set({...configs(),[[v.session,cwd(),target()].join(":")]:prefs});
+        if(!(only&&only.once))configs.set({...configs(),[[v.session,cwd(),target()].join(":")]:prefs});
       }
       if(!session){reflow(dropBox,245);fadeOut(115)}
       batch(()=>{sid.set(v.session);autoBypass.set("");draft.set("");if (!session) project.set(null);});
@@ -1264,7 +1304,7 @@ export function client() {
     select(h);draft.set(text);
   }
   return {policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
-    pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+    pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,mentions,called,tuneSeat,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,togglePlan,go,act,send,pick};

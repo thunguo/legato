@@ -469,3 +469,90 @@ fn profile_limits_skill_injection_and_preserves_native_files() {
         .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "user-edited");
 }
+
+#[test]
+fn native_skill_directory_install_and_removal_require_confirmation() {
+    let (dir, mut db) = setup();
+    let root = dir.path();
+    let source = root.join("incoming/SKILL.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, "use the demo skill").unwrap();
+    let change = json!({"op":"install-native","name":"../evil","origin":"claude","path":source});
+    assert!(db.hub(&json!({"action":"preview","cwd":root,"change":change})).is_err());
+    let change = json!({"op":"install-native","name":"demo","origin":"claude","path":source});
+    let preview = db.hub(&json!({"action":"preview","cwd":root,"change":change})).unwrap();
+    assert!(preview["dest"].as_str().unwrap().ends_with(".claude/skills/demo/SKILL.md"));
+    assert!(db.hub(&json!({"action":"apply","cwd":root,"change":change,"preview":preview,"confirm":false})).is_err());
+    db.hub(&json!({"action":"apply","cwd":root,"change":change,"preview":preview,"confirm":true})).unwrap();
+    let installed = preview["dest"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(installed).unwrap(), "use the demo skill");
+    let remove = json!({"op":"remove-native","name":"demo","origin":"claude","path":installed});
+    let preview = db.hub(&json!({"action":"preview","cwd":root,"change":remove})).unwrap();
+    assert!(db.hub(&json!({"action":"apply","cwd":root,"change":remove,"preview":preview,"confirm":false})).is_err());
+    db.hub(&json!({"action":"apply","cwd":root,"change":remove,"preview":preview,"confirm":true})).unwrap();
+    assert!(!root.join(".claude/skills/demo").exists());
+    let outside = root.join("outside");
+    std::fs::create_dir_all(root.join(".pi")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".pi/agent")).unwrap();
+    let linked = json!({"op":"install-native","name":"demo","origin":"pi","path":source});
+    assert!(db.hub(&json!({"action":"preview","cwd":root,"change":linked})).is_err());
+}
+
+#[test]
+fn dollar_skill_is_attached_only_when_that_harness_cannot_load_it() {
+    let (dir, mut db) = setup();
+    let root = dir.path();
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write(".codex/skills/demo/SKILL.md", "codex native");
+    write(".pi/agent/skills/demo/SKILL.md", "pi native");
+    write(".agents/skills/shared/SKILL.md", "shared body");
+    let cwd = root.canonicalize().unwrap().to_string_lossy().into_owned();
+    let job = |harness: &str, prompt: &str| crate::db::Job {
+        id: 1,
+        sid: 1,
+        harness: harness.into(),
+        prompt: prompt.into(),
+        cwd: cwd.clone(),
+        plan_mode: false,
+        options: json!({}),
+    };
+    assert!(crate::resources::instructions(&db.db, &job("codex", "$demo 看一下")).unwrap().is_empty());
+    assert!(crate::resources::instructions(&db.db, &job("codex", "$shared")).unwrap().is_empty());
+    let shared = crate::resources::instructions(&db.db, &job("pi", "$shared")).unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0]["body"], "shared body");
+    let pi = crate::resources::instructions(&db.db, &job("pi", "请用 $demo")).unwrap();
+    assert_eq!(pi.len(), 1);
+    assert_eq!(pi[0]["body"], "pi native");
+    let dotted = crate::resources::instructions(&db.db, &job("pi", "请用 $demo.")).unwrap();
+    assert_eq!(dotted.len(), 1);
+    assert_eq!(dotted[0]["body"], "pi native");
+    assert!(crate::resources::instructions(&db.db, &job("pi", "没有点名")).unwrap().is_empty());
+    let source = root.join("only-copy/SKILL.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, "copy body").unwrap();
+    let change = json!({"op":"skill","name":"extra","path":source,"targets":["codex"]});
+    let preview = db.hub(&json!({"action":"preview","cwd":root,"change":change})).unwrap();
+    db.hub(&json!({"action":"apply","cwd":root,"change":change,"preview":preview,"confirm":true})).unwrap();
+    let off = json!({"op":"skill","name":"extra","toggle":true});
+    let preview = db.hub(&json!({"action":"preview","cwd":root,"change":off})).unwrap();
+    db.hub(&json!({"action":"apply","cwd":root,"change":off,"preview":preview,"confirm":true})).unwrap();
+    assert!(crate::resources::instructions(&db.db, &job("codex", "普通")).unwrap().is_empty());
+    let once = crate::resources::instructions(&db.db, &job("codex", "这次用 $extra")).unwrap();
+    assert_eq!(once.len(), 1);
+    assert_eq!(once[0]["body"], "copy body");
+    let change = json!({"op":"skill","name":"demo","path":root.join(".codex/skills/demo/SKILL.md"),"targets":["codex"]});
+    let preview = db.hub(&json!({"action":"preview","cwd":root,"change":change})).unwrap();
+    db.hub(&json!({"action":"apply","cwd":root,"change":change,"preview":preview,"confirm":true})).unwrap();
+    let always = crate::resources::instructions(&db.db, &job("codex", "继续")).unwrap();
+    assert_eq!(always.len(), 1);
+    assert_eq!(always[0]["body"], "codex native");
+    let named = crate::resources::instructions(&db.db, &job("codex", "$demo")).unwrap();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0]["body"], "codex native");
+}

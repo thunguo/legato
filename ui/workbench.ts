@@ -38,8 +38,13 @@ export function runningTotal(jobs:Pick<Job,"state"|"flow">[],worker:boolean){
   return singles+flows.size;
 }
 export const activeAdvice=(state:string)=>["queued","running","waiting","blocked"].includes(state);
-export const intensity:Record<string,string>={none:"关闭",minimal:"最低",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最高"};
-export const levelName=(v:string)=>intensity[v]||v||"默认";
+export const effortOrder=["none","minimal","low","medium","high","xhigh","max","ultra"];
+export const levelName=(v:string)=>v||"默认";
+// Drop only the trailing provider tag. "@ 500k" is part of the model name.
+export function shortModel(title:string){
+  const head=title.split(" · ")[0].trim();
+  return head||title;
+}
 // Anchor is relative to the viewport centre. Keep the same graph point underneath it.
 export function zoomOffset(offset:{x:number;y:number},anchor:{x:number;y:number},ratio:number){
   return {x:anchor.x+(offset.x-anchor.x)*ratio,y:anchor.y+(offset.y-anchor.y)*ratio};
@@ -55,7 +60,8 @@ export function modelSummary(members:Instance[],catalog:Catalog,separator=" · "
     const m=modelFor(p,catalog);
     const level=p.effort||m?.defaultEffort||"";
     const local=m?.id==="default"&&/^Default/i.test(m.title);
-    return {name:local?(p.model?"执行者推荐":"本机默认"):m?.title||p.model,id:m?.id||p.model,level:level==="default"||!level?"":level};
+    const raw=m?.title||p.model;
+    return {name:local?(p.model?"执行者推荐":"本机默认"):raw?shortModel(raw):"",id:m?.id||p.model,level:level==="default"||!level?"":level};
   });
   const first=items[0];
   if(!first?.name||items.some(item=>!item.name))return items.length>1?"分别设置":"默认";
@@ -85,9 +91,75 @@ export function groupTune(team:Instance[],level:string,catalog:Catalog){
 
 // Look only at the word under the caret. An email or an inline URL is never
 // a command. Replacing a suggestion must leave the rest of the draft intact.
+export function seatAlias(id:string,label:string){
+  return label.split(/\s+/).find(Boolean)||id;
+}
+export type ParsedSeat={harness:string;n:number;start:number;end:number;label:string;alias:string};
+export function parseSeats(value:string,names:{id:string;label:string}[]){
+  const aliases=names.map(n=>({...n,alias:seatAlias(n.id,n.label)})).sort((a,b)=>b.alias.length-a.alias.length);
+  const found:ParsedSeat[]=[];
+  const re=/(?:^|\s)@([^\s@#$/]+(?:\s+\d+)?)/g;
+  let match:RegExpExecArray|null;
+  while((match=re.exec(value))){
+    const raw=match[1],split=raw.match(/^(.*?)(?:\s+(\d+))?$/);
+    if(!split)continue;
+    const hit=aliases.find(a=>a.alias.toLowerCase()===split[1].toLowerCase()||a.id.toLowerCase()===split[1].toLowerCase()||a.label.toLowerCase()===split[1].toLowerCase());
+    if(!hit)continue;
+    const at=match.index+match[0].indexOf("@");
+    found.push({harness:hit.id,n:split[2]?Number(split[2]):0,start:at,end:at+1+raw.length,label:hit.label,alias:hit.alias});
+  }
+  return found;
+}
+export function seatIntent(value:string){
+  if(/各自|分别|各出|出一版|对比|并行/.test(value))return "compare" as const;
+  if(/讨论|商量|质疑|互相/.test(value))return "talk" as const;
+  if(/然后|之后|完成后再|接着/.test(value))return "sequence" as const;
+  return "ask" as const;
+}
+export type SeatChoice={token:string;label:string;help:string;harness:string;n:number;model?:string;key:string};
+export function seatChoices(names:{id:string;label:string}[],target:string,team:{harness:string}[],draft:string,models:Record<string,{id:string;title:string}[]|undefined>,query=""){
+  const parsed=parseSeats(draft,names);
+  const rows:SeatChoice[]=[];
+  for(const item of names){
+    let used=team.length>1?team.filter(m=>m.harness===item.id).length:target===item.id?1:0;
+    for(const seat of parsed)if(seat.harness===item.id&&seat.n)used=Math.max(used,seat.n);
+    const alias=seatAlias(item.id,item.label);
+    const add=(n:number,label:string,help:string,model?:string)=>{
+      rows.push({token:"@"+alias+(n>1?" "+n:"")+" ",label,help,harness:item.id,n,model,key:[label,alias,help,model].filter(Boolean).join(" ")});
+    };
+    if(used<=1){
+      add(used||1,item.label,used?"现在这个":"新的一位");
+      if(used)add(used+1,item.label+" "+(used+1),"再开一个");
+    }else{
+      for(let n=1;n<=used;n++)add(n,item.label+" "+n,n===1?"现在这个":"会话里的这一位");
+      add(used+1,"再开一个 "+item.label,"再开一个");
+    }
+    if(query)for(const model of models[item.id]||[]){
+      if(matchScore(model.title,query)===Infinity&&matchScore(model.id,query)===Infinity)continue;
+      add(used||1,item.label+" · "+model.title,model.title,model.id);
+    }
+  }
+  return rows;
+}
+export type ResolvedSeat=ParsedSeat&{ambiguous:boolean;model:string;effort:string;once:boolean};
+export function resolveMentions(draft:string,names:{id:string;label:string}[],target:string,team:{harness:string}[],previous:(h:string)=>{model:string;effort:string},tune:(h:string,n:number)=>{model:string;effort:string;once:boolean}|undefined){
+  const base:Record<string,number>={};
+  if(team.length>1)for(const member of team)base[member.harness]=(base[member.harness]||0)+1;
+  else if(target&&target!=="auto")base[target]=1;
+  const seats:ResolvedSeat[]=[];
+  for(const seat of parseSeats(draft,names)){
+    const known=base[seat.harness]||0;
+    const n=seat.n||(known>1?0:1);
+    const picked=n?tune(seat.harness,n):undefined;
+    const memory=previous(seat.harness);
+    const row={...seat,n,ambiguous:!seat.n&&known>1,model:picked?.model??memory.model,effort:picked?.effort??memory.effort,once:picked?.once??false};
+    if(!seats.some(item=>item.harness===row.harness&&item.n===row.n&&item.start===row.start))seats.push(row);
+  }
+  return seats;
+}
 export function triggerWord(value:string,end:number){
   const left=value.slice(0,end);
-  const token=left.match(/(?:^|\s)([@#$][^\s@#$]*)$/)?.[1]||left.match(/^\/[\w-]*$/)?.[0]||"";
+  const token=left.match(/(?:^|\s)((?:[@#][^\s@#$]*(?:\s+\d+)?)|\$[^\s@#$]*)$/)?.[1]||left.match(/^\/[\w-]*$/)?.[0]||"";
   if(!token)return null;
   const tail=value.slice(end).match(/^[^\s@#$]*/)?.[0]||"";
   return {tag:token[0],query:token.slice(1),start:end-token.length,end:end+tail.length};

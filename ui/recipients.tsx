@@ -9,7 +9,7 @@ import { type Client, type Instance, type Profile, letter, nameOf, accessName } 
 
 import { SheetShield } from "./surfaces";
 import { AgentMark } from "./agentMark";
-import { groupTune, intensity, levelName, modelFor, modelSummary } from "./workbench";
+import { effortOrder, groupTune, levelName, modelFor, modelSummary } from "./workbench";
 
 type Pane="models"|"profiles"|"bulk"|"mode";
 type Trigger="target"|"models";
@@ -71,7 +71,10 @@ export function composerPicker(c:Client,focus:()=>void){
   const bulk=()=>pane()==="bulk";
   const choosingMode=()=>pane()==="mode";
   const supported=(p:Instance)=>modelFor(p,c.catalog())?.levels||[];
-  const keys=computed(()=>Object.keys(intensity).filter(k=>picked().some(m=>supported(m).includes(k))));
+  const keys=computed(()=>{
+    const found=new Set(picked().flatMap(m=>supported(m)));
+    return [...effortOrder.filter(k=>found.has(k)),...[...found].filter(k=>!effortOrder.includes(k))];
+  });
   const levels=computed(()=>bulk()?keys():selected()?.levels||[]);
   const hasLevel=()=>bulk()||!!rows().length&&levels().length>0;
   const isProfile=()=>pane()==="profiles";

@@ -11,7 +11,7 @@ test("native default has one short label and preserves a real effort",()=>{
  const models={claude:[{id:"default",title:"Default (recommended)",levels:["high"],isDefault:true}]};
  const local:Instance={harness:"claude",model:"",effort:"",access:"read"};
  expect(modelSummary([local],models)).toBe("本机默认");
- expect(modelSummary([{...local,effort:"high"}],models)).toBe("本机默认 · 高");
+ expect(modelSummary([{...local,effort:"high"}],models)).toBe("本机默认 · high");
 });
 
 const team:Instance[]=[
@@ -22,12 +22,14 @@ const team:Instance[]=[
 
 test("the composer summarizes the whole team and resolves inherited defaults only for display",()=>{
   const source={codex:[{...catalog.codex[0],defaultEffort:"high"},catalog.codex[1]]};
-  expect(modelSummary([team[0]],source)).toBe("A · 高");
-  expect(modelSummary([team[0],{...team[0],model:"a",effort:"high"}],source)).toBe("A · 高");
+  expect(modelSummary([team[0]],source)).toBe("A · high");
+  expect(modelSummary([team[0],{...team[0],model:"a",effort:"high"}],source)).toBe("A · high");
   expect(modelSummary([team[0],{...team[0],effort:"low"}],source)).toBe("A · 强度不同");
   expect(modelSummary(team,catalog)).toBe("3 种模型");
   expect(modelSummary(team,{})).toBe("分别设置");
   expect(team[0].model).toBe("");
+  const grok:Instance={harness:"codex",model:"grok/grok-4.7@500k",effort:"medium",access:"read"};
+  expect(modelSummary([grok],{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k · medium");
 });
 test("bulk effort respects each model, including two instances of the same harness",()=>{
   const group=groupTune(team,"high",catalog);
@@ -279,4 +281,26 @@ test("diff selection preserves the original side, range and revision",()=>{
  expect(old?.label).toBe("login.py · #4 版本 17 · 修改前 L2–4");
  expect(diffSelection(file,d,{side:"new",start:1,end:1})?.body).toBe("b");
  expect(diffSelection(file,d,{side:"new",start:1,end:4})).toBe(undefined);
+});
+
+import {parseSeats,seatIntent,seatChoices,resolveMentions} from "./workbench";
+test("mentions name a seat, keep its model, and distinguish a new one",()=>{
+  const names=[{id:"claude",label:"Claude Code"},{id:"codex",label:"Codex"}];
+  expect(parseSeats("和 @Claude 讨论",names)[0].harness).toBe("claude");
+  expect(parseSeats("@Claude 2 继续",names)[0].n).toBe(2);
+  expect(parseSeats("a@claude.net",names)).toEqual([]);
+  expect(seatIntent("你和 @Claude 各自出一版")).toBe("compare");
+  expect(seatIntent("和 @Claude 讨论一下")).toBe("talk");
+  expect(seatIntent("写完之后再审查")).toBe("sequence");
+  expect(seatIntent("@Claude 看看")).toBe("ask");
+  const choices=seatChoices(names,"codex",[], "@", {}, "");
+  expect(choices.some(item=>item.token==="@Claude "&&item.help==="新的一位")).toBe(true);
+  expect(choices.some(item=>item.harness==="claude"&&item.help==="再开一个")).toBe(false);
+  expect(choices.some(item=>item.harness==="codex"&&item.token==="@Codex 2 ")).toBe(true);
+  const again=seatChoices(names,"claude",[], "", {}, "");
+  expect(again.some(item=>item.token==="@Claude 2 "&&item.help==="再开一个")).toBe(true);
+  const resolved=resolveMentions("@Claude",names,"codex",[],()=>({model:"opus",effort:"high"}),(h,n)=>h==="claude"&&n===1?{model:"sonnet",effort:"low",once:true}:undefined);
+  expect(resolved[0].model).toBe("sonnet");
+  expect(resolved[0].once).toBe(true);
+  expect(resolved[0].ambiguous).toBe(false);
 });
