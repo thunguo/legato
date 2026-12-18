@@ -357,7 +357,7 @@ export function composerPicker(c:Client,focus:()=>void){
       <If when={c.target()==="auto"}><Text style={muted(12)}>跟随路由</Text></If>
       <ActionButton variant="ghost" size="sm" testID="models" accessibilityLabel={"选择模型与推理强度 · "+title()} tooltip={allNames()} onMouseEnter={()=>hover("models")} onPress={()=>show("models",true)} expanded={open()&&(!wide()||multiple())}
         style={[actionLayout.row, {...row,display:c.target()==="auto"?"none":"flex",paddingHorizontal:5,gap:4,height:31}]}>
-        <Text style={{...muted(12.5,480),flexShrink:1,numberOfLines:1}}>{!c.showModel()||c.chatWidth()<425?"模型":title()}</Text>
+        <Text style={{...muted(12.5,480),flexShrink:1,numberOfLines:1}}>{!c.showModel()?"模型":title()}</Text>
         <Icon name="chevron_down" size={11}/>
       </ActionButton>
       <If when={open()}>

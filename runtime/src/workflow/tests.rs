@@ -63,6 +63,12 @@ fn validate_cycles_credentials_authority_and_template() {
     }
     g["nodes"][1]["deps"] = json!(["missing"]);
     assert!(graph::validate(&g, true).is_err());
+    let scratch = graph(vec![step("w", "write", &[])]);
+    graph::validate(&scratch, false).unwrap();
+    let mut check = graph(vec![step("c", "check", &[])]);
+    check["nodes"][0]["command"] = json!("npm test");
+    assert!(graph::validate(&check, false).is_err());
+    graph::validate(&check, true).unwrap();
 }
 #[test]
 fn planner_auto_dispatches_without_blocking_chat_and_stale_edit_cannot_overwrite() {

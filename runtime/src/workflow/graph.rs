@@ -125,7 +125,7 @@ pub(crate) fn validate(g: &Value, project: bool) -> Result<()> {
             ),
             "{k} 节点类型无效"
         );
-        if matches!(kind, "write" | "check") {
+        if kind == "check" {
             ensure!(project, "{k} 需绑定项目");
         }
         if kind == "check" || !s(&n["command"]).is_empty() {

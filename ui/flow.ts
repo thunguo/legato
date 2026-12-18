@@ -16,7 +16,8 @@ export const conditions:Record<string,string>={all:"全部通过",any:"任一通
 export const phases:Record<string,string>={running:"运行中",active:"执行中",stopped:"已停止",skipped:"已跳过",failed:"未通过",done:"已完成",paused:"已暂停",waiting:"等待审批",choice:"等待选择",human:"等待决定",queued:"排队中",pending:"待开始",cancelled:"已取消",unknown:"待核实"};
 export const phase=(step?:Step)=>step?.pass===false?"未通过":step?.queue?"排队写入":phases[step?.state==="active"?step.phase||"active":step?.state||"pending"]||"待处理";
 export const live=(r?:Run)=>!!r&&["running","paused"].includes(r.state);
-export const plannerText=(s:string)=>/^\s*(\/workflow\b|编排工作流|创建工作流|生成工作流)/i.test(s)||((s.match(/#[\w-]+/g)?.length??0)>=2&&/分工|然后|分别|完成后|再让|之后|并行|审查|并且|再请|then|after|review/i.test(s));
+export const explicitFlow=(s:string)=>/^\s*(?:创建|编排|生成)工作流/i.test(s);
+export const plannerText=(s:string)=>/^\s*\/workflow\b/i.test(s)||explicitFlow(s)||((s.match(/#[\w-]+/g)?.length??0)>=2&&/分工|然后|分别|完成后|再让|之后|并行|审查|并且|再请|then|after|review/i.test(s));
 export const clone=<T,>(o:T):T=>JSON.parse(JSON.stringify(o));
 export const emptyGraph=():Graph=>({title:"新工作流",nodes:[]});
 export const newNode=(k:string,h:string):Node=>({id:k,title:"新步骤",prompt:"",kind:"read",deps:[],outputs:[],harness:h});
@@ -51,7 +52,13 @@ export function flowState(work:()=>Work,session:()=>number){
  const run=computed(()=>runId()?current()?.runs.find(r=>r.id===runId()):current()?.runs.at(-1));
  const number=computed(()=>version()||current()?.versions.length||0);
  const saved=computed(()=>current()?.versions[number()-1]||emptyGraph());
- const graph=computed(()=>draft()??saved());
+ const graph=computed(()=>{
+   if(draft())return draft()!;
+   const kept=saved();
+   if(kept.nodes.length)return kept;
+   const proposed=current()?.proposal;
+   return proposed?.nodes.length?cleanGraph(proposed):kept;
+ });
  const node=computed(()=>graph().nodes.find(n=>n.id===selection()));
  const stateOf=(k:string)=>run()?.version===number()?run()?.steps[k]:undefined;
  const step=computed(()=>stateOf(selection()));

@@ -1,0 +1,172 @@
+// The composer shows Markdown as it is typed, but the draft stays the
+// source the harness receives. Completed @ # $ tokens are measured here
+// so the field can draw them as tags without removing them from the text.
+
+export type ComposerWord={tag:string;query:string;start:number;end:number;apply?:(value:string)=>void};
+export type DocNode={type?:string;text?:string;marks?:{type:string}[];attrs?:Record<string,unknown>;content?:DocNode[]};
+export type TextRange={from:number;to:number};
+export type ChipSpan=TextRange&{token:string};
+export type MarkPaint=TextRange&{kind:"bold"|"italic"|"strike"|"code"};
+
+export function composerDraft(markdown:string){
+  return markdown.endsWith("\n")?markdown.slice(0,-1):markdown;
+}
+
+const primitive=/(^|\s)([@#$][^\s@#$]+(?:\s+\d+)?)(?=$|\s)/g;
+const markOrder=["code","strike","bold","italic"] as const;
+const markToken:Record<(typeof markOrder)[number],string>={code:"`",strike:"~~",bold:"**",italic:"*"};
+
+function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[],marks:MarkPaint[]|null){
+  if(typeof node.text==="string"){
+    const code=inCode||node.marks?.some(mark=>mark.type==="code");
+    if(!code){
+      primitive.lastIndex=0;
+      let match:RegExpExecArray|null;
+      while((match=primitive.exec(node.text))){
+        const from=pos+match.index+match[1].length;
+        const to=from+match[2].length;
+        if(head<from||head>=to)chips.push({from,to,token:match[2]});
+      }
+      if(marks)streamingIn(node.text,pos,marks);
+    }
+    return pos+node.text.length;
+  }
+  const code=inCode||node.type==="codeBlock";
+  let next=pos+1;
+  for(const child of node.content||[])next=walk(child,next,code,head,chips,marks);
+  return node.content?next+1:pos+1;
+}
+
+function streamingIn(text:string,pos:number,out:MarkPaint[]){
+  const taken=new Array<boolean>(text.length).fill(false);
+  const specs:{token:string;kind:MarkPaint["kind"];across:boolean}[]=[
+    {token:"**",kind:"bold",across:true},
+    {token:"~~",kind:"strike",across:true},
+    {token:"`",kind:"code",across:true},
+    {token:"*",kind:"italic",across:false}
+  ];
+  for(const spec of specs){
+    let i=0;
+    while(i<text.length){
+      const star=spec.token==="*"&&(text[i-1]==="*"||text[i+1]==="*");
+      if(taken[i]||star||!text.startsWith(spec.token,i)){i++;continue;}
+      const content=i+spec.token.length;
+      let end=text.indexOf(spec.token,content);
+      if(spec.token==="*")while(end>=0&&text.startsWith("**",end))end=text.indexOf("*",end+2);
+      if(end<0){
+        const rest=text.slice(content);
+        const space=spec.across?-1:rest.search(/\s/);
+        const limit=space<0?text.length:content+space;
+        if(limit>content)out.push({from:pos+content,to:pos+limit,kind:spec.kind});
+        break;
+      }
+      for(let k=i;k<end+spec.token.length;k++)taken[k]=true;
+      i=end+spec.token.length;
+    }
+  }
+}
+
+export function chipSpans(doc:DocNode,head:number){
+  const out:ChipSpan[]=[];
+  let pos=0;
+  for(const child of doc.content||[])pos=walk(child,pos,false,head,out,null);
+  return out;
+}
+
+export function chipRanges(doc:DocNode,head:number){
+  return chipSpans(doc,head).map(({from,to})=>({from,to}));
+}
+
+// A chip occupies one position. Map a caret that sat on the original text.
+export function mapChipPos(pos:number,spans:TextRange[]){
+  let shift=0;
+  for(const span of spans){
+    if(pos<span.to)break;
+    shift+=span.to-span.from-1;
+  }
+  return pos-shift;
+}
+
+export function streamingRanges(doc:DocNode){
+  const out:MarkPaint[]=[];
+  let pos=0;
+  for(const child of doc.content||[])pos=walk(child,pos,false,-1,[],out);
+  return out;
+}
+
+export function documentEnd(doc:DocNode){
+  let pos=0;
+  for(const child of doc.content||[])pos=walk(child,pos,false,-1,[],null);
+  return Math.max(1,pos-1);
+}
+
+function signature(node:DocNode){
+  const have=new Set((node.marks||[]).map(mark=>mark.type));
+  if(have.has("code"))return ["code"] as string[];
+  return markOrder.filter(mark=>mark!=="code"&&have.has(mark));
+}
+
+function inline(nodes:DocNode[]){
+  let out="",open:string[]=[];
+  const close=(keep:number)=>{
+    while(open.length>keep)out+=markToken[open.pop() as keyof typeof markToken];
+  };
+  for(const node of nodes){
+    if(node.type==="hardBreak"){close(0);out+="\n";continue;}
+    if(node.type==="chip"){
+      close(0);
+      out+=typeof node.attrs?.token==="string"?node.attrs.token:"";
+      open=[];
+      continue;
+    }
+    if(typeof node.text!=="string"||!node.text)continue;
+    const next=signature(node);
+    if(next[0]==="code"){close(0);out+=tick(node.text);open=[];continue;}
+    let keep=0;
+    while(keep<open.length&&keep<next.length&&open[keep]===next[keep])keep++;
+    close(keep);
+    for(const mark of next.slice(keep))out+=markToken[mark as keyof typeof markToken];
+    out+=node.text;
+    open=next;
+  }
+  close(0);
+  return out;
+}
+
+function tick(text:string){
+  const width=(text.match(/`+/g)||[]).reduce((n,run)=>Math.max(n,run.length),0)+1;
+  const fence="`".repeat(width);
+  const pad=text.startsWith("`")||text.endsWith("`")?" ":"";
+  return fence+pad+text+pad+fence;
+}
+
+function blocks(node:DocNode):string{
+  const type=node.type;
+  if(type==="paragraph")return inline(node.content||[]);
+  if(type==="heading")return "#".repeat(Math.min(6,Math.max(1,Number(node.attrs?.level)||1)))+" "+inline(node.content||[]);
+  if(type==="blockquote")return (node.content||[]).map(blocks).join("\n\n").split("\n").map(line=>line?"> "+line:">").join("\n");
+  if(type==="bulletList")return (node.content||[]).map(item=>"- "+nested(item)).join("\n");
+  if(type==="orderedList"){
+    const start=Number(node.attrs?.start)||1;
+    return (node.content||[]).map((item,index)=>(start+index)+". "+nested(item)).join("\n");
+  }
+  if(type==="taskList")return (node.content||[]).map(item=>{
+    const box=item.attrs?.checked?"[x]":"[ ]";
+    return "- "+box+" "+nested(item);
+  }).join("\n");
+  if(type==="codeBlock"){
+    const lang=typeof node.attrs?.language==="string"?node.attrs.language:"";
+    const body=(node.content||[]).map(child=>child.text||"").join("").replace(/\n$/,"");
+    return "```"+lang+"\n"+body+"\n```";
+  }
+  if(type==="horizontalRule")return "---";
+  return (node.content||[]).map(blocks).filter(Boolean).join("\n\n");
+}
+
+function nested(item:DocNode){
+  return (item.content||[]).map(blocks).join("\n").replaceAll("\n","\n  ");
+}
+
+export function composerSource(doc:DocNode){
+  return (doc.content||[]).map(blocks).join("\n\n");
+}

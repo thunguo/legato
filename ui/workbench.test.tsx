@@ -1,5 +1,5 @@
 import {test,expect} from "nsh/test";
-import {diffSelection,maskExcerpt,groupTune,modelFor,modelSummary,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
+import {diffSelection,handoffSentence,maskExcerpt,groupTune,modelFor,modelLine,modelSummary,tuneLevel,pushTrail,requestKey,activeAdvice,type Place} from "./workbench";
 import type {Instance} from "./client";
 import {flowState,emptyWork} from "./flow";
 
@@ -30,6 +30,10 @@ test("the composer summarizes the whole team and resolves inherited defaults onl
   expect(team[0].model).toBe("");
   const grok:Instance={harness:"codex",model:"grok/grok-4.7@500k",effort:"medium",access:"read"};
   expect(modelSummary([grok],{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k · medium");
+  expect(modelLine(grok,{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k medium");
+  expect(handoffSentence("pending-compressed")).toBe("早期对话将压缩，最近原文和决定保留");
+  expect(handoffSentence("compressed")).toBe("早期对话已压缩，最近原文和决定保留");
+  expect(handoffSentence("verbatim",4)).toBe("原文转交 · 4 条");
 });
 test("bulk effort respects each model, including two instances of the same harness",()=>{
   const group=groupTune(team,"high",catalog);
@@ -303,4 +307,94 @@ test("mentions name a seat, keep its model, and distinguish a new one",()=>{
   expect(resolved[0].model).toBe("sonnet");
   expect(resolved[0].once).toBe(true);
   expect(resolved[0].ambiguous).toBe(false);
+});
+
+import {chipRanges,chipSpans,composerDraft,composerSource,documentEnd,mapChipPos,streamingRanges} from "./composerText";
+import {explicitFlow,plannerText} from "./flow";
+import {defineExtension, StarterKit, createRichEditor} from "nsh/base";
+test("completed primitives become ranges and a streamed draft keeps its last line",()=>{
+  const paragraph=(text:string)=>({type:"paragraph",content:[{type:"text",text}]});
+  const doc={type:"doc",content:[paragraph("hi @Codex 2 next")]};
+  expect(chipRanges(doc,100)).toEqual([{from:4,to:12}]);
+  expect(chipRanges(doc,6)).toEqual([]);
+  expect(chipRanges(doc,12)).toEqual([{from:4,to:12}]);
+  expect(chipRanges({type:"doc",content:[paragraph("a@claude.net")]},100)).toEqual([]);
+  const code={type:"doc",content:[{type:"codeBlock",content:[{type:"text",text:"@Codex"}]}]};
+  expect(chipRanges(code,100)).toEqual([]);
+  expect(documentEnd(doc)).toBe(17);
+  expect(composerDraft("hello\n")).toBe("hello");
+  expect(composerDraft("hello\nworld\n")).toBe("hello\nworld");
+});
+
+test("an open markdown marker styles only its unfinished tail",()=>{
+  const paragraph=(value:string)=>({type:"paragraph",content:[{type:"text",text:value}]});
+  const doc={type:"doc",content:[paragraph("say **hello")]};
+  expect(streamingRanges(doc)).toEqual([{from:7,to:12,kind:"bold"}]);
+  expect(streamingRanges({type:"doc",content:[paragraph("a * b")]})).toEqual([]);
+  expect(streamingRanges({type:"doc",content:[paragraph("*word")]} )).toEqual([{from:2,to:6,kind:"italic"}]);
+  const code={type:"doc",content:[{type:"codeBlock",content:[{type:"text",text:"**keep"}]}]};
+  expect(streamingRanges(code)).toEqual([]);
+});
+
+test("composer source keeps mentions and markdown markers",()=>{
+  const text=(value:string,marks?:{type:string}[])=>({type:"text",text:value,marks});
+  const paragraph=(content:object[])=>({type:"paragraph",content});
+  expect(composerSource({type:"doc",content:[paragraph([text("#src/main.ts")])]} )).toBe("#src/main.ts");
+  expect(composerSource({type:"doc",content:[paragraph([text("hello "),text("bold",[{type:"bold"}]),text(" tail")])]} )).toBe("hello **bold** tail");
+  expect(composerSource({type:"doc",content:[paragraph([text("a * b")])]} )).toBe("a * b");
+  expect(composerSource({type:"doc",content:[{type:"bulletList",content:[{type:"listItem",content:[paragraph([text("item")])]}]}]} )).toBe("- item");
+  expect(composerSource({type:"doc",content:[paragraph([text("one"),{type:"hardBreak"},text("two")])]} )).toBe("one\ntwo");
+  const editor=createRichEditor({
+    extensions:[StarterKit.configure({typography:false,trailingNode:false,image:false,link:{autolink:false}})]
+  });
+  try{
+    for(const sample of ["保留旧客户端兼容性","hello @Codex","#src/main.ts","a * b","use a[0]","**bold**","*em*","`code`","line1\nline2","para\n\nnext","- item","# title","```ts\nconst n = 1\n```"]){
+      editor.setContent(sample,"markdown");
+      expect(composerSource(editor.doc)).toBe(sample);
+    }
+  }finally{editor.dispose();}
+});
+
+test("a sealed primitive keeps its source and the caret after it",()=>{
+  const paragraph=(content:object[])=>({type:"paragraph",content});
+  expect(composerSource({type:"doc",content:[paragraph([
+    {type:"text",text:"hi "},{type:"chip",attrs:{token:"@Codex"}},{type:"text",text:" and "},
+    {type:"chip",attrs:{token:"#src/a.ts"}},{type:"text",text:" "},{type:"chip",attrs:{token:"$plan"}}
+  ])]} )).toBe("hi @Codex and #src/a.ts $plan");
+  const plain={type:"doc",content:[paragraph([{type:"text",text:"hi @Codex and #src/a.ts $plan"}])]};
+  expect(chipSpans(plain,1000).map(span=>span.token)).toEqual(["@Codex","#src/a.ts","$plan"]);
+  expect(mapChipPos(15,[{from:4,to:10}])).toBe(10);
+  const chip=defineExtension({
+    name:"chip",
+    node:{group:"inline",inline:true,atom:true,selectable:true,attrs:{token:{default:""}},renderText:"{token}"}
+  });
+  const editor=createRichEditor({
+    extensions:[chip,StarterKit.configure({typography:false,trailingNode:false,image:false,link:{autolink:false}})],
+    content:"hi @Codex next",
+    format:"markdown"
+  });
+  try{
+    const spans=chipSpans(editor.doc,1000);
+    expect(spans.map(span=>span.token)).toEqual(["@Codex"]);
+    const head=editor.selection.head??0;
+    editor.dispatch({
+      steps:spans.map(span=>({stepType:"replace",from:span.from,to:span.to,slice:{content:[{type:"chip",attrs:{token:span.token}}]}})),
+      selection:{type:"text",anchor:mapChipPos(head,spans),head:mapChipPos(head,spans)},
+      meta:{addToHistory:false}
+    });
+    expect(composerSource(editor.doc)).toBe("hi @Codex next");
+    const node=editor.doc.content?.[0]?.content?.find(item=>item.type==="chip");
+    expect(node?.attrs?.token).toBe("@Codex");
+    expect(editor.selection.head).toBe(mapChipPos(head,spans));
+  }finally{editor.dispose();}
+});
+
+
+test("explicit workflow phrases plan on enter and other requests stay chat",()=>{
+  expect(explicitFlow("编排工作流，从牛客拉面经")).toBe(true);
+  expect(explicitFlow("  创建工作流")).toBe(true);
+  expect(explicitFlow("生成工作流并给出答案")).toBe(true);
+  expect(explicitFlow("请帮我编排一下")).toBe(false);
+  expect(plannerText("/workflow 审查")).toBe(true);
+  expect(plannerText("先写代码再审查")).toBe(false);
 });

@@ -3,7 +3,7 @@ import {executionIndex} from "./execution";
 import {fadeOut,reflow} from "./common";
 import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,resolveMentions,seatIntent,type Place,type ChangeRef} from "./workbench";
 import { linkedSignal, windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
-import {flowState,emptyWork,plannerText,type Work} from "./flow";
+import {flowState,emptyWork,plannerText,explicitFlow,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import { Runtime } from "legato-native";
 
@@ -1029,15 +1029,18 @@ export function client() {
   }
   function workflow(action:string,args:Record<string,unknown>={},done?:(r:any)=>void){
     const f=wf.current(),source=sid(),sourceKey=scopeKey();
+    const reveal=args.reveal!==false;
+    const {reveal:ignored,...requestArgs}=args;
+    void ignored;
     if(action==="run"&&policyConflict()){error.set(policyConflict());return}
     if(action==="run"&&policy()?.depth==="chat"){wf.intent.set(0);error.set("对话只讨论计划。选择执行或交付后再运行。");return}
     if(action==="run"&&policy()&&!policy()?.continuous&&policy()?.depth!=="execute"){error.set("请先开启自主执行或移除本次配置");return}
-    void act("flow",{action,lead:target(),policy:action==="run"?executionPolicy():undefined,flow:wf.fid(),session:sid(),rev:f?.rev??0,cwd:cwd(),base:wf.base(),run:wf.run()?.id,node:wf.selection(),...args},r=>{
+    void act("flow",{action,lead:target(),policy:action==="run"?executionPolicy():undefined,flow:wf.fid(),session:sid(),rev:f?.rev??0,cwd:cwd(),base:wf.base(),run:wf.run()?.id,node:wf.selection(),...requestArgs},r=>{
       if(action==="save"||action==="plan"){
         if(action==="save")wf.clear();
         if(!sid()){targets.set(r.session,choice());sid.set(r.session);project.set(null);}
         if(action==="plan"){book.delete(sourceKey);excluded.set([]);draft.set("");materials.set([]);drafts.delete(source);savedFiles.delete(source);}
-        wf.intent.set(-1);openFlow(r.flow);
+        wf.intent.set(-1);if(reveal)openFlow(r.flow);
       }
       if(action==="run")clearPolicy();
       if(action==="run"||action==="restart"){wf.runId.set(0);wf.version.set(0);wf.tab.set("map");wf.selection.set("");}
@@ -1181,7 +1184,15 @@ export function client() {
   const issuePick=computed(()=>matchKey()===reviewKey()?resolved():null);
   function clearMatch(){matchKey.set("");candidates.set([]);resolved.set(null)}
   function chooseIssue(item:IssuePick){resolved.set(item);candidates.set([])}
-  function send(confirmed=false,immediate=false,checked=false) {
+  const intentChoice=signal(false);
+  let askedDraft="";
+  effect(()=>{
+    const value=draft();
+    if(value===askedDraft)return;
+    askedDraft=value;
+    intentChoice.set(false);
+  });
+  function send(confirmed=false,immediate=false,checked=false,as?:"talk"|"compare") {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
     if(classifying()||importing()||importIssues().length)return;
@@ -1206,17 +1217,19 @@ export function client() {
     }
     const seats=called().filter((seat,i,all)=>all.findIndex(item=>item.harness===seat.harness&&item.n===seat.n)===i);
     if(seats.some(seat=>seat.ambiguous)){error.set("有多位同名执行者，请写成带号码的名字，例如 @Claude 1");return}
-    const intent=seats.length?seatIntent(draft()):null;
+    const intent=as||(seats.length?seatIntent(draft()):null);
     const withYou=!!intent&&intent!=="sequence"&&(seats.some(seat=>seat.harness===target()&&seat.n<=1)||/你|咱们|我们/.test(draft())||(intent==="talk"&&!/让/.test(draft())));
     const guests=seats.filter(seat=>!(seat.harness===target()&&seat.n<=1));
     const extra=guests.length>0&&(seats.length>1||guests.length>0||withYou);
     if(extra&&(guests.length+(withYou?1:0))>4){error.set("一次最多同时发给四位执行者");return}
     if(policy()&&extra){error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return}
-    if(extra&&intent==="sequence"){workflow("plan",{refs:refArgs(),exclude:excluded(),text:composePrompt(),harness:target(),...config()});return}
-    if(extra&&intent==="ask"){error.set("要一起讨论，还是各自做一版？");return}
+    if(extra&&intent==="sequence"){workflow("plan",{refs:refArgs(),exclude:excluded(),text:composePrompt(),harness:target(),...config(),reveal:false});return}
+    if(extra&&intent==="ask"){intentChoice.set(true);return}
+    intentChoice.set(false);
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
     if(!stage&&!policy()&&!choice().plan&&autoIntent()&&/^\s*\/auto(?:mation)?\b/i.test(draft())&&!wf.open()&&!materials().length){propose.update(v=>v+1);return;}
+    if(!stage&&!planning()&&!policy()&&!choice().plan&&!multi()&&!inDiscussion()&&explicitFlow(draft())&&!materials().length){propose.update(v=>v+1);return;}
     if(planning()){
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
@@ -1241,7 +1254,7 @@ export function client() {
         clearMatch();matchKey.set(k);
         if(list.length>1){candidates.set(list);return}
         if(list.length)chooseIssue(list[0]);
-        setTimeout(()=>{if(k===reviewKey()&&before===JSON.stringify([inputKey(),target(),multi(),team(),staging(),config(),profile()]))send(confirmed,immediate,true)},0);
+        setTimeout(()=>{if(k===reviewKey()&&before===JSON.stringify([inputKey(),target(),multi(),team(),staging(),config(),profile()]))send(confirmed,immediate,true,as)},0);
       });return;
     }
     const previousGroup=latest();
@@ -1305,7 +1318,7 @@ export function client() {
   }
   return {policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,mentions,called,tuneSeat,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
-    materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,
+    materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,togglePlan,go,act,send,pick};
 }

@@ -320,7 +320,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
          <Button id="block-undo" label="撤销此块…" reason={b().conflict?"与后续修改重叠，需先手动核对":undefined} disabled={busy()||b().conflict} action={()=>confirm.set(true)}/>
         </View>
        }>
-        <Text style={text(12,500,t().warning)}>{d().linked?"移动前后的文件需一起恢复，确认撤销？":"将恢复选中部分，保留其他修改。确认撤销？"}</Text>
+        <Text style={text(12,500,t().warning)}>{(d().linked?"移动前后的文件需一起恢复。":"将恢复选中部分，保留其他修改。")+" Shell 改过且检查点没有覆盖的文件、另一路并行副本，以及此后的手改不会撤回。"}</Text>
         <View style={{...row,gap:6}}>
          <Button label="取消" action={()=>confirm.set(false)}/><Button id="block-confirm" label="确认撤销" disabled={busy()} action={()=>void update("restore")}/>
         </View>

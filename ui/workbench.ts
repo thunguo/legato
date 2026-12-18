@@ -45,6 +45,22 @@ export function shortModel(title:string){
   const head=title.split(" · ")[0].trim();
   return head||title;
 }
+export function modelLine(p:Pick<Instance,"harness"|"model"|"effort">,catalog:Catalog,separator=" "){
+  const m=modelFor(p,catalog);
+  const level=p.effort||m?.defaultEffort||"";
+  const local=m?.id==="default"&&/^Default/i.test(m.title);
+  const raw=m?.title||p.model;
+  const name=local?(p.model?"执行者推荐":"本机默认"):raw?shortModel(raw):"";
+  const effort=!level||level==="default"?"":level;
+  return [name,effort].filter(Boolean).join(separator);
+}
+export function handoffSentence(mode:string,items?:number){
+  if(mode==="compressed"||mode==="pending-compressed"){
+    return "早期对话"+(mode==="compressed"?"已压缩":"将压缩")+"，最近原文和决定保留";
+  }
+  if(mode==="verbatim"||mode==="pending-verbatim")return "原文转交"+(items!=null?" · "+items+" 条":"");
+  return "";
+}
 // Anchor is relative to the viewport centre. Keep the same graph point underneath it.
 export function zoomOffset(offset:{x:number;y:number},anchor:{x:number;y:number},ratio:number){
   return {x:anchor.x+(offset.x-anchor.x)*ratio,y:anchor.y+(offset.y-anchor.y)*ratio};
@@ -69,7 +85,7 @@ export function modelSummary(members:Instance[],catalog:Catalog,separator=" · "
   if(count>1)return count+" 种模型";
   if(items.some(x=>x.name!==first.name))return "分别设置";
   if(items.some(x=>x.level!==first.level))return first.name+separator+"强度不同";
-  return first.name+(first.level?separator+levelName(first.level==="default"?"":first.level):"");
+  return [first.name,first.level?levelName(first.level):""].filter(Boolean).join(separator);
 }
 export function tuneLevel(p:Instance,level:string,catalog:Catalog){
   if(!level)return {...p,effort:""};

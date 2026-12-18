@@ -35,6 +35,10 @@ fn root(home: &Path, x: &Value) -> Result<String> {
         return Ok(String::new());
     }
     let path = Path::new(name);
+    // A session scratch directory is not a project. Planning still runs.
+    if path.is_absolute() && path.starts_with(home.join("scratch")) {
+        return Ok(String::new());
+    }
     ensure!(path.is_absolute(), "请选择项目绝对路径");
     let p = path.canonicalize().context("项目目录不存在")?;
     ensure!(

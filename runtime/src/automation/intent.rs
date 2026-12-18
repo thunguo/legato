@@ -96,7 +96,18 @@ pub(super) fn preview(home: &Path, path: &str, raw: &Value) -> Result<Value> {
             d["reviewer"] = raw["reviewer"].clone();
             d["enabled"] = raw["enabled"].clone();
         }
-        "workflow" => d["graph"] = graph(raw["graph"].clone(), bound)?,
+        "workflow" => match graph(raw["graph"].clone(), bound) {
+            Ok(g) => d["graph"] = g,
+            Err(err) => {
+                let nodes = arr(&raw["graph"]["nodes"]);
+                ensure!(
+                    (1..=24).contains(&nodes.len()) && nodes.iter().all(Value::is_object),
+                    "{err}"
+                );
+                d["graph"] = raw["graph"].clone();
+                d["error"] = json!(err.to_string());
+            }
+        },
         "automation" => {
             let mut a = json!({"access":"read","cwd":path,"carry":false});
             for key in ["name", "prompt", "trigger", "team", "harness", "mode"] {
@@ -181,5 +192,13 @@ fn previews_are_scoped_data_only() -> Result<()> {
         )
         .is_err()
     );
+    let write = json!({"kind":"workflow","graph":{"title":"notes","nodes":[{"id":"a","title":"写","kind":"write","harness":"codex","prompt":"write the answers","deps":[]}]}});
+    let drafted = preview(&home, "", &write)?;
+    assert!(drafted["draft"]["error"].is_null());
+    assert_eq!(drafted["draft"]["graph"]["nodes"][0]["kind"], "write");
+    let check = json!({"kind":"workflow","graph":{"title":"notes","nodes":[{"id":"c","title":"测","kind":"check","harness":"codex","prompt":"run the suite","deps":[],"command":"npm test"}]}});
+    let rejected = preview(&home, "", &check)?;
+    assert!(rejected["draft"]["error"].as_str().unwrap_or("").contains("需绑定项目"));
+    assert_eq!(rejected["draft"]["graph"]["nodes"][0]["id"], "c");
     Ok(())
 }

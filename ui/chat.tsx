@@ -1,5 +1,5 @@
 import { radii, actionLayout, design, markdownOptions, markdownStyles } from "./design";
-import { Button as ActionButton, InputGroup, InputGroupAddon, Textarea, type TextareaRef } from "nsh-longbridge";
+import { Button as ActionButton, InputGroup, InputGroupAddon } from "nsh-longbridge";
 
 import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
@@ -17,7 +17,7 @@ import {Versions} from "./versions";
 import { List, type ListRef, View, Text, Image, Scroll, Clipboard, signal, computed, effect, cleanup } from "nsh";
 import {ContextButton} from "./budget";
 import {composerPicker} from "./recipients";
-import {levelName,terminalReply} from "./workbench";
+import {handoffSentence,modelLine,terminalReply} from "./workbench";
 import {letter,accessName} from "./client";
 import {ReviewCard} from "./review";
 
@@ -37,6 +37,8 @@ import Dark from "../docs/design/reference/Legato-Dark.svg";
 type Props={c:Client};
 
 import {suggestions} from "./suggestions";
+import {ComposerField, type ComposerApi} from "./composerInput";
+import type {ComposerWord} from "./composerText";
 
 import {NavigationMenu,menuTrigger,type MenuRow} from "./navigationMenu";
 
@@ -73,7 +75,7 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     if(c.multi()&&c.mode()==="talk")items.push(c.nextSpeaker()?"下一位 "+letter(c.nextSpeaker()!.slot)+" · "+nameOf(c.nextSpeaker()!.prefs.harness):nameOf(c.team()[0]?.harness)+" 主持");
     if(c.lineDraft())items.push("行级请求 · 已保留原草稿");
     if(c.sid()&&c.budgetTargets().some(a=>!["codex","claude","auto"].includes(a.harness)))items.push("不能回读历史，可手动引用");
-    if(c.transfer())items.push((c.willCompact()?"长记录可能压缩":"原文转交")+" · "+c.transfer()+" 条"+(c.target()==="claude"?" · 按来源标注":""));
+    if(c.transfer())items.push(handoffSentence(c.willCompact()?"pending-compressed":"pending-verbatim",c.transfer())+(c.target()==="claude"?" · 按来源标注":""));
     if(c.target()==="auto"&&c.draft().trim()){
       const route=c.route();
       items.push(route?nameOf(route.id)+(route.by?" · "+nameOf(route.by)+" 推荐":"")+" · "+route.reason:"正在匹配本机规则");
@@ -81,6 +83,7 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     if(c.missing())items.push((c.multi()?"":nameOf(c.target())+" · ")+c.missing());
     if(c.excluded().length)items.push("本轮已排除 "+c.excluded().length+" 项");
     if(c.desk().projects.length>1)items.push("执行于 "+folderName(c.desk().projects[0]||"")+" · 参考 "+c.desk().projects.slice(1).map(folderName).join("、"));
+    if(c.intentChoice())items.push("要一起讨论，还是各自做一版？");
     return items;
   });
   const tip=computed(()=>c.steerable()?"引导会补充到当前任务。排队会等待结果，并行会从当前进度独立开始。":c.choice().plan?"计划模式会等当前任务结束后再发送。":"排队会等待结果，并行会从当前进度独立开始。");
@@ -98,6 +101,10 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
         <If when={c.missing()}><QuietButton compact label="执行者设置" action={()=>c.go("hub")}/></If>
         <If when={c.desk().projects.length>1}><QuietButton compact id="composer-projects" label="项目" action={()=>c.manage()}/></If>
         <If when={c.excluded().length}><QuietButton compact label="查看排除" action={c.inspector}/></If>
+        <If when={c.intentChoice()}>
+          <QuietButton compact id="intent-talk" label="讨论" action={()=>c.send(false,false,false,"talk")}/>
+          <QuietButton compact id="intent-compare" label="各自做一版" action={()=>c.send(false,false,false,"compare")}/>
+        </If>
       </View>
     }>
       <View style={rowStyle}>
@@ -114,13 +121,15 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
 
 function Composer(p:Props) {
   const {c}=p;
-  let input:TextareaRef|undefined;
+  let input:ComposerApi|undefined;
+  const token=signal<ComposerWord|null>(null);
   const focused=signal(false);
   const focus=()=>input?.focus();
   // The run sheet owns the next click. Do not re-focus the composer behind it.
   effect(()=>{if(c.missionOpen())input?.blur()});
   const Picker=composerPicker(c,focus);
-  const suggest=suggestions(c,()=>input,focused);
+  const suggest=suggestions(c,()=>input,focused,token);
+  const keys={onEnter:()=>suggest.submit(c.draft()),onArrow:suggest.move,onEscape:suggest.dismiss};
   const Choices=suggest.Choices;
   effect(()=>{
     const id=c.target(),content=c.draft();
@@ -153,7 +162,7 @@ function Composer(p:Props) {
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
       style={{width:"100%"}}>
-      <InputGroup style={{width:"100%",borderRadius:design.radius.composer,borderColor:c.into()?t().ring:undefined}}>
+      <InputGroup style={{width:"100%",borderRadius:design.radius.composer,borderColor:c.into()||focused()?t().ring:undefined}}>
         <If when={c.materials().length||c.importIssues().length||c.called().length}>
           <InputGroupAddon align="blockStart" style={{height:"auto",flexDirection:"column",alignItems:"stretch"}}>
         <If when={c.called().length}><SeatChips c={c}/></If>
@@ -172,18 +181,9 @@ function Composer(p:Props) {
         </If>
           </InputGroupAddon>
         </If>
-        <Textarea ref={v=>input=v} testID="composer" accessibilityLabel="消息" autoFocus submitBehavior="submit"
-          placeholder={c.planning()?(c.wf.intent()>0?"说说要调整哪些步骤…":"描述分工、执行顺序和完成条件…"):c.multi()?(c.inDiscussion()?"补充约束，或向下一位发言者提问…":c.mode()==="talk"?"想一起讨论什么？":c.latest()?.state==="choice"?"继续追问已选实例…":"发送给 "+c.team().length+" 个实例…"):c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？"}
-          pasteMaxSize={4194304} pasteBehavior="report" onPaste={e=>{
-            // On macOS Finder includes a plain-text list of absolute paths with file URLs.
-            if(e.uris.length||e.files.length||e.tooLarge.length)receiveFiles(c,e.files,e.uris,!!e.tooLarge.length);
-            else if(e.text&&!c.pending())input?.insertText(e.text);
-          }}
-          autoCorrect={false} readonly={c.pending()} value={c.draft()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
-          onChange={e=>suggest.change(e.value)} onSelectionChange={e=>suggest.cursor.set(e.end)}
-          onCompositionChange={e=>suggest.composing.set(e.composing)}
-          onSubmit={e=>suggest.submit(e.value)}
-          class="text-base" style={{minHeight:72,maxHeight:156}}/>
+        <ComposerField c={c} token={token} keys={keys} onReady={v=>{input=v}}
+          onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
+          onComposition={v=>suggest.composing.set(v)}/>
         <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:44,gap:c.chatWidth()<510?1:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus}/>
           <Picker/>
@@ -203,6 +203,19 @@ function Composer(p:Props) {
       </InputGroup>
     </View>
   </View>;
+}
+
+function promptBody(turn:Turn){
+  const raw=turn.options.terminal?turn.prompt.replace(/^请分析以下用户选中的终端材料。[^\n]*\n要求：/,""):(turn.options.submitted||turn.prompt);
+  return raw.split("\n\n[Legato 附件 · ")[0];
+}
+function richPrompt(value:string){
+  return /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*(?!\*)[^*\n]+\*(?!\*)/.test(value);
+}
+function UserBody(p:{turn:Turn}){
+  const value=promptBody(p.turn);
+  if(p.turn.options.terminal||!richPrompt(value))return <Text style={{...text(15),lineHeight:23}}>{value}</Text>;
+  return <TextView markdown={value} selectable options={markdownOptions()} styles={markdownStyles()}/>;
 }
 
 function Copy(p:{value:string}) {
@@ -249,7 +262,7 @@ function OperationBurst(p:{c:Client;turn:Turn;ops:Operation[]}){
   const id=p.ops[0].id,open=signal(false);
   for(const op of p.ops)rememberBurst(op.id,id);
   const live=()=>p.ops.some(op=>op.result==="active");
-  const shown=()=>open()||live()||burstOpened(id);
+  const shown=()=>open()||live()||trouble()||burstOpened(id);
   const trouble=()=>p.ops.some(op=>op.result==="failed"||op.result==="unknown");
   const summary=()=>burstSummary(p.ops.map(op=>({label:op.data.label,via:op.data.via})));
   function toggle(){if(shown()&&!live()){open.set(false);closeBurst(id);return}open.set(true)}
@@ -485,7 +498,7 @@ function Conversation(p:Props) {
             <If when={turn().state!=="done"||!turn().deliveryResult||outputs().includes(turn().turn)||hit()?.turn===turn().turn}>
             <View selectable style={{alignSelf:"flex-end",maxWidth:"82%",backgroundColor:t().fill,paddingHorizontal:16,paddingVertical:11,borderRadius:radii.composer,gap:4}}>
               <If when={turn().options.images?.length}><SentImages c={c} ids={turn().options.images!}/></If>
-              <Text style={{...text(15),lineHeight:23}}>{(turn().options.terminal?turn().prompt.replace(/^请分析以下用户选中的终端材料。[^\n]*\n要求：/,""):(turn().options.submitted||turn().prompt)).split("\n\n[Legato 附件 · ")[0]}</Text>
+              <UserBody turn={turn()}/>
               <Each of={turn().prompt.split("\n\n[Legato 附件 · ").slice(1)}>{part=>
                 <Text style={{...muted(11),marginTop:5,numberOfLines:1}}>↳ {part().split("]")[0]}</Text>
               }</Each>
@@ -512,8 +525,10 @@ function Conversation(p:Props) {
             <View style={{gap:10}}>
               <View style={{...row,gap:8}}>
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
-                <If when={turn().handoff?.mode==="verbatim"}><Text style={muted(11)}>原文转交 · {turn().handoff?.items??turn().handoff?.transferred.length} 条</Text></If>
-                <If when={turn().handoff?.mode==="compressed"}><Text style={muted(11)}>早期已压缩 · 原文已保留</Text></If>
+                <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
+                <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
+                  <Text style={muted(11)}>{handoffSentence(turn().handoff!.mode,turn().handoff?.items??turn().handoff?.transferred.length)}</Text>
+                </If>
               </View>
               <If when={turn().steps?.length&&(turn().state==="running"||turn().state==="waiting"||c.expanded()[turn().turn])}>
                <Each of={turn().steps||[]}>{step=>
@@ -558,7 +573,7 @@ function Conversation(p:Props) {
               </TurnActions>
               <If when={c.expanded()[turn().turn]}>
                 <View style={{gap:8,padding:12,borderRadius:radii.sheet,backgroundColor:t().fill}}>
-                  <Text style={{...muted(12),lineHeight:20}}>{[turn().options.profile,turn().options.model||"本机默认模型",turn().options.effort?"强度 · "+levelName(turn().options.effort!):"",turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
+                  <Text style={{...muted(12),lineHeight:20}}>{[turn().options.profile,turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
                   <If when={turn().codex}>{info=><CodexTime info={info()}/>}</If>
               <If when={c.cwd()&&turn().state==="done"&&!turn().written&&!turn().checks&&!turn().assessment}>
                   <Button label="设定验收标准" id={"criteria-"+turn().turn} action={()=>c.openResult(turn().turn,"验收")}/>

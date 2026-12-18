@@ -67,7 +67,7 @@ export function FlowCards(p:Props&{after:number}){
        <If when={f().error}><FailureDetail error={f().error||""}/></If>
        <If when={latest()?.output&&r()?.state==="done"}><Body value={latest()?.output||""} lines={5}/></If>
        <View style={{...row,gap:6}}>
-         <Text style={{...muted(11),flex:1}}>{r()?"第 "+r()?.version+" 版 · 第 "+r()?.id+" 次运行":f().planning?"由所选 Harness 规划":"工作流"}</Text>
+         <Text style={{...muted(11),flex:1}}>{r()?"第 "+r()?.version+" 版 · 第 "+r()?.id+" 次运行":f().planning?"正在拟图":"回执 · 可以说要调整哪里"}</Text>
          <If when={latest()?.output}><Pin c={c} label="引用结果" source={{kind:"node",session:c.sid(),id:f().id,run:r()?.id,node:Object.keys(r()?.steps||{}).find(k=>r()?.steps[k]===latest())}}/></If>
          <Tool compact label="查看画布" on action={open}/>
        </View>

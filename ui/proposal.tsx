@@ -3,13 +3,13 @@ import { View, Text, signal, computed, effect, untracked, cleanup } from "nsh";
 
 import {type Client,type MemoryEntry,type MemoryData,type ReviewPolicy,nameOf,request} from "./client";
 import { Button, IconButton, muted, row, text, theme as t } from "./common";
-import {cleanGraph,type Graph} from "./flow";
+import {cleanGraph,explicitFlow,type Graph} from "./flow";
 import type {Spec} from "./automation";
 import { formField } from "./formControls";
 
 const scopes={session:"当前会话",workspace:"当前工作空间",user:"个人 · 跨项目",project:"项目记忆",instruction:"项目指令"};
 type Scope=keyof typeof scopes;
-type Draft={kind:"memory"|"instruction";scope:Scope;body:string}|{kind:"automation";spec:Spec}|{kind:"workflow";graph:Graph}|{kind:"review";reviewer:string;developer?:string;enabled:boolean};
+type Draft={kind:"memory"|"instruction";scope:Scope;body:string}|{kind:"automation";spec:Spec}|{kind:"workflow";graph:Graph;error?:string}|{kind:"review";reviewer:string;developer?:string;enabled:boolean};
 type Reply={state:string;draft?:Draft;error?:string};
 const automatic=/^\s*\/auto(?:mation)?\b/i;
 export function hint(v:string){
@@ -69,6 +69,8 @@ export function Proposal(p:{c:Client}){
          c.openFlow(0);
          if(c.wf.draft())throw new Error("画布有未保存的草稿，请先保存或放弃后再拟定。");
          c.wf.change(cleanGraph(d.graph));c.wf.tab.set("map");
+         if(d.error)note.set(d.error);
+         else c.draft.set("");
        }else{
          if(d.scope==="session"&&!c.sid())throw new Error("还没有会话，请在已有会话中添加这条记忆。");
          if(d.scope==="instruction"){
@@ -101,7 +103,7 @@ export function Proposal(p:{c:Client}){
     <View style={{...row,gap:6,flexWrap:"wrap"}}>
      <If when={suggestion()}>
        <Button id="intent-suggestion" label={"让 "+nameOf(lead().harness)+" 拟定"+(hint(c.draft())||(c.suggestFlow()?"工作流":"自动化"))+"…"} action={()=>void start()}/>
-       <Text style={muted(11)}>{automatic.test(c.draft())?"回车只拟定，保存后才生效":"回车仍发送消息"}</Text>
+       <Text style={muted(11)}>{automatic.test(c.draft())?"回车只拟定，保存后才生效":explicitFlow(c.draft())?"回车开始拟图":"回车仍发送消息"}</Text>
      </If>
      <If when={running()}><Text style={muted(12)}>{nameOf(lead().harness)} 正在只读拟定 · 修改输入将忽略这次结果</Text></If>
      <If when={note()||saved()}><Text style={{...muted(12),flex:1}}>{note()||saved()}</Text></If>

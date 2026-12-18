@@ -1,16 +1,22 @@
 import { radii, actionLayout } from "./design";
-import { Button as ActionButton, type TextareaRef } from "nsh-longbridge";
+import { Button as ActionButton } from "nsh-longbridge";
 
 import { linkedSignal, View, Text, signal, computed, effect, keymap } from "nsh";
 import {type Client,request,nameOf} from "./client";
 import {matchScore,seatAlias,seatChoices,triggerWord} from "./workbench";
+import type {ComposerWord} from "./composerText";
 import {References} from "./references";
 import { muted, text, theme as t, row, singleLine } from "./common";
 
 type Suggestion={name:string;help:string;run:()=>void;score:number};
-export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=>boolean){
+type Field={focus():void;blur():void;setSelection(start:number,end:number):void};
+export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boolean,live?:()=>ComposerWord|null){
   const composing=signal(false),cursor=linkedSignal(()=>{c.sid();return -1});
-  const dismissed=linkedSignal(()=>{c.sid();return ""}),word=computed(()=>triggerWord(c.draft(),cursor()<0?c.draft().length:cursor()));
+  const dismissed=linkedSignal(()=>{c.sid();return ""}),word=computed(():ComposerWord|null=>{
+    if(live)return live();
+    const found=triggerWord(c.draft(),cursor()<0?c.draft().length:cursor());
+    return found;
+  });
   const signature=()=>c.sid()+"|"+c.draft()+"|"+cursor();
   const open=()=>!!word()&&!composing()&&dismissed()!==signature();
   const visible=computed(()=>open()&&word()?.tag==="#"?c.cwd():null);
@@ -26,6 +32,7 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
   }
   function replace(value=""){
     const w=word();if(!w)return;
+    if(w.apply){w.apply(value);return;}
     const draft=c.draft();
     change(draft.slice(0,w.start)+value+draft.slice(w.end));
     place(w.start+value.length);
@@ -121,14 +128,25 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
     c.draft.set(value);c.queue.set(false);place(value.length);
   }
   effect(()=>{c.sid();browsing=-1});
+  function move(delta:number){
+    const n=options().length;
+    if(!open()||!n)return false;
+    current.update(i=>(i+n+delta)%n);
+    return true;
+  }
+  function dismiss(){
+    if(!open())return false;
+    dismissed.set(signature());
+    return true;
+  }
   effect(()=>{
     if(!focused()||composing()||c.launcher()||c.queue()||c.pending()||c.modelOpen())return;
     const n=options().length;
-    if(n)return keymap.bind({
+    if(!live&&n)return keymap.bind({
       up:()=>current.update(i=>(i+n-1)%n),down:()=>current.update(i=>(i+1)%n),
       escape:()=>dismissed.set(signature())
     },{when:"always",forFocus:true});
-    return keymap.bind({"ctrl+p":()=>recall(1),"ctrl+n":()=>recall(-1)},{when:"always",forFocus:true});
+    if(!n)return keymap.bind({"ctrl+p":()=>recall(1),"ctrl+n":()=>recall(-1)},{when:"always",forFocus:true});
   });
   function submit(value:string){
     if(composing())return;
@@ -152,5 +170,5 @@ export function suggestions(c:Client,input:()=>TextareaRef|undefined,focused:()=
       </View>
     </If>
   }
-  return {Choices,submit,change,composing,cursor};
+  return {Choices,submit,change,composing,cursor,move,dismiss};
 }
