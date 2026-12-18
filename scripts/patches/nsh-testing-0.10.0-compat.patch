@@ -1,0 +1,10 @@
+--- a/src/agent.rs
++++ b/src/agent.rs
+@@ -2353,5 +2353,7 @@
+                 ))
+             }
+             TestStep::Scene { query } => self.scene_query(query),
++            #[allow(unreachable_patterns)]
++            _ => Err("unsupported test step in nsh-testing 0.10.0".into()),
+         }
+     }

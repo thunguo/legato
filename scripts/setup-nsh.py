@@ -16,15 +16,32 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 FIXES = ROOT / ".nsh/fixes"
 CONFIG = ROOT / ".cargo/config.toml"
-SETTING = 'paths = [".nsh/fixes/nsh-base", ".nsh/fixes/nsh-longbridge"]\n'
+SETTING = 'paths = [".nsh/fixes/nsh-base", ".nsh/fixes/nsh-testing", ".nsh/fixes/nsh-longbridge"]\n'
+PREVIOUS_SETTINGS = {
+    'paths = [".nsh/fixes/nsh-base", ".nsh/fixes/nsh-longbridge"]\n',
+}
 REV = "4b5e446fa9901750c9c475d2860ede3a1d526951"
-CRATE = "nsh-base-0.10.0.crate"
+CRATES = {
+    "nsh-base": (
+        "nsh-base-0.10.0.crate",
+        "d5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867",
+    ),
+    # nsh-dev 0.10.1 added TestStep::PressButton, which breaks exhaustive
+    # matching in nsh-testing =0.10.0 when Cargo resolves 0.10.x.
+    "nsh-testing": (
+        "nsh-testing-0.10.0.crate",
+        "e93c640a505f83cb7af6afeee7329da714c4e863763924937fe7eecba587e811",
+    ),
+}
 FILES = {
     "nsh-base": {
         "src/roving.rs": "1995d31230e0faa42653972a8e79ec9d63799061beb9e9ad99240f6402c4eca4",
         "src/diff/controller.rs": "7575618063944c5e28cfd552b3d2fa50681791e72661332a786bcb9a6d2eb7fc",
         "src/editor/hooks.rs": "36e9ce36436ef54d600ca6d55baf1d17881324b540d652c1d5ba1863e1ca4c5b",
         "src/editor/controller.rs": "6994cebca2f67fa5c2b7add538023cfe77f1a2e9b7cdc5347cdcb656963faeac",
+    },
+    "nsh-testing": {
+        "src/agent.rs": "61906ecf9f5af2ce2b206d7e0d02986c6a7bb30aad9a436a9f7908ecd1417d54",
     },
     "nsh-longbridge": {
         "src/components/input_group.rs": "a09117226c1472741264e38bb82f7d2dab338ffb4e4ea46d7c7213aac910291b",
@@ -51,12 +68,17 @@ def patch(stage, name, strip=1):
 
 
 def install(stage, name):
-    if name == "nsh-base":
+    if name in CRATES:
+        crate, digest = CRATES[name]
         cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-        extract(stage, "https://static.crates.io/crates/nsh-base/" + CRATE,
-                "d5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867",
-                next((cargo / "registry/cache").glob("*/" + CRATE), None))
-        patch(stage, "nsh-base-0.10.0-roving", 3)
+        extract(stage, f"https://static.crates.io/crates/{name}/{crate}",
+                digest,
+                next((cargo / "registry/cache").glob("*/" + crate), None))
+        if name == "nsh-base":
+            patch(stage, "nsh-base-0.10.0-roving", 3)
+            patch(stage, "nsh-base-controls")
+        elif name == "nsh-testing":
+            patch(stage, "nsh-testing-0.10.0-compat")
     else:
         cache = Path.home() / ".nsh/nshms/github.com/longbridge/nsh-longbridge" / REV[:12]
         if cache.is_dir():
@@ -67,7 +89,7 @@ def install(stage, name):
         else:
             extract(stage, "https://codeload.github.com/longbridge/nsh-longbridge/tar.gz/" + REV,
                     "a40a40e29723ff74e83587d5e272a22505d0a63d0ff39dfbdad6475586d94a56")
-    patch(stage, name + "-controls")
+        patch(stage, name + "-controls")
 
 
 def verify(folder, name):
@@ -80,10 +102,11 @@ def prepare():
     packages = json.loads((ROOT / "nsh.lock").read_text())["packages"]
     if not any(p["name"] == "nsh-longbridge" and p.get("commit") == REV for p in packages):
         raise SystemExit("Recheck the Longbridge patches after changing nsh.lock")
-    if CONFIG.with_suffix("").exists() or (CONFIG.exists() and CONFIG.read_text() != SETTING):
+    current = CONFIG.read_text() if CONFIG.exists() else None
+    if CONFIG.with_suffix("").exists() or (current is not None and current != SETTING and current not in PREVIOUS_SETTINGS):
         raise SystemExit("Existing local Cargo config, refusing to overwrite " + str(CONFIG))
     FIXES.mkdir(parents=True, exist_ok=True)
-    changed = not CONFIG.exists()
+    changed = current != SETTING
     for name in FILES:
         folder = FIXES / name
         if not folder.exists():
@@ -94,10 +117,9 @@ def prepare():
                 stage.rename(folder)
                 changed = True
         verify(folder, name)
-    if not CONFIG.exists():
+    if current != SETTING:
         CONFIG.parent.mkdir(exist_ok=True)
-        with CONFIG.open("x") as stream:
-            stream.write(SETTING)
+        CONFIG.write_text(SETTING)
     if changed:
         # NSH memoizes runner builds separately from Cargo's dependency graph.
         for marker in (ROOT / ".nsh/rust/.built").glob("*-test.json"):
