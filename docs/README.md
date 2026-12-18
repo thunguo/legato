@@ -18,6 +18,7 @@
 | 不回原会话如何处理决定 | [收件箱](design/inbox.md) → [移动端](design/mobile.md) |
 | macOS 用什么检验视觉与交互 | [视觉规范](design/design-system.md) → [窗口布局](design/layout.md) |
 | 如何验证接入和交接 | [职责划分](architecture/overview.md) → [Harness 接入](architecture/harness.md) → [上下文](architecture/context.md) |
+| 实时文字和工具调用怎么接 | [实时文字与工具](architecture/live.md) |
 | Rust 和 Node.js 各自负责什么 | [架构决定与协议实验](architecture/sdk-bridge.md) |
 | 执行状态、文件与设备如何协作 | [调度与交互信道](architecture/orchestration.md) → [工作区](architecture/workspace-sync.md) → [云端边界](architecture/cloud.md) |
 

@@ -18,6 +18,7 @@ mod guidance;
 pub mod hub;
 mod inbox;
 mod interaction;
+pub mod live;
 mod mandates;
 mod media;
 mod memory;
