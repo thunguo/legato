@@ -1,12 +1,69 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use legato_daemon::{DaemonConfig, start_server};
+use legato_daemon::{DaemonClient, DaemonConfig, start_server};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Subcommand mode: `legatod mcp [--socket PATH] [--run TOKEN]`
+    // Lightweight stdio MCP Hub bridge injected into each Harness subprocess.
+    if raw_args.first().map(String::as_str) == Some("mcp") {
+        let mut socket_path = DaemonConfig::default_home().socket_path;
+        let mut run_token: Option<String> = None;
+        let mut idx = 1;
+        while idx < raw_args.len() {
+            match raw_args[idx].as_str() {
+                "--socket" => {
+                    if let Some(val) = raw_args.get(idx + 1) {
+                        socket_path = PathBuf::from(val);
+                        idx += 2;
+                        continue;
+                    }
+                    eprintln!("--socket requires a path");
+                    return ExitCode::FAILURE;
+                }
+                "--run" => {
+                    if let Some(val) = raw_args.get(idx + 1) {
+                        run_token = Some(val.clone());
+                        idx += 2;
+                        continue;
+                    }
+                    eprintln!("--run requires a token");
+                    return ExitCode::FAILURE;
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "legatod mcp — Legato MCP Hub stdio relay\n\n\
+                         USAGE:\n  legatod mcp [--socket PATH] [--run TOKEN]\n"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                other => {
+                    eprintln!("unknown argument for legatod mcp: {other}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let client = match DaemonClient::connect(&socket_path).await {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("legatod mcp failed to connect to {}: {err}", socket_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        return match legato_daemon::mcp::serve_mcp_stdio_with_run(client, run_token).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("legatod mcp error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let mut config = DaemonConfig::default_home();
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -43,7 +100,7 @@ async fn main() -> ExitCode {
             "--help" | "-h" => {
                 println!(
                     "legatod {} — Legato v2 Daemon\n\n\
-                     USAGE:\n  legatod [--home DIR] [--socket PATH] [--ws-port PORT] [--strict-agents] [--demo-only]\n",
+                     USAGE:\n  legatod [--home DIR] [--socket PATH] [--ws-port PORT] [--strict-agents] [--demo-only]\n  legatod mcp [--socket PATH] [--run TOKEN]\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 return ExitCode::SUCCESS;

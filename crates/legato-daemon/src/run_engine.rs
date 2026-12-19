@@ -29,6 +29,7 @@ use crate::isolation::{
     SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
     prepare_isolated_slot,
 };
+use crate::mcp_hub::{McpHub, RunMcpRegistration};
 use crate::protocol_bridge::BridgeAttentionContext;
 
 #[derive(Debug, Clone)]
@@ -43,8 +44,10 @@ pub struct RunEngine {
     store: Store,
     agents: Arc<AgentRegistry>,
     home_dir: PathBuf,
+    socket_path: PathBuf,
     publisher: EventPublisher,
     attention: Arc<AttentionBus>,
+    mcp_hub: Arc<McpHub>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     pending_notes: Mutex<HashMap<String, Vec<QueuedSupplementaryNote>>>,
     run_permissions: Mutex<HashMap<String, PermissionMode>>,
@@ -56,15 +59,19 @@ impl RunEngine {
         store: Store,
         agents: Arc<AgentRegistry>,
         home_dir: PathBuf,
+        socket_path: PathBuf,
         publisher: EventPublisher,
         attention: Arc<AttentionBus>,
+        mcp_hub: Arc<McpHub>,
     ) -> Self {
         Self {
             store,
             agents,
             home_dir,
+            socket_path,
             publisher,
             attention,
+            mcp_hub,
             active_cancels: Mutex::new(HashMap::new()),
             pending_notes: Mutex::new(HashMap::new()),
             run_permissions: Mutex::new(HashMap::new()),
@@ -1328,6 +1335,7 @@ impl RunEngine {
         );
         let mut tried_keys: Vec<String> = Vec::new();
         let mut failover_banner: Option<(String, String)> = None;
+        let mut carry_over_mcp_grants = None;
 
         if let Ok(running) =
             self.store
@@ -1411,6 +1419,41 @@ impl RunEngine {
                     let slot_label = current_slot.label.clone().unwrap_or_else(|| {
                         format_slot_label(&self.agents, &agent_id, &current_slot.binding)
                     });
+                    let (gw_target_id, gw_model) = match &current_slot.binding {
+                        AgentGatewayBinding::LegatoGateway {
+                            target_id,
+                            default_model,
+                        } => (
+                            Some(target_id.clone()),
+                            current_slot.model.clone().or_else(|| default_model.clone()),
+                        ),
+                        AgentGatewayBinding::NativeOfficial => (None, current_slot.model.clone()),
+                    };
+                    let mcp_inj = self
+                        .mcp_hub
+                        .prepare_run_injection(RunMcpRegistration {
+                            workspace_id: ws_id.clone(),
+                            workspace_name: ws_name.clone(),
+                            workspace_root: cwd.to_path_buf(),
+                            thread_id: run.thread_id.clone(),
+                            thread_title: thr_title.clone(),
+                            run_id: run.id.clone(),
+                            node_id: node.id.clone(),
+                            agent_id: agent_id.clone(),
+                            slot_key: Some(slot_key.clone()),
+                            slot_label: Some(slot_label.clone()),
+                            original_input: run.prompt.clone(),
+                            gateway_target_id: gw_target_id,
+                            gateway_model: gw_model,
+                            socket_path: self.socket_path.clone(),
+                            hub_binary_override: None,
+                            user_home_override: None,
+                            carry_over_grants: carry_over_mcp_grants.clone(),
+                        })
+                        .await;
+                    carry_over_mcp_grants = self.mcp_hub.grants_for_run(&mcp_inj.run_token).await;
+                    let run_mcp_token = mcp_inj.run_token.clone();
+
                     let req = AdapterRunRequest {
                         agent_id: agent_id.clone(),
                         model: current_slot.model.clone().or_else(|| node.model.clone()),
@@ -1440,9 +1483,11 @@ impl RunEngine {
                             permission_mode: perm_mode,
                             cancel_rx: cancel_rx.clone(),
                         }),
+                        mcp_injection: Some(mcp_inj),
                     };
 
                     let run_res = adapter.run_streaming(req, chunk_tx).await;
+                    self.mcp_hub.release_run_session(&run_mcp_token).await;
                     let _ = forwarder.await;
 
                     self.emit(PushEvent::RunDelta(RunDeltaEvent {
@@ -2208,6 +2253,7 @@ impl RunEngine {
                 role_label: "LegatoHiddenSummary".to_owned(),
                 binding_override: Some(slot.binding.clone()),
                 attention_ctx: None,
+                mcp_injection: None,
             };
             match tokio::time::timeout(Duration::from_secs(45), adapter.run_streaming(req, tx)).await
             {
@@ -2425,6 +2471,7 @@ impl RunEngine {
             role_label: "LegatoBypassAsk".to_owned(),
             binding_override: Some(slot.binding.clone()),
             attention_ctx: None,
+            mcp_injection: None,
         };
 
         match tokio::time::timeout(Duration::from_secs(60), adapter.run_streaming(req, tx)).await {

@@ -94,6 +94,9 @@ pub async fn run(
     if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
         cmd.args(["--resume", sid]);
     }
+    for arg in &prepared.mcp_cli_args {
+        cmd.arg(arg);
+    }
 
     let mut child = cmd.spawn().map_err(|err| {
         RpcError::new(

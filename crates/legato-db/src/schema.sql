@@ -309,3 +309,28 @@ CREATE TABLE IF NOT EXISTS workflow_defs (
     updated_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_defs_workspace ON workflow_defs(workspace_id);
+
+-- 16. MCP Audit Logs (full invocation & approval audit trail for MCP Hub tool calls)
+CREATE TABLE IF NOT EXISTS mcp_audit_logs (
+    id                TEXT PRIMARY KEY NOT NULL,
+    server_id         TEXT NOT NULL,
+    server_name       TEXT NOT NULL,
+    tool_name         TEXT NOT NULL,
+    namespaced_name   TEXT NOT NULL,
+    workspace_id      TEXT,
+    thread_id         TEXT,
+    run_id            TEXT,
+    node_id           TEXT,
+    agent_id          TEXT,
+    approval_policy   TEXT NOT NULL,
+    approval_outcome  TEXT NOT NULL,
+    attention_item_id TEXT,
+    arguments_json    TEXT NOT NULL DEFAULT '{}',
+    is_error          INTEGER NOT NULL DEFAULT 0,
+    error_message     TEXT,
+    duration_ms       INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_server_created ON mcp_audit_logs(server_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_workspace_created ON mcp_audit_logs(workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_run_created ON mcp_audit_logs(run_id, created_at DESC);

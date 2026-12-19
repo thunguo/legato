@@ -9,6 +9,7 @@ pub mod diff_hunks;
 pub mod git_ops;
 pub mod isolation;
 pub mod mcp;
+pub mod mcp_hub;
 mod perf_tests;
 pub mod protocol_bridge;
 pub mod router;
@@ -359,7 +360,7 @@ mod tests {
                     && h.rules_count >= 1
         )));
 
-        // Verify legato_context MCP server protocol & tool invocation
+        // Verify Legato MCP Hub server protocol & built-in context tool invocation
         let init_resp = mcp::handle_mcp_request(
             &client,
             &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
@@ -370,7 +371,7 @@ mod tests {
             init_resp
                 .pointer("/result/serverInfo/name")
                 .and_then(|v| v.as_str()),
-            Some("legato_context")
+            Some("legato_hub")
         );
 
         let tools_resp = mcp::handle_mcp_request(

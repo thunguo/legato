@@ -788,6 +788,97 @@ impl ProviderVault {
         (RoutingStrategy::PriorityOrder, all_enabled)
     }
 
+    // -----------------------------------------------------------------------
+    // Generic namespaced secret CRUD (used by MCP Hub env/headers/OAuth tokens)
+    // -----------------------------------------------------------------------
+
+    /// Store or update a namespaced encrypted secret (e.g. `mcp:<id>:env:<KEY>`).
+    /// Passing an empty value deletes the key cleanly.
+    pub fn set_secret(&self, key: &str, mut value: String) -> Result<(), VaultError> {
+        let trimmed = value.trim().to_owned();
+        value.zeroize();
+        let mut sec = self
+            .secrets
+            .write()
+            .map_err(|_| VaultError::Invalid("vault lock poisoned".to_owned()))?;
+        if trimmed.is_empty() {
+            sec.remove(key);
+        } else {
+            sec.insert(key.to_owned(), trimmed);
+        }
+        save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)
+    }
+
+    /// Retrieve a decrypted secret by exact key.
+    #[must_use]
+    pub fn get_secret(&self, key: &str) -> Option<String> {
+        self.secrets.read().ok()?.get(key).cloned()
+    }
+
+    /// Check whether a non-empty secret exists for `key`.
+    #[must_use]
+    pub fn has_secret(&self, key: &str) -> bool {
+        self.secrets
+            .read()
+            .ok()
+            .and_then(|s| s.get(key).map(|v| !v.is_empty()))
+            .unwrap_or(false)
+    }
+
+    /// Return a UI-safe masked preview of a secret (`sk-a••••9xyz`) if present.
+    #[must_use]
+    pub fn masked_secret(&self, key: &str) -> Option<String> {
+        self.get_secret(key)
+            .filter(|v| !v.is_empty())
+            .map(|v| mask_secret(&v))
+    }
+
+    /// Delete one secret by exact key. Returns `true` if a key was removed.
+    pub fn delete_secret(&self, key: &str) -> Result<bool, VaultError> {
+        let mut sec = self
+            .secrets
+            .write()
+            .map_err(|_| VaultError::Invalid("vault lock poisoned".to_owned()))?;
+        let removed = sec.remove(key).is_some();
+        if removed {
+            save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)?;
+        }
+        Ok(removed)
+    }
+
+    /// Delete ALL secrets whose key starts with `prefix` (e.g. `mcp:<server_id>:` on uninstall).
+    /// Returns the number of secret entries purged.
+    pub fn delete_secrets_with_prefix(&self, prefix: &str) -> Result<usize, VaultError> {
+        let mut sec = self
+            .secrets
+            .write()
+            .map_err(|_| VaultError::Invalid("vault lock poisoned".to_owned()))?;
+        let before = sec.len();
+        sec.retain(|k, _| !k.starts_with(prefix));
+        let removed = before.saturating_sub(sec.len());
+        if removed > 0 {
+            save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)?;
+        }
+        Ok(removed)
+    }
+
+    /// List secret keys matching `prefix` (keys only — never plaintext values).
+    #[must_use]
+    pub fn list_secret_keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .secrets
+            .read()
+            .map(|s| {
+                s.keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+
     /// Optional explicit user action: surgically sync a Legato gateway endpoint into global CLI config
     /// (`~/.claude/settings.json` or `~/.codex/config.toml`) with timestamped backup for 1-click rollback.
     pub fn sync_global_cli_config(

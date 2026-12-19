@@ -1,21 +1,65 @@
 use legato_protocol::{
-    PatchGetDiffParams, PatchGetDiffResult, RuleListParams, RuleListResult, RuleScope,
-    ThreadGetParams, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot,
+    McpBridgeRpcParams, McpBridgeRpcResult, PatchGetDiffParams, PatchGetDiffResult, PushEvent,
+    RuleListParams, RuleListResult, RuleScope, ThreadGetParams, ThreadSearchParams,
+    ThreadSearchResult, ThreadSnapshot,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::client::DaemonClient;
 
-/// Serve the `legato_context` MCP protocol over stdio (`legato mcp`).
+/// Serve the Legato MCP Hub over stdio (`legatod mcp [--run <token>]` or `legato mcp [--run <token>]`).
 ///
-/// Allows any MCP-capable CLI agent (Claude Code, Codex, Antigravity, OpenCode)
-/// to pull thread history, active rules, and patch diffs on demand.
+/// - When connected to `legatod`, forwards every MCP JSON-RPC 2.0 request/notification through
+///   `mcp.bridge_rpc` into the central `McpHub` (aggregating built-in `legato_*` context tools
+///   plus all scoped upstream MCP servers with `<server_slug>__<tool_name>` namespacing,
+///   approvals, audit logging, roots, resources, prompts, sampling, and elicitation).
+/// - Streams live `McpBridgeNotification` events (`notifications/progress`, `notifications/message`,
+///   `notifications/*list_changed`) directly back to stdout.
 pub async fn serve_mcp_stdio(client: DaemonClient) -> std::io::Result<()> {
+    serve_mcp_stdio_with_run(client, None).await
+}
+
+pub async fn serve_mcp_stdio_with_run(
+    client: DaemonClient,
+    run_token: Option<String>,
+) -> std::io::Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
+    let writer_task = tokio::spawn(async move {
+        while let Some(mut line) = out_rx.recv().await {
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Forward daemon-pushed MCP bridge notifications targeting this `run_token` to stdout.
+    let notif_task = if let Some(expected_tok) = run_token.clone() {
+        let mut sub = client.subscribe();
+        let tx = out_tx.clone();
+        Some(tokio::spawn(async move {
+            while let Ok((_, evt)) = sub.recv().await {
+                if let PushEvent::McpBridgeNotification(n) = evt
+                    && n.run_token == expected_tok
+                    && let Ok(encoded) = serde_json::to_string(&n.notification)
+                {
+                    let _ = tx.send(encoded);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let mut lines = BufReader::new(stdin).lines();
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -24,19 +68,68 @@ pub async fn serve_mcp_stdio(client: DaemonClient) -> std::io::Result<()> {
         let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if let Some(resp) = handle_mcp_request(&client, &req).await
-            && let Ok(mut encoded) = serde_json::to_string(&resp)
-        {
-            encoded.push('\n');
-            stdout.write_all(encoded.as_bytes()).await?;
-            stdout.flush().await?;
-        }
+        let c = client.clone();
+        let tok = run_token.clone();
+        let tx = out_tx.clone();
+        // Handle each MCP message concurrently so a tool call waiting on Inbox approval
+        // never blocks `ping`, `notifications/cancelled`, or parallel tool calls.
+        tokio::spawn(async move {
+            if let Some(resp) = handle_mcp_request_with_run(&c, tok.as_deref(), &req).await
+                && let Ok(encoded) = serde_json::to_string(&resp)
+            {
+                let _ = tx.send(encoded);
+            }
+        });
     }
+
+    drop(out_tx);
+    if let Some(t) = notif_task {
+        t.abort();
+    }
+    let _ = writer_task.await;
     Ok(())
 }
 
 /// Handle one JSON-RPC 2.0 MCP message (exposed for deterministic integration testing).
 pub async fn handle_mcp_request(client: &DaemonClient, req: &Value) -> Option<Value> {
+    handle_mcp_request_with_run(client, None, req).await
+}
+
+/// Handle one JSON-RPC 2.0 MCP message scoped to an optional `run_token`.
+/// Routes through `legatod`'s central `McpHub` (`mcp.bridge_rpc`), falling back cleanly
+/// to standalone `legato_context` tools if connected to an older daemon without `mcp.bridge_rpc`.
+pub async fn handle_mcp_request_with_run(
+    client: &DaemonClient,
+    run_token: Option<&str>,
+    req: &Value,
+) -> Option<Value> {
+    let bridge_res: Result<McpBridgeRpcResult, _> = client
+        .call(
+            "mcp.bridge_rpc",
+            &McpBridgeRpcParams {
+                run_token: run_token.map(str::to_owned),
+                request: req.clone(),
+            },
+        )
+        .await;
+
+    match bridge_res {
+        Ok(res) => res.response,
+        Err(err) if err.detail.contains("unknown RPC method") => {
+            handle_legacy_context_request(client, req).await
+        }
+        Err(err) => {
+            let id = req.get("id")?.clone();
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": err.detail }
+            }))
+        }
+    }
+}
+
+async fn handle_legacy_context_request(client: &DaemonClient, req: &Value) -> Option<Value> {
     let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -102,7 +195,7 @@ pub async fn handle_mcp_request(client: &DaemonClient, req: &Value) -> Option<Va
                 }
             ]
         })),
-        "tools/call" => dispatch_tool_call(client, &params).await,
+        "tools/call" => dispatch_legacy_tool_call(client, &params).await,
         other => Err((-32601, format!("unknown MCP method '{other}'"))),
     };
 
@@ -120,7 +213,10 @@ pub async fn handle_mcp_request(client: &DaemonClient, req: &Value) -> Option<Va
     })
 }
 
-async fn dispatch_tool_call(client: &DaemonClient, params: &Value) -> Result<Value, (i32, String)> {
+async fn dispatch_legacy_tool_call(
+    client: &DaemonClient,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)

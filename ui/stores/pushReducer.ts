@@ -224,6 +224,9 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "agent_auth_updated":
     case "setup_pty_output":
     case "gateway_updated":
+    case "mcp_state_changed":
+    case "mcp_oauth_updated":
+    case "mcp_bridge_notification":
       return state;
   }
 }

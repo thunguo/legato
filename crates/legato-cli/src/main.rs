@@ -53,7 +53,7 @@ async fn main() -> ExitCode {
         "ping" => handle_ping(&socket_path).await,
         "agents" => handle_agents(&socket_path).await,
         "threads" => handle_threads(&socket_path).await,
-        "mcp" => handle_mcp(&socket_path).await,
+        "mcp" => handle_mcp(&socket_path, &positional[1..]).await,
         "upgrade-stop" => handle_upgrade_stop(&socket_path).await,
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -278,7 +278,19 @@ async fn handle_threads(socket_path: &Path) -> ExitCode {
     }
 }
 
-async fn handle_mcp(socket_path: &Path) -> ExitCode {
+async fn handle_mcp(socket_path: &Path, args: &[&str]) -> ExitCode {
+    let mut run_token: Option<String> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        if args[idx] == "--run"
+            && let Some(&val) = args.get(idx + 1)
+        {
+            run_token = Some(val.to_owned());
+            idx += 2;
+            continue;
+        }
+        idx += 1;
+    }
     let client = match DaemonClient::connect(socket_path).await {
         Ok(c) => c,
         Err(err) => {
@@ -286,7 +298,7 @@ async fn handle_mcp(socket_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(err) = legato_daemon::mcp::serve_mcp_stdio(client).await {
+    if let Err(err) = legato_daemon::mcp::serve_mcp_stdio_with_run(client, run_token).await {
         eprintln!("mcp server error: {err}");
         return ExitCode::FAILURE;
     }

@@ -20,7 +20,11 @@ use legato_protocol::{
     AutoRoutingResetCooldownParams, AutoRoutingSetParams, DaemonHelloParams, DaemonHelloResult,
     DaemonStatus, EntityReference, ErrorCode, EventsReplayParams, FailoverOfferEvent, FuseStrategy, GatewayStatus, GatewayWireProtocol, GitCommitParams,
     GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams, GitStatusParams,
-    IsolationMode, LocalEnginesResult, NoteDeliveryMode, PROTOCOL_VERSION, PatchApplyHunksParams,
+    IsolationMode, LocalEnginesResult, McpAuditListParams, McpBridgeRpcParams, McpBridgeRpcResult,
+    McpConfirmStdioParams, McpDeleteParams, McpImportJsonParams, McpListParams,
+    McpOAuthRevokeParams, McpOAuthStartParams, McpParseJsonParams, McpScanNativeParams,
+    McpSetScopeParams, McpSetStrictModeParams, McpSetToolPolicyParams, McpTestParams,
+    McpToolsParams, McpUpsertParams, NoteDeliveryMode, PROTOCOL_VERSION, PatchApplyHunksParams,
     PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
     PatchGetDiffResult, PatchRevertParams, PatchVerifyParams, ProjectCreateParams,
     ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo,
@@ -67,6 +71,7 @@ use crate::isolation::{
     read_safe_workspace_file, restore_snapshot, revert_patch_in_workspace, verify_patch_command,
     write_safe_workspace_file,
 };
+use crate::mcp_hub::McpHub;
 use crate::run_engine::RunEngine;
 use crate::sandbox::list_safe_workspace_files;
 use crate::terminal::{TerminalManager, redact_secrets};
@@ -87,6 +92,7 @@ pub struct DaemonState {
     pub gateway: Arc<GatewayRuntime>,
     pub publisher: EventPublisher,
     pub attention: Arc<AttentionBus>,
+    pub mcp_hub: Arc<McpHub>,
     pub auth_flow: Arc<AuthFlowManager>,
     pub setup_pty: Arc<SetupPtyManager>,
     pub run_engine: Arc<RunEngine>,
@@ -98,36 +104,45 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    #[must_use]
     pub fn new(
         store: Store,
         agents: Arc<AgentRegistry>,
         gateway: Arc<GatewayRuntime>,
         runtime_info: DaemonRuntimeInfo,
         shutdown_tx: watch::Sender<bool>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, RpcError> {
         let (events_tx, _) = broadcast::channel(1024);
         let publisher = EventPublisher::new(store.clone(), events_tx.clone());
         let attention = Arc::new(AttentionBus::new(store.clone(), publisher.clone()));
         // Reconcile non-terminal blocking items after restart / hot upgrade before accepting RPCs.
         let _ = attention.reconcile_on_startup();
 
+        let mcp_hub = McpHub::open(
+            &runtime_info.home_dir,
+            store.clone(),
+            Arc::clone(&gateway),
+            Arc::clone(&attention),
+        )?;
+
         let run_engine = Arc::new(RunEngine::new(
             store.clone(),
             Arc::clone(&agents),
             runtime_info.home_dir.clone(),
+            runtime_info.socket_path.clone(),
             publisher.clone(),
             Arc::clone(&attention),
+            Arc::clone(&mcp_hub),
         ));
         let auth_flow = Arc::new(AuthFlowManager::new(publisher.clone()));
         let setup_pty = Arc::new(SetupPtyManager::new(publisher.clone()));
         let terminals = Arc::new(TerminalManager::new(publisher.clone()));
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             store,
             agents,
             gateway,
             publisher,
             attention,
+            mcp_hub,
             auth_flow,
             setup_pty,
             run_engine,
@@ -136,7 +151,7 @@ impl DaemonState {
             shutdown_tx,
             runtime_info,
             started_at: Instant::now(),
-        })
+        }))
     }
 
     pub async fn status(&self) -> DaemonStatus {
@@ -1433,6 +1448,105 @@ impl DaemonState {
                             RpcError::new(ErrorCode::InternalError, err.to_string())
                         })??;
                 encode_result(restored)
+            }
+            "mcp.list" => {
+                let p: McpListParams = if params.is_null() {
+                    McpListParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                encode_result(self.mcp_hub.list(p).await)
+            }
+            "mcp.upsert" => {
+                let p: McpUpsertParams = decode_params(params)?;
+                let view = self.mcp_hub.upsert(p).await?;
+                encode_result(view)
+            }
+            "mcp.confirm_stdio" => {
+                let p: McpConfirmStdioParams = decode_params(params)?;
+                let view = self.mcp_hub.confirm_stdio(p).await?;
+                encode_result(view)
+            }
+            "mcp.parse_json" => {
+                let p: McpParseJsonParams = decode_params(params)?;
+                let res = self.mcp_hub.parse_json(p)?;
+                encode_result(res)
+            }
+            "mcp.import_json" => {
+                let p: McpImportJsonParams = decode_params(params)?;
+                let res = self.mcp_hub.import_json(p).await?;
+                encode_result(res)
+            }
+            "mcp.delete" => {
+                let p: McpDeleteParams = decode_params(params)?;
+                let res = self.mcp_hub.delete_server(p).await?;
+                encode_result(res)
+            }
+            "mcp.test" => {
+                let p: McpTestParams = decode_params(params)?;
+                let res = self.mcp_hub.test_server(p).await?;
+                encode_result(res)
+            }
+            "mcp.tools" => {
+                let p: McpToolsParams = if params.is_null() {
+                    McpToolsParams {
+                        server_id: None,
+                        workspace_id: None,
+                    }
+                } else {
+                    decode_params(params)?
+                };
+                encode_result(self.mcp_hub.list_tools(p).await)
+            }
+            "mcp.set_tool_policy" => {
+                let p: McpSetToolPolicyParams = decode_params(params)?;
+                let view = self.mcp_hub.set_tool_policy(p).await?;
+                encode_result(view)
+            }
+            "mcp.set_scope" => {
+                let p: McpSetScopeParams = decode_params(params)?;
+                let view = self.mcp_hub.set_scope(p).await?;
+                encode_result(view)
+            }
+            "mcp.set_strict_mode" => {
+                let p: McpSetStrictModeParams = decode_params(params)?;
+                let res = self.mcp_hub.set_strict_mode(p)?;
+                encode_result(res)
+            }
+            "mcp.oauth_start" => {
+                let p: McpOAuthStartParams = decode_params(params)?;
+                let view = self.mcp_hub.start_oauth(p).await?;
+                encode_result(view)
+            }
+            "mcp.oauth_revoke" => {
+                let p: McpOAuthRevokeParams = decode_params(params)?;
+                let view = self.mcp_hub.revoke_oauth(p).await?;
+                encode_result(view)
+            }
+            "mcp.audit_list" => {
+                let p: McpAuditListParams = if params.is_null() {
+                    McpAuditListParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                let res = self.mcp_hub.audit_list(p)?;
+                encode_result(res)
+            }
+            "mcp.scan_native" => {
+                let p: McpScanNativeParams = if params.is_null() {
+                    McpScanNativeParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                encode_result(self.mcp_hub.scan_native(p, None))
+            }
+            "mcp.bridge_rpc" => {
+                let p: McpBridgeRpcParams = decode_params(params)?;
+                let response = self
+                    .mcp_hub
+                    .handle_bridge_rpc(p.run_token.as_deref(), &p.request)
+                    .await;
+                encode_result(McpBridgeRpcResult { response })
             }
             _ => Err(RpcError::new(
                 ErrorCode::MethodNotFound,

@@ -14,8 +14,14 @@ path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
 ignore.workspace = true
 legato-db.workspace = true
 legato-gateway.workspace = true
@@ -23,9 +29,11 @@ legato-protocol.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+toml_edit.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

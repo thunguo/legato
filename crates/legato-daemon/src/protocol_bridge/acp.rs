@@ -52,6 +52,9 @@ pub async fn run(
             if perm_mode == PermissionMode::Auto {
                 cmd.arg("--dangerously-skip-permissions");
             }
+            for arg in &prepared.mcp_cli_args {
+                cmd.arg(arg);
+            }
         }
         "kimi" => {
             cmd.arg("acp");
@@ -212,7 +215,7 @@ pub async fn run(
                             "params": {
                                 "sessionId": res_sid,
                                 "cwd": cwd_str,
-                                "mcpServers": []
+                                "mcpServers": prepared.acp_mcp_servers
                             }
                         }),
                     )
@@ -226,7 +229,7 @@ pub async fn run(
                             "method": "session/new",
                             "params": {
                                 "cwd": cwd_str,
-                                "mcpServers": []
+                                "mcpServers": prepared.acp_mcp_servers
                             }
                         }),
                     )
@@ -243,7 +246,7 @@ pub async fn run(
                             "method": "session/new",
                             "params": {
                                 "cwd": cwd_str,
-                                "mcpServers": []
+                                "mcpServers": prepared.acp_mcp_servers
                             }
                         }),
                     )

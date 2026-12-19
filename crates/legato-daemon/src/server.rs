@@ -79,6 +79,7 @@ impl DaemonHandle {
     pub async fn shutdown(self) {
         self.state.auth_flow.cancel_all();
         self.state.setup_pty.shutdown_all();
+        self.state.mcp_hub.shutdown_all().await;
         let _ = self.shutdown_tx.send(true);
         if let Some(gw) = self.gateway {
             gw.shutdown().await;
@@ -95,6 +96,7 @@ impl DaemonHandle {
         }
         self.state.auth_flow.cancel_all();
         self.state.setup_pty.shutdown_all();
+        self.state.mcp_hub.shutdown_all().await;
         if let Some(gw) = self.gateway {
             gw.shutdown().await;
         }
@@ -109,6 +111,8 @@ pub enum ServerError {
     Gateway(#[from] legato_gateway::GatewayError),
     #[error("vault error: {0}")]
     Vault(#[from] legato_gateway::VaultError),
+    #[error("rpc error: {0}")]
+    Rpc(#[from] legato_protocol::RpcError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -152,7 +156,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
             db_path: config.db_path.clone(),
         },
         shutdown_tx.clone(),
-    );
+    )?;
 
     if config.live_cli_execution {
         let bg_agents = Arc::clone(&agents);

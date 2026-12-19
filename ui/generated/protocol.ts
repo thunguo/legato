@@ -721,6 +721,190 @@ export interface DaemonStatus {
   ready_agents: number;
 }
 
+export type McpTransportKind = "stdio" | "streamable_http" | "sse";
+
+export type McpInstancePolicy = "global" | "workspace" | "per_run";
+
+export type McpApprovalPolicy = "auto" | "ask" | "deny";
+
+export type McpCapabilityScope = "global" | "workspace";
+
+export type McpSourceKind = "manual" | "pasted_json" | "imported" | "project_file";
+
+export type McpOAuthStatus =
+  | "none"
+  | "unauthorized"
+  | "authorizing"
+  | "authorized"
+  | "expired"
+  | "error";
+
+export type McpHealthStatus =
+  | "idle"
+  | "connecting"
+  | "ready"
+  | "degraded"
+  | "error"
+  | "needs_confirmation";
+
+export type CapabilitySyncState =
+  | "legato_only"
+  | "native_only"
+  | "both_synced"
+  | "both_diverged";
+
+export interface McpOAuthConfig {
+  enabled: boolean;
+  authorization_url?: string | null;
+  token_url?: string | null;
+  revocation_url?: string | null;
+  registration_url?: string | null;
+  client_id?: string | null;
+  scopes: string[];
+  redirect_port?: number | null;
+  has_client_secret: boolean;
+}
+
+export interface McpToolPolicy {
+  enabled: boolean;
+  approval: McpApprovalPolicy;
+}
+
+export interface McpToolInfo {
+  name: string;
+  namespaced_name: string;
+  description: string;
+  input_schema_json: string;
+  enabled: boolean;
+  approval: McpApprovalPolicy;
+}
+
+export interface McpResourceInfo {
+  uri: string;
+  namespaced_uri: string;
+  name: string;
+  description?: string | null;
+  mime_type?: string | null;
+}
+
+export interface McpPromptInfo {
+  name: string;
+  namespaced_name: string;
+  description?: string | null;
+}
+
+export interface McpServerView {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  transport: McpTransportKind;
+  command: string | null;
+  args: string[];
+  cwd: string | null;
+  env: Record<string, string>;
+  secret_env_keys: string[];
+  url: string | null;
+  headers: Record<string, string>;
+  secret_header_keys: string[];
+  oauth: McpOAuthConfig;
+  oauth_status: McpOAuthStatus;
+  instance_policy: McpInstancePolicy;
+  direct_mode: boolean;
+  scope: McpCapabilityScope;
+  workspace_ids: string[];
+  harnesses: string[];
+  enabled: boolean;
+  timeout_ms: number;
+  source_kind: McpSourceKind;
+  source_harness: string | null;
+  source_path: string | null;
+  content_hash: string;
+  stdio_confirmed: boolean;
+  pinned_version: string | null;
+  latest_known_version: string | null;
+  default_tool_approval: McpApprovalPolicy;
+  sampling_policy: McpApprovalPolicy;
+  health: McpHealthStatus;
+  health_error: string | null;
+  protocol_version: string | null;
+  server_version: string | null;
+  tools: McpToolInfo[];
+  resources: McpResourceInfo[];
+  prompts: McpPromptInfo[];
+  running_instances: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface McpAuditLogEntry {
+  id: string;
+  server_id: string;
+  server_name: string;
+  tool_name: string;
+  namespaced_name: string;
+  workspace_id: string | null;
+  thread_id: string | null;
+  run_id: string | null;
+  node_id: string | null;
+  agent_id: string | null;
+  approval_policy: McpApprovalPolicy;
+  approval_outcome: string;
+  attention_item_id: string | null;
+  arguments_json: string;
+  is_error: boolean;
+  error_message: string | null;
+  duration_ms: number;
+  created_at: number;
+}
+
+export interface McpReferenceWarning {
+  workflow_id: string;
+  workflow_name: string;
+  matched_text: string;
+}
+
+export interface McpParsedDraft {
+  name: string;
+  transport: McpTransportKind;
+  command: string | null;
+  args: string[];
+  cwd: string | null;
+  env: Record<string, string>;
+  secret_env_keys: string[];
+  url: string | null;
+  headers: Record<string, string>;
+  secret_header_keys: string[];
+  suggested_instance_policy: McpInstancePolicy;
+  pinned_version: string | null;
+  requires_stdio_confirmation: boolean;
+  content_hash: string;
+}
+
+export interface McpDetectedNativeEntry {
+  name: string;
+  harness_id: string;
+  source_path: string;
+  is_project_level: boolean;
+  sync_state: CapabilitySyncState;
+  legato_server_id: string | null;
+  draft: McpParsedDraft;
+}
+
+export interface McpOAuthSessionView {
+  server_id: string;
+  session_id: string;
+  status: McpOAuthStatus;
+  authorize_url: string | null;
+  callback_url: string | null;
+  error: string | null;
+}
+
+export interface McpBridgeNotificationEvent {
+  run_token: string;
+  notification: unknown;
+}
+
 export interface RunDeltaEvent {
   run_id: string;
   node_id: string;
@@ -748,7 +932,10 @@ export type PushEvent =
   | { event: "gateway_updated"; data: GatewayStatus }
   | { event: "failover_offered"; data: FailoverOfferEvent }
   | { event: "terminal_output"; data: TerminalOutputEvent }
-  | { event: "terminal_block_updated"; data: TerminalBlock };
+  | { event: "terminal_block_updated"; data: TerminalBlock }
+  | { event: "mcp_state_changed"; data: McpServerView }
+  | { event: "mcp_oauth_updated"; data: McpOAuthSessionView }
+  | { event: "mcp_bridge_notification"; data: McpBridgeNotificationEvent };
 
 export interface RpcRequest<TParams = unknown> {
   jsonrpc: "2.0";
@@ -1429,6 +1616,177 @@ export interface RunHandoffContinueParams {
   target_slot: ExecutionSlot;
 }
 
+export interface McpListParams {
+  workspace_id?: string;
+}
+
+export interface McpListResult {
+  servers: McpServerView[];
+  strict_harnesses: string[];
+}
+
+export interface McpUpsertParams {
+  id?: string;
+  name: string;
+  description?: string;
+  transport: McpTransportKind;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  secret_env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  secret_headers?: Record<string, string>;
+  oauth?: McpOAuthConfig;
+  oauth_client_secret?: string;
+  instance_policy?: McpInstancePolicy;
+  direct_mode?: boolean;
+  scope?: McpCapabilityScope;
+  workspace_ids?: string[];
+  harnesses?: string[];
+  enabled?: boolean;
+  timeout_ms?: number;
+  source_kind?: McpSourceKind;
+  source_harness?: string;
+  source_path?: string;
+  stdio_confirmed?: boolean;
+  pinned_version?: string;
+  default_tool_approval?: McpApprovalPolicy;
+  sampling_policy?: McpApprovalPolicy;
+}
+
+export interface McpConfirmStdioParams {
+  server_id: string;
+  confirmed: boolean;
+}
+
+export interface McpParseJsonParams {
+  json_text: string;
+}
+
+export interface McpParseJsonResult {
+  drafts: McpParsedDraft[];
+  warnings: string[];
+}
+
+export interface McpImportJsonParams {
+  json_text: string;
+  scope?: McpCapabilityScope;
+  workspace_id?: string;
+  confirm_stdio?: boolean;
+  source_kind?: McpSourceKind;
+  source_harness?: string;
+  source_path?: string;
+}
+
+export interface McpImportJsonResult {
+  servers: McpServerView[];
+  warnings: string[];
+}
+
+export interface McpDeleteParams {
+  server_id: string;
+  force?: boolean;
+}
+
+export interface McpDeleteResult {
+  deleted: boolean;
+  warnings: McpReferenceWarning[];
+  stopped_instances: number;
+  cleared_secrets: number;
+  revoked_oauth: boolean;
+}
+
+export interface McpTestParams {
+  server_id: string;
+  workspace_id?: string;
+}
+
+export interface McpTestResult {
+  ok: boolean;
+  latency_ms: number;
+  protocol_version: string | null;
+  server_name: string | null;
+  server_version: string | null;
+  tools: McpToolInfo[];
+  resources: McpResourceInfo[];
+  prompts: McpPromptInfo[];
+  error: string | null;
+}
+
+export interface McpToolsParams {
+  server_id?: string;
+  workspace_id?: string;
+}
+
+export interface McpToolsResult {
+  tools: McpToolInfo[];
+}
+
+export interface McpSetToolPolicyParams {
+  server_id: string;
+  tool_name: string;
+  enabled?: boolean;
+  approval?: McpApprovalPolicy;
+}
+
+export interface McpSetScopeParams {
+  server_id: string;
+  scope: McpCapabilityScope;
+  workspace_ids?: string[];
+  harnesses?: string[];
+  enabled?: boolean;
+  direct_mode?: boolean;
+  instance_policy?: McpInstancePolicy;
+}
+
+export interface McpSetStrictModeParams {
+  harness_id: string;
+  strict: boolean;
+}
+
+export interface McpStrictModeResult {
+  strict_harnesses: string[];
+}
+
+export interface McpOAuthStartParams {
+  server_id: string;
+  open_browser?: boolean;
+}
+
+export interface McpOAuthRevokeParams {
+  server_id: string;
+}
+
+export interface McpAuditListParams {
+  server_id?: string;
+  workspace_id?: string;
+  run_id?: string;
+  limit?: number;
+}
+
+export interface McpAuditListResult {
+  entries: McpAuditLogEntry[];
+}
+
+export interface McpScanNativeParams {
+  workspace_root?: string;
+}
+
+export interface McpScanNativeResult {
+  entries: McpDetectedNativeEntry[];
+}
+
+export interface McpBridgeRpcParams {
+  run_token?: string;
+  request: unknown;
+}
+
+export interface McpBridgeRpcResult {
+  response?: unknown;
+}
+
 /** Strictly typed RPC method -> params & result map for Legato v2. */
 export interface RpcMethodMap {
   "daemon.hello": { params: DaemonHelloParams; result: DaemonHelloResult };
@@ -1514,6 +1872,22 @@ export interface RpcMethodMap {
   "patch.dispatch_fix": { params: PatchDispatchFixParams; result: RunStartResult };
   "snapshot.list": { params: SnapshotListParams; result: SnapshotListResult };
   "snapshot.restore": { params: SnapshotRestoreParams; result: SnapshotRestoreResult };
+  "mcp.list": { params: McpListParams; result: McpListResult };
+  "mcp.upsert": { params: McpUpsertParams; result: McpServerView };
+  "mcp.confirm_stdio": { params: McpConfirmStdioParams; result: McpServerView };
+  "mcp.parse_json": { params: McpParseJsonParams; result: McpParseJsonResult };
+  "mcp.import_json": { params: McpImportJsonParams; result: McpImportJsonResult };
+  "mcp.delete": { params: McpDeleteParams; result: McpDeleteResult };
+  "mcp.test": { params: McpTestParams; result: McpTestResult };
+  "mcp.tools": { params: McpToolsParams; result: McpToolsResult };
+  "mcp.set_tool_policy": { params: McpSetToolPolicyParams; result: McpServerView };
+  "mcp.set_scope": { params: McpSetScopeParams; result: McpServerView };
+  "mcp.set_strict_mode": { params: McpSetStrictModeParams; result: McpStrictModeResult };
+  "mcp.oauth_start": { params: McpOAuthStartParams; result: McpOAuthSessionView };
+  "mcp.oauth_revoke": { params: McpOAuthRevokeParams; result: McpServerView };
+  "mcp.audit_list": { params: McpAuditListParams; result: McpAuditListResult };
+  "mcp.scan_native": { params: McpScanNativeParams; result: McpScanNativeResult };
+  "mcp.bridge_rpc": { params: McpBridgeRpcParams; result: McpBridgeRpcResult };
 }
 
 export type RpcMethod = keyof RpcMethodMap;

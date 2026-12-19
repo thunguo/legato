@@ -6,11 +6,11 @@ use legato_protocol::{
     AttentionAskMode, AttentionAskParams, AttentionAskStatus, AttentionDecision, AttentionItem,
     AttentionKind, AttentionLane, AttentionListParams, AttentionMessage, AttentionOption,
     AttentionResolveParams, AttentionStatus, AttentionSummary, AttentionSummaryState, ErrorCode,
-    EventsReplayResult, IsolationMode, Message, MessageRole, MessageSearchHit, NodeKind,
-    NodeStatus, NoteDeliveryMode, Patch, PatchApplyStatus, PatchFileSummary, Project, PushEvent,
-    ReviewComment, RpcError, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape,
-    RunStatus, SequencedPushEvent, SnapshotSummary, Thread, VerificationStatus, WorkflowRecord,
-    Workspace, WorkspaceMode,
+    EventsReplayResult, IsolationMode, McpApprovalPolicy, McpAuditLogEntry, McpReferenceWarning,
+    Message, MessageRole, MessageSearchHit, NodeKind, NodeStatus, NoteDeliveryMode, Patch,
+    PatchApplyStatus, PatchFileSummary, Project, PushEvent, ReviewComment, RpcError, RuleCategory,
+    RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus, SequencedPushEvent, SnapshotSummary,
+    Thread, VerificationStatus, WorkflowRecord, Workspace, WorkspaceMode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -2307,6 +2307,181 @@ impl Store {
         )?;
         let rows = stmt
             .query_map([], map_workflow)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Scan all saved workflows to detect references to an MCP server slug, name, or id
+    /// before uninstalling so the user receives an explicit warning.
+    pub fn find_workflows_referencing_mcp(
+        &self,
+        server_id: &str,
+        server_slug: &str,
+        server_name: &str,
+    ) -> DbResult<Vec<McpReferenceWarning>> {
+        let workflows = self.list_workflows()?;
+        let mut needles: Vec<String> = Vec::new();
+        for raw in [server_id, server_slug, server_name] {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !needles.iter().any(|n| n.eq_ignore_ascii_case(trimmed)) {
+                needles.push(trimmed.to_owned());
+            }
+        }
+        let slug_prefix = format!("{server_slug}__");
+        let at_ref = format!("@{server_slug}");
+        let mut warnings = Vec::new();
+        for wf in workflows {
+            let lower = wf.yaml_source.to_ascii_lowercase();
+            let mut matched: Option<String> = None;
+            if lower.contains(&slug_prefix.to_ascii_lowercase()) {
+                matched = Some(slug_prefix.clone());
+            } else if lower.contains(&at_ref.to_ascii_lowercase()) {
+                matched = Some(at_ref.clone());
+            } else {
+                for needle in &needles {
+                    let nl = needle.to_ascii_lowercase();
+                    if nl.len() >= 2 && lower.contains(&nl) {
+                        matched = Some(needle.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(matched_text) = matched {
+                warnings.push(McpReferenceWarning {
+                    workflow_id: wf.id,
+                    workflow_name: wf.name,
+                    matched_text,
+                });
+            }
+        }
+        Ok(warnings)
+    }
+
+    // -----------------------------------------------------------------------
+    // MCP Audit Logs
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_mcp_audit_log(
+        &self,
+        server_id: &str,
+        server_name: &str,
+        tool_name: &str,
+        namespaced_name: &str,
+        workspace_id: Option<&str>,
+        thread_id: Option<&str>,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        agent_id: Option<&str>,
+        approval_policy: McpApprovalPolicy,
+        approval_outcome: &str,
+        attention_item_id: Option<&str>,
+        arguments_json: &str,
+        is_error: bool,
+        error_message: Option<&str>,
+        duration_ms: u64,
+    ) -> DbResult<McpAuditLogEntry> {
+        let conn = self.lock()?;
+        let id = new_id("mcpa");
+        let created_at = now_ms();
+        let policy_str = enum_to_str(&approval_policy)?;
+        conn.execute(
+            "INSERT INTO mcp_audit_logs (
+                id, server_id, server_name, tool_name, namespaced_name,
+                workspace_id, thread_id, run_id, node_id, agent_id,
+                approval_policy, approval_outcome, attention_item_id,
+                arguments_json, is_error, error_message, duration_ms, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                id,
+                server_id,
+                server_name,
+                tool_name,
+                namespaced_name,
+                workspace_id,
+                thread_id,
+                run_id,
+                node_id,
+                agent_id,
+                policy_str,
+                approval_outcome,
+                attention_item_id,
+                arguments_json,
+                i64::from(is_error),
+                error_message,
+                i64::try_from(duration_ms).unwrap_or(i64::MAX),
+                created_at
+            ],
+        )?;
+        Ok(McpAuditLogEntry {
+            id,
+            server_id: server_id.to_owned(),
+            server_name: server_name.to_owned(),
+            tool_name: tool_name.to_owned(),
+            namespaced_name: namespaced_name.to_owned(),
+            workspace_id: workspace_id.map(str::to_owned),
+            thread_id: thread_id.map(str::to_owned),
+            run_id: run_id.map(str::to_owned),
+            node_id: node_id.map(str::to_owned),
+            agent_id: agent_id.map(str::to_owned),
+            approval_policy,
+            approval_outcome: approval_outcome.to_owned(),
+            attention_item_id: attention_item_id.map(str::to_owned),
+            arguments_json: arguments_json.to_owned(),
+            is_error,
+            error_message: error_message.map(str::to_owned),
+            duration_ms,
+            created_at,
+        })
+    }
+
+    pub fn list_mcp_audit_logs(
+        &self,
+        server_id: Option<&str>,
+        workspace_id: Option<&str>,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> DbResult<Vec<McpAuditLogEntry>> {
+        let conn = self.lock()?;
+        let cap = i64::from(limit.clamp(1, 500));
+        let mut stmt = conn.prepare(
+            "SELECT id, server_id, server_name, tool_name, namespaced_name,
+                    workspace_id, thread_id, run_id, node_id, agent_id,
+                    approval_policy, approval_outcome, attention_item_id,
+                    arguments_json, is_error, error_message, duration_ms, created_at
+             FROM mcp_audit_logs
+             WHERE (?1 IS NULL OR server_id = ?1)
+               AND (?2 IS NULL OR workspace_id = ?2)
+               AND (?3 IS NULL OR run_id = ?3)
+             ORDER BY created_at DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![server_id, workspace_id, run_id, cap], |row| {
+                let policy_raw: String = row.get(10)?;
+                let is_err: i64 = row.get(14)?;
+                let dur: i64 = row.get(16)?;
+                Ok(McpAuditLogEntry {
+                    id: row.get(0)?,
+                    server_id: row.get(1)?,
+                    server_name: row.get(2)?,
+                    tool_name: row.get(3)?,
+                    namespaced_name: row.get(4)?,
+                    workspace_id: row.get(5)?,
+                    thread_id: row.get(6)?,
+                    run_id: row.get(7)?,
+                    node_id: row.get(8)?,
+                    agent_id: row.get(9)?,
+                    approval_policy: str_to_enum(&policy_raw)?,
+                    approval_outcome: row.get(11)?,
+                    attention_item_id: row.get(12)?,
+                    arguments_json: row.get(13)?,
+                    is_error: is_err != 0,
+                    error_message: row.get(15)?,
+                    duration_ms: u64::try_from(dur.max(0)).unwrap_or(0),
+                    created_at: row.get(17)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }

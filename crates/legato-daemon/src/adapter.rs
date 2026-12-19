@@ -15,6 +15,7 @@ use legato_protocol::{
 use tokio::sync::mpsc;
 
 use crate::catalog_probe::{default_auth_methods_for_agent, probe_cli_live};
+use crate::mcp_hub::McpRunInjection;
 use crate::protocol_bridge::{BridgeAttentionContext, run_bidirectional};
 use crate::sandbox::home_dir;
 
@@ -38,6 +39,9 @@ pub struct AdapterRunRequest {
     /// `CliStreamingAdapter` runs the Harness's live bidirectional protocol bridge so mid-run
     /// permission prompts and questions flow into the global Inbox.
     pub attention_ctx: Option<BridgeAttentionContext>,
+    /// Optional process-scoped Legato MCP Hub injection (`legatod mcp --run <token>` + direct
+    /// exceptions + strict mode), automatically carried across failover handoffs.
+    pub mcp_injection: Option<McpRunInjection>,
 }
 
 #[derive(Debug, Clone)]
@@ -2544,6 +2548,7 @@ else:
                     default_model: Some("mock-model-7".to_owned()),
                 }),
                 attention_ctx: None,
+                mcp_injection: None,
             };
 
             let (tx, _rx) = mpsc::unbounded_channel();
@@ -2660,6 +2665,7 @@ else:
                     default_model: Some("mock-live-model".to_owned()),
                 }),
                 attention_ctx: None,
+                mcp_injection: None,
             };
 
             let (tx, _rx) = mpsc::unbounded_channel();

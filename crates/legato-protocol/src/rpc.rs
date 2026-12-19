@@ -8,13 +8,15 @@ use crate::domain::{
     AttentionItem, AttentionLane, AttentionMessage, AttentionStatus, AutoRoutingConfig,
     DaemonStatus, DiffFile, EntityReference, ExecutionSlot, ExternalEditor, FailoverOfferEvent,
     FilePatchPick, ForgeKind, FuseStrategy, GatewayStatus, GatewayWireProtocol, HandoffReceipt,
-    IsolationMode, LocalEngineInfo, Message, MessageSearchHit, NodeStatus, Patch, PermissionMode,
-    Project,
-    ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, ReviewComment, RoutingGroupInfo,
-    RoutingMemberInfo, RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run, RunNode,
-    RunShape, RunStatus, SetupAction, SetupEvent, SetupPtyOutputEvent, SlotCooldownInfo,
-    SnapshotSummary, TerminalBlock, TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate,
-    Workspace, WorkspaceMode,
+    IsolationMode, LocalEngineInfo, McpApprovalPolicy, McpAuditLogEntry,
+    McpBridgeNotificationEvent, McpCapabilityScope, McpDetectedNativeEntry, McpInstancePolicy,
+    McpOAuthConfig, McpOAuthSessionView, McpParsedDraft, McpPromptInfo, McpReferenceWarning,
+    McpResourceInfo, McpServerView, McpSourceKind, McpToolInfo, McpTransportKind, Message,
+    MessageSearchHit, NodeStatus, Patch, PermissionMode, Project, ProviderConfigView,
+    ProviderHealthInfo, ProviderPresetInfo, ReviewComment, RoutingGroupInfo, RoutingMemberInfo,
+    RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus,
+    SetupAction, SetupEvent, SetupPtyOutputEvent, SlotCooldownInfo, SnapshotSummary, TerminalBlock,
+    TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate, Workspace, WorkspaceMode,
 };
 use crate::error::RpcError;
 use crate::workflow::{WorkflowDef, WorkflowValidation};
@@ -100,6 +102,9 @@ pub enum PushEvent {
     FailoverOffered(FailoverOfferEvent),
     TerminalOutput(TerminalOutputEvent),
     TerminalBlockUpdated(TerminalBlock),
+    McpStateChanged(McpServerView),
+    McpOAuthUpdated(McpOAuthSessionView),
+    McpBridgeNotification(McpBridgeNotificationEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1008,4 +1013,259 @@ pub struct LocalEnginesResult {
 pub struct RunHandoffContinueParams {
     pub run_id: String,
     pub target_slot: ExecutionSlot,
+}
+
+// ---------------------------------------------------------------------------
+// MCP Capability Hub RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct McpListParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpListResult {
+    pub servers: Vec<McpServerView>,
+    pub strict_harnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub transport: McpTransportKind,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Secret environment variables stored encrypted in vault (never saved to `mcp.json`).
+    #[serde(default)]
+    pub secret_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Secret HTTP headers stored encrypted in vault (never saved to `mcp.json`).
+    #[serde(default)]
+    pub secret_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
+    #[serde(default)]
+    pub instance_policy: Option<McpInstancePolicy>,
+    #[serde(default)]
+    pub direct_mode: Option<bool>,
+    #[serde(default)]
+    pub scope: Option<McpCapabilityScope>,
+    #[serde(default)]
+    pub workspace_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub source_kind: Option<McpSourceKind>,
+    #[serde(default)]
+    pub source_harness: Option<String>,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub stdio_confirmed: Option<bool>,
+    #[serde(default)]
+    pub pinned_version: Option<String>,
+    #[serde(default)]
+    pub default_tool_approval: Option<McpApprovalPolicy>,
+    #[serde(default)]
+    pub sampling_policy: Option<McpApprovalPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfirmStdioParams {
+    pub server_id: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpParseJsonParams {
+    pub json_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpParseJsonResult {
+    pub drafts: Vec<McpParsedDraft>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportJsonParams {
+    pub json_text: String,
+    #[serde(default)]
+    pub scope: Option<McpCapabilityScope>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub confirm_stdio: bool,
+    #[serde(default)]
+    pub source_kind: Option<McpSourceKind>,
+    #[serde(default)]
+    pub source_harness: Option<String>,
+    #[serde(default)]
+    pub source_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportJsonResult {
+    pub servers: Vec<McpServerView>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDeleteParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDeleteResult {
+    pub deleted: bool,
+    pub warnings: Vec<McpReferenceWarning>,
+    pub stopped_instances: usize,
+    pub cleared_secrets: usize,
+    pub revoked_oauth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTestParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub protocol_version: Option<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub tools: Vec<McpToolInfo>,
+    pub resources: Vec<McpResourceInfo>,
+    pub prompts: Vec<McpPromptInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolsParams {
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolsResult {
+    pub tools: Vec<McpToolInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSetToolPolicyParams {
+    pub server_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub approval: Option<McpApprovalPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSetScopeParams {
+    pub server_id: String,
+    pub scope: McpCapabilityScope,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub direct_mode: Option<bool>,
+    #[serde(default)]
+    pub instance_policy: Option<McpInstancePolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSetStrictModeParams {
+    pub harness_id: String,
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpStrictModeResult {
+    pub strict_harnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthStartParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub open_browser: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthRevokeParams {
+    pub server_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct McpAuditListParams {
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuditListResult {
+    pub entries: Vec<McpAuditLogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct McpScanNativeParams {
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpScanNativeResult {
+    pub entries: Vec<McpDetectedNativeEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpBridgeRpcParams {
+    #[serde(default)]
+    pub run_token: Option<String>,
+    pub request: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpBridgeRpcResult {
+    #[serde(default)]
+    pub response: Option<Value>,
 }

@@ -18,10 +18,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_creates_exactly_17_core_tables() -> DbResult<()> {
+    fn schema_creates_exactly_18_core_tables() -> DbResult<()> {
         let store = Store::open_in_memory()?;
         let tables = store.list_core_tables()?;
-        assert_eq!(tables.len(), 17, "tables: {tables:?}");
+        assert_eq!(tables.len(), 18, "tables: {tables:?}");
         assert_eq!(
             tables,
             vec![
@@ -30,6 +30,7 @@ mod tests {
                 "attention_outbox",
                 "blob_store",
                 "events",
+                "mcp_audit_logs",
                 "messages",
                 "native_bindings",
                 "patches",

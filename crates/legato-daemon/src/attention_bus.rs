@@ -86,7 +86,10 @@ impl EventPublisher {
 fn is_ephemeral_stream_event(event: &PushEvent) -> bool {
     matches!(
         event,
-        PushEvent::RunDelta(_) | PushEvent::TerminalOutput(_) | PushEvent::SetupPtyOutput(_)
+        PushEvent::RunDelta(_)
+            | PushEvent::TerminalOutput(_)
+            | PushEvent::SetupPtyOutput(_)
+            | PushEvent::McpBridgeNotification(_)
     )
 }
 
