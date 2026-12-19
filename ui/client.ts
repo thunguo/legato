@@ -81,6 +81,17 @@ type Snapshot = {coordination?:Coordination;rescues:Rescue[];reviews:Review[];de
   worker: boolean; draining: boolean; tools: Record<Harness | "node" | "sdk" | "runtime", boolean>;
 };
 export type Choice = { harness: Harness; plan: boolean };
+export type RepoWorktree = { path: string; branch: string; current: boolean };
+export type RepoBrief = {
+  isRepo: boolean;
+  branch?: string;
+  head?: string;
+  dirty?: boolean;
+  isWorktree?: boolean;
+  branches?: string[];
+  worktreeBranches?: string[];
+  worktrees?: RepoWorktree[];
+};
 
 export const nameOf = (h: Harness) => Object.prototype.hasOwnProperty.call(labels,h)?labels[h]:h;
 const outcomeNames:Record<string,string>={check:"本机验证",extract:"提取标准",review:"分工审查",merge:"汇总意见",fix:"定向修复",discuss:"只读讨论"};
@@ -1312,6 +1323,60 @@ export function client() {
     // switchTo ignores navigation while a native request is pending.
     if(path&&!stopped)chooseProject(path);
   }
+  const repoBrief = linkedSignal<RepoBrief | null>(() => { cwd(); return null; });
+  const repoBusy = signal(false);
+  let repoSerial = 0;
+  async function loadRepoBrief() {
+    const path = cwd();
+    const session = sid();
+    const seq = ++repoSerial;
+    if (!path) return;
+    try {
+      const value = await request<RepoBrief | null>("git", { session, cwd: path, action: "brief" });
+      if (seq === repoSerial && cwd() === path && !stopped) {
+        repoBrief.set(value && typeof value.isRepo === "boolean" ? value : null);
+      }
+    } catch {
+      if (seq === repoSerial && cwd() === path && !stopped) repoBrief.set(null);
+    }
+  }
+  effect(() => {
+    const path = cwd();
+    sid();
+    data().active.length;
+    if (!path) return;
+    void loadRepoBrief();
+  });
+  async function switchBranch(name: string, create = false) {
+    const path = cwd();
+    if (!path || repoBusy() || !name.trim()) return false;
+    repoBusy.set(true); error.set("");
+    try {
+      const next = await request<RepoBrief>("git", { session: sid(), cwd: path, action: "quickSwitch", branch: name.trim(), create });
+      if (cwd() === path && !stopped) repoBrief.set(next);
+      return true;
+    } catch (e) {
+      if (!stopped) error.set((e as Error).message);
+      return false;
+    } finally {
+      repoBusy.set(false);
+    }
+  }
+  async function createWorktreeSession(branchName = "") {
+    const path = cwd();
+    if (!path || repoBusy()) return false;
+    repoBusy.set(true); error.set("");
+    try {
+      const res = await request<{ path: string; branch: string }>("git", { session: sid(), cwd: path, action: "newWorktree", branch: branchName.trim() });
+      if (res?.path && !stopped) chooseProject(res.path);
+      return true;
+    } catch (e) {
+      if (!stopped) error.set((e as Error).message);
+      return false;
+    } finally {
+      repoBusy.set(false);
+    }
+  }
   function chooseProject(path:string|null){
     switchTo(0,path);
     if(path)void request<Access>("defaults",{session:0,cwd:path}).then(value=>projectPrefs.set({...projectPrefs(),[path]:value})).catch(()=>{});
@@ -1324,7 +1389,7 @@ export function client() {
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,mentions,called,tuneSeat,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
-    showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,togglePlan,go,settingsTarget,openSettings,act,send,pick};
+    showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,refresh, switchTo,select,togglePlan,go,settingsTarget,openSettings,act,send,pick};
 }
 export type Client = ReturnType<typeof client>;
 

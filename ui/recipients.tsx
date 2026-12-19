@@ -353,12 +353,6 @@ export function composerPicker(c:Client,focus:()=>void){
   function Picker(){
     return <View style={{...row,flexShrink:1,gap:4}}>
       <Triggers/>
-      <If when={c.choice().plan}>
-        <ActionButton variant="ghost" size="sm" testID="exit-plan" accessibilityLabel="退出计划模式" onPress={c.togglePlan}
-      style={[actionLayout.row, {...row,paddingHorizontal:8,height:24,gap:3,borderRadius:radii.round,borderWidth:1,borderColor:t().primary+"33",backgroundColor:t().faint}]}>
-          <Text style={text(11.5,520,t().primary)}>{c.chatWidth()>525?"计划 · 只读":"计划"}</Text><Icon name="x" color={t().primary} size={12}/>
-        </ActionButton>
-      </If>
     </View>
   }
   function Triggers(){
@@ -477,15 +471,15 @@ export function composerPicker(c:Client,focus:()=>void){
         <View style={{...header,paddingRight:2}}>
           <Text style={{...muted(11,500),flex:1}}>执行者</Text>
           <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="toggle-multi" accessibilityLabel={multiple()?"单选":"多选"} onPress={toggleTeam} selected={multiple()}
-            style={[actionLayout.row, {...row,minHeight:0,height:19,paddingHorizontal:6,gap:2,borderRadius:radii.round,borderWidth:1,
+            style={[actionLayout.square, {...row,...center,minHeight:0,height:20,paddingHorizontal:7,paddingVertical:0,gap:3,borderRadius:radii.round,borderWidth:1,
               borderColor:multiple()?t().primary+"55":t().border,backgroundColor:multiple()?t().faint:t().raised}]}
             hoverStyle={{backgroundColor:multiple()?t().faint:t().hover,borderColor:t().primary+"44"}}>
             <If when={multiple()}><Icon name="check" color={t().primary} size={10}/></If>
-            <Text style={text(10.5,500,multiple()?t().primary:t().copy)}>多选</Text>
+            <Text style={{...text(10.5,500,multiple()?t().primary:t().copy),lineHeight:13}}>多选</Text>
           </ActionButton>
         </View>
       }>
-        <ActionButton variant="ghost" size="sm" testID="back-recipients" onPress={back}
+        <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="back-recipients" onPress={back}
       style={[actionLayout.row, header]}><Icon name="chevron_left" size={13}/><Text style={text(12,500)}>添加执行者</Text></ActionButton>
       </If>
       <If when={!multiple()||adding()} else={
@@ -494,22 +488,22 @@ export function composerPicker(c:Client,focus:()=>void){
             <View style={{...row,height:27,borderRadius:radii.inner,backgroundColor:pane()==="models"&&i()===member()?t().raised:undefined}}
               onMouseEnter={()=>{over.set(i());afterMove(()=>inspectMember(i()))}} onMouseLeave={()=>{over.set(-1);clearTimeout(move)}}
               hoverStyle={{backgroundColor:pane()==="models"&&i()===member()?t().raised:t().hover}}>
-              <ActionButton variant="ghost" size="sm" ref={v=>refs.set("recipient-"+i(),v)} testID={"recipient-"+i()} accessibilityLabel={description(m(),i())} tooltip={description(m(),i())} onFocus={()=>{cursor="recipient-"+i();inspectMember(i())}} onPress={()=>{inspectMember(i());if(!pendingTeam()&&c.multi())c.editInstance(i())}}
+              <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("recipient-"+i(),v)} testID={"recipient-"+i()} accessibilityLabel={description(m(),i())} tooltip={description(m(),i())} onFocus={()=>{cursor="recipient-"+i();inspectMember(i())}} onPress={()=>{inspectMember(i());if(!pendingTeam()&&c.multi())c.editInstance(i())}}
       style={[actionLayout.row, {...row,gap:6,flex:1,paddingLeft:6,height:26}]}>
                 <Mark id={m().harness}/><Text style={{...text(12,460,t().ink),...oneLine}}>{memberName(m(),i())}</Text>
               </ActionButton>
               <View style={{...row,marginRight:2,opacity:over()===i()?1:0}}>
                 <If when={!full()}>
-                  <ActionButton variant="ghost" size="sm" testID={"duplicate-"+i()} accessibilityLabel={"复制 "+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>add({...m()})}
+                  <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"duplicate-"+i()} accessibilityLabel={"复制 "+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>add({...m()})}
       style={[actionLayout.square, quiet]}><Icon name="copy" size={11}/></ActionButton>
                 </If>
-                <ActionButton variant="ghost" size="sm" testID={"remove-"+i()} accessibilityLabel={"移除 "+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>remove(i())}
+                <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"remove-"+i()} accessibilityLabel={"移除 "+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>remove(i())}
       style={[actionLayout.square, {...quiet}]}><Icon name="x" size={11}/></ActionButton>
               </View>
             </View>
           }</Each>
           <If when={!full()}>
-            <ActionButton variant="ghost" size="sm" testID="add-recipient" onPress={startAdding}
+            <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="add-recipient" onPress={startAdding}
       style={[actionLayout.row, cell]}>
               <Icon name="plus" size={13}/><Text style={muted(12)}>添加执行者</Text>
             </ActionButton>
@@ -519,7 +513,7 @@ export function composerPicker(c:Client,focus:()=>void){
         <Scroll style={{flex:1}} contentStyle={{gap:1}}>
           <Each of={c.agents()} key={id=>id}>{id=>{
             const activeAgent=()=>!isProfile()&&h()===id();
-            return <ActionButton variant="ghost" size="sm" ref={v=>refs.set("pick-"+id(),v)} testID={(adding()?"add-":"pick-")+id()} accessibilityLabel={nameOf(id())} tooltip={c.unavailable(id())||undefined} disabled={adding()&&!!c.unavailable(id())} onMouseEnter={()=>afterMove(()=>inspect(id()))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="pick-"+id();inspect(id())}}
+            return <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("pick-"+id(),v)} testID={(adding()?"add-":"pick-")+id()} accessibilityLabel={nameOf(id())} tooltip={c.unavailable(id())||undefined} disabled={adding()&&!!c.unavailable(id())} onMouseEnter={()=>afterMove(()=>inspect(id()))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="pick-"+id();inspect(id())}}
               onPress={e=>{if(adding())add(c.newRecipient(id()));else if(e.pointerType!=="mouse")selectTarget(id())}}
               style={[actionLayout.row, {...cell,opacity:c.unavailable(id())?0.5:1,backgroundColor:activeAgent()?t().raised:undefined}]}
               hoverStyle={{backgroundColor:activeAgent()?t().raised:t().hover}}>
@@ -533,7 +527,7 @@ export function composerPicker(c:Client,focus:()=>void){
         <If when={!multiple()||adding()} else={
           <View style={{gap:1}}>
             <If when={!c.inDiscussion()}>
-              <ActionButton variant="ghost" size="sm" testID="team-mode" onMouseEnter={()=>afterMove(showMode)} onMouseLeave={()=>clearTimeout(move)} onFocus={showMode}
+              <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="team-mode" onMouseEnter={()=>afterMove(showMode)} onMouseLeave={()=>clearTimeout(move)} onFocus={showMode}
                 onPress={e=>{if(e.pointerType!=="mouse")showMode()}} expanded={choosingMode()}
                 style={[actionLayout.row, {...cell,backgroundColor:choosingMode()?t().raised:undefined}]}
                 hoverStyle={{backgroundColor:choosingMode()?t().raised:t().hover}}>
@@ -541,7 +535,7 @@ export function composerPicker(c:Client,focus:()=>void){
                 <Text style={muted(11.5)}>{mode()==="talk"?"讨论":"并行"}</Text><Icon name="chevron_right" size={11} color={t().muted}/>
               </ActionButton>
             </If>
-            <ActionButton variant="ghost" size="sm" testID="uniform" disabled={!keys().length} onMouseEnter={()=>{if(keys().length)afterMove(showBulk)}} onMouseLeave={()=>clearTimeout(move)} onFocus={showBulk}
+            <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="uniform" disabled={!keys().length} onMouseEnter={()=>{if(keys().length)afterMove(showBulk)}} onMouseLeave={()=>clearTimeout(move)} onFocus={showBulk}
               onPress={e=>{if(e.pointerType!=="mouse")showBulk()}}
               style={[actionLayout.row, {...cell,opacity:keys().length?1:.5,backgroundColor:bulk()?t().raised:undefined}]}
               hoverStyle={{backgroundColor:bulk()?t().raised:t().hover}}>
@@ -549,14 +543,14 @@ export function composerPicker(c:Client,focus:()=>void){
             </ActionButton>
           </View>
         }>
-          <ActionButton variant="ghost" size="sm" testID="profiles" onMouseEnter={()=>afterMove(showProfiles)} onMouseLeave={()=>clearTimeout(move)} onFocus={showProfiles}
+          <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="profiles" onMouseEnter={()=>afterMove(showProfiles)} onMouseLeave={()=>clearTimeout(move)} onFocus={showProfiles}
             onPress={e=>{if(e.pointerType!=="mouse")showProfiles()}}
             style={[actionLayout.row, {...cell,backgroundColor:isProfile()?t().raised:undefined}]}
             hoverStyle={{backgroundColor:isProfile()?t().raised:t().hover}}>
             <Icon name="sliders_horizontal" size={13} color={t().muted}/><Text style={{...text(12,460,t().ink),...oneLine}}>执行者配置</Text><Icon name="chevron_right" size={11} color={t().muted}/>
           </ActionButton>
           <If when={!adding()}>
-            <ActionButton variant="ghost" size="sm" ref={v=>refs.set("pick-auto",v)} testID="pick-auto" onFocus={()=>{cursor="pick-auto";inspect("auto")}} onMouseEnter={()=>afterMove(()=>inspect("auto"))} onMouseLeave={()=>clearTimeout(move)} onPress={()=>selectTarget("auto")}
+            <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("pick-auto",v)} testID="pick-auto" onFocus={()=>{cursor="pick-auto";inspect("auto")}} onMouseEnter={()=>afterMove(()=>inspect("auto"))} onMouseLeave={()=>clearTimeout(move)} onPress={()=>selectTarget("auto")}
               style={[actionLayout.row, {...cell,backgroundColor:!isProfile()&&h()==="auto"?t().raised:undefined}]}
               hoverStyle={{backgroundColor:!isProfile()&&h()==="auto"?t().raised:t().hover}}>
               <Mark id="auto"/><Text style={text(12,460,t().ink)}>自动</Text>
@@ -572,7 +566,7 @@ export function composerPicker(c:Client,focus:()=>void){
       <View style={header}><Text style={muted(11,500)}>协作模式</Text></View>
       <View style={{gap:2}}>
         <Each of={modes} key={m=>m.id}>{m=>
-          <ActionButton variant="ghost" size="sm" testID={"mode-"+m().id} accessibilityLabel={m().label} accessibilityHint={m().hint} onPress={()=>mode.set(m().id)} selected={mode()===m().id}
+          <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"mode-"+m().id} accessibilityLabel={m().label} accessibilityHint={m().hint} onPress={()=>mode.set(m().id)} selected={mode()===m().id}
             style={[actionLayout.row, {...cell,height:46,borderRadius:radii.field,backgroundColor:mode()===m().id?t().hover:undefined}]}
             hoverStyle={{backgroundColor:t().hover}}>
             <View style={{flex:1,gap:2}}>
@@ -616,7 +610,7 @@ export function composerPicker(c:Client,focus:()=>void){
       <Scroll style={{flex:1}} contentStyle={{gap:1}}>
         <Each of={rows()} key={v=>v.id}>{m=>{
           const pickedModel=()=>current().model===m().id;
-          return <ActionButton variant="ghost" size="sm" ref={v=>refs.set("model-"+m().id,v)} testID={"model-"+(m().id==="default"?"native-default":m().id||"default")} accessibilityLabel={m().title} onMouseEnter={()=>afterMove(()=>inspectModel(m().id))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="model-"+m().id;inspectModel(m().id)}} onPress={()=>chooseModel(m().id)} selected={pickedModel()}
+          return <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("model-"+m().id,v)} testID={"model-"+(m().id==="default"?"native-default":m().id||"default")} accessibilityLabel={m().title} onMouseEnter={()=>afterMove(()=>inspectModel(m().id))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="model-"+m().id;inspectModel(m().id)}} onPress={()=>chooseModel(m().id)} selected={pickedModel()}
             style={[actionLayout.row, {...cell,backgroundColor:model()===m().id?t().hover:undefined}]}
             hoverStyle={{backgroundColor:t().hover}}>
             <Text style={{...text(12,460,t().ink),...oneLine}}>{singleLine(m().id==="default"&&/^Default/i.test(m().title)?"执行者推荐":m().id?m().title:"跟随本机配置")}</Text>
@@ -624,7 +618,7 @@ export function composerPicker(c:Client,focus:()=>void){
           </ActionButton>;
         }}</Each>
         <If when={!!error()}>
-          <ActionButton variant="ghost" size="sm" testID="refresh-models" tooltip={error()} onPress={()=>void c.loadModels(h(),true)}
+          <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="refresh-models" tooltip={error()} onPress={()=>void c.loadModels(h(),true)}
       style={[actionLayout.row, cell]}>
             <Icon name="rotate_ccw" size={12}/><Text style={muted(12)}>重新读取模型</Text>
           </ActionButton>
@@ -646,7 +640,7 @@ export function composerPicker(c:Client,focus:()=>void){
       <View style={header}><Text style={muted(11,500)}>推理强度</Text></View>
       <Scroll style={{flex:1}} contentStyle={{gap:1}}>
         <Each of={["",...levels()]} key={v=>v}>{level=>
-          <ActionButton variant="ghost" size="sm" ref={v=>refs.set("effort-"+level(),v)} testID={(bulk()?"bulk-":"effort-")+(level()||"default")} accessibilityLabel={levelName(level())} onMouseEnter={()=>show(level())} onMouseLeave={()=>scope.set(null)} onFocus={()=>{cursor="effort-"+level();show(level())}} onBlur={()=>scope.set(null)} onPress={()=>chooseLevel(level())} selected={checked(level())}
+          <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("effort-"+level(),v)} testID={(bulk()?"bulk-":"effort-")+(level()||"default")} accessibilityLabel={levelName(level())} onMouseEnter={()=>show(level())} onMouseLeave={()=>scope.set(null)} onFocus={()=>{cursor="effort-"+level();show(level())}} onBlur={()=>scope.set(null)} onPress={()=>chooseLevel(level())} selected={checked(level())}
             style={[actionLayout.row, {...cell,backgroundColor:checked(level())?t().hover:undefined}]}
             hoverStyle={{backgroundColor:t().hover}}>
             <Text style={{...text(12,460,t().ink),...oneLine}}>{levelName(level())}</Text>
@@ -682,7 +676,7 @@ export function composerPicker(c:Client,focus:()=>void){
       <Scroll style={{flex:1}} contentStyle={{gap:1}}>
         <Each of={rows()} key={v=>v.name}>{v=>{
           const selectedProfile=()=>!adding()&&v().name===c.profile();
-          return <ActionButton variant="ghost" size="sm" testID={"profile-"+v().name} disabled={adding()&&!!c.unavailable(v().target)} onPress={()=>chooseProfile(v())}
+          return <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"profile-"+v().name} disabled={adding()&&!!c.unavailable(v().target)} onPress={()=>chooseProfile(v())}
             style={[actionLayout.row, {...cell,height:30,backgroundColor:selectedProfile()?t().hover:undefined}]}
             hoverStyle={{backgroundColor:t().hover}}>
             <Mark id={v().target}/>
@@ -696,7 +690,7 @@ export function composerPicker(c:Client,focus:()=>void){
         </If>
       </Scroll>
       <View style={{borderTopWidth:1,borderColor:t().line,paddingTop:3,marginTop:3}}>
-        <ActionButton variant="ghost" size="sm" testID="manage-profiles" onPress={()=>{dismiss(false);c.openSettings("执行者配置")}}
+        <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID="manage-profiles" onPress={()=>{dismiss(false);c.openSettings("执行者配置")}}
       style={[actionLayout.row, cell]}>
           <Icon name="settings" size={13}/><Text style={muted(12)}>管理执行者配置</Text>
         </ActionButton>

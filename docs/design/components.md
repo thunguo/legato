@@ -86,9 +86,9 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [SendOptions](../../ui/chat.tsx#L45) | Button | Icon、NavigationMenu | 路径、主界面 |
-| [ComposerStatus](../../ui/chat.tsx#L68) | — | Button、IconButton、QuietButton | 路径、主界面 |
-| [Composer](../../ui/chat.tsx#L122) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、Permission、ContextButton、SendOptions、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
+| [ComposerModeRibbon](../../ui/chat.tsx#L45) | Button | Icon、Hint | 路径、主界面 |
+| [ComposerStatus](../../ui/chat.tsx#L102) | — | Button、IconButton、QuietButton | 路径、主界面 |
+| [Composer](../../ui/chat.tsx#L168) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、WorkspaceDock、ContextButton、ComposerModeRibbon、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
 | [UserBody](../../ui/chat.tsx#L215) | — | Body | 路径 |
 | [Copy](../../ui/chat.tsx#L221) | — | IconButton | 路径 |
 | [TerminalMessage](../../ui/chat.tsx#L234) | — | Body | 路径 |
@@ -521,7 +521,8 @@
 |---|---|---|---|
 | [SheetShield](../../ui/surfaces.tsx#L7) | — | Overlay | 路径、主界面 |
 | [Sheet](../../ui/surfaces.tsx#L11) | — | SheetShield、Overlay | 主界面 |
-| [CapacityRing](../../ui/surfaces.tsx#L40) | — | Canvas | 路径、主界面、Gallery |
+| [WhisperTip](../../ui/surfaces.tsx#L28) | — | Overlay | 路径、主界面 |
+| [CapacityRing](../../ui/surfaces.tsx#L73) | — | Canvas | 路径、主界面、Gallery |
 | [StateLine](../../ui/surfaces.tsx#L52) | Spinner | Icon | 路径、Gallery |
 | [PageHeading](../../ui/surfaces.tsx#L66) | — | Icon | 路径、主界面、Gallery |
 
@@ -585,6 +586,18 @@
 | [Proposal](../../ui/workflow.tsx#L334) | — | Body、Button | 独立 · 执行图提案确认与进入编辑 |
 | [Controls](../../ui/workflow.tsx#L350) | — | QuietButton、FailureDetail、Button、StateLine、FormEntry | 路径、主界面 |
 | [FlowPanel](../../ui/workflow.tsx#L394) | Button | Selector、IconButton、Controls、Icon、Button、GraphCanvas、QuietButton、Evidence、Body、Inspector、Impact、Library、Timeline、Proposal | 路径、主界面 |
+
+## [ui/workspaceDock.tsx](../../ui/workspaceDock.tsx)
+
+输入框底舱托盘：项目切换、Git 分支与官方状态图标、工作树与权限
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [GitBranchMark](../../ui/workspaceDock.tsx#L12) | — | Icon | 路径、主界面 |
+| [ProjectControl](../../ui/workspaceDock.tsx#L46) | Button | Icon、Sheet | 路径、主界面 |
+| [BranchControl](../../ui/workspaceDock.tsx#L112) | Button、Input | GitBranchMark、Icon、IconButton、Sheet | 路径、主界面 |
+| [WorktreeControl](../../ui/workspaceDock.tsx#L204) | Button | Icon、Sheet | 路径、主界面 |
+| [WorkspaceDock](../../ui/workspaceDock.tsx#L266) | — | ProjectControl、BranchControl、WorktreeControl、Permission | 路径、主界面 |
 
 ## [playground/App.tsx](../../playground/App.tsx)
 

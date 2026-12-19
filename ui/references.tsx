@@ -51,18 +51,23 @@ function references(c:Client,query:string){
   return (needle?items.filter(m=>m.label.toLowerCase().includes(needle)):items).slice(0,60);
 }
 
-export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void}){
+export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void;strategies?:boolean}){
   const {c}=p,open=signal(false),filter=signal("");
   let anchor!:ViewRef;
   const allItems=computed(()=>open()?references(c,p.query||""):[]);
   const items=computed(()=>filter().trim()?references(c,p.query||filter()):allItems());
   const close=()=>{fadeOut();open.set(false);filter.set("");p.focus?.()};
   const toggle=()=>open()?close():open.set(true);
-  const itemStyle=()=>({...row,height:32,paddingHorizontal:9,borderRadius:radii.field,gap:9,...motion(90)});
+  const itemStyle=()=>({...row,height:28,paddingHorizontal:8,borderRadius:radii.inner,gap:8,...motion(85)});
+  const sectionLabel=()=>({...muted(10.5,500),paddingHorizontal:8,paddingTop:4,paddingBottom:3});
+  const showStrategies=()=>!p.clear&&!!p.strategies;
+  const hasPolicy=()=>!!c.policy();
+  const canContinue=()=>!c.planning()&&!c.multi()&&!c.choice().plan&&!c.staging()&&["codex","claude"].includes(c.target())&&["read","ask"].includes(c.access());
+  const modeDot=(color:string)=>({width:5,height:5,borderRadius:radii.round,backgroundColor:color,marginHorizontal:4.5,flexShrink:0} as const);
   return <View ref={v=>anchor=v}>
     <If when={p.clear} else={
-      <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel="添加文件或引用"
-        tooltip={<Hint label="添加图片、文件或引用"/>} expanded={open()} onPress={toggle}
+      <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel="插入材料与执行策略"
+        tooltip={<Hint label="插入图片、文件、引用或切换执行策略"/>} expanded={open()} onPress={toggle}
         style={[actionLayout.square, {...center,width:28,height:28,borderRadius:radii.round,backgroundColor:open()?t().hover:"transparent"}]}>
         <Icon name="plus" size={16} color={open()?t().ink:t().muted}/>
       </ActionButton>
@@ -70,24 +75,83 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
       <Button id="cite-picker" label="引用会话或结果…" action={toggle}/>
     </If>
     <If when={open()}>
-      <Sheet anchor={anchor} width={286} top={!!c.sid()} close={close}>
+      <Sheet anchor={anchor} width={276} top={!!c.sid()} close={close}>
         <View style={{padding:2,gap:1}}>
-          <Text style={{...muted(11,500),paddingHorizontal:9,paddingTop:4,paddingBottom:3}}>添加</Text>
+          <Text style={sectionLabel()}>插入</Text>
           <ActionButton variant="ghost" size="sm" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}}
-            style={[actionLayout.row, itemStyle()]}>
-            <Icon name="paperclip" size={15} color={t().muted}/>
-            <Text style={text(13,460)}>添加图片或文件…</Text>
+            style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
+            <Icon name="paperclip" size={14} color={t().muted}/>
+            <Text style={text(12.5,450)}>图片或文件…</Text>
           </ActionButton>
           <If when={c.cwd()}>
             <ActionButton variant="ghost" size="sm" testID="browse-references" onPress={()=>{open.set(false);filter.set("");p.clear?.();c.show("files")}}
-              style={[actionLayout.row, itemStyle()]}>
-              <Icon name="folder" size={15} color={t().muted}/>
-              <Text style={text(13,460)}>浏览项目文件…</Text>
+              style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
+              <Icon name="folder" size={14} color={t().muted}/>
+              <Text style={text(12.5,450)}>浏览项目文件…</Text>
             </ActionButton>
           </If>
-          <View style={{height:1,backgroundColor:t().line,marginVertical:5,marginHorizontal:6}}/>
-          <View style={{...row,paddingHorizontal:9,paddingTop:2,paddingBottom:3,gap:6}}>
-            <Text style={{...muted(11,500),flex:1}}>引用会话或结果</Text>
+          <If when={showStrategies()}>
+            <View style={{height:1,backgroundColor:t().line,marginVertical:4,marginHorizontal:6}}/>
+            <Text style={sectionLabel()}>执行策略</Text>
+            <If when={!c.multi()}>
+              <ActionButton variant="ghost" size="sm" testID="plan" selected={c.choice().plan}
+                disabled={hasPolicy()||c.staging()||c.planning()}
+                onPress={()=>{close();c.togglePlan()}}
+                style={[actionLayout.row, {...itemStyle(),opacity:hasPolicy()||c.staging()||c.planning()?0.5:1,backgroundColor:c.choice().plan?t().hover:"transparent"}]}
+                hoverStyle={{backgroundColor:t().hover}}>
+                <View style={modeDot(t().primary)}/>
+                <Text style={{...text(12.5,c.choice().plan?520:450),flex:1}}>{c.choice().plan?"退出计划模式":c.target()==="codex"?"先做计划":"用 Codex 做计划"}</Text>
+                <If when={!c.choice().plan}><Text style={muted(11)}>只读</Text></If>
+                <If when={c.choice().plan}><Icon name="check" size={13} color={t().primary}/></If>
+              </ActionButton>
+            </If>
+            <If when={!c.multi()&&!c.choice().plan&&!c.staging()&&!hasPolicy()}>
+              <ActionButton variant="ghost" size="sm" testID="strategy-workflow" selected={c.planning()}
+                onPress={()=>{close();c.wf.intent.set(c.planning()?-2:0)}}
+                style={[actionLayout.row, {...itemStyle(),backgroundColor:c.planning()?t().hover:"transparent"}]}
+                hoverStyle={{backgroundColor:t().hover}}>
+                <View style={modeDot(t().success)}/>
+                <Text style={{...text(12.5,c.planning()?520:450),flex:1}}>{c.planning()?"退出工作流拟图":"拟定工作流"}</Text>
+                <If when={c.planning()}><Icon name="check" size={13} color={t().success}/></If>
+              </ActionButton>
+            </If>
+            <If when={canContinue()}>
+              <ActionButton variant="ghost" size="sm" testID="mission-settings" selected={hasPolicy()}
+                onPress={()=>{close();c.missionOpen.set(true)}}
+                style={[actionLayout.row, {...itemStyle(),backgroundColor:hasPolicy()?t().hover:"transparent"}]}
+                hoverStyle={{backgroundColor:t().hover}}>
+                <View style={modeDot(t().warning)}/>
+                <Text style={{...text(12.5,hasPolicy()?520:450),flex:1}}>{hasPolicy()?"本次运行设置…":"做到验收通过…"}</Text>
+                <If when={hasPolicy()}><Icon name="check" size={13} color={t().warning}/></If>
+              </ActionButton>
+            </If>
+            <If when={!c.multi()&&!c.choice().plan}>
+              <ActionButton variant="ghost" size="sm" testID="stage-message" selected={c.staging()}
+                disabled={hasPolicy()||c.planning()||c.access()==="full"||c.target()==="auto"}
+                onPress={()=>{close();if(c.staging()){c.staging.set(false)}else{c.staging.set(true);c.queue.set(false)}}}
+                style={[actionLayout.row, {...itemStyle(),opacity:hasPolicy()||c.planning()||c.access()==="full"||c.target()==="auto"?0.5:1,backgroundColor:c.staging()?t().hover:"transparent"}]}
+                hoverStyle={{backgroundColor:t().hover}}>
+                <View style={modeDot(t().queue)}/>
+                <Text style={{...text(12.5,c.staging()?520:450),flex:1}}>{c.staging()?"退出消息队列":"安排消息队列"}</Text>
+                <If when={c.staging()}><Icon name="check" size={13} color={t().queue}/></If>
+              </ActionButton>
+            </If>
+            <If when={!c.staging()&&!hasPolicy()&&!c.choice().plan&&!c.planning()}>
+              <ActionButton variant="ghost" size="sm" testID="send-rule"
+                tooltip={<Hint label="由所选执行者拟定工作流、自动化、项目指令、审查规则或记忆"/>}
+                disabled={!c.draft().trim()||!!c.materials().length}
+                onPress={()=>{close();c.propose.update(v=>v+1)}}
+                style={[actionLayout.row, {...itemStyle(),opacity:!c.draft().trim()||!!c.materials().length?0.5:1}]}
+                hoverStyle={{backgroundColor:t().hover}}>
+                <Icon name="workflow" size={14} color={t().muted}/>
+                <Text style={{...text(12.5,450),flex:1}}>根据输入拟定…</Text>
+                <Text style={muted(11)}>只读</Text>
+              </ActionButton>
+            </If>
+          </If>
+          <View style={{height:1,backgroundColor:t().line,marginVertical:4,marginHorizontal:6}}/>
+          <View style={{...row,paddingHorizontal:8,paddingTop:2,paddingBottom:3,gap:6}}>
+            <Text style={{...muted(10.5,500),flex:1}}>引用会话或结果</Text>
             <If when={items().length}><Text style={muted(10.5)}>{items().length}</Text></If>
           </View>
           <If when={!p.query&&(allItems().length>6||!!filter())}>
@@ -98,14 +162,14 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
               <If when={filter()}><IconButton label="清除筛选" icon="x" size={12} action={()=>filter.set("")}/></If>
             </View>
           </If>
-          <If when={items().length} else={<Text style={{...muted(12),paddingHorizontal:9,paddingVertical:8}}>{filter().trim()?"没有匹配的引用":"暂无可引用的会话或结果"}</Text>}>
-            <Scroll style={{height:Math.min(items().length*30,240,windowSize().height/2-96)}}>
+          <If when={items().length} else={<Text style={{...muted(12),paddingHorizontal:8,paddingVertical:6}}>{filter().trim()?"没有匹配的引用":"暂无可引用的会话或结果"}</Text>}>
+            <Scroll style={{height:Math.min(items().length*28,196,windowSize().height/2-120)}}>
               <Each of={items()}>{(m,i)=>
                 <ActionButton variant="ghost" size="sm" testID={"reference-"+i()} tooltip={m().label} accessibilityLabel={m().label} onPress={()=>{const source=m().source;close();c.pin(source,p.clear)}}
-                  style={[actionLayout.row, {...itemStyle(),height:30}, {overflow:"hidden"}]}>
-                  <Icon name={m().source.kind==="node"?"workflow":m().source.kind==="diff"?"file_diff":m().source.kind==="session"?"clock_3":"corner_down_right"} size={14} color={t().muted}/>
+                  style={[actionLayout.row, {...itemStyle(),height:28}, {overflow:"hidden"}]} hoverStyle={{backgroundColor:t().hover}}>
+                  <Icon name={m().source.kind==="node"?"workflow":m().source.kind==="diff"?"file_diff":m().source.kind==="session"?"clock_3":"corner_down_right"} size={13.5} color={t().muted}/>
                   <Text style={{...text(12.5,450),flex:1,minWidth:0,numberOfLines:1}}>{m().title}</Text>
-                  <Text style={{...muted(11),flexShrink:0}}>{m().badge}</Text>
+                  <Text style={{...muted(10.5),flexShrink:0}}>{m().badge}</Text>
                 </ActionButton>
               }</Each>
             </Scroll>
