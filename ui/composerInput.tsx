@@ -60,9 +60,9 @@ export function ComposerField(p:{
       }
       return text.startsWith("#")?"files":"layers";
     };
-    return <View style={{flexDirection:"row",alignItems:"center",alignSelf:"center",flexShrink:0,gap:4,marginLeft:1,marginRight:1,paddingLeft:5,paddingRight:8,paddingTop:2,paddingBottom:2,borderRadius:design.radius.tag,backgroundColor:t().hover,borderWidth:1,borderColor:props.selected?t().ring:t().border}}>
-      <Icon name={icon()} size={14} color={t().ink}/>
-      <Text style={{fontSize:14,fontWeight:600,color:t().ink}}>{value()}</Text>
+    return <View style={{flexDirection:"row",alignItems:"center",alignSelf:"center",flexShrink:0,gap:4,marginLeft:1,marginRight:1,paddingLeft:6,paddingRight:8,paddingTop:2,paddingBottom:2,borderRadius:design.radius.tag,backgroundColor:t().faint,borderWidth:1,borderColor:props.selected?t().ring:t().primary+"33"}}>
+      <Icon name={icon()} size={13} color={t().primary}/>
+      <Text style={{fontSize:13,fontWeight:560,color:t().ink}}>{value()}</Text>
     </View>;
   }
   const chipNode=defineExtension({
@@ -186,7 +186,7 @@ export function ComposerField(p:{
     const article=markdownStyles();
     const quote={borderLeftWidth:2,borderColor:palette.border,paddingLeft:10,color:palette.muted};
     return {
-      content:{paddingLeft:16,paddingRight:16,paddingTop:14,paddingBottom:10},
+      content:{paddingLeft:16,paddingRight:16,paddingTop:13,paddingBottom:6},
       nodes:{
         paragraph:article.paragraph,
         heading:article.heading,
@@ -203,7 +203,7 @@ export function ComposerField(p:{
   };
   return <RichEditor editor={editor} testID="composer" accessibilityLabel="消息" autoFocus autoCorrect={false}
     placeholder={placeholder()} editable={!c.pending()} pasteMaxSize={4194304}
-    styles={look()} class="text-base" style={{minHeight:72,maxHeight:156}}
+    styles={look()} class="text-base" style={{minHeight:50,maxHeight:168}}
     onChange={pull} onSelectionChange={publish}
     onFocus={p.onFocus} onBlur={p.onBlur}
     onCompositionChange={e=>p.onComposition(e.composing)}

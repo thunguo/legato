@@ -21,7 +21,16 @@ gesture_hosts = {
     "navigation.tsx": ["...drag"],
     "references.tsx": ["...drag", 'testID={"cite-"'],
 }
-engines = {"Editor", "DiffView", "TextView", "Terminal"}
+# Dedicated native engines provided by nsh/base rather than nsh-longbridge.
+engines = {
+    "Editor", "DiffView", "TextView", "Terminal",
+    "RichEditor", "RichEditorPlugin", "StarterKit",
+    "createRichEditor", "defineExtension", "replaceSuggestion", "setTextSelection", "suggestion",
+}
+# Brand illustrations and custom Canvas data visualizations may read paired
+# light/dark swatches from ui/brandPalette.ts. General screens and controls must
+# stay strictly on semantic tokens from ui/theme.json.
+brand_palette_hosts = {"agentScore.tsx", "agentChecks.tsx"}
 errors = []
 inventory = (ROOT / "docs/design/components.md").read_text()
 listed = set(re.findall(r"^## \[([^]]+\.tsx)\]", inventory, re.M))
@@ -44,6 +53,8 @@ for path in sorted([ROOT / "App.tsx", *(ROOT / "ui").glob("*.tsx"), *(ROOT / "pl
     for number, line in enumerate(source.splitlines(), 1):
         if re.search(r'(?:linear|radial)-gradient\(|["\']#[0-9a-fA-F]{6,8}["\']|from "./designme"', line):
             errors.append(f"{path.name}:{number} use a semantic theme token")
+        if re.search(r'from\s+["\']\./brandPalette["\']', line) and path.name not in brand_palette_hosts:
+            errors.append(f"{path.name}:{number} brandPalette is reserved for brand Canvas visualizations")
         if 'role="button"' in line and not any(k in line for k in gesture_hosts.get(path.name, [])):
             errors.append(f"{path.name}:{number} use Longbridge Button")
 for stale in sorted(listed):

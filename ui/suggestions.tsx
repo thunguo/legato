@@ -65,7 +65,7 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
         const who=holders.map(nameOf).join("、");
         add("$"+skill.name,who+(skill.enabled?" · 每次附带":" · 这一轮"),()=>replace("$"+skill.name+" "),skill.name);
       }
-      if(!c.mentions().length)add("管理技能","Skills 与 MCP",()=>{replace();c.go("hub")},"");
+      if(!c.mentions().length)add("管理技能","Skills 与 MCP",()=>{replace();c.openSettings("Skills 与 MCP")},"");
     }else if(tag==="/"){
       if(!c.multi()&&!c.policy()&&!c.staging())add("/plan",c.choice().plan?"退出计划模式":"Codex 计划模式",()=>{
         replace();c.togglePlan();

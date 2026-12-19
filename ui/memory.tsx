@@ -274,7 +274,7 @@ function Inputs(p:Props){
     <DecisionPanel c={c}/>
     <View style={{...row,flexWrap:"wrap",gap:5}}>
       <Link compact id="context-memory" label={manage()?"收起记忆":"管理会话记忆"} action={()=>manage.update(v=>!v)}/>
-      <Link compact label="个人记忆" action={()=>c.go("personal")}/>
+      <Link compact label="个人记忆" action={()=>c.openSettings("记忆")}/>
       <If when={c.cwd()}><Link compact label="项目主页" id="context-project" action={()=>c.openProject(c.cwd()!)}/></If>
     </View>
     <If when={manage()}>

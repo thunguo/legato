@@ -1,11 +1,11 @@
 import {radii} from "./design";
 import {Spinner} from "nsh-longbridge";
-import {View,Text,Overlay,Canvas,Scroll,signal,cleanup,windowSize,type JSX,type ViewRef} from "nsh";
+import {View,Text,Overlay,Canvas,Scroll,signal,cleanup,windowSize,type JSX,type MouseEvent,type ViewRef} from "nsh";
 import {row,Icon,text,muted,theme as t,flyout,motion,quiet} from "./common";
 
 // Capture the outside press before it reaches the composer, including its Send button.
-export function SheetShield(p:{close:()=>void}){
-  return <Overlay testID="sheet-shield" focusable={false} onPress={p.close} style={{position:"absolute",top:0,bottom:0,left:0,right:0}}/>;
+export function SheetShield(p:{close:()=>void;onMouseMove?:(e:MouseEvent)=>void}){
+  return <Overlay testID="sheet-shield" focusable={false} onPress={p.close} onMouseMove={p.onMouseMove} style={{position:"absolute",top:0,bottom:0,left:0,right:0}}/>;
 }
 
 export function Sheet(p:{anchor:ViewRef;close:()=>void;back?:()=>void;top?:boolean;end?:boolean;width:number;children:JSX.Element}){
@@ -38,13 +38,27 @@ export function reveal(duration:number,shift=0){
 }
 
 export function CapacityRing(p:{total:number;limit:number;unknown:boolean;highlight?:boolean}){
-  return <Canvas style={{width:18,height:18}} draw={g=>{
+  return <Canvas style={{width:16,height:16}} draw={g=>{
     const fraction=p.limit?p.total/p.limit:0,angle=Math.PI*2,start=-Math.PI/2;
-    g.lineWidth=2;g.lineCap="round";g.beginPath();g.strokeStyle=t().border;g.arc(9,9,6.5,0,angle);g.stroke();
+    g.lineWidth=1.85;g.lineCap="round";
     const color=fraction>1?t().danger:fraction>=.85?t().warning:fraction>=.65||p.highlight?t().primary:t().muted;
+    if(p.unknown&&!p.limit){
+      // Open segmented gauge for unknown capacity instead of a solid radio-like dot.
+      g.strokeStyle=t().border;
+      g.beginPath();g.arc(8,8,5.8,start+.25,start+Math.PI-.25);g.stroke();
+      g.beginPath();g.arc(8,8,5.8,start+Math.PI+.25,start+angle-.25);g.stroke();
+      if(p.highlight||p.total>0){
+        g.strokeStyle=color;
+        g.beginPath();g.arc(8,8,5.8,start+.25,start+Math.PI*.65);g.stroke();
+      }
+      return;
+    }
+    g.beginPath();g.strokeStyle=t().border;g.arc(8,8,5.8,0,angle);g.stroke();
     g.strokeStyle=color;
-    if(fraction>0){g.beginPath();g.arc(9,9,6.5,start,start+angle*Math.min(1,fraction));g.stroke()}
-    if(p.unknown){g.fillStyle=color;g.beginPath();g.arc(9,9,1.6,0,angle);g.fill()}
+    if(fraction>0){
+      const span=Math.max(.08,Math.min(1,fraction));
+      g.beginPath();g.arc(8,8,5.8,start,start+angle*span);g.stroke();
+    }
   }}/>;
 }
 

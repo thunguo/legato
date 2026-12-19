@@ -30,7 +30,7 @@ export type Model={window?:number;modalities?:string[];id:string;title:string;le
 export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
-type Page = "desk" | "hub" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
+type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
 export type Scope="workspace"|"user"|"project"|"session"|"instruction";
 export type MemoryEntry={shared?:string[];id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{automation?:number;manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
 export type InputItem={key:string;rev:number;seq:number;role:string;harness:string;body:string;title?:string;flow?:number;run?:number;node?:string;id?:number};
@@ -166,7 +166,7 @@ export function client() {
   const humanDrafts=new Map<string,string>(),inboxKey=signal(""),inboxResult=signal("");
   const answers=new Map<string,{feedback:string;typed:Record<string,string>;picked:Record<string,string[]>;consult:string;ask:boolean}>();
   const activity=signal<"running"|"notifications">("running"),modelOpen=signal(false),showModel=signal(true);
-  const pages=signal<Page[]>([]);
+  const pages=signal<Page[]>([]),settingsTarget=signal({section:"",seq:0});
   function back(){const stack=pages();go(stack.at(-1)||"chat",true)}
   const selectedAnswers=signal<Record<number,number>>({});
   function selectAnswer(g:Group,id:number){
@@ -984,6 +984,10 @@ export function client() {
     inboxResult.set("");inboxKey.set(q?requestKey(q):ref.key||"");
     go("inbox");
   }
+  function openSettings(section?:string) {
+    settingsTarget.update(v=>({section:section||"",seq:v.seq+1}));
+    go("personal");
+  }
   function go(next:Page,returning=false) {
     if(pending())return;
     const prev=pages();
@@ -1320,7 +1324,7 @@ export function client() {
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,profile,profiles,skills,mentions,called,tuneSeat,useProfile,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
-    showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,togglePlan,go,act,send,pick};
+    showHarnessCallout,dismissHarnessCallout,refresh, switchTo,select,togglePlan,go,settingsTarget,openSettings,act,send,pick};
 }
 export type Client = ReturnType<typeof client>;
 

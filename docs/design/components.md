@@ -10,7 +10,7 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [App](../../App.tsx#L20) | — | Sidebar、Header、Icon、IconButton、Button、Chat、MemoryPage、Desk、Hub、Inbox、Automation、Notifications、Running、Panel、Dock、Launcher、OutlinePanel、Window | 路径、主界面 |
+| [App](../../App.tsx#L19) | — | Sidebar、Header、Icon、IconButton、Button、Chat、MemoryPage、Desk、Inbox、Automation、Notifications、Running、Panel、Dock、Launcher、OutlinePanel、Window | 路径、主界面 |
 
 ## [ui/agentChecks.tsx](../../ui/agentChecks.tsx)
 
@@ -19,7 +19,7 @@
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
 | [Quiet](../../ui/agentChecks.tsx#L66) | Button | Icon | 主界面 |
-| [Balance](../../ui/agentChecks.tsx#L87) | Progress | 主题排版与布局 | 独立 · 额度窗口及过期时间、剩余额度进度 |
+| [Balance](../../ui/agentChecks.tsx#L87) | — | Canvas、brandPalette | 独立 · 额度窗口及过期时间、刻度式剩余额度条 |
 | [Credits](../../ui/agentChecks.tsx#L105) | — | 主题排版与布局 | 独立 · 金额小数与币种、空余额 |
 | [AgentRow](../../ui/agentChecks.tsx#L118) | Button | AgentMark、Balance、Credits、StatusMark、Icon | 主界面 |
 | [ModelTags](../../ui/agentChecks.tsx#L149) | — | Quiet | 独立 · 模型名过长时的展开与复制 |
@@ -37,12 +37,13 @@
 
 ## [ui/agentScore.tsx](../../ui/agentScore.tsx)
 
-检查中、已完成、部分失败、未知总量
+检查中、已完成、部分失败、五线谱与音符状态
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Score](../../ui/agentScore.tsx#L6) | Progress | 主题排版与布局 | 独立 · 未知总量与实际检查进度 |
-| [StatusMark](../../ui/agentScore.tsx#L16) | Icon、Spinner | 主题排版与布局 | 主界面、Gallery |
+| [Score](../../ui/agentScore.tsx#L17) | — | Canvas、brandPalette | 独立 · 音乐五线谱连音线与品牌渐变 |
+| [Levels](../../ui/agentScore.tsx#L92) | — | Canvas | 主界面、Gallery |
+| [StatusMark](../../ui/agentScore.tsx#L111) | — | Canvas、Levels | 主界面、Gallery |
 
 ## [ui/assessment.tsx](../../ui/assessment.tsx)
 
@@ -85,16 +86,30 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [SendOptions](../../ui/chat.tsx#L41) | Button | Icon、NavigationMenu | 路径、主界面 |
-| [Composer](../../ui/chat.tsx#L63) | Button、InputGroup、InputGroupAddon、Textarea | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、Permission、ContextButton、SendOptions | 路径、主界面 |
-| [Copy](../../ui/chat.tsx#L229) | — | IconButton | 路径 |
-| [TerminalMessage](../../ui/chat.tsx#L242) | — | Body | 路径 |
-| [Body](../../ui/chat.tsx#L255) | — | TextView | 路径 |
-| [CodexTime](../../ui/chat.tsx#L275) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
-| [InProgress](../../ui/chat.tsx#L288) | — | Recovery、StateLine、FailureDetail、Button | 路径 |
-| [Conversation](../../ui/chat.tsx#L333) | Button | Icon、IconButton、FlowCards、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
-| [Chat](../../ui/chat.tsx#L547) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
-| [ActivityTrail](../../ui/chat.tsx#L571) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
+| [SendOptions](../../ui/chat.tsx#L45) | Button | Icon、NavigationMenu | 路径、主界面 |
+| [ComposerStatus](../../ui/chat.tsx#L68) | — | Button、IconButton、QuietButton | 路径、主界面 |
+| [Composer](../../ui/chat.tsx#L122) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、Permission、ContextButton、SendOptions、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
+| [UserBody](../../ui/chat.tsx#L215) | — | Body | 路径 |
+| [Copy](../../ui/chat.tsx#L221) | — | IconButton | 路径 |
+| [TerminalMessage](../../ui/chat.tsx#L234) | — | Body | 路径 |
+| [Body](../../ui/chat.tsx#L247) | — | TextView | 路径 |
+| [OperationEntry](../../ui/chat.tsx#L252) | — | OperationLine | 路径 |
+| [OperationBurst](../../ui/chat.tsx#L261) | Button | Icon、OperationEntry | 路径 |
+| [ReplyStream](../../ui/chat.tsx#L285) | — | Body、OperationEntry、OperationBurst | 路径 |
+| [CodexTime](../../ui/chat.tsx#L326) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
+| [InProgress](../../ui/chat.tsx#L339) | — | Recovery、StateLine、FailureDetail、Button | 路径 |
+| [Conversation](../../ui/chat.tsx#L383) | Button | Icon、IconButton、FlowCards、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
+| [Chat](../../ui/chat.tsx#L602) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
+| [ActivityTrail](../../ui/chat.tsx#L626) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
+
+## [ui/composerInput.tsx](../../ui/composerInput.tsx)
+
+富文本草稿、提及标签与联想替换
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [ComposerField](../../ui/composerInput.tsx#L44) | — | RichEditor、ChipView | 路径、主界面 |
+| [ComposerField.ChipView](../../ui/composerInput.tsx#L53) | — | Icon | 路径、主界面 |
 
 ## [ui/common.tsx](../../ui/common.tsx)
 
@@ -181,7 +196,8 @@
 |---|---|---|---|
 | [StatusIcon](../../ui/executionView.tsx#L9) | Spinner | Icon | 路径 |
 | [ExecutionToggle](../../ui/executionView.tsx#L16) | Button | Icon | 路径 |
-| [Code](../../ui/executionView.tsx#L30) | — | IconButton、Transcript | 路径 |
+| [OperationLine](../../ui/executionView.tsx#L45) | Button | StatusIcon、Icon | 路径 |
+| [Code](../../ui/executionView.tsx#L58) | — | IconButton、Transcript | 路径 |
 | [ExecutionRecord](../../ui/executionView.tsx#L49) | — | Code | 路径 |
 | [ExecutionLog](../../ui/executionView.tsx#L64) | Button | StatusIcon、Icon、ExecutionRecord | 路径 |
 | [Evidence](../../ui/executionView.tsx#L103) | Button | Icon、ExecutionRecord | 路径 |
@@ -237,12 +253,20 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Help](../../ui/hub.tsx#L23) | — | 主题排版与布局 | 主界面 |
-| [Agents](../../ui/hub.tsx#L24) | — | AgentList、AgentChecks | 主界面 |
-| [AgentList](../../ui/hub.tsx#L31) | — | PageHeading、Quiet、FormEntry、Help、Button、QuietButton、AgentRow | 主界面 |
-| [Manage](../../ui/hub.tsx#L63) | Checkbox | QuietButton、Button、Help、Icon、FormEntry | 独立 · 备用派发同意框、模型及参数输入 |
-| [HubSection](../../ui/hub.tsx#L195) | — | QuietButton、Manage、Agents | 主界面 |
-| [Hub](../../ui/hub.tsx#L205) | — | PageHeading、QuietButton、HubSection | 独立 · 独立工具中心导航 |
+| [SkillCatalog](../../ui/hub.tsx#L24) | Tabs、TabsList、TabsTrigger、TabsContent、AlertDialog、AlertDialogContent、AlertDialogHeader、AlertDialogTitle、AlertDialogDescription、AlertDialogFooter、AlertDialogCancel、AlertDialogAction | Help、QuietButton | 主界面 |
+| [Help](../../ui/hub.tsx#L119) | — | 主题排版与布局 | 主界面 |
+| [Agents](../../ui/hub.tsx#L120) | — | AgentList、AgentChecks | 主界面 |
+| [AgentList](../../ui/hub.tsx#L127) | — | PageHeading、Quiet、FormEntry、Help、Button、QuietButton、AgentRow | 主界面 |
+| [Manage](../../ui/hub.tsx#L159) | Checkbox | QuietButton、Button、Help、Icon、FormEntry、SkillCatalog | 独立 · 备用派发同意框、模型及参数输入 |
+| [HubSection](../../ui/hub.tsx#L296) | — | QuietButton、Manage、Agents | 独立 · 设置页执行者与扩展区 |
+
+## [ui/imageViewer.tsx](../../ui/imageViewer.tsx)
+
+苹果毛玻璃全屏图片查看器、外侧点击退出、键盘切换与关闭按钮
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [ImageViewer](../../ui/imageViewer.tsx#L9) | Button | Overlay、Image、Icon | 主界面 |
 
 ## [ui/interaction.tsx](../../ui/interaction.tsx)
 
@@ -459,6 +483,14 @@
 | [SearchPanel](../../ui/searchPanel.tsx#L41) | Input、Button | Icon、IconButton、Selector、Button、Result | 主界面、Gallery |
 | [SearchPanel.Result](../../ui/searchPanel.tsx#L85) | — | Hint、Icon | 主界面、Gallery |
 
+## [ui/seats.tsx](../../ui/seats.tsx)
+
+多人席位点名与快捷插入
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [SeatChips](../../ui/seats.tsx#L7) | Button | Icon | 路径、主界面 |
+
 ## [ui/settings.tsx](../../ui/settings.tsx)
 
 外观、快捷键、搜索、存储与关于
@@ -471,7 +503,7 @@
 | [Shortcuts](../../ui/settings.tsx#L87) | Kbd | PageHeading | 路径 |
 | [StoragePanel](../../ui/settings.tsx#L100) | — | Button | 独立 · 计算占用、刷新与二次确认 |
 | [About](../../ui/settings.tsx#L129) | — | PageHeading | 路径 |
-| [Settings](../../ui/settings.tsx#L140) | Input、Button | Icon、IconButton、General、Spaces、StoragePanel、Shortcuts、About、Button、HubSection | 路径、主界面 |
+| [Settings](../../ui/settings.tsx#L140) | Input、Button | Icon、IconButton、General、Spaces、StoragePanel、Shortcuts、About、HubSection | 路径、主界面 |
 
 ## [ui/suggestions.tsx](../../ui/suggestions.tsx)
 

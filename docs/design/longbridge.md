@@ -4,12 +4,12 @@ Legato 和仓库内的 playground 都从 nsh-longbridge 导入基础控件。使
 
 [逐组件核对清单](components.md) 列出主工程与本地 Gallery 的渲染组件、源码位置、依赖和需核对的场景。新增、移动或改名时同步更新。
 
-## 组件选择
+## 设计系统分层（Legato Studio on Longbridge）
 
-1. 先查 [Longbridge 组件目录](https://longbridge.github.io/nsh-longbridge/components)。普通操作用 Button，图标按钮使用 iconOnly 并提供 accessibilityLabel。操作菜单用 DropdownMenu。固定单选用 Select，少量平铺的表单选项用 RadioGroup。表单使用 Field、FieldLabel 和 FieldError，提供可读的控件名称。页面内切换视图用 Tabs，选择多个值用 ToggleGroup 或 Checkbox。
-2. 组合已有组件。主输入区的 InputGroup 组合了附件、Textarea 和底部工具栏。执行单元、审批与候选回答使用 Card 和 Badge。
-3. 在应用层扩展交互。模型选择需要悬停预览、重复添加执行者、统一推理强度和取消恢复。权限与附件浮层需要阻止外部点击穿透到发送按钮。保留此类事件处理，视觉参数统一由 ui/design.ts 和 ui/common.tsx 提供。
-4. 专用引擎沿用 NSH 的 Editor、TextView、DiffView 和 Terminal。画布缩放、拖拽手势、时间轴和上下文容量环使用宿主绘制能力。使用 token() 读取当前外观的语义颜色，避免在页面内定义独立配色、渐变和交互反馈。
+1. **主题 Token 层（`ui/theme.json` + `ui/design.ts`）**：所有通用控件与页面的配色、圆角、紧凑高度（`control-height: 30px`、`text-control: 13px`、`button-radius: 9px`）和深浅色对比全部由 `ui/theme.json` 定义，统一呈现 Legato 蓝灰工作室质感。局部密度或色域变化使用 `<ThemeScope>`，不复制或魔改基础控件。
+2. **基础控件层（`nsh-longbridge`）**：先查 [Longbridge 组件目录](https://longbridge.github.io/nsh-longbridge/components)。普通操作用 `Button`，图标按钮使用 `iconOnly` 并提供 `accessibilityLabel`。操作菜单用 `DropdownMenu`。固定单选用 `Select`，少量平铺的表单选项用 `RadioGroup`。表单使用 `Field`、`FieldLabel` 和 `FieldError`。页面内切换视图用 `Tabs`，选择多个值用 `ToggleGroup` 或 `Checkbox`。
+3. **业务组合层（`ui/`）**：组合已有组件沉淀 Legato 自己的界面模式（如主输入区、设置项行、模型选择器、审批卡、执行轨迹）。保留应用层事件与状态逻辑，视觉参数统一由 `ui/design.ts` 和 `ui/common.tsx` 提供。所有设置入口统一通过 `c.openSettings(section?)` 进入唯一的 `<Settings>` 页面，不再维护独立的 `<Hub>` 页面外壳。
+4. **专用引擎与品牌绘制特区**：专用引擎沿用 NSH 的 `Editor`、`RichEditor`、`TextView`、`DiffView` 和 `Terminal`。画布缩放、拖拽手势、上下文容量环、执行者五线谱连音线（`ui/agentScore.tsx`）和刻度式额度条（`ui/agentChecks.tsx`）使用宿主 `Canvas`。品牌可视化所需的浅/深色对统一收口到 `ui/brandPalette.ts`，业务页面仍禁止直接写死色值或渐变，并由 `scripts/check-ui.py` 强制校验边界。
 
 ## 交互边界
 
