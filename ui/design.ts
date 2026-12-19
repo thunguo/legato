@@ -22,16 +22,34 @@ export const radii=design.radius;
 export const dark=()=>colorScheme()==="dark";
 export const theme=computed(()=>{
   const color=(key:keyof Tokens)=>String(token(key)).replace(/^(#[0-9a-f]{6})ff$/i,"$1");
+  const extra=(key:string,fallback:string)=>{
+    const raw=token(key as keyof Tokens);
+    return raw?String(raw).replace(/^(#[0-9a-f]{6})ff$/i,"$1"):fallback;
+  };
   const ink=color("foreground"),copy=color("secondary-foreground"),primary=color("primary"),accent=color("accent");
   const shadow=(alpha:string)=>color("overlay").slice(0,7)+alpha;
   const faint=primary.slice(0,7)+(dark()?"26":"1a");
+  const fill=color("secondary"),success=color("success"),warning=color("warning"),danger=color("destructive");
   return {
     ink,copy,paper:color("background"),raised:color("card"),line:color("border"),
     primary,destructiveText:color("destructive-foreground"),overlay:color("overlay"),contrast:color("button-default-foreground"),
     muted:color("muted-foreground"),border:color("input"),ring:color("ring"),
-    fill:color("secondary"),hover:accent,pressed:color("border"),faint,selected:color("sidebar-accent"),
-    side:color("sidebar"),danger:color("destructive"),
-    success:color("success"),warning:color("warning"),
+    fill,hover:accent,pressed:color("border"),faint,selected:color("sidebar-accent"),
+    side:color("sidebar"),danger,success,warning,
+    dock:extra("dock",fill),
+    queue:extra("queue",primary),
+    dirty:extra("dirty",warning),
+    gitOpen:extra("git-open",success),
+    gitMerged:extra("git-merged",primary),
+    gitClosed:extra("git-closed",danger),
+    skill:extra("skill",primary),
+    mcp:extra("mcp",success),
+    paste:extra("paste",warning),
+    brandClaude:extra("brand-claude",warning),
+    brandCodex:extra("brand-codex",primary),
+    brandAntigravity:extra("brand-antigravity",primary),
+    brandDsh:extra("brand-dsh",primary),
+    brandKimi:extra("brand-kimi",primary),
     shadow:dark()?`0 4px 18px ${shadow("24")}`:`0 1px 4px ${shadow("0a")}, 0 8px 21px ${shadow("09")}`,
     focusShadow:dark()?`0 0 0 2px ${color("ring").slice(0,7)}24, 0 6px 22px ${shadow("28")}`:`0 0 0 2px ${color("ring").slice(0,7)}22, 0 8px 26px ${shadow("10")}`,
     floatShadow:dark()?`0 9px 32px ${shadow("40")}, 0 2px 6px ${shadow("22")}`:`0 7px 30px ${shadow("1c")}, 0 2px 5px ${shadow("0c")}`,

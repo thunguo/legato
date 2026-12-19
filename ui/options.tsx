@@ -3,7 +3,7 @@ import { Button as ActionButton, DropdownMenu, DropdownMenuItem, DropdownMenuLab
 import { View, Text, Scroll, signal } from "nsh";
 import { type Client, type Access, accessName, nameOf } from "./client";
 import { fadeOut, Icon, Button, text, muted, theme as t, row } from "./common";
-type Props={c:Client};
+type Props={c:Client;compact?:boolean};
 
 const details:Record<Access,string>={
   read:"读取、搜索并审查项目文件",
@@ -32,10 +32,12 @@ export function Permission(props:Props){
   return <DropdownMenu open={open()} placement={c.sid()?"top":"bottom"} align="end" size="sm"
     onOpenChange={e=>e.open?open.set(true):close()} contentStyle={{width:328}}
     trigger={<ActionButton variant="ghost" size="sm" testID="access" accessibilityLabel="本轮权限"
-      style={[actionLayout.row, {...row,gap:5,paddingHorizontal:7,height:28,borderRadius:radii.button,
-        backgroundColor:c.access()==="full"?t().warning+"16":open()?t().faint:"transparent"}]}>
-      <If when={c.chatWidth()>530}><Icon name="shield_check" size={14} color={c.access()==="full"?t().warning:open()?t().primary:t().muted}/></If>
-      <Text style={c.access()==="full"?text(12,520,t().warning):open()?text(12,520,t().primary):muted(12,500)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessName[c.access()]}</Text>
+      style={[actionLayout.row, {...row,gap:5,paddingHorizontal:props.compact?8:7,height:props.compact?26:28,borderRadius:props.compact?radii.inner:radii.button,
+        backgroundColor:c.access()==="full"?t().warning+"16":open()?t().hover:"transparent"}]}
+      hoverStyle={{backgroundColor:c.access()==="full"?t().warning+"22":t().hover}}>
+      <If when={c.chatWidth()>530||props.compact}><Icon name="shield_check" size={13.5} color={c.access()==="full"?t().warning:open()?t().primary:t().muted}/></If>
+      <Text style={c.access()==="full"?text(12.5,500,t().warning):open()?text(12.5,500,t().primary):muted(12.5,450)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessName[c.access()]}</Text>
+      <If when={props.compact}><Icon name="chevron_down" size={11} color={c.access()==="full"?t().warning:t().muted}/></If>
     </ActionButton>}>
     <If when={saved()}>{list=>
       <View style={{gap:7,padding:7}}>

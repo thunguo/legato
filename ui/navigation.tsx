@@ -198,7 +198,7 @@ export function Header(p:Props) {
     if(!title().trim())return;
     void c.act("rename",{session:c.sid(),title:title()},()=>naming.set(false));
   }
-  const more=menuTrigger(),projects=menuTrigger(),inboxSpaces=menuTrigger();
+  const more=menuTrigger(),inboxSpaces=menuTrigger();
   const inboxWorkspaceItems=computed(()=>{
     const items=c.attentionItems();
     const lane=c.inboxLane();
@@ -246,21 +246,6 @@ export function Header(p:Props) {
     );
     return list;
   }
-  function chooseProject(){
-    if(!c.projects().length&&!c.project())return c.pick();
-    projects.toggle();
-  }
-  function projectItems():MenuRow[]{
-    const paths=[...new Set([...c.projects(),...(c.project()?[c.project()!]:[])])];
-    return [
-      {id:"project-independent",label:"独立会话",icon:"square_pen",selected:!c.project(),action:()=>c.chooseProject(null)},
-      ...paths.map((path,i)=>({
-        id:"project-option-"+i,label:folderName(path),tooltip:path,icon:"folder",
-        hint:paths.some(v=>v!==path&&folderName(v)===folderName(path))?folderName(path.slice(0,-folderName(path).length-1)):undefined,
-        selected:path===c.project(),action:()=>c.chooseProject(path)
-      }))
-    ];
-  }
   return <View desktop={{windowDrag:true}} style={{...row,height:barHeight,paddingLeft:c.visibleSide()||(c.visiblePanel()&&c.dockLeft())?22:controlsInset(90),paddingRight:20,gap:9}}>
     <If when={!c.visibleSide()}><IconButton id="show-sidebar" icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
@@ -286,17 +271,6 @@ export function Header(p:Props) {
             options={["运行中"+(c.runningCount()?" · "+c.runningCount():""),"通知"+(c.data().automation.notes.some(n=>!n.seen)?" · "+c.data().automation.notes.filter(n=>!n.seen).length:"")]}
             change={i=>{const key=i?"notifications":"running";c.page.set(key);c.activity.set(key)}}/>
         </View>
-      </If>
-    </If>
-    <If when={c.page()==="chat" && !c.sid()}>
-      <ActionButton variant="ghost" size="sm" testID="select-project" ref={projects.ref} onPress={chooseProject} tooltip={c.project()||tr("可选择本地目录，也可以直接开始","Pick a local folder or start directly")} expanded={projects.open()}
-      style={[actionLayout.row, {...row,paddingHorizontal:8,height:30,gap:7,flexShrink:1}]}>
-        <Icon name="folder"/><Text style={{...muted(13,500),numberOfLines:1,flexShrink:1}}>{c.project()?folderName(c.project()!):tr("选择项目","Select Project")}</Text>
-        <Icon name="chevron_down" size={12}/>
-      </ActionButton>
-      <If when={projects.open()}>
-        <NavigationMenu trigger={projects} width={260} title={tr("选择项目","Select Project")} items={projectItems()}
-          footer={{id:"open-folder",icon:"folder_open",label:tr("打开文件夹…","Open Folder…"),action:c.pick}}/>
       </If>
     </If>
     <If when={c.page()==="chat"&&c.sid()}>

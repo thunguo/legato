@@ -1,14 +1,19 @@
-import { radii, actionLayout } from "./design";
+import { radii, actionLayout, dark } from "./design";
 import { Button as ActionButton } from "nsh-longbridge";
 
 import { linkedSignal, View, Text, signal, computed, effect, keymap } from "nsh";
+import {AgentMark} from "./agentMark";
 import {type Client,request,nameOf} from "./client";
-import {matchScore,seatChoices,triggerWord} from "./workbench";
-import type {ComposerWord} from "./composerText";
+import {matchScore,modelLine,seatChoices,triggerWord} from "./workbench";
+import {slashMeta, type ComposerWord} from "./composerText";
 import {References} from "./references";
-import { muted, text, theme as t, row, singleLine } from "./common";
+import { Icon, muted, text, theme as t, row, singleLine } from "./common";
 
-type Suggestion={name:string;help:string;run:()=>void;score:number};
+type Suggestion={
+  name:string;help:string;run:()=>void;score:number;
+  group?:string;harness?:string;icon?:string;iconColor?:string;
+  badge?:{label:string;color:string};
+};
 type Field={focus():void;blur():void;setSelection(start:number,end:number):void};
 export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boolean,live?:()=>ComposerWord|null){
   const composing=signal(false),cursor=linkedSignal(()=>{c.sid();return -1});
@@ -52,9 +57,10 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     const w=word(),rows:Suggestion[]=[];
     if(!w||!open())return rows;
     const {tag,query}=w;
-    function add(name:string,help:string,run:()=>void,key=name){
+    const palette=t();
+    function add(name:string,help:string,run:()=>void,key=name,extra?:Omit<Suggestion,"name"|"help"|"run"|"score">){
       const score=matchScore(key,query);
-      if(Number.isFinite(score))rows.push({name,help,run,score});
+      if(Number.isFinite(score))rows.push({name,help,run,score,...extra});
     }
     if(tag==="$"){
       const selected=c.multi()?c.team().map(v=>v.harness):[c.target()];
@@ -63,30 +69,37 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
         const holders=skill.holders.filter(id=>usable.includes(id));
         if(!holders.length)continue;
         const who=holders.map(nameOf).join("、");
-        add("$"+skill.name,who+(skill.enabled?" · 每次附带":" · 这一轮"),()=>replace("$"+skill.name+" "),skill.name);
+        add(skill.name,who+(skill.enabled?" · 每次对话附带":" · 仅本轮注入"),()=>replace("$"+skill.name+" "),skill.name,{
+          group:"技能",icon:"layers",iconColor:palette.skill,badge:{label:"SKILL",color:palette.skill}
+        });
       }
-      if(!c.mentions().length)add("管理技能","Skills 与 MCP",()=>{replace();c.openSettings("Skills 与 MCP")},"");
+      if(!c.mentions().length)add("管理技能","前往设置配置 Skills 与 MCP",()=>{replace();c.openSettings("Skills 与 MCP")},"",{
+        group:"技能",icon:"settings",iconColor:palette.muted
+      });
     }else if(tag==="/"){
-      if(!c.multi()&&!c.policy()&&!c.staging())add("/plan",c.choice().plan?"退出计划模式":"Codex 计划模式",()=>{
+      const cmd=(id:string,help:string,run:()=>void)=>add(id,help,run,"/"+id+" "+id,{
+        group:"命令与模式",icon:slashMeta[id]?.icon||"terminal",iconColor:palette.copy
+      });
+      if(!c.multi()&&!c.policy()&&!c.staging())cmd("plan",c.choice().plan?"退出计划模式":slashMeta.plan.desc,()=>{
         replace();c.togglePlan();
       });
       if(c.cwd()){
-        add("/files","项目文件",()=>{replace();c.show("files")});
-        add("/review","查看变更",()=>{replace();c.show("diff")});
+        cmd("files",slashMeta.files.desc,()=>{replace();c.show("files")});
+        cmd("review",slashMeta.review.desc,()=>{replace();c.show("diff")});
       }
-      add("/inbox","收件箱",()=>{replace();c.go("inbox")});
-      add("/context","本轮上下文",()=>{replace();c.inspector()});
-      add("/workflow","工作流画布",()=>{replace();c.show("flow")});
+      cmd("inbox",slashMeta.inbox.desc,()=>{replace();c.go("inbox")});
+      cmd("context",slashMeta.context.desc,()=>{replace();c.inspector()});
+      cmd("workflow",slashMeta.workflow.desc,()=>{replace();c.show("flow")});
     }else if(tag==="#"){
       if(query){
         for(const m of (c.current()?.messages||[]).slice().reverse()){
           if(!["user","assistant"].includes(m.role)||c.owner(m.turn)!==c.goalId()||c.excluded().includes("t:"+m.turn))continue;
           const title=(m.role==="user"?"提问":"回答")+" #"+m.turn;
           const preview=singleLine(m.body);
-          add(title+" · "+preview.slice(0,36),"引用原文",()=>{
+          add(title,preview.slice(0,64)||"引用原文",()=>{
             c.selection("reply-"+m.seq,title+" · 消息 "+m.seq,m.body,m.turn);
             if(c.materials().some(a=>a.selection==="reply-"+m.seq))replace();
-          },title+" "+preview.slice(0,200));
+          },title+" "+preview.slice(0,200),{group:"本会话消息",icon:"corner_down_right",iconColor:palette.muted});
         }
       }
       if(!c.cwd())return rows.sort((a,b)=>a.score-b.score).slice(0,24);
@@ -95,17 +108,28 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
         const before=c.draft();
         c.pin({kind:"file",session:c.sid(),root:c.cwd()!,path},()=>{if(c.draft()===before)replace()});
       };
-      for(const path of paths)add("#"+path,"项目文件",()=>use(path),path);
-      if(!rows.length&&query)add("#"+query,"按路径",()=>use(query),query);
-      if(!paths.length&&!query)add("选择项目文件","浏览",()=>{replace();c.show("files")});
+      for(const path of paths){
+        const cut=path.lastIndexOf("/");
+        const base=cut>=0?path.slice(cut+1):path;
+        const dir=cut>=0?path.slice(0,cut):"项目根目录";
+        add(base,dir,()=>use(path),path,{group:"项目文件",icon:"files",iconColor:palette.muted});
+      }
+      if(!rows.length&&query)add(query,"按路径引用",()=>use(query),query,{group:"项目文件",icon:"files",iconColor:palette.muted});
+      if(!paths.length&&!query)add("选择项目文件","在侧栏浏览项目文件",()=>{replace();c.show("files")},"",{group:"项目文件",icon:"folder",iconColor:palette.muted});
     }else if(tag==="@"){
-      const names=c.agents().map(id=>({id,label:nameOf(id)}));
-      const models=Object.fromEntries(c.agents().map(id=>[id,(c.catalog()[id]||[]).map(model=>({id:model.id,title:model.title}))]));
-      for(const seat of seatChoices(names,c.target(),c.team(),c.draft(),models,query)){
-        add(seat.label,seat.help,()=>{
+      // Surface only currently available Harnesses.
+      const ready=c.agents().filter(id=>!c.unavailable(id));
+      const pool=ready.length?ready:c.agents();
+      const names=pool.map(id=>({id,label:nameOf(id)}));
+      for(const seat of seatChoices(names,c.target(),c.team(),c.draft(),{},query)){
+        const member=c.multi()?c.team().find(m=>m.harness===seat.harness):seat.harness===c.target()?c.config():undefined;
+        const spec=modelLine({harness:seat.harness,model:member?.model||"",effort:member?.effort||""},c.catalog()," ");
+        const cleanSpec=spec&&spec!=="本机默认"&&spec!=="执行者推荐"?spec:"";
+        const help=[cleanSpec,seat.help].filter(Boolean).join(" · ");
+        add(seat.label,help,()=>{
           replace(seat.token);
           if(seat.model)c.tuneSeat(seat.harness,seat.n,{model:seat.model,once:false});
-        },seat.key);
+        },seat.key,{group:"当前可用执行者",harness:seat.harness});
       }
     }
     return rows.sort((a,b)=>a.score-b.score).slice(0,24);
@@ -147,18 +171,42 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     if(option){option.run();return}
     browsing=-1;c.send();
   }
-  const from=()=>Math.max(0,Math.min(current()-2,options().length-4));
+  const maxRows=7;
+  const from=()=>Math.max(0,Math.min(current()-3,options().length-maxRows));
+  const slice=computed(()=>options().slice(from(),from()+maxRows));
   function Choices(){
     return <If when={open()&&(options().length||word()?.tag==="#"||word()?.tag==="@")}>
-      <View style={{gap:2,padding:5,borderRadius:radii.sheet,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().shadow}}>
-        <Each of={options().slice(from(),from()+4)}>{(v,i)=>
-          <ActionButton variant="ghost" size="sm" testID={"suggest-"+(from()+i())} onPress={()=>v().run()} selected={from()+i()===current()}
-      style={[actionLayout.row, {...row,paddingHorizontal:10,height:32,gap:8,overflow:"hidden",backgroundColor:current()===from()+i()?t().faint:"transparent"}]}>
-            <Text style={{...text(13,500),flex:1,minWidth:0,numberOfLines:1}}>{singleLine(v().name)}</Text>
-            <Text style={muted(12)}>{v().help}{current()===from()+i()?"   ↵":""}</Text>
-          </ActionButton>
-        }</Each>
-        <If when={word()?.tag==="#"}><References c={c} query={word()?.query} clear={()=>replace()}/></If>
+      <View style={{gap:1,paddingVertical:5,paddingHorizontal:4,borderRadius:13,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().floatShadow}}>
+        <Each of={slice()}>{(v,i)=>{
+          const showGroup=()=>{
+            const g=v().group;
+            if(!g)return false;
+            const prev=i()>0?slice()[i()-1]?.group:undefined;
+            return g!==prev;
+          };
+          const active=()=>current()===from()+i();
+          return <View style={{gap:1}}>
+            <If when={showGroup()}>
+              <Text style={{...muted(11,560),paddingHorizontal:10,paddingTop:i()===0?3:7,paddingBottom:3}}>{v().group}</Text>
+            </If>
+            <ActionButton variant="ghost" size="sm" testID={"suggest-"+(from()+i())} onPress={()=>v().run()} selected={active()}
+              style={[actionLayout.row, {...row,paddingHorizontal:10,height:32,borderRadius:radii.field,gap:9,overflow:"hidden",backgroundColor:active()?t().fill:"transparent"}]}
+              hoverStyle={{backgroundColor:t().fill}}>
+              <If when={v().harness} else={<Icon name={v().icon||"layers"} size={14} color={v().iconColor||t().muted}/>}>
+                <AgentMark id={v().harness!} size={15}/>
+              </If>
+              <Text style={{...text(13,560,t().ink),flexShrink:0,numberOfLines:1}}>{singleLine(v().name)}</Text>
+              <Text style={{...muted(12.5,420),flex:1,minWidth:0,numberOfLines:1}}>{singleLine(v().help)}</Text>
+              <If when={v().badge}>{b=>
+                <View style={{paddingHorizontal:5.5,paddingVertical:1.5,borderRadius:4.5,backgroundColor:b().color.slice(0,7)+(dark()?"24":"18"),flexShrink:0}}>
+                  <Text style={{fontFamily:"Menlo",fontSize:9.5,fontWeight:600,color:b().color,lineHeight:12}}>{b().label}</Text>
+                </View>
+              }</If>
+              <If when={active()}><Text style={{...muted(11,500),flexShrink:0}}>↵</Text></If>
+            </ActionButton>
+          </View>;
+        }}</Each>
+        <If when={word()?.tag==="#"}><View style={{paddingHorizontal:6,paddingTop:3}}><References c={c} query={word()?.query} clear={()=>replace()}/></View></If>
       </View>
     </If>
   }

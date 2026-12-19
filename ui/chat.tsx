@@ -5,7 +5,7 @@ import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
 import {Segments} from "./controls";
 import {type Operation, burstIcon, burstSummary, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
-import {StateLine} from "./surfaces";
+import {StateLine,WhisperTip} from "./surfaces";
 import { Request, pendingLabel } from "./interaction";
 import { InlineAttentionCard } from "./attentionCard";
 import {Proposal} from "./proposal";
@@ -15,7 +15,7 @@ import {receiveFiles} from "./attachments";
 import {ResultSummary} from "./results";
 import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
-import { List, type ListRef, View, Text, Image, Scroll, Clipboard, signal, computed, effect, cleanup } from "nsh";
+import { List, type ListRef, View, Text, Image, Scroll, Canvas, Clipboard, signal, computed, effect, cleanup } from "nsh";
 import {ContextButton} from "./budget";
 import {composerPicker} from "./recipients";
 import {handoffSentence,modelLine,terminalReply} from "./workbench";
@@ -26,7 +26,7 @@ import { Attachments,Pin,References,SentImages } from "./references";
 import { SeatChips } from "./seats";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
-import { Permission } from "./options";
+import { WorkspaceDock } from "./workspaceDock";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { TextView } from "nsh/base";
 import { type Client, type InteractionActivity, type Turn, type CodexStatus, nameOf, states, folderName } from "./client";
@@ -47,28 +47,105 @@ import {suggestions} from "./suggestions";
 import {ComposerField, type ComposerApi} from "./composerInput";
 import type {ComposerWord} from "./composerText";
 
-import {NavigationMenu,menuTrigger,type MenuRow} from "./navigationMenu";
+type ModeItem={id:string;label:string;color:string;tipTitle:string;tipSub:string;exitId:string;exitLabel:string;exit:()=>void};
 
-function SendOptions(p:Props){
- const c=p.c;
- const menu=menuTrigger();
- const actions=():MenuRow[]=>{
-   const policy=!!c.policy();
-   const canContinue=!c.planning()&&!c.multi()&&!c.choice().plan&&!c.staging()&&["codex","claude"].includes(c.target())&&["read","ask"].includes(c.access());
-   const items:MenuRow[]=[];
-   if(canContinue)items.push({id:"mission-settings",label:policy?"本次运行设置…":"做到验收通过…",icon:"layers",action:()=>c.missionOpen.set(true)});
-   if(!c.multi())items.push({id:"plan",label:c.choice().plan?"退出计划模式":c.target()==="codex"?"先做计划":"用 Codex 做计划",hint:c.choice().plan?"":"只读",icon:"check",disabled:policy||c.staging()||c.planning(),action:c.togglePlan});
-   if(!c.multi()&&!c.choice().plan)items.push({id:"stage-message",label:"安排消息…",icon:"clock_3",disabled:policy||c.staging()||c.planning()||c.access()==="full"||c.target()==="auto",action:()=>{c.staging.set(true);c.queue.set(false)}});
-   if(!c.staging()&&!policy&&!c.choice().plan&&!c.planning())items.push({id:"send-rule",label:"根据输入拟定…",icon:"workflow",hint:"只读",tooltip:"由所选执行者拟定工作流、自动化、项目指令、审查规则或记忆",disabled:!c.draft().trim()||!!c.materials().length,action:()=>c.propose.update(v=>v+1)});
-   return items;
- };
- return <View ref={menu.ref}>
-  <ActionButton variant="ghost" size="sm" testID="send-options" tooltip="更多发送方式（计划模式、验收运行、安排消息）" accessibilityLabel="发送选项" onPress={menu.toggle} expanded={menu.open()}
-      style={[actionLayout.square, {...center,height:28,width:26,borderRadius:radii.button,backgroundColor:menu.open()?t().faint:"transparent"}]}>
-    <Icon name="chevron_down" size={13} color={menu.open()?t().primary:t().muted}/>
-  </ActionButton>
-  <If when={menu.open()}><NavigationMenu trigger={menu} width={244} align="end" placement={c.sid()?"top":"bottom"} items={actions()}/></If>
- </View>;
+function alphaHex(hex:string,a:number){
+  return hex.slice(0,7)+Math.round(Math.max(0,Math.min(1,a))*255).toString(16).padStart(2,"0");
+}
+
+function ComposerModeRibbon(p:{c:Client;focus:()=>void}){
+  const {c,focus}=p;
+  const modes=computed<ModeItem[]>(()=>{
+    const list:ModeItem[]=[];
+    if(c.choice().plan){
+      list.push({id:"plan",label:"计划 · 只读",color:t().primary,tipTitle:"计划模式（只读）",tipSub:"仅读取并分析项目，不修改文件；确认方案后再动手。",exitId:"exit-plan",exitLabel:"退出计划模式",exit:c.togglePlan});
+    }else if(c.planning()){
+      const title=c.wf.intent()>0?"调整 · "+(c.wf.current()?.title||"工作流"):"工作流拟图";
+      list.push({id:"wf",label:title,color:t().success,tipTitle:"工作流拟图",tipSub:"将输入编排为多节点工作流图，确认后再开始调度。",exitId:"exit-wf-plan",exitLabel:"作为普通消息发送",exit:()=>c.wf.intent.set(-2)});
+    }else if(c.policy()){
+      list.push({id:"mission",label:"做到验收通过",color:t().warning,tipTitle:"做到验收通过",tipSub:"按设定条件自动执行修改与检查，验收通过后交付。",exitId:"exit-mission",exitLabel:"移除本次运行设置",exit:c.clearPolicy});
+    }
+    if(c.staging()){
+      list.push({id:"queue",label:"安排队列",color:t().queue,tipTitle:"安排多条消息",tipSub:"回车加入待发队列而非立即发送，确认后按序执行。",exitId:"exit-stage",exitLabel:"退出消息安排",exit:()=>c.staging.set(false)});
+    }
+    return list;
+  });
+  function exitAll(){
+    for(const m of modes())m.exit();
+    focus();
+  }
+  return <If when={modes().length}>
+    <View testID="composer-mode-ribbon" style={{width:"100%"}}>
+      <Canvas style={{position:"absolute",top:-1,left:0,right:0,height:12,pointerEvents:"none"}} draw={(g,{width:w})=>{
+        const list=modes();
+        if(w<=0||!list.length)return;
+        const c1=list[0]!.color.slice(0,7);
+        const c2=(list[1]?.color||c1).slice(0,7);
+        // Centered 40% soft silk bloom (matches HTML .silk-bloom width:40% height:9px)
+        const bx=w*0.30,bw=w*0.40,bloomH=9;
+        for(let y=0;y<bloomH;y++){
+          const fade=1-y/bloomH;
+          const peak=fade*fade*(dark()?0.18:0.13);
+          const bg=g.createLinearGradient(bx,0,bx+bw,0);
+          bg.addColorStop(0,alphaHex(c1,0));
+          if(list.length>1){
+            bg.addColorStop(0.28,alphaHex(c1,peak));
+            bg.addColorStop(0.45,alphaHex(c1,peak*0.95));
+            bg.addColorStop(0.55,alphaHex(c2,peak*0.95));
+            bg.addColorStop(0.72,alphaHex(c2,peak));
+          }else{
+            bg.addColorStop(0.28,alphaHex(c1,peak*0.72));
+            bg.addColorStop(0.5,alphaHex(c1,peak));
+            bg.addColorStop(0.72,alphaHex(c1,peak*0.72));
+          }
+          bg.addColorStop(1,alphaHex(c2,0));
+          g.fillStyle=bg;
+          g.fillRect(bx,1.5+y,bw,1.15);
+        }
+        // Centered 46% top silk filament (matches HTML .silk-line width:46% height:1.5px)
+        const lx=w*0.27,lw=w*0.46;
+        const line=g.createLinearGradient(lx,0,lx+lw,0);
+        line.addColorStop(0,alphaHex(c1,0));
+        if(list.length>1){
+          line.addColorStop(0.24,alphaHex(c1,0.7));
+          line.addColorStop(0.38,alphaHex(c1,0.88));
+          line.addColorStop(0.62,alphaHex(c2,0.88));
+          line.addColorStop(0.76,alphaHex(c2,0.7));
+        }else{
+          line.addColorStop(0.24,alphaHex(c1,0.56));
+          line.addColorStop(0.5,alphaHex(c1,0.88));
+          line.addColorStop(0.76,alphaHex(c1,0.56));
+        }
+        line.addColorStop(1,alphaHex(c2,0));
+        g.fillStyle=line;
+        g.fillRect(lx,0,lw,1.5);
+      }}/>
+      <View style={{...row,justifyContent:"space-between",paddingHorizontal:16,paddingTop:9,paddingBottom:0,gap:6}}>
+        <View style={{...row,gap:7,flexShrink:1,minWidth:0}}>
+          <Each of={modes()} key={m=>m.id}>{(m,i)=>
+            <View style={{...row,gap:7,flexShrink:1}}>
+              <If when={i()>0}><Text style={muted(11)}>/</Text></If>
+              <WhisperTip title={m().tipTitle} detail={m().tipSub} align="start" offset={15}>
+                <View style={{...row,gap:5.5,paddingVertical:1,flexShrink:1}}>
+                  <View style={{width:5,height:5,borderRadius:radii.round,backgroundColor:m().color,boxShadow:`0 0 5px ${m().color}66`}}/>
+                  <Text style={{...muted(11.5,460),lineHeight:15,numberOfLines:1}}>{m().label}</Text>
+                </View>
+              </WhisperTip>
+            </View>
+          }</Each>
+        </View>
+        <WhisperTip title={modes().length>1?"恢复普通对话":modes()[0]!.exitLabel} align="end" offset={14}>
+          <ActionButton variant="ghost" size="sm" iconOnly testID={modes()[0]!.exitId}
+            accessibilityLabel={modes()[0]!.exitLabel}
+            onPress={exitAll}
+            style={[actionLayout.square, {...center,minHeight:0,width:18,height:18,borderRadius:radii.small}]}
+            hoverStyle={{backgroundColor:t().hover}}>
+            <Icon name="x" size={11.5} color={t().muted}/>
+          </ActionButton>
+        </WhisperTip>
+      </View>
+    </View>
+  </If>;
 }
 
 
@@ -80,7 +157,6 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     if(c.importing())items.push("读取本机附件");
     else if(c.imageWarning())items.push(c.imageWarning());
     if(noToolPermissions())items.push(tr(`${nameOf(c.target())} 内置工具不支持单步审批，询问模式下工具将直接执行（只读模式会限制为只读工具）`, `${nameOf(c.target())} built-in tools do not support per-step approval; tools run directly in Ask mode (Read-only restricts tools)`));
-    if(c.planning())items.push((c.wf.intent()>0?"调整 · "+(c.wf.current()?.title||"工作流"):"新工作流")+" · "+nameOf(c.target())+" 拟图");
     if(c.multi()&&c.mode()==="talk")items.push(c.nextSpeaker()?"下一位 "+letter(c.nextSpeaker()!.slot)+" · "+nameOf(c.nextSpeaker()!.prefs.harness):nameOf(c.team()[0]?.harness)+" 主持");
     if(c.lineDraft())items.push("行级请求 · 已保留原草稿");
     if(c.sid()&&c.budgetTargets().some(a=>!["codex","claude","auto"].includes(a.harness)))items.push("不能回读历史，可手动引用");
@@ -112,7 +188,6 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
         <Text style={{...text(12.5,tone()==="warning"?500:460,tone()==="warning"?t().ink:t().copy),flex:1,minWidth:72,numberOfLines:1}} tooltip={parts().join("\n")}>{parts().join(" · ")}</Text>
         <View style={{...row,gap:6,flexWrap:"wrap"}}>
           <If when={c.lineDraft()}><QuietButton compact accent label="返回草稿" action={c.restoreLine}/></If>
-          <If when={c.planning()}><IconButton icon="x" size={14} label="作为普通消息发送" action={()=>c.wf.intent.set(-2)}/></If>
           <If when={c.multi()&&c.mode()==="talk"&&c.index()>0&&!c.inDiscussion()}><QuietButton compact accent label={"由 "+letter(c.index())+" 主持"} action={c.host}/></If>
           <If when={c.target()==="auto"&&!!c.route()?.classifier}><QuietButton compact accent id="smart-route" disabled={c.classifying()} label={c.classifying()?"分类中":"请分类"} action={()=>void c.classify()}/></If>
           <If when={c.target()==="auto"&&!!c.route()}><QuietButton compact label="固定本次选择" action={()=>c.select(c.route()!.id)}/></If>
@@ -184,7 +259,14 @@ function Composer(p:Props) {
     <Proposal c={c}/>
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
-      style={{width:"100%"}}>
+      style={{
+        width:"100%",
+        borderRadius:design.radius.composer+3,
+        backgroundColor:t().dock,
+        borderWidth:1,
+        borderColor:t().line,
+        padding:3
+      }}>
       <InputGroup style={{
         width:"100%",borderRadius:design.radius.composer,
         backgroundColor:t().raised,
@@ -192,48 +274,49 @@ function Composer(p:Props) {
         boxShadow:c.into()||focused()?t().focusShadow:t().shadow,
         ...motion(120,"borderColor")
       }}>
-        <If when={c.materials().length||c.importIssues().length||c.called().length}>
-          <InputGroupAddon align="blockStart" style={{height:"auto",flexDirection:"column",alignItems:"stretch",paddingHorizontal:10,paddingTop:8,paddingBottom:2}}>
-        <If when={c.called().length}><SeatChips c={c}/></If>
-        <If when={c.materials().length}><Attachments c={c} focus={focus}/></If>
-        <If when={c.importIssues().length}>
-          <Scroll style={{maxHeight:96}}>
-            <Each of={c.importIssues()} key={v=>v.id}>{v=>
-              <View style={{...row,gap:6,minHeight:36,paddingLeft:8}}>
-                <Icon name="circle_alert" color={t().warning}/>
-                <Text style={{...text(12,480,t().warning),flex:1,numberOfLines:2}}>{v().name} · {v().message}</Text>
-                <If when={v().retry}><Button disabled={c.importing()} id={"retry-import-"+v().id} label="重试" action={()=>v().retry?.()}/></If>
-                <IconButton icon="x" label="跳过此附件" action={()=>{const id=v().id;c.importIssues.update(a=>a.filter(x=>x.id!==id));focus()}}/>
+        <If when={c.choice().plan||c.planning()||!!c.policy()||c.staging()||c.materials().length||c.importIssues().length||c.called().length}>
+          <InputGroupAddon align="blockStart" style={{height:"auto",minHeight:0,flexDirection:"column",alignItems:"stretch",paddingStart:0,paddingEnd:0,paddingLeft:0,paddingRight:0,paddingTop:0,paddingBottom:0}}>
+            <ComposerModeRibbon c={c} focus={focus}/>
+            <If when={c.materials().length||c.importIssues().length||c.called().length}>
+              <View style={{paddingHorizontal:10,paddingTop:8,paddingBottom:2}}>
+                <If when={c.called().length}><SeatChips c={c}/></If>
+                <If when={c.materials().length}><Attachments c={c} focus={focus}/></If>
+                <If when={c.importIssues().length}>
+                  <Scroll style={{maxHeight:96}}>
+                    <Each of={c.importIssues()} key={v=>v.id}>{v=>
+                      <View style={{...row,gap:6,minHeight:36,paddingLeft:8}}>
+                        <Icon name="circle_alert" color={t().warning}/>
+                        <Text style={{...text(12,480,t().warning),flex:1,numberOfLines:2}}>{v().name} · {v().message}</Text>
+                        <If when={v().retry}><Button disabled={c.importing()} id={"retry-import-"+v().id} label="重试" action={()=>v().retry?.()}/></If>
+                        <IconButton icon="x" label="跳过此附件" action={()=>{const id=v().id;c.importIssues.update(a=>a.filter(x=>x.id!==id));focus()}}/>
+                      </View>
+                    }</Each>
+                  </Scroll>
+                </If>
               </View>
-            }</Each>
-          </Scroll>
-        </If>
+            </If>
           </InputGroupAddon>
         </If>
         <ComposerField c={c} token={token} keys={keys} onReady={v=>{input=v}}
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onComposition={v=>suggest.composing.set(v)}/>
-        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,paddingHorizontal:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
-          <References c={c} focus={focus}/>
+        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
+          <References c={c} focus={focus} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
           <Picker/>
           <View style={{flex:1}}/>
-          <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <If when={c.sid()||c.draft()||c.materials().length||c.planning()}><ContextButton c={c}/></If>
-          <If when={!stopping()&&!c.planning()&&!c.lineDraft()&&!c.inDiscussion()}>
-            <View style={{width:1,height:14,backgroundColor:t().line,marginHorizontal:2}}/>
-            <SendOptions c={c}/>
-          </If>
           <ActionButton iconOnly size="sm" variant={stopping()||canSend()?"default":"secondary"}
             testID={stopping()?"stop":"send"} accessibilityLabel={stopping()?tr("停止任务","Stop Run"):c.staging()?tr("加入队列","Queue Message"):tr("发送","Send")}
             tooltip={c.importIssues().length&&!stopping()?tr("请重试或移除未导入的附件","Retry or remove failed attachments"):stopping()?tr("停止任务","Stop Run"):c.staging()?tr("加入队列，确认后执行","Queue until confirmed"):tr("回车发送，Shift + 回车换行","Enter to send, Shift + Enter for newline")}
             disabled={stopping()?c.pending():!canSend()} onPress={submit.onPress}
-            style={{width:30,height:30,borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:3}}>
+            style={{width:29,height:29,borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:3}}>
             <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={16} color={canSend()?t().contrast:t().muted}/>}>
               <View style={{width:10,height:10,backgroundColor:t().contrast,borderRadius:radii.mark}}/>
             </If>
           </ActionButton>
         </InputGroupAddon>
       </InputGroup>
+      <WorkspaceDock c={c} focus={focus}/>
     </View>
   </View>;
 }

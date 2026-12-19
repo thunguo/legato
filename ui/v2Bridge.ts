@@ -2204,6 +2204,89 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       });
       return res.files as unknown as T;
     }
+    const buildBrief = async () => {
+      const st = await transport.call("git.status", { workspace_id: ws.id });
+      if (!st.is_repo) {
+        return { isRepo: false };
+      }
+      const norm = (p: string) => p.replace(/\/+$/, "");
+      const curRoot = norm(ws.root_path);
+      const worktrees = st.worktrees.map((w) => ({
+        path: w.path,
+        branch: w.branch ?? "",
+        current: norm(w.path) === curRoot,
+      }));
+      const curIdx = worktrees.findIndex((w) => w.current);
+      const isWorktree = worktrees.length > 1 && curIdx > 0;
+      const worktreeBranches = worktrees
+        .filter((w) => !w.current && w.branch)
+        .map((w) => w.branch);
+      const branches = [
+        ...new Set(
+          [st.branch, ...worktrees.map((w) => w.branch)].filter(
+            (b): b is string => Boolean(b),
+          ),
+        ),
+      ];
+      return {
+        isRepo: true,
+        branch: st.branch ?? "",
+        head: st.head_sha ?? "",
+        dirty: st.files.length > 0,
+        isWorktree,
+        branches,
+        worktreeBranches,
+        worktrees,
+      };
+    };
+    const isSafeBranchRef = (b: string) =>
+      /^[A-Za-z0-9._/-]+$/.test(b) &&
+      !b.startsWith("-") &&
+      !b.startsWith("/") &&
+      !b.endsWith("/") &&
+      !b.includes("..") &&
+      !b.includes("//");
+    if (action === "brief") {
+      return (await buildBrief()) as unknown as T;
+    }
+    if (action === "quickSwitch") {
+      const branch = String(args.branch ?? "").trim();
+      if (!isSafeBranchRef(branch)) {
+        throw new Error(`无效分支名：${branch}`);
+      }
+      const create = args.create === true;
+      const block = await transport.call("terminal.run", {
+        workspace_id: ws.id,
+        command: `git switch ${create ? "-c " : ""}'${branch}'`,
+      });
+      if (block.exit_code !== 0) {
+        throw new Error(block.output.trim() || `切换分支失败：${branch}`);
+      }
+      return (await buildBrief()) as unknown as T;
+    }
+    if (action === "newWorktree") {
+      const raw = String(args.branch ?? "").trim();
+      const suffix = Math.random().toString(36).slice(2, 10);
+      const branch = raw || `wt/${suffix}`;
+      if (!isSafeBranchRef(branch)) {
+        throw new Error(`无效分支名：${branch}`);
+      }
+      const destId = `${Date.now().toString(36)}-${suffix}`;
+      const block = await transport.call("terminal.run", {
+        workspace_id: ws.id,
+        command: `mkdir -p "$HOME/.legato-v2/worktrees" && git worktree add -b '${branch}' "$HOME/.legato-v2/worktrees/${destId}" HEAD && (cd "$HOME/.legato-v2/worktrees/${destId}" && pwd -P)`,
+      });
+      if (block.exit_code !== 0) {
+        throw new Error(block.output.trim() || `新建工作树失败：${branch}`);
+      }
+      const resolvedPath =
+        block.output
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .pop() ?? "";
+      return { path: resolvedPath, branch } as unknown as T;
+    }
     if (action === "view" || action === "status") {
       const st = await transport.call("git.status", { workspace_id: ws.id });
       return {
