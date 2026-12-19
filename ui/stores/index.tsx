@@ -9,6 +9,9 @@ import {
   type Approval,
   type DaemonStatus,
   type EntityReference,
+  type ExternalEditor,
+  type FilePatchPick,
+  type FuseStrategy,
   type HandoffReceipt,
   type IsolationMode,
   type Message,
@@ -147,10 +150,22 @@ export interface ComposerStore {
   selectSingleAgent: (agent: AgentInfo) => void;
   setAgentModel: (agentId: string, model: string) => void;
   setAgentReasoningEffort: (agentId: string, effort: string) => void;
+  setAgentRoleTag: (agentId: string, roleTag: string) => void;
   addReference: (ref: EntityReference) => void;
   removeReference: (kind: EntityReference["kind"], id: string) => void;
   submit: () => Promise<void>;
-  startCrossDiscuss: (sourcePrompt: string) => Promise<void>;
+  startCrossDiscuss: (sourceRunId: string, focusPrompt?: string) => Promise<void>;
+  inviteAgentToRun: (sourceRunId: string, agent: AgentInfo) => Promise<void>;
+  fuseRun: (params: {
+    sourceRunId: string;
+    strategy: FuseStrategy;
+    adoptPatchId?: string;
+    filePicks?: FilePatchPick[];
+    synthesizer?: AgentSelection;
+    instructions?: string;
+    applyImmediately?: boolean;
+  }) => Promise<void>;
+  promoteRunToDecision: (runId: string, title: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +183,7 @@ export interface RightPaneStore {
   openPatchDiff: (patchId: string) => Promise<void>;
   verifyPatch: (patchId: string, command: string) => Promise<void>;
   applyPatch: (patchId: string) => Promise<void>;
+  applyPatchHunks: (patchId: string, hunkIds: string[]) => Promise<void>;
   revertPatch: (patchId: string) => Promise<void>;
   addPatchComment: (
     patchId: string,
@@ -181,6 +197,18 @@ export interface RightPaneStore {
     agent: AgentSelection,
     commentId?: string,
   ) => Promise<void>;
+  readWorkspaceFile: (relPath: string, worktreePath?: string | null) => Promise<string | null>;
+  writeWorkspaceFile: (
+    relPath: string,
+    content: string,
+    worktreePath?: string | null,
+  ) => Promise<boolean>;
+  openInExternalEditor: (
+    editor: ExternalEditor,
+    relPath?: string,
+    worktreePath?: string | null,
+    line?: number,
+  ) => Promise<void>;
   validation: () => WorkflowValidation | null;
   validateYaml: (yaml: string) => Promise<void>;
 }
@@ -192,7 +220,11 @@ export interface RightPaneStore {
 export interface ApprovalStore {
   approvals: () => Approval[];
   pendingCount: () => number;
-  resolve: (approvalId: string, approve: boolean, comment?: string) => Promise<void>;
+  resolve: (
+    approvalId: string,
+    approve: boolean,
+    options?: { approveSimilarInThread?: boolean; comment?: string },
+  ) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +664,18 @@ export function AppProviders(props: {
         notifyError(err);
       }
     },
+    applyPatchHunks: async (patchId, hunkIds) => {
+      try {
+        await transport.call("patch.apply_hunks", {
+          patch_id: patchId,
+          hunk_ids: hunkIds,
+        });
+        await rightPaneStore.openPatchDiff(patchId);
+        toast(t("patch.appliedToast"), { kind: "success" });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
     revertPatch: async (patchId) => {
       try {
         await transport.call("patch.revert", { patch_id: patchId });
@@ -661,6 +705,53 @@ export function AppProviders(props: {
           comment_id: commentId,
           instruction,
           agent,
+        });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    readWorkspaceFile: async (relPath, worktreePath) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return null;
+      try {
+        const res = await transport.call("workspace.read_file", {
+          workspace_id: wsId,
+          rel_path: relPath,
+          worktree_path: worktreePath ?? undefined,
+        });
+        return res.content;
+      } catch (err) {
+        notifyError(err);
+        return null;
+      }
+    },
+    writeWorkspaceFile: async (relPath, content, worktreePath) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return false;
+      try {
+        await transport.call("workspace.write_file", {
+          workspace_id: wsId,
+          rel_path: relPath,
+          content,
+          worktree_path: worktreePath ?? undefined,
+        });
+        toast(t("patch.fileSavedToast", { path: relPath }), { kind: "success" });
+        return true;
+      } catch (err) {
+        notifyError(err);
+        return false;
+      }
+    },
+    openInExternalEditor: async (editor, relPath, worktreePath, line) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return;
+      try {
+        await transport.call("workspace.open_external", {
+          workspace_id: wsId,
+          editor,
+          rel_path: relPath,
+          worktree_path: worktreePath ?? undefined,
+          line,
         });
       } catch (err) {
         notifyError(err);
@@ -726,6 +817,15 @@ export function AppProviders(props: {
         updateAgentReasoningEffort(selectedAgents(), agentId, effort),
       );
     },
+    setAgentRoleTag: (agentId, roleTag) => {
+      selectedAgents.set(
+        selectedAgents().map((item) =>
+          item.agent_id === agentId
+            ? { ...item, role_tag: roleTag.trim() || undefined }
+            : item,
+        ),
+      );
+    },
     addReference: (ref) => {
       references.set(addEntityReference(references(), ref));
     },
@@ -773,11 +873,64 @@ export function AppProviders(props: {
         submitting.set(false);
       }
     },
-    startCrossDiscuss: async (sourcePrompt) => {
-      multiMode.set("discuss");
-      dagEnabled.set(false);
-      composerText.set(sourcePrompt);
-      await composerStore.submit();
+    startCrossDiscuss: async (sourceRunId, focusPrompt) => {
+      try {
+        await transport.call("run.cross_discuss", {
+          source_run_id: sourceRunId,
+          focus_prompt: focusPrompt,
+        });
+        rightPaneStore.openWithTab("discuss");
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    inviteAgentToRun: async (sourceRunId, agent) => {
+      try {
+        await transport.call("run.invite_agent", {
+          source_run_id: sourceRunId,
+          agent: {
+            agent_id: agent.id,
+            model: agent.default_model ?? undefined,
+          },
+        });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    fuseRun: async (params) => {
+      try {
+        const res = await transport.call("run.fuse", {
+          source_run_id: params.sourceRunId,
+          strategy: params.strategy,
+          adopt_patch_id: params.adoptPatchId,
+          file_picks: params.filePicks,
+          synthesizer: params.synthesizer,
+          instructions: params.instructions,
+          apply_immediately: params.applyImmediately ?? false,
+        });
+        if (res.patch) {
+          toast(t("fuse.fusedToast"), { kind: "success" });
+          await rightPaneStore.openPatchDiff(res.patch.id);
+        } else {
+          rightPaneStore.openWithTab("compare");
+        }
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    promoteRunToDecision: async (runId, title) => {
+      try {
+        await transport.call("rule.promote_from_run", {
+          run_id: runId,
+          title,
+          scope: "thread",
+          scope_id: threadStore.activeThreadId() ?? undefined,
+        });
+        await refreshRules();
+        toast(t("fuse.decisionPromotedToast"), { kind: "success" });
+      } catch (err) {
+        notifyError(err);
+      }
     },
   };
 
@@ -785,16 +938,26 @@ export function AppProviders(props: {
     approvals: () => view().approvals,
     pendingCount: () =>
       view().approvals.filter((a: Approval) => a.status === "pending").length,
-    resolve: async (approvalId, approve, comment) => {
+    resolve: async (approvalId, approve, options) => {
       try {
-        await transport.call("approval.resolve", {
+        const res = await transport.call("approval.resolve", {
           approval_id: approvalId,
           approve,
-          comment,
+          approve_similar_in_thread: options?.approveSimilarInThread ?? false,
+          comment: options?.comment,
         });
-        toast(approve ? t("approvals.approvedToast") : t("approvals.rejectedToast"), {
-          kind: approve ? "success" : "info",
-        });
+        if (approve && res.auto_resolved_ids.length > 0) {
+          toast(
+            t("approvals.batchApprovedToast", {
+              count: res.auto_resolved_ids.length,
+            }),
+            { kind: "success" },
+          );
+        } else {
+          toast(approve ? t("approvals.approvedToast") : t("approvals.rejectedToast"), {
+            kind: approve ? "success" : "info",
+          });
+        }
       } catch (err) {
         notifyError(err);
       }

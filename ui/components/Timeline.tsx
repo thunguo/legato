@@ -11,13 +11,15 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  Popover,
   Spinner,
 } from "nsh-longbridge";
 import { fontSize, fontWeight, MARKDOWN_OPTIONS, palette, radius, space } from "../design.ts";
-import type { HandoffReceipt, Patch, Run, RunNode } from "../generated/protocol.ts";
+import type { AgentInfo, HandoffReceipt, Patch, Run, RunNode } from "../generated/protocol.ts";
 import { type MessageKey, t } from "../i18n/index.ts";
 import {
   useComposer,
+  useConnection,
   useRightPane,
   useThreads,
 } from "../stores/index.tsx";
@@ -48,6 +50,7 @@ function handoffBannerText(receipt: HandoffReceipt): string {
 }
 
 function RunCard(props: { run: Run }) {
+  const conn = useConnection();
   const threads = useThreads();
   const rightPane = useRightPane();
   const composer = useComposer();
@@ -265,9 +268,48 @@ function RunCard(props: { run: Run }) {
             <Button
               size="xs"
               variant="secondary"
-              onPress={() => void composer.startCrossDiscuss(props.run.prompt)}
+              onPress={() => void composer.startCrossDiscuss(props.run.id)}
             >
               <Text>{t("timeline.enterDiscuss")}</Text>
+            </Button>
+
+            <Popover
+              placement="top"
+              align="start"
+              trigger={
+                <Button size="xs" variant="ghost">
+                  <Text>{t("fuse.inviteAgent")}</Text>
+                </Button>
+              }
+            >
+              <View style={{ width: 220, gap: space.xs }}>
+                <Each of={conn.agents()} key={(a: AgentInfo) => a.id}>
+                  {(agent: AgentInfo) => (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onPress={() => void composer.inviteAgentToRun(props.run.id, agent)}
+                    >
+                      <Text>{agent.display_name}</Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </Popover>
+          </If>
+
+          <If when={props.run.shape === "discuss" && props.run.status === "succeeded"}>
+            <Button
+              size="xs"
+              variant="secondary"
+              onPress={() =>
+                void composer.promoteRunToDecision(
+                  props.run.id,
+                  props.run.prompt.slice(0, 48),
+                )
+              }
+            >
+              <Text>{t("fuse.promoteDecision")}</Text>
             </Button>
           </If>
 

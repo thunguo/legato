@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod client;
 pub mod context_spine;
+pub mod diff_hunks;
 pub mod isolation;
 pub mod mcp;
 pub mod router;
@@ -18,13 +19,17 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use legato_protocol::{
-        AgentSelection, ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus, DaemonStatus,
-        EntityReference, ErrorCode, HandoffMode, IsolationMode, PatchCommentParams,
-        PatchDispatchFixParams, PushEvent, ReferenceKind, ReviewComment, RpcRequest, RuleCategory,
-        RuleMemory, RuleScope, RuleUpsertParams, RunShape, RunStartParams, RunStartResult,
-        RunStatus, Thread, ThreadCreateParams, ThreadGetParams, ThreadSearchParams,
-        ThreadSearchResult, ThreadSnapshot, WireFrame, Workspace, WorkspaceCreateParams,
-        WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceMode,
+        AgentSelection, ApprovalKind, ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus,
+        DaemonStatus, EntityReference, ErrorCode, FilePatchPick, FuseStrategy, HandoffMode,
+        IsolationMode, PatchApplyHunksParams, PatchApplyStatus, PatchCommentParams,
+        PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult, PushEvent, ReferenceKind,
+        ReviewComment, RpcRequest, RuleCategory, RuleMemory, RulePromoteFromRunParams, RuleScope,
+        RuleUpsertParams, RunCrossDiscussParams, RunFuseParams, RunFuseResult,
+        RunInviteAgentParams, RunShape, RunStartParams, RunStartResult, RunStatus, Thread,
+        ThreadCreateParams, ThreadGetParams, ThreadSearchParams, ThreadSearchResult,
+        ThreadSnapshot, WireFrame, Workspace, WorkspaceCreateParams, WorkspaceListFilesParams,
+        WorkspaceListFilesResult, WorkspaceMode, WorkspaceReadFileParams, WorkspaceReadFileResult,
+        WorkspaceWriteFileParams, WorkspaceWriteFileResult,
     };
     use tempfile::tempdir;
     use tokio_tungstenite::connect_async;
@@ -115,11 +120,13 @@ mod tests {
                             agent_id: "claude".to_owned(),
                             model: Some("claude-sonnet-4-6".to_owned()),
                             reasoning_effort: Some("high".to_owned()),
+                            role_tag: None,
                         },
                         AgentSelection {
                             agent_id: "codex".to_owned(),
                             model: Some("gpt-5.3-codex".to_owned()),
                             reasoning_effort: Some("medium".to_owned()),
+                            role_tag: None,
                         },
                     ],
                     isolation_mode: IsolationMode::DirectSnapshot,
@@ -249,6 +256,7 @@ mod tests {
                         agent_id: "claude".to_owned(),
                         model: Some("claude-sonnet-4-6".to_owned()),
                         reasoning_effort: None,
+                        role_tag: None,
                     }],
                     isolation_mode: IsolationMode::DirectSnapshot,
                     workflow_yaml: None,
@@ -279,6 +287,7 @@ mod tests {
                         agent_id: "claude".to_owned(),
                         model: Some("claude-sonnet-4-6".to_owned()),
                         reasoning_effort: None,
+                        role_tag: None,
                     }],
                     isolation_mode: IsolationMode::DirectSnapshot,
                     workflow_yaml: None,
@@ -305,6 +314,7 @@ mod tests {
                         agent_id: "codex".to_owned(),
                         model: Some("gpt-5.3-codex".to_owned()),
                         reasoning_effort: Some("high".to_owned()),
+                        role_tag: None,
                     }],
                     isolation_mode: IsolationMode::DirectSnapshot,
                     workflow_yaml: None,
@@ -402,6 +412,7 @@ mod tests {
                         agent_id: "codex".to_owned(),
                         model: None,
                         reasoning_effort: None,
+                        role_tag: None,
                     },
                 },
             )
@@ -508,6 +519,7 @@ nodes:
                 &ApprovalResolveParams {
                     approval_id: approval_id.clone(),
                     approve: true,
+                    approve_similar_in_thread: false,
                     comment: Some("LGTM".to_owned()),
                     chosen_node_id: None,
                 },
@@ -521,6 +533,7 @@ nodes:
                 &ApprovalResolveParams {
                     approval_id,
                     approve: true,
+                    approve_similar_in_thread: false,
                     comment: None,
                     chosen_node_id: None,
                 },
@@ -639,11 +652,13 @@ nodes:
                             agent_id: "claude".to_owned(),
                             model: None,
                             reasoning_effort: None,
+                            role_tag: Some("UX".to_owned()),
                         },
                         AgentSelection {
                             agent_id: "codex".to_owned(),
                             model: None,
                             reasoning_effort: None,
+                            role_tag: Some("Engineer".to_owned()),
                         },
                     ],
                     isolation_mode: IsolationMode::DirectSnapshot,
@@ -661,6 +676,333 @@ nodes:
             e,
             PushEvent::RunUpdated(r) if r.id == started.run.id && r.status == RunStatus::Succeeded
         )));
+        handle.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn m2_compare_cross_discuss_mix_by_file_hunk_apply_and_safe_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".github/workflows"))?;
+        std::fs::write(
+            repo.join("arch.rs"),
+            "fn part_a() {\n    let x = 1;\n}\n\n\n\n\n\n\nfn part_b() {\n    let y = 1;\n}\n",
+        )?;
+        std::fs::write(repo.join("tests.rs"), "fn test_old() { assert!(true); }\n")?;
+        std::fs::write(repo.join(".github/workflows/ci.yml"), "name: CI\n")?;
+        std::fs::write(repo.join(".env"), "SECRET=keep_out\n")?;
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@legato.local"],
+            vec!["config", "user.name", "Legato Test"],
+            vec!["add", "arch.rs", "tests.rs", ".github/workflows/ci.yml"],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()?;
+            assert!(st.success());
+        }
+
+        let handle = start_server(test_config(tmp.path(), None)).await?;
+        let client = DaemonClient::connect(&handle.socket_path).await?;
+        let mut events = client.subscribe();
+
+        let ws: Workspace = client
+            .call(
+                "workspace.create",
+                &WorkspaceCreateParams {
+                    name: "FlagshipRepo".to_owned(),
+                    root_path: repo.display().to_string(),
+                    mode: WorkspaceMode::Engineering,
+                    default_isolation: IsolationMode::WorktreeCow,
+                },
+            )
+            .await?;
+
+        // 1. Safe workspace inline read/write allows `.github/**` and blocks `.env`
+        let written: WorkspaceWriteFileResult = client
+            .call(
+                "workspace.write_file",
+                &WorkspaceWriteFileParams {
+                    workspace_id: ws.id.clone(),
+                    rel_path: ".github/workflows/ci.yml".to_owned(),
+                    content: "name: CI v2\n".to_owned(),
+                    worktree_path: None,
+                },
+            )
+            .await?;
+        assert_eq!(written.bytes_written, 12);
+        let read_back: WorkspaceReadFileResult = client
+            .call(
+                "workspace.read_file",
+                &WorkspaceReadFileParams {
+                    workspace_id: ws.id.clone(),
+                    rel_path: ".github/workflows/ci.yml".to_owned(),
+                    worktree_path: None,
+                },
+            )
+            .await?;
+        assert_eq!(read_back.content, "name: CI v2\n");
+        let blocked = client
+            .call::<_, WorkspaceReadFileResult>(
+                "workspace.read_file",
+                &WorkspaceReadFileParams {
+                    workspace_id: ws.id.clone(),
+                    rel_path: ".env".to_owned(),
+                    worktree_path: None,
+                },
+            )
+            .await;
+        assert!(matches!(blocked, Err(err) if err.code == ErrorCode::Unauthorized));
+
+        let thread: Thread = client
+            .call(
+                "thread.create",
+                &ThreadCreateParams {
+                    workspace_id: ws.id,
+                    project_id: None,
+                    title: "Compare -> Cross-Discuss -> MixByFile -> Hunk Apply".to_owned(),
+                    mode: WorkspaceMode::Engineering,
+                },
+            )
+            .await?;
+
+        // 2. Compare run creates isolated per-candidate worktrees
+        let compare: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id.clone(),
+                    prompt: "Refactor architecture and tests".to_owned(),
+                    shape: RunShape::Compare,
+                    agents: vec![
+                        AgentSelection {
+                            agent_id: "claude".to_owned(),
+                            model: None,
+                            reasoning_effort: None,
+                            role_tag: Some("Architect".to_owned()),
+                        },
+                        AgentSelection {
+                            agent_id: "codex".to_owned(),
+                            model: None,
+                            reasoning_effort: None,
+                            role_tag: Some("Tester".to_owned()),
+                        },
+                    ],
+                    isolation_mode: IsolationMode::WorktreeCow,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: vec![],
+                },
+            )
+            .await?;
+        let _ = wait_run_succeeded(&mut events, &compare.run.id).await;
+        let nodes = handle.state.store.list_run_nodes_for_run(&compare.run.id)?;
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].worktree_path.is_some());
+        assert!(nodes[1].worktree_path.is_some());
+        assert_ne!(nodes[0].worktree_path, nodes[1].worktree_path);
+
+        // 3. One-click Cross-Discuss from Compare + Invite 3rd agent + Promote Decision
+        let discussed: RunStartResult = client
+            .call(
+                "run.cross_discuss",
+                &RunCrossDiscussParams {
+                    source_run_id: compare.run.id.clone(),
+                    focus_prompt: Some("Critique modularity and edge cases".to_owned()),
+                    agents: vec![],
+                },
+            )
+            .await?;
+        let _ = wait_run_succeeded(&mut events, &discussed.run.id).await;
+        assert_eq!(discussed.run.shape, RunShape::Discuss);
+
+        let invited: RunStartResult = client
+            .call(
+                "run.invite_agent",
+                &RunInviteAgentParams {
+                    source_run_id: compare.run.id.clone(),
+                    agent: AgentSelection {
+                        agent_id: "agy".to_owned(),
+                        model: None,
+                        reasoning_effort: None,
+                        role_tag: Some("Challenger".to_owned()),
+                    },
+                    prompt: None,
+                },
+            )
+            .await?;
+        let _ = wait_run_succeeded(&mut events, &invited.run.id).await;
+
+        let promoted: RuleMemory = client
+            .call(
+                "rule.promote_from_run",
+                &RulePromoteFromRunParams {
+                    run_id: discussed.run.id.clone(),
+                    title: "Adopt modular architecture + strict tests".to_owned(),
+                    scope: RuleScope::Thread,
+                    scope_id: Some(thread.id.clone()),
+                    excerpt: None,
+                },
+            )
+            .await?;
+        assert_eq!(promoted.category, RuleCategory::Decision);
+        assert_eq!(
+            promoted.source_run_id.as_deref(),
+            Some(discussed.run.id.as_str())
+        );
+
+        // 4. MixByFile Fuse: pick `arch.rs` from Candidate A + `tests.rs` from Candidate B
+        let diff_a = "\
+diff --git a/arch.rs b/arch.rs
+--- a/arch.rs
++++ b/arch.rs
+@@ -1,3 +1,3 @@
+ fn part_a() {
+-    let x = 1;
++    let x = 10;
+ }
+@@ -10,3 +10,3 @@
+ fn part_b() {
+-    let y = 1;
++    let y = 20;
+ }
+";
+        let diff_b = "\
+diff --git a/tests.rs b/tests.rs
+--- a/tests.rs
++++ b/tests.rs
+@@ -1,1 +1,1 @@
+-fn test_old() { assert!(true); }
++fn test_new() { assert_eq!(10 + 20, 30); }
+";
+        let patch_a = handle.state.store.create_patch(
+            &compare.run.id,
+            Some(&nodes[0].id),
+            &thread.id,
+            "Candidate A (Claude)",
+            "arch.rs modified",
+            None,
+            None,
+            None,
+            diff_a,
+            &[],
+        )?;
+        let patch_b = handle.state.store.create_patch(
+            &compare.run.id,
+            Some(&nodes[1].id),
+            &thread.id,
+            "Candidate B (Codex)",
+            "tests.rs modified",
+            None,
+            None,
+            None,
+            diff_b,
+            &[],
+        )?;
+
+        let fused: RunFuseResult = client
+            .call(
+                "run.fuse",
+                &RunFuseParams {
+                    source_run_id: compare.run.id.clone(),
+                    strategy: FuseStrategy::MixByFile,
+                    adopt_patch_id: None,
+                    file_picks: vec![
+                        FilePatchPick {
+                            file_path: "arch.rs".to_owned(),
+                            patch_id: patch_a.id.clone(),
+                        },
+                        FilePatchPick {
+                            file_path: "tests.rs".to_owned(),
+                            patch_id: patch_b.id.clone(),
+                        },
+                    ],
+                    synthesizer: None,
+                    instructions: None,
+                    apply_immediately: false,
+                },
+            )
+            .await?;
+        let fused_patch = fused.patch.ok_or("missing fused patch")?;
+        assert_eq!(fused_patch.files_changed.len(), 2);
+
+        // 5. Hunk-level selective apply: inspect hunks and apply ONLY arch.rs#1 (y = 20) + tests.rs#0
+        let diff_res: PatchGetDiffResult = client
+            .call(
+                "patch.get_diff",
+                &PatchGetDiffParams {
+                    patch_id: fused_patch.id.clone(),
+                },
+            )
+            .await?;
+        assert_eq!(diff_res.files.len(), 2);
+        assert_eq!(diff_res.files[0].hunks.len(), 2);
+
+        let hunk_applied: legato_protocol::Patch = client
+            .call(
+                "patch.apply_hunks",
+                &PatchApplyHunksParams {
+                    patch_id: fused_patch.id,
+                    hunk_ids: vec!["arch.rs#1".to_owned(), "tests.rs#0".to_owned()],
+                },
+            )
+            .await?;
+        assert_eq!(hunk_applied.apply_status, PatchApplyStatus::Applied);
+
+        let arch_final = std::fs::read_to_string(repo.join("arch.rs"))?;
+        assert!(
+            arch_final.contains("let x = 1;"),
+            "unselected hunk #0 must remain untouched"
+        );
+        assert!(
+            arch_final.contains("let y = 20;"),
+            "selected hunk #1 must be applied"
+        );
+        let tests_final = std::fs::read_to_string(repo.join("tests.rs"))?;
+        assert!(tests_final.contains("test_new"));
+
+        // 6. Linear Shift+Cmd+Enter batch approval (`approve_similar_in_thread`)
+        let a1 = handle.state.store.create_approval(
+            &compare.run.id,
+            None,
+            &thread.id,
+            ApprovalKind::Permission,
+            "Run cargo test",
+            "Allow running cargo test",
+            "FlagshipRepo · main",
+            "{}",
+        )?;
+        let a2 = handle.state.store.create_approval(
+            &compare.run.id,
+            None,
+            &thread.id,
+            ApprovalKind::Permission,
+            "Run cargo clippy",
+            "Allow running cargo clippy",
+            "FlagshipRepo · main",
+            "{}",
+        )?;
+        let batch_res: ApprovalResolveResult = client
+            .call(
+                "approval.resolve",
+                &ApprovalResolveParams {
+                    approval_id: a1.id,
+                    approve: true,
+                    approve_similar_in_thread: true,
+                    comment: None,
+                    chosen_node_id: None,
+                },
+            )
+            .await?;
+        assert_eq!(batch_res.auto_resolved_ids, vec![a2.id]);
+        assert_eq!(handle.state.store.count_pending_approvals()?, 0);
+
         handle.shutdown().await;
         Ok(())
     }

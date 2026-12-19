@@ -62,6 +62,34 @@ export type HandoffMode = "hot_resume" | "cross_agent_packet" | "fresh";
 export type SetupAction = "install" | "login";
 export type SetupStage = "running" | "succeeded" | "failed";
 export type ReferenceKind = "file" | "thread" | "patch" | "rule";
+export type ExternalEditor = "cursor" | "vscode" | "zed" | "finder";
+export type FuseStrategy = "adopt_candidate" | "mix_by_file" | "agent_synthesize";
+
+export interface DiffHunk {
+  hunk_id: string;
+  file_path: string;
+  header: string;
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  additions: number;
+  deletions: number;
+  lines: string[];
+}
+
+export interface DiffFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  hunks: DiffHunk[];
+}
+
+export interface FilePatchPick {
+  file_path: string;
+  patch_id: string;
+}
 
 export interface EntityReference {
   kind: ReferenceKind;
@@ -334,6 +362,7 @@ export interface AgentSelection {
   agent_id: string;
   model?: string;
   reasoning_effort?: string;
+  role_tag?: string;
 }
 
 export interface DaemonStatus {
@@ -507,12 +536,14 @@ export interface ApprovalListResult {
 export interface ApprovalResolveParams {
   approval_id: string;
   approve: boolean;
+  approve_similar_in_thread?: boolean;
   comment?: string;
   chosen_node_id?: string;
 }
 
 export interface ApprovalResolveResult {
   approval: Approval;
+  auto_resolved_ids: string[];
 }
 
 export interface RuleListParams {
@@ -566,7 +597,85 @@ export interface PatchGetDiffParams {
 export interface PatchGetDiffResult {
   patch: Patch;
   diff_text: string;
+  files: DiffFile[];
   comments: ReviewComment[];
+}
+
+export interface PatchApplyHunksParams {
+  patch_id: string;
+  hunk_ids: string[];
+}
+
+export interface RunCrossDiscussParams {
+  source_run_id: string;
+  focus_prompt?: string;
+  agents?: AgentSelection[];
+}
+
+export interface RunInviteAgentParams {
+  source_run_id: string;
+  agent: AgentSelection;
+  prompt?: string;
+}
+
+export interface RunFuseParams {
+  source_run_id: string;
+  strategy: FuseStrategy;
+  adopt_patch_id?: string;
+  file_picks?: FilePatchPick[];
+  synthesizer?: AgentSelection;
+  instructions?: string;
+  apply_immediately?: boolean;
+}
+
+export interface RunFuseResult {
+  strategy: FuseStrategy;
+  patch?: Patch;
+  run?: RunStartResult;
+}
+
+export interface RulePromoteFromRunParams {
+  run_id: string;
+  title: string;
+  scope: RuleScope;
+  scope_id?: string;
+  excerpt?: string;
+}
+
+export interface WorkspaceReadFileParams {
+  workspace_id: string;
+  rel_path: string;
+  worktree_path?: string;
+}
+
+export interface WorkspaceReadFileResult {
+  rel_path: string;
+  content: string;
+}
+
+export interface WorkspaceWriteFileParams {
+  workspace_id: string;
+  rel_path: string;
+  content: string;
+  worktree_path?: string;
+}
+
+export interface WorkspaceWriteFileResult {
+  rel_path: string;
+  bytes_written: number;
+}
+
+export interface WorkspaceOpenExternalParams {
+  workspace_id: string;
+  editor: ExternalEditor;
+  rel_path?: string;
+  worktree_path?: string;
+  line?: number;
+}
+
+export interface WorkspaceOpenExternalResult {
+  launched: boolean;
+  target_path: string;
 }
 
 export interface PatchVerifyParams {
@@ -651,6 +760,9 @@ export interface RpcMethodMap {
   "workspace.list": { params: Record<string, never>; result: WorkspaceListResult };
   "workspace.create": { params: WorkspaceCreateParams; result: Workspace };
   "workspace.list_files": { params: WorkspaceListFilesParams; result: WorkspaceListFilesResult };
+  "workspace.read_file": { params: WorkspaceReadFileParams; result: WorkspaceReadFileResult };
+  "workspace.write_file": { params: WorkspaceWriteFileParams; result: WorkspaceWriteFileResult };
+  "workspace.open_external": { params: WorkspaceOpenExternalParams; result: WorkspaceOpenExternalResult };
   "project.create": { params: ProjectCreateParams; result: Project };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };
   "thread.create": { params: ThreadCreateParams; result: Thread };
@@ -658,10 +770,14 @@ export interface RpcMethodMap {
   "thread.search": { params: ThreadSearchParams; result: ThreadSearchResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
+  "run.cross_discuss": { params: RunCrossDiscussParams; result: RunStartResult };
+  "run.invite_agent": { params: RunInviteAgentParams; result: RunStartResult };
+  "run.fuse": { params: RunFuseParams; result: RunFuseResult };
   "approval.list": { params: ApprovalListParams; result: ApprovalListResult };
   "approval.resolve": { params: ApprovalResolveParams; result: ApprovalResolveResult };
   "rule.list": { params: RuleListParams; result: RuleListResult };
   "rule.upsert": { params: RuleUpsertParams; result: RuleMemory };
+  "rule.promote_from_run": { params: RulePromoteFromRunParams; result: RuleMemory };
   "rule.delete": { params: RuleDeleteParams; result: RuleDeleteResult };
   "workflow.validate": { params: WorkflowValidateParams; result: WorkflowValidateResult };
   "workflow.save": { params: WorkflowSaveParams; result: WorkflowRecord };
@@ -670,6 +786,7 @@ export interface RpcMethodMap {
   "agent.probe": { params: Record<string, never>; result: AgentListResult };
   "agent.setup": { params: AgentSetupParams; result: AgentSetupResult };
   "patch.get_diff": { params: PatchGetDiffParams; result: PatchGetDiffResult };
+  "patch.apply_hunks": { params: PatchApplyHunksParams; result: Patch };
   "patch.verify": { params: PatchVerifyParams; result: Patch };
   "patch.apply": { params: PatchApplyParams; result: Patch };
   "patch.revert": { params: PatchRevertParams; result: Patch };

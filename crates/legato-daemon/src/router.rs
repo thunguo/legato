@@ -5,18 +5,23 @@ use std::time::{Duration, Instant};
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentListResult, AgentSetupParams, AgentSetupResult, ApprovalListParams, ApprovalListResult,
-    ApprovalResolveParams, ApprovalResolveResult, DaemonHelloParams, DaemonHelloResult,
-    DaemonStatus, EntityReference, ErrorCode, IsolationMode, PROTOCOL_VERSION, PatchApplyParams,
-    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult,
-    PatchRevertParams, PatchVerifyParams, ProjectCreateParams, PushEvent, ReferenceKind, RpcError,
-    RpcRequest, RpcResponse, RuleDeleteParams, RuleDeleteResult, RuleListParams, RuleListResult,
-    RuleUpsertParams, RunCancelParams, RunCancelResult, RunShape, RunStartParams,
-    ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams, SnapshotListResult,
-    SnapshotRestoreParams, ThreadCreateParams, ThreadGetParams, ThreadListParams, ThreadListResult,
-    ThreadSearchParams, ThreadSearchResult, ThreadSnapshot, WorkflowDef, WorkflowListResult,
-    WorkflowSaveParams, WorkflowValidateParams, WorkflowValidateResult, WorkspaceCreateParams,
-    WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
+    AgentListResult, AgentSelection, AgentSetupParams, AgentSetupResult, ApprovalListParams,
+    ApprovalListResult, ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus,
+    DaemonHelloParams, DaemonHelloResult, DaemonStatus, EntityReference, ErrorCode, FuseStrategy,
+    IsolationMode, PROTOCOL_VERSION, PatchApplyHunksParams, PatchApplyParams, PatchCommentParams,
+    PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult, PatchRevertParams,
+    PatchVerifyParams, ProjectCreateParams, PushEvent, ReferenceKind, RpcError, RpcRequest,
+    RpcResponse, RuleCategory, RuleDeleteParams, RuleDeleteResult, RuleListParams, RuleListResult,
+    RulePromoteFromRunParams, RuleUpsertParams, RunCancelParams, RunCancelResult,
+    RunCrossDiscussParams, RunFuseParams, RunFuseResult, RunInviteAgentParams, RunShape,
+    RunStartParams, ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams,
+    SnapshotListResult, SnapshotRestoreParams, ThreadCreateParams, ThreadGetParams,
+    ThreadListParams, ThreadListResult, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot,
+    WorkflowDef, WorkflowListResult, WorkflowSaveParams, WorkflowValidateParams,
+    WorkflowValidateResult, WorkspaceCreateParams, WorkspaceListFilesParams,
+    WorkspaceListFilesResult, WorkspaceListResult, WorkspaceOpenExternalParams,
+    WorkspaceOpenExternalResult, WorkspaceReadFileParams, WorkspaceReadFileResult,
+    WorkspaceWriteFileParams, WorkspaceWriteFileResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,8 +29,11 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 use crate::adapter::{AgentRegistry, run_setup_command_streaming};
+use crate::diff_hunks::{extract_file_diff_section, parse_unified_diff};
 use crate::isolation::{
-    apply_patch_to_workspace, restore_snapshot, revert_patch_in_workspace, verify_patch_command,
+    apply_patch_hunks_to_workspace, apply_patch_to_workspace, open_in_external_editor,
+    read_safe_workspace_file, restore_snapshot, revert_patch_in_workspace, verify_patch_command,
+    write_safe_workspace_file,
 };
 use crate::run_engine::RunEngine;
 use crate::sandbox::list_safe_workspace_files;
@@ -184,6 +192,59 @@ impl DaemonState {
                 .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
                 encode_result(WorkspaceListFilesResult { files })
             }
+            "workspace.read_file" => {
+                let p: WorkspaceReadFileParams = decode_params(params)?;
+                let base = self
+                    .resolve_workspace_or_worktree(&p.workspace_id, p.worktree_path.as_deref())?;
+                let rel = p.rel_path.clone();
+                let content =
+                    tokio::task::spawn_blocking(move || read_safe_workspace_file(&base, &rel))
+                        .await
+                        .map_err(|err| {
+                            RpcError::new(ErrorCode::InternalError, err.to_string())
+                        })??;
+                encode_result(WorkspaceReadFileResult {
+                    rel_path: p.rel_path,
+                    content,
+                })
+            }
+            "workspace.write_file" => {
+                let p: WorkspaceWriteFileParams = decode_params(params)?;
+                let base = self
+                    .resolve_workspace_or_worktree(&p.workspace_id, p.worktree_path.as_deref())?;
+                let rel = p.rel_path.clone();
+                let body = p.content;
+                let bytes_written = tokio::task::spawn_blocking(move || {
+                    write_safe_workspace_file(&base, &rel, &body)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                encode_result(WorkspaceWriteFileResult {
+                    rel_path: p.rel_path,
+                    bytes_written,
+                })
+            }
+            "workspace.open_external" => {
+                let p: WorkspaceOpenExternalParams = decode_params(params)?;
+                let base = self
+                    .resolve_workspace_or_worktree(&p.workspace_id, p.worktree_path.as_deref())?;
+                let target = match &p.rel_path {
+                    Some(rel) if !rel.trim().is_empty() => base.join(rel),
+                    _ => base,
+                };
+                let target_str = target.display().to_string();
+                let editor = p.editor;
+                let line = p.line;
+                let launched = tokio::task::spawn_blocking(move || {
+                    open_in_external_editor(editor, &target, line)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                encode_result(WorkspaceOpenExternalResult {
+                    launched,
+                    target_path: target_str,
+                })
+            }
             "project.create" => {
                 let p: ProjectCreateParams = decode_params(params)?;
                 let proj = self
@@ -278,6 +339,110 @@ impl DaemonState {
                     status,
                 })
             }
+            "run.cross_discuss" => {
+                let p: RunCrossDiscussParams = decode_params(params)?;
+                let source_run = self
+                    .store
+                    .get_run(&p.source_run_id)
+                    .map_err(RpcError::from)?;
+                let source_nodes = self
+                    .store
+                    .list_run_nodes_for_run(&p.source_run_id)
+                    .map_err(RpcError::from)?;
+                let source_patches = self
+                    .store
+                    .list_patches_for_run(&p.source_run_id)
+                    .map_err(RpcError::from)?;
+
+                let agents = if !p.agents.is_empty() {
+                    p.agents
+                } else {
+                    source_nodes
+                        .iter()
+                        .filter_map(|n| {
+                            n.agent_id.as_ref().map(|aid| AgentSelection {
+                                agent_id: aid.clone(),
+                                model: n.model.clone(),
+                                reasoning_effort: None,
+                                role_tag: Some(n.label.clone()),
+                            })
+                        })
+                        .collect()
+                };
+
+                let mut dossier = String::new();
+                dossier.push_str("Cross-critique the independent candidate solutions below, identify concrete pros/cons, and converge on the strongest plan.\n\n");
+                if let Some(focus) = &p.focus_prompt
+                    && !focus.trim().is_empty()
+                {
+                    dossier.push_str(&format!("Focus: {}\n\n", focus.trim()));
+                }
+                dossier.push_str(&format!("Original task: {}\n\n", source_run.prompt));
+                for node in &source_nodes {
+                    let excerpt: String = node.output_md.chars().take(800).collect();
+                    dossier.push_str(&format!("### {}\n{}\n\n", node.label, excerpt));
+                }
+                for patch in &source_patches {
+                    dossier.push_str(&format!(
+                        "- Patch `{}` ({}): {}\n",
+                        patch.title, patch.id, patch.summary
+                    ));
+                }
+
+                let refs: Vec<EntityReference> = source_patches
+                    .iter()
+                    .map(|patch| EntityReference {
+                        kind: ReferenceKind::Patch,
+                        id: patch.id.clone(),
+                        label: patch.title.clone(),
+                    })
+                    .collect();
+
+                let result = self
+                    .run_engine
+                    .start_run(RunStartParams {
+                        thread_id: source_run.thread_id,
+                        prompt: dossier,
+                        shape: RunShape::Discuss,
+                        agents,
+                        isolation_mode: IsolationMode::ReadOnly,
+                        workflow_yaml: None,
+                        workflow_def_id: None,
+                        references: refs,
+                    })
+                    .await?;
+                encode_result(result)
+            }
+            "run.invite_agent" => {
+                let p: RunInviteAgentParams = decode_params(params)?;
+                let source_run = self
+                    .store
+                    .get_run(&p.source_run_id)
+                    .map_err(RpcError::from)?;
+                let prompt = p
+                    .prompt
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| source_run.prompt.clone());
+                let result = self
+                    .run_engine
+                    .start_run(RunStartParams {
+                        thread_id: source_run.thread_id,
+                        prompt,
+                        shape: RunShape::Single,
+                        agents: vec![p.agent],
+                        isolation_mode: source_run.isolation_mode,
+                        workflow_yaml: None,
+                        workflow_def_id: None,
+                        references: vec![],
+                    })
+                    .await?;
+                encode_result(result)
+            }
+            "run.fuse" => {
+                let p: RunFuseParams = decode_params(params)?;
+                let result = self.handle_run_fuse(p).await?;
+                encode_result(result)
+            }
             "approval.list" => {
                 let p: ApprovalListParams = if params.is_null() {
                     ApprovalListParams::default()
@@ -303,7 +468,38 @@ impl DaemonState {
                 self.run_engine
                     .notify_approval_resolved(&approval.id, p.approve)
                     .await;
-                encode_result(ApprovalResolveResult { approval })
+
+                // Optional Linear-style Shift+Cmd+Enter: auto-approve similar pending items in same thread.
+                let mut auto_resolved_ids = Vec::new();
+                if p.approve && p.approve_similar_in_thread {
+                    let peers = self
+                        .store
+                        .list_approvals(Some(ApprovalStatus::Pending), Some(&approval.thread_id))
+                        .map_err(RpcError::from)?;
+                    for peer in peers {
+                        if peer.id != approval.id
+                            && peer.kind == approval.kind
+                            && let Ok(resolved_peer) = self.store.resolve_approval(
+                                &peer.id,
+                                true,
+                                r#"{"auto_resolved_by":"approve_similar_in_thread"}"#,
+                                "user",
+                            )
+                        {
+                            self.run_engine
+                                .emit(PushEvent::ApprovalChanged(resolved_peer.clone()));
+                            self.run_engine
+                                .notify_approval_resolved(&resolved_peer.id, true)
+                                .await;
+                            auto_resolved_ids.push(resolved_peer.id);
+                        }
+                    }
+                }
+
+                encode_result(ApprovalResolveResult {
+                    approval,
+                    auto_resolved_ids,
+                })
             }
             "rule.list" => {
                 let p: RuleListParams = if params.is_null() {
@@ -330,6 +526,29 @@ impl DaemonState {
                         &p.content_md,
                         p.pinned,
                         None,
+                    )
+                    .map_err(RpcError::from)?;
+                encode_result(rule)
+            }
+            "rule.promote_from_run" => {
+                let p: RulePromoteFromRunParams = decode_params(params)?;
+                let run = self.store.get_run(&p.run_id).map_err(RpcError::from)?;
+                let content = p
+                    .excerpt
+                    .filter(|s| !s.trim().is_empty())
+                    .or(run.summary_md)
+                    .unwrap_or_else(|| run.prompt.clone());
+                let rule = self
+                    .store
+                    .upsert_rule(
+                        None,
+                        p.scope,
+                        p.scope_id.as_deref(),
+                        RuleCategory::Decision,
+                        &p.title,
+                        &content,
+                        true,
+                        Some(&run.id),
                     )
                     .map_err(RpcError::from)?;
                 encode_result(rule)
@@ -439,6 +658,7 @@ impl DaemonState {
                     .get_blob(&patch.diff_blob_hash)
                     .map_err(RpcError::from)?;
                 let diff_text = String::from_utf8_lossy(&bytes).into_owned();
+                let files = parse_unified_diff(&diff_text);
                 let comments = self
                     .store
                     .list_review_comments(&p.patch_id)
@@ -446,8 +666,25 @@ impl DaemonState {
                 encode_result(PatchGetDiffResult {
                     patch,
                     diff_text,
+                    files,
                     comments,
                 })
+            }
+            "patch.apply_hunks" => {
+                let p: PatchApplyHunksParams = decode_params(params)?;
+                let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
+                let ws_root = self.workspace_root_for_thread(&patch.thread_id)?;
+                let store = self.store.clone();
+                let patch_id = p.patch_id;
+                let hunk_ids = p.hunk_ids;
+                let applied = tokio::task::spawn_blocking(move || {
+                    apply_patch_hunks_to_workspace(&store, &patch_id, &hunk_ids, &ws_root)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                self.run_engine
+                    .emit(PushEvent::PatchUpdated(applied.clone()));
+                encode_result(applied)
             }
             "patch.verify" => {
                 let p: PatchVerifyParams = decode_params(params)?;
@@ -586,6 +823,197 @@ impl DaemonState {
             .get_workspace(&thread.workspace_id)
             .map_err(RpcError::from)?;
         Ok(PathBuf::from(ws.root_path))
+    }
+
+    fn resolve_workspace_or_worktree(
+        &self,
+        workspace_id: &str,
+        worktree_path: Option<&str>,
+    ) -> Result<PathBuf, RpcError> {
+        if let Some(wt) = worktree_path {
+            let wt_path = PathBuf::from(wt);
+            let managed_wt = self.runtime_info.home_dir.join("worktrees");
+            let managed_sb = self.runtime_info.home_dir.join("sandboxes");
+            if wt_path.is_dir()
+                && (wt_path.starts_with(&managed_wt) || wt_path.starts_with(&managed_sb))
+            {
+                return Ok(wt_path);
+            }
+        }
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(RpcError::from)?;
+        Ok(PathBuf::from(ws.root_path))
+    }
+
+    async fn handle_run_fuse(
+        self: &Arc<Self>,
+        p: RunFuseParams,
+    ) -> Result<RunFuseResult, RpcError> {
+        let source_run = self
+            .store
+            .get_run(&p.source_run_id)
+            .map_err(RpcError::from)?;
+        let ws_root = self.workspace_root_for_thread(&source_run.thread_id)?;
+
+        match p.strategy {
+            FuseStrategy::AdoptCandidate => {
+                let patch_id = p.adopt_patch_id.ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "adopt_candidate requires adopt_patch_id",
+                    )
+                })?;
+                let patch = if p.apply_immediately {
+                    let store = self.store.clone();
+                    let pid = patch_id.clone();
+                    let applied = tokio::task::spawn_blocking(move || {
+                        apply_patch_to_workspace(&store, &pid, &ws_root)
+                    })
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    self.run_engine
+                        .emit(PushEvent::PatchUpdated(applied.clone()));
+                    applied
+                } else {
+                    self.store.get_patch(&patch_id).map_err(RpcError::from)?
+                };
+                Ok(RunFuseResult {
+                    strategy: FuseStrategy::AdoptCandidate,
+                    patch: Some(patch),
+                    run: None,
+                })
+            }
+            FuseStrategy::MixByFile => {
+                if p.file_picks.is_empty() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "mix_by_file requires at least one file pick",
+                    ));
+                }
+                let mut combined_diff = String::new();
+                let mut summaries = Vec::new();
+
+                for pick in &p.file_picks {
+                    let candidate = self
+                        .store
+                        .get_patch(&pick.patch_id)
+                        .map_err(RpcError::from)?;
+                    let bytes = self
+                        .store
+                        .get_blob(&candidate.diff_blob_hash)
+                        .map_err(RpcError::from)?;
+                    let diff_str = String::from_utf8_lossy(&bytes);
+                    let Some((section, summary)) =
+                        extract_file_diff_section(&diff_str, &pick.file_path)
+                    else {
+                        return Err(RpcError::new(
+                            ErrorCode::NotFound,
+                            format!(
+                                "file '{}' not found in candidate patch '{}'",
+                                pick.file_path, pick.patch_id
+                            ),
+                        ));
+                    };
+                    combined_diff.push_str(&section);
+                    summaries.push(summary);
+                }
+
+                let fused = self
+                    .store
+                    .create_patch(
+                        &source_run.id,
+                        None,
+                        &source_run.thread_id,
+                        &format!("Fused Patch ({} files)", summaries.len()),
+                        &format!("Mixed {} file(s) from candidate patches", summaries.len()),
+                        None,
+                        None,
+                        None,
+                        &combined_diff,
+                        &summaries,
+                    )
+                    .map_err(RpcError::from)?;
+                self.run_engine.emit(PushEvent::PatchUpdated(fused.clone()));
+
+                let final_patch = if p.apply_immediately {
+                    let store = self.store.clone();
+                    let pid = fused.id.clone();
+                    let applied = tokio::task::spawn_blocking(move || {
+                        apply_patch_to_workspace(&store, &pid, &ws_root)
+                    })
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    self.run_engine
+                        .emit(PushEvent::PatchUpdated(applied.clone()));
+                    applied
+                } else {
+                    fused
+                };
+
+                Ok(RunFuseResult {
+                    strategy: FuseStrategy::MixByFile,
+                    patch: Some(final_patch),
+                    run: None,
+                })
+            }
+            FuseStrategy::AgentSynthesize => {
+                let synthesizer = p.synthesizer.ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "agent_synthesize requires a synthesizer agent",
+                    )
+                })?;
+                let nodes = self
+                    .store
+                    .list_run_nodes_for_run(&p.source_run_id)
+                    .map_err(RpcError::from)?;
+                let patches = self
+                    .store
+                    .list_patches_for_run(&p.source_run_id)
+                    .map_err(RpcError::from)?;
+
+                let mut prompt = String::new();
+                prompt.push_str("Synthesize the strongest unified solution from these candidate outputs and patches.\n\n");
+                if let Some(inst) = &p.instructions
+                    && !inst.trim().is_empty()
+                {
+                    prompt.push_str(&format!("Synthesis instructions: {}\n\n", inst.trim()));
+                }
+                for node in &nodes {
+                    let excerpt: String = node.output_md.chars().take(800).collect();
+                    prompt.push_str(&format!("### {}\n{}\n\n", node.label, excerpt));
+                }
+                let refs: Vec<EntityReference> = patches
+                    .iter()
+                    .map(|patch| EntityReference {
+                        kind: ReferenceKind::Patch,
+                        id: patch.id.clone(),
+                        label: patch.title.clone(),
+                    })
+                    .collect();
+
+                let started = self
+                    .run_engine
+                    .start_run(RunStartParams {
+                        thread_id: source_run.thread_id,
+                        prompt,
+                        shape: RunShape::Single,
+                        agents: vec![synthesizer],
+                        isolation_mode: IsolationMode::WorktreeCow,
+                        workflow_yaml: None,
+                        workflow_def_id: None,
+                        references: refs,
+                    })
+                    .await?;
+                Ok(RunFuseResult {
+                    strategy: FuseStrategy::AgentSynthesize,
+                    patch: None,
+                    run: Some(started),
+                })
+            }
+        }
     }
 }
 

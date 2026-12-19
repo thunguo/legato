@@ -4,12 +4,15 @@ use std::process::Command;
 
 use legato_db::Store;
 use legato_protocol::{
-    ErrorCode, Patch, PatchApplyStatus, PatchFileSummary, RpcError, SnapshotRestoreResult,
-    VerificationStatus,
+    ErrorCode, ExternalEditor, Patch, PatchApplyStatus, PatchFileSummary, RpcError,
+    SnapshotRestoreResult, VerificationStatus,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox::{is_safe_workspace_rel_path, list_safe_workspace_files};
+use crate::diff_hunks::filter_unified_diff_by_hunks;
+use crate::sandbox::{
+    is_safe_workspace_rel_path, list_safe_workspace_files, stays_within_workspace,
+};
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB per file cap for snapshots
 
@@ -31,6 +34,7 @@ pub struct WorktreeLease {
     pub repo_root: PathBuf,
     pub worktree_path: PathBuf,
     pub base_ref: Option<String>,
+    pub is_git_worktree: bool,
 }
 
 /// Capture an atomic SHA-256 content-addressed snapshot of safe workspace files.
@@ -249,16 +253,244 @@ pub fn prepare_worktree(
         repo_root: repo_root.to_path_buf(),
         worktree_path,
         base_ref,
+        is_git_worktree: true,
     })
 }
 
-/// Remove a managed Git Worktree cleanly.
+/// Prepare an isolated execution slot:
+/// - Git repos: managed `git worktree` (preserving safe dirty files)
+/// - Non-Git folders: APFS zero-copy CoW clone (`cp -Rc` on macOS) or safe file copy
+pub fn prepare_isolated_slot(
+    home_dir: &Path,
+    workspace_root: &Path,
+    slot_id: &str,
+) -> Result<WorktreeLease, RpcError> {
+    if git_head_sha(workspace_root).is_some() {
+        return prepare_worktree(home_dir, workspace_root, slot_id);
+    }
+
+    let clones_dir = home_dir.join("sandboxes");
+    std::fs::create_dir_all(&clones_dir)
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+    let sandbox_path = clones_dir.join(slot_id);
+    if sandbox_path.exists() {
+        let _ = std::fs::remove_dir_all(&sandbox_path);
+    }
+    std::fs::create_dir_all(&sandbox_path)
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+
+    let safe_files = list_safe_workspace_files(workspace_root, None, 500);
+    for rel in safe_files {
+        let src = workspace_root.join(&rel);
+        let dst = sandbox_path.join(&rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Try APFS zero-copy clonefile (`cp -c`), falling back to regular copy.
+            let cloned = Command::new("cp")
+                .args(["-c"])
+                .arg(&src)
+                .arg(&dst)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !cloned {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    Ok(WorktreeLease {
+        repo_root: workspace_root.to_path_buf(),
+        worktree_path: sandbox_path,
+        base_ref: None,
+        is_git_worktree: false,
+    })
+}
+
+/// Remove a managed Git Worktree or APFS CoW sandbox cleanly.
 pub fn cleanup_worktree(lease: &WorktreeLease) {
-    let _ = Command::new("git")
-        .args(["worktree", "remove", "--force"])
-        .arg(&lease.worktree_path)
-        .current_dir(&lease.repo_root)
+    if lease.is_git_worktree {
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&lease.worktree_path)
+            .current_dir(&lease.repo_root)
+            .output();
+    } else {
+        let _ = std::fs::remove_dir_all(&lease.worktree_path);
+    }
+}
+
+/// Apply ONLY selected hunks (`hunk_ids`) of a stored `Patch` into the workspace.
+pub fn apply_patch_hunks_to_workspace(
+    store: &Store,
+    patch_id: &str,
+    hunk_ids: &[String],
+    workspace_root: &Path,
+) -> Result<Patch, RpcError> {
+    let patch = store.get_patch(patch_id).map_err(RpcError::from)?;
+    let diff_bytes = store
+        .get_blob(&patch.diff_blob_hash)
+        .map_err(RpcError::from)?;
+    let full_diff = String::from_utf8_lossy(&diff_bytes);
+    let filtered = filter_unified_diff_by_hunks(&full_diff, hunk_ids);
+    if filtered.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "no matching hunks selected for apply",
+        ));
+    }
+
+    apply_raw_diff_to_workspace(patch_id, filtered.as_bytes(), workspace_root)?;
+    store
+        .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
+        .map_err(RpcError::from)
+}
+
+/// Read a workspace (or worktree) file after strict sandbox validation.
+pub fn read_safe_workspace_file(base_root: &Path, rel_path: &str) -> Result<String, RpcError> {
+    let rel = Path::new(rel_path);
+    if !is_safe_workspace_rel_path(rel) {
+        return Err(RpcError::new(
+            ErrorCode::Unauthorized,
+            format!("path '{rel_path}' is blocked by workspace safety policy"),
+        ));
+    }
+    let full = base_root.join(rel);
+    if !full.is_file() {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("file not found: {rel_path}"),
+        ));
+    }
+    if !stays_within_workspace(base_root, &full) {
+        return Err(RpcError::new(
+            ErrorCode::Unauthorized,
+            format!("path '{rel_path}' escapes workspace boundary"),
+        ));
+    }
+    std::fs::read_to_string(&full).map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))
+}
+
+/// Write a workspace (or worktree) file after strict sandbox validation (for light inline edit + Cmd+S).
+pub fn write_safe_workspace_file(
+    base_root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<usize, RpcError> {
+    let rel = Path::new(rel_path);
+    if !is_safe_workspace_rel_path(rel) {
+        return Err(RpcError::new(
+            ErrorCode::Unauthorized,
+            format!("path '{rel_path}' is blocked by workspace safety policy"),
+        ));
+    }
+    let full = base_root.join(rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+    }
+    // Verify parent stays inside workspace before writing.
+    if let Some(parent) = full.parent()
+        && !stays_within_workspace(base_root, parent)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Unauthorized,
+            format!("path '{rel_path}' escapes workspace boundary"),
+        ));
+    }
+    std::fs::write(&full, content.as_bytes())
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+    Ok(content.len())
+}
+
+/// Open a workspace or worktree file in Cursor, VS Code, Zed, or Finder at an optional line number.
+pub fn open_in_external_editor(
+    editor: ExternalEditor,
+    target_path: &Path,
+    line: Option<u32>,
+) -> Result<bool, RpcError> {
+    let path_str = target_path.display().to_string();
+    let with_line = match line {
+        Some(ln) if ln > 0 => format!("{path_str}:{ln}"),
+        _ => path_str.clone(),
+    };
+
+    let launched = match editor {
+        ExternalEditor::Cursor => Command::new("cursor")
+            .args(["-g", &with_line])
+            .spawn()
+            .or_else(|_| {
+                Command::new("open")
+                    .args(["-a", "Cursor", &path_str])
+                    .spawn()
+            })
+            .is_ok(),
+        ExternalEditor::Vscode => Command::new("code")
+            .args(["-g", &with_line])
+            .spawn()
+            .or_else(|_| {
+                Command::new("open")
+                    .args(["-a", "Visual Studio Code", &path_str])
+                    .spawn()
+            })
+            .is_ok(),
+        ExternalEditor::Zed => Command::new("zed")
+            .arg(&with_line)
+            .spawn()
+            .or_else(|_| Command::new("open").args(["-a", "Zed", &path_str]).spawn())
+            .is_ok(),
+        ExternalEditor::Finder => Command::new("open").args(["-R", &path_str]).spawn().is_ok(),
+    };
+
+    Ok(launched)
+}
+
+fn apply_raw_diff_to_workspace(
+    patch_id: &str,
+    diff_bytes: &[u8],
+    workspace_root: &Path,
+) -> Result<(), RpcError> {
+    let tmp_patch = std::env::temp_dir().join(format!("legato_hunk_{patch_id}.patch"));
+    std::fs::write(&tmp_patch, diff_bytes)
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+
+    let check = Command::new("git")
+        .args(["apply", "--check"])
+        .arg(&tmp_patch)
+        .current_dir(workspace_root)
         .output();
+
+    let res = match check {
+        Ok(out) if out.status.success() => {
+            let applied = Command::new("git")
+                .args(["apply"])
+                .arg(&tmp_patch)
+                .current_dir(workspace_root)
+                .output();
+            match applied {
+                Ok(a) if a.status.success() => Ok(()),
+                Ok(a) => Err(RpcError::new(
+                    ErrorCode::PatchApplyConflict,
+                    String::from_utf8_lossy(&a.stderr).into_owned(),
+                )),
+                Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
+            }
+        }
+        Ok(out) => Err(RpcError::new(
+            ErrorCode::PatchApplyConflict,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )),
+        Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
+    };
+
+    let _ = std::fs::remove_file(&tmp_patch);
+    res
 }
 
 /// Apply a stored `Patch` into the workspace using `git apply --check` + `git apply`.

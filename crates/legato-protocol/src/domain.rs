@@ -444,7 +444,56 @@ pub struct AgentInfo {
     pub diagnostics: Option<String>,
 }
 
-/// Agent + optional model & reasoning effort choice passed by the Composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalEditor {
+    Cursor,
+    Vscode,
+    Zed,
+    Finder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuseStrategy {
+    AdoptCandidate,
+    MixByFile,
+    AgentSynthesize,
+}
+
+/// One parsed diff hunk within a unified patch for Hunk-level keep/revert review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub hunk_id: String,
+    pub file_path: String,
+    pub header: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    pub lines: Vec<String>,
+}
+
+/// Structured per-file view of a unified diff for PR-grade Patch & Verify UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// File pick mapping for `FuseStrategy::MixByFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePatchPick {
+    pub file_path: String,
+    pub patch_id: String,
+}
+
+/// Agent + optional model, reasoning effort, and discussion role tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSelection {
     pub agent_id: String,
@@ -452,6 +501,8 @@ pub struct AgentSelection {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,10 +2,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, EntityReference,
-    HandoffReceipt, IsolationMode, Message, MessageSearchHit, NodeStatus, Patch, Project,
-    ReviewComment, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus,
-    SetupAction, SetupEvent, SnapshotSummary, Thread, WorkflowRecord, Workspace, WorkspaceMode,
+    AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, DiffFile, EntityReference,
+    ExternalEditor, FilePatchPick, FuseStrategy, HandoffReceipt, IsolationMode, Message,
+    MessageSearchHit, NodeStatus, Patch, Project, ReviewComment, RuleCategory, RuleMemory,
+    RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction, SetupEvent, SnapshotSummary, Thread,
+    WorkflowRecord, Workspace, WorkspaceMode,
 };
 use crate::error::RpcError;
 use crate::workflow::{WorkflowDef, WorkflowValidation};
@@ -265,6 +266,8 @@ pub struct ApprovalResolveParams {
     pub approval_id: String,
     pub approve: bool,
     #[serde(default)]
+    pub approve_similar_in_thread: bool,
+    #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]
     pub chosen_node_id: Option<String>,
@@ -273,6 +276,8 @@ pub struct ApprovalResolveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalResolveResult {
     pub approval: Approval,
+    #[serde(default)]
+    pub auto_resolved_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -345,7 +350,114 @@ pub struct PatchGetDiffParams {
 pub struct PatchGetDiffResult {
     pub patch: Patch,
     pub diff_text: String,
+    pub files: Vec<DiffFile>,
     pub comments: Vec<ReviewComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchApplyHunksParams {
+    pub patch_id: String,
+    pub hunk_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCrossDiscussParams {
+    pub source_run_id: String,
+    #[serde(default)]
+    pub focus_prompt: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<AgentSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInviteAgentParams {
+    pub source_run_id: String,
+    pub agent: AgentSelection,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFuseParams {
+    pub source_run_id: String,
+    pub strategy: FuseStrategy,
+    #[serde(default)]
+    pub adopt_patch_id: Option<String>,
+    #[serde(default)]
+    pub file_picks: Vec<FilePatchPick>,
+    #[serde(default)]
+    pub synthesizer: Option<AgentSelection>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub apply_immediately: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunFuseResult {
+    pub strategy: FuseStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<Patch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunStartResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulePromoteFromRunParams {
+    pub run_id: String,
+    pub title: String,
+    pub scope: RuleScope,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReadFileParams {
+    pub workspace_id: String,
+    pub rel_path: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReadFileResult {
+    pub rel_path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceWriteFileParams {
+    pub workspace_id: String,
+    pub rel_path: String,
+    pub content: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceWriteFileResult {
+    pub rel_path: String,
+    pub bytes_written: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceOpenExternalParams {
+    pub workspace_id: String,
+    pub editor: ExternalEditor,
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceOpenExternalResult {
+    pub launched: bool,
+    pub target_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

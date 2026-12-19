@@ -711,6 +711,23 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn update_run_node_worktree(
+        &self,
+        node_id: &str,
+        worktree_path: &str,
+    ) -> DbResult<RunNode> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE run_nodes SET worktree_path = ?1 WHERE id = ?2",
+            params![worktree_path, node_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("run_node {node_id}")));
+        }
+        drop(conn);
+        self.get_run_node(node_id)
+    }
+
     pub fn update_run_node(
         &self,
         node_id: &str,
@@ -1003,6 +1020,21 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![thread_id], map_patch)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_patches_for_run(&self, run_id: &str) -> DbResult<Vec<Patch>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, node_id, thread_id, title, summary,
+                    base_ref, target_branch, worktree_path, diff_blob_hash,
+                    files_changed_json, verification_status, verification_log,
+                    apply_status, created_at, updated_at
+             FROM patches WHERE run_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], map_patch)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }

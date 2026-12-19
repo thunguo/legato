@@ -16,7 +16,7 @@ use crate::adapter::{AdapterRunRequest, AgentRegistry};
 use crate::context_spine::prepare_agent_context;
 use crate::isolation::{
     SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
-    prepare_worktree,
+    prepare_isolated_slot,
 };
 
 #[derive(Debug)]
@@ -239,13 +239,18 @@ impl RunEngine {
             RunShape::Compare => {
                 for (idx, sel) in selections.iter().enumerate() {
                     let key = format!("candidate_{}", idx + 1);
+                    let role_suffix = sel
+                        .role_tag
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
                     let node = self
                         .store
                         .create_run_node(
                             &run.id,
                             &key,
                             NodeKind::Agent,
-                            &format!("Candidate {} · {}", idx + 1, sel.agent_id),
+                            &format!("Candidate {} · {}{role_suffix}", idx + 1, sel.agent_id),
                             Some(&sel.agent_id),
                             sel.model.as_deref(),
                             &[],
@@ -260,13 +265,18 @@ impl RunEngine {
                 for (idx, sel) in selections.iter().enumerate() {
                     let key = format!("perspective_{}", idx + 1);
                     perspective_keys.push(key.clone());
+                    let role_suffix = sel
+                        .role_tag
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
                     let node = self
                         .store
                         .create_run_node(
                             &run.id,
                             &key,
                             NodeKind::Agent,
-                            &format!("Perspective {} · {}", idx + 1, sel.agent_id),
+                            &format!("Perspective {} · {}{role_suffix}", idx + 1, sel.agent_id),
                             Some(&sel.agent_id),
                             sel.model.as_deref(),
                             &[],
@@ -502,7 +512,7 @@ impl RunEngine {
         tokio::task::spawn_blocking(move || {
             let mut lease = None;
             let exec_dir = if isolation == IsolationMode::WorktreeCow {
-                match prepare_worktree(&home, &root, &run_id) {
+                match prepare_isolated_slot(&home, &root, &run_id) {
                     Ok(wt) => {
                         let p = wt.worktree_path.clone();
                         lease = Some(wt);
@@ -539,6 +549,10 @@ impl RunEngine {
         reasoning_map: &HashMap<String, Option<String>>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
+        let isolate_each = run.shape == RunShape::Compare
+            && run.isolation_mode == IsolationMode::WorktreeCow
+            && cwd.is_dir();
+
         let mut handles = Vec::with_capacity(nodes.len());
         for node in nodes {
             let engine = Arc::clone(self);
@@ -550,18 +564,91 @@ impl RunEngine {
             let reason_c = reasoning_map.clone();
             let cancel_c = cancel_rx.clone();
             handles.push(tokio::spawn(async move {
-                engine
+                let mut exec_dir = cwd_c.clone();
+                let mut slot_lease = None;
+                let mut before_manifest = None;
+
+                if isolate_each {
+                    let slot_id = format!("{}_{}", run_c.id, node_c.node_key);
+                    let home = engine.home_dir.clone();
+                    let root = cwd_c.clone();
+                    let store = engine.store.clone();
+                    let thread_id = run_c.thread_id.clone();
+                    let run_id = run_c.id.clone();
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        let lease = prepare_isolated_slot(&home, &root, &slot_id).ok()?;
+                        let (_snap, manifest) = capture_snapshot(
+                            &store,
+                            &lease.worktree_path,
+                            &thread_id,
+                            Some(&run_id),
+                            "pre_candidate",
+                        )
+                        .ok()?;
+                        Some((lease, manifest))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((lease, manifest)) = prepared {
+                        exec_dir = lease.worktree_path.clone();
+                        if let Ok(updated_node) = engine
+                            .store
+                            .update_run_node_worktree(&node_c.id, &exec_dir.display().to_string())
+                        {
+                            engine.emit(PushEvent::RunNodeUpdated(updated_node));
+                        }
+                        slot_lease = Some(lease);
+                        before_manifest = Some(manifest);
+                    }
+                }
+
+                let output = engine
                     .execute_agent_node(
                         &run_c,
                         &node_c,
-                        &cwd_c,
+                        &exec_dir,
                         proj_c.as_deref(),
                         &refs_c,
                         &reason_c,
                         &node_c.label,
                         cancel_c,
                     )
-                    .await
+                    .await?;
+
+                // Persist per-candidate Patch if this candidate modified files in its isolated slot.
+                if let Some(before) = before_manifest
+                    && let Ok(computed) =
+                        diff_workspace_against_manifest(&engine.store, &exec_dir, &before)
+                    && !computed.files_changed.is_empty()
+                {
+                    let wt_str = slot_lease
+                        .as_ref()
+                        .map(|l| l.worktree_path.display().to_string());
+                    let base_ref = slot_lease.as_ref().and_then(|l| l.base_ref.as_deref());
+                    let summary = format!(
+                        "{} · {} file(s) changed",
+                        node_c.label,
+                        computed.files_changed.len()
+                    );
+                    if let Ok(patch) = engine.store.create_patch(
+                        &run_c.id,
+                        Some(&node_c.id),
+                        &run_c.thread_id,
+                        &node_c.label,
+                        &summary,
+                        base_ref,
+                        None,
+                        wt_str.as_deref(),
+                        &computed.diff_text,
+                        &computed.files_changed,
+                    ) {
+                        engine.emit(PushEvent::PatchUpdated(patch));
+                    }
+                }
+
+                Ok::<_, RpcError>(output)
             }));
         }
 
@@ -1028,6 +1115,7 @@ fn normalize_agent_selections(input: &[AgentSelection]) -> Vec<AgentSelection> {
             agent_id: "legato-demo".to_owned(),
             model: Some("studio-v2-preview".to_owned()),
             reasoning_effort: None,
+            role_tag: None,
         }];
     }
     input.iter().take(4).cloned().collect()
