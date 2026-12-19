@@ -72,6 +72,14 @@
 | [Editor](../../ui/automation.tsx#L223) | — | PageHeading、QuietButton、Button、FormEntry、Help、Label、Selector、SwitchRow | 路径 |
 | [Automation](../../ui/automation.tsx#L374) | — | RuleList、RuleDetail、Editor | 路径 |
 
+## [ui/autoRouting.tsx](../../ui/autoRouting.tsx)
+
+统一执行槽位自动路由、任务分流规则、读写分级跨订阅接力链与实时冷却状态
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [AutoRoutingPanel](../../ui/autoRouting.tsx#L124) | Button、Field、FieldLabel、Input、Select、Switch | PageHeading、IconButton、AgentMark、Icon | 设置页 · 统一 md 表单尺寸的默认槽位、关键词分流规则与跨订阅接力链 |
+
 ## [ui/budget.tsx](../../ui/budget.tsx)
 
 未知容量、接近上限、超限压缩、按执行者切换

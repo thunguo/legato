@@ -30,6 +30,7 @@ import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { TextView } from "nsh/base";
 import { type Client, type InteractionActivity, type Turn, type CodexStatus, nameOf, states, folderName } from "./client";
 import { tr } from "./i18n/index.ts";
+import { v2RunHandoffContinue } from "./v2Bridge";
 import { QuietButton } from "./formControls";
 import { Button, Hint, Icon, IconButton, motion, singleAction, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
@@ -389,6 +390,52 @@ function InProgress(p:{c:Client;turn:Turn}){
           tone={p.turn.state==="failed"?"failed":p.turn.state==="cancelled"?"normal":p.turn.state==="running"?"active":"waiting"}
           title={status()} detail={p.turn.state==="unknown"?"未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。":undefined}/>
         <If when={p.turn.error}><FailureDetail error={p.turn.error||""}/></If>
+        <If when={p.turn.failoverOffer}>
+          {offer => (
+            <View
+              testID={"failover-offer-" + p.turn.turn}
+              style={{
+                ...row,
+                gap: 10,
+                marginTop: 8,
+                paddingVertical: 8,
+                paddingHorizontal: 10,
+                borderRadius: design.radius.field,
+                borderWidth: 1,
+                borderColor: t().line,
+                backgroundColor: t().fill,
+                alignItems: "center",
+              }}
+            >
+              <Icon name="git_branch" size={14} color={t().primary} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={text(12, 560)}>
+                  {offer().changed_files_count > 0
+                    ? tr(
+                        `已修改 ${offer().changed_files_count} 个文件 · 为避免混写已暂停自动切换`,
+                        `${offer().changed_files_count} file(s) modified · paused before switching`,
+                      )
+                    : tr("已检测到可用的接力槽位", "Backup execution slot available")}
+                </Text>
+                <Text style={muted(11)}>
+                  {tr(
+                    `将保留上下文与当前 Diff 交接给 ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
+                    `Hand off context & current diff to ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
+                  )}
+                </Text>
+              </View>
+              <Button
+                primary
+                id={"failover-continue-" + p.turn.turn}
+                label={tr(
+                  `交给 ${offer().suggested_slot.label || offer().suggested_slot.agent_id} 接着做`,
+                  `Continue with ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
+                )}
+                action={() => void v2RunHandoffContinue(offer().run_id, offer().suggested_slot)}
+              />
+            </View>
+          )}
+        </If>
       </View>
       <If when={p.turn.state==="waiting"}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
       <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
@@ -552,7 +599,9 @@ function Conversation(p:Props) {
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
                 <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
                 <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
-                  <Text style={muted(11)}>{handoffSentence(turn().handoff!.mode,turn().handoff?.items??turn().handoff?.transferred.length)}</Text>
+                  <Text style={muted(11)}>
+                    {turn().handoff?.summary || handoffSentence(turn().handoff!.mode,turn().handoff?.items??turn().handoff?.transferred.length)}
+                  </Text>
                 </If>
               </View>
               <If when={turn().steps?.length&&(turn().state==="running"||turn().state==="waiting"||c.expanded()[turn().turn])}>

@@ -531,6 +531,81 @@ export interface AgentSelection {
   model?: string;
   reasoning_effort?: string;
   role_tag?: string;
+  binding_override?: AgentBinding;
+}
+
+export type FailoverPolicyMode = "smart_tiered" | "always_auto" | "manual_only";
+
+export type ExecutionFailureKind =
+  | "quota_exhausted"
+  | "rate_limited"
+  | "auth_required"
+  | "unavailable"
+  | "other";
+
+export interface ExecutionSlot {
+  id: string;
+  label?: string | null;
+  agent_id: string;
+  binding: AgentBinding;
+  model?: string | null;
+  enabled: boolean;
+}
+
+export interface AutoRouteRule {
+  id: string;
+  name: string;
+  keywords: string[];
+  access_filter?: string | null;
+  target: ExecutionSlot;
+  enabled: boolean;
+}
+
+export interface AutoRoutingConfig {
+  default_slot?: ExecutionSlot | null;
+  rules: AutoRouteRule[];
+  failover_chain: ExecutionSlot[];
+  failover_policy: FailoverPolicyMode;
+}
+
+export interface SlotCooldownInfo {
+  slot_key: string;
+  state: ProviderHealthState;
+  failure_kind: ExecutionFailureKind | null;
+  cooldown_remaining_secs: number;
+  consecutive_failures: number;
+  last_error: string | null;
+}
+
+export interface LocalEngineInfo {
+  preset_id: string;
+  name: string;
+  base_url: string;
+  protocol: GatewayWireProtocol;
+  running: boolean;
+  latency_ms: number;
+  models: string[];
+}
+
+export interface AutoRouteDecision {
+  slot: ExecutionSlot;
+  reason: string;
+  matched_rule_name: string | null;
+  skipped_cooling_slots: string[];
+  fallback_chain: ExecutionSlot[];
+}
+
+export interface FailoverOfferEvent {
+  run_id: string;
+  node_id: string;
+  thread_id: string;
+  from_slot: ExecutionSlot;
+  suggested_slot: ExecutionSlot;
+  failure_kind: ExecutionFailureKind;
+  reason: string;
+  changed_files_count: number;
+  prompt: string;
+  created_at: number;
 }
 
 export interface DaemonStatus {
@@ -570,6 +645,7 @@ export type PushEvent =
   | { event: "agent_auth_updated"; data: AgentAuthEvent }
   | { event: "setup_pty_output"; data: SetupPtyOutputEvent }
   | { event: "gateway_updated"; data: GatewayStatus }
+  | { event: "failover_offered"; data: FailoverOfferEvent }
   | { event: "terminal_output"; data: TerminalOutputEvent }
   | { event: "terminal_block_updated"; data: TerminalBlock };
 
@@ -1164,6 +1240,33 @@ export interface SetupPtyAckResult {
   ok: boolean;
 }
 
+export interface AutoRoutingGetResult {
+  config: AutoRoutingConfig;
+  cooldowns: SlotCooldownInfo[];
+}
+
+export interface AutoRoutingSetParams {
+  config: AutoRoutingConfig;
+}
+
+export interface AutoRoutingPreviewParams {
+  prompt: string;
+  isolation_mode?: IsolationMode;
+}
+
+export interface AutoRoutingResetCooldownParams {
+  slot_key?: string;
+}
+
+export interface LocalEnginesResult {
+  engines: LocalEngineInfo[];
+}
+
+export interface RunHandoffContinueParams {
+  run_id: string;
+  target_slot: ExecutionSlot;
+}
+
 /** Strictly typed RPC method -> params & result map for Legato v2. */
 export interface RpcMethodMap {
   "daemon.hello": { params: DaemonHelloParams; result: DaemonHelloResult };
@@ -1182,6 +1285,7 @@ export interface RpcMethodMap {
   "thread.search": { params: ThreadSearchParams; result: ThreadSearchResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
+  "run.handoff_continue": { params: RunHandoffContinueParams; result: RunStartResult };
   "run.cross_discuss": { params: RunCrossDiscussParams; result: RunStartResult };
   "run.invite_agent": { params: RunInviteAgentParams; result: RunStartResult };
   "run.fuse": { params: RunFuseParams; result: RunFuseResult };
@@ -1216,6 +1320,11 @@ export interface RpcMethodMap {
   "agent.cli_sync": { params: AgentCliSyncParams; result: AgentCliSyncResult };
   "agent.cli_rollback": { params: AgentCliSyncParams; result: AgentCliSyncResult };
   "gateway.status": { params: Record<string, never>; result: GatewayStatus };
+  "gateway.detect_local_engines": { params: Record<string, never>; result: LocalEnginesResult };
+  "auto_routing.get": { params: Record<string, never>; result: AutoRoutingGetResult };
+  "auto_routing.set": { params: AutoRoutingSetParams; result: AutoRoutingGetResult };
+  "auto_routing.preview": { params: AutoRoutingPreviewParams; result: AutoRouteDecision };
+  "auto_routing.reset_cooldown": { params: AutoRoutingResetCooldownParams; result: AutoRoutingGetResult };
   "provider.presets": { params: Record<string, never>; result: ProviderPresetsResult };
   "provider.list": { params: Record<string, never>; result: ProviderListResult };
   "provider.upsert": { params: ProviderUpsertParams; result: ProviderConfigView };

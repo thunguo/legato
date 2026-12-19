@@ -5,13 +5,14 @@ use serde_json::Value;
 
 use crate::domain::{
     AgentAuthEvent, AgentBinding, AgentInfo, AgentSelection, Approval, ApprovalStatus,
-    DaemonStatus, DiffFile, EntityReference, ExternalEditor, FilePatchPick, ForgeKind,
-    FuseStrategy, GatewayStatus, GatewayWireProtocol, HandoffReceipt, IsolationMode, Message,
-    MessageSearchHit, NodeStatus, Patch, Project, ProviderConfigView, ProviderHealthInfo,
-    ProviderPresetInfo, ReviewComment, RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy,
-    RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction,
-    SetupEvent, SetupPtyOutputEvent, SnapshotSummary, TerminalBlock, TerminalOutputEvent, Thread,
-    WorkflowRecord, WorkflowTemplate, Workspace, WorkspaceMode,
+    AutoRoutingConfig, DaemonStatus, DiffFile, EntityReference, ExecutionSlot, ExternalEditor,
+    FailoverOfferEvent, FilePatchPick, ForgeKind, FuseStrategy, GatewayStatus, GatewayWireProtocol,
+    HandoffReceipt, IsolationMode, LocalEngineInfo, Message, MessageSearchHit, NodeStatus, Patch,
+    Project, ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, ReviewComment,
+    RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run,
+    RunNode, RunShape, RunStatus, SetupAction, SetupEvent, SetupPtyOutputEvent, SlotCooldownInfo,
+    SnapshotSummary, TerminalBlock, TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate,
+    Workspace, WorkspaceMode,
 };
 use crate::error::RpcError;
 use crate::workflow::{WorkflowDef, WorkflowValidation};
@@ -92,6 +93,7 @@ pub enum PushEvent {
     AgentAuthUpdated(AgentAuthEvent),
     SetupPtyOutput(SetupPtyOutputEvent),
     GatewayUpdated(GatewayStatus),
+    FailoverOffered(FailoverOfferEvent),
     TerminalOutput(TerminalOutputEvent),
     TerminalBlockUpdated(TerminalBlock),
 }
@@ -878,4 +880,43 @@ pub struct SetupPtyCloseParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupPtyAckResult {
     pub ok: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Unified Auto-Routing, Cross-Subscription Failover & Local Engine RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRoutingGetResult {
+    pub config: AutoRoutingConfig,
+    pub cooldowns: Vec<SlotCooldownInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRoutingSetParams {
+    pub config: AutoRoutingConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRoutingPreviewParams {
+    pub prompt: String,
+    #[serde(default)]
+    pub isolation_mode: Option<IsolationMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRoutingResetCooldownParams {
+    #[serde(default)]
+    pub slot_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalEnginesResult {
+    pub engines: Vec<LocalEngineInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunHandoffContinueParams {
+    pub run_id: String,
+    pub target_slot: ExecutionSlot,
 }

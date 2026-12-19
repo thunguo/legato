@@ -2,6 +2,7 @@ import type {
   AgentInfo,
   Approval,
   DaemonStatus,
+  FailoverOfferEvent,
   HandoffReceipt,
   Message,
   Patch,
@@ -27,6 +28,8 @@ export interface ThreadRuntimeView {
   streamingBuffers: Record<string, string>;
   /** Latest Live Context Spine receipt keyed by `run_id`. */
   handoffsByRun: Record<string, HandoffReceipt>;
+  /** Pending mid-write failover handoff offers keyed by `run_id`. */
+  failoverOffersByRun: Record<string, FailoverOfferEvent>;
   /** Streaming Magpie setup logs keyed by `agent_id`. */
   setupLogsByAgent: Record<string, SetupEvent[]>;
   /** OSC-133 terminal blocks ordered oldest -> newest. */
@@ -48,6 +51,7 @@ export function createEmptyRuntimeView(): ThreadRuntimeView {
     daemonStatus: null,
     streamingBuffers: {},
     handoffsByRun: {},
+    failoverOffersByRun: {},
     setupLogsByAgent: {},
     terminalBlocks: [],
     terminalBuffers: {},
@@ -193,6 +197,15 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
         terminalBuffers: nextBuffers,
       };
     }
+
+    case "failover_offered":
+      return {
+        ...state,
+        failoverOffersByRun: {
+          ...state.failoverOffersByRun,
+          [push.data.run_id]: push.data,
+        },
+      };
 
     case "agent_auth_updated":
     case "setup_pty_output":

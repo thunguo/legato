@@ -5,14 +5,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use legato_db::Store;
+use legato_gateway::{
+    AgentGatewayBinding, FailoverPolicyMode as GwFailoverPolicyMode, classify_cli_failure,
+};
 use legato_protocol::{
-    AgentSelection, ApprovalKind, EntityReference, ErrorCode, IsolationMode, MessageRole, NodeKind,
-    NodeStatus, PushEvent, RpcError, Run, RunDeltaEvent, RunNode, RunShape, RunStartParams,
-    RunStartResult, RunStatus, WorkflowDef, WorkflowNode,
+    AgentSelection, ApprovalKind, EntityReference, ErrorCode, FailoverOfferEvent, HandoffMode,
+    IsolationMode, MessageRole, NodeKind, NodeStatus, PushEvent, RpcError, Run, RunDeltaEvent,
+    RunHandoffContinueParams, RunNode, RunShape, RunStartParams, RunStartResult, RunStatus,
+    WorkflowDef, WorkflowNode,
 };
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::adapter::{AdapterRunRequest, AgentRegistry};
+use crate::auto_routing::{
+    current_slot_for_run, format_slot_label, from_gw_failure_kind, from_gw_slot,
+    next_failover_candidate, resolve_auto_route, to_gw_binding,
+};
 use crate::context_spine::prepare_agent_context;
 use crate::isolation::{
     SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
@@ -135,7 +143,8 @@ impl RunEngine {
             None
         };
 
-        let selections = normalize_agent_selections(&params.agents);
+        let selections =
+            resolve_agent_selections(&self.agents, &params.agents, &params.prompt, params.isolation_mode);
         let primary_agent = selections.first().map(|s| s.agent_id.as_str());
 
         let user_msg = self
@@ -191,6 +200,15 @@ impl RunEngine {
             .iter()
             .map(|s| (s.agent_id.clone(), s.reasoning_effort.clone()))
             .collect();
+        let binding_map: HashMap<String, Option<AgentGatewayBinding>> = selections
+            .iter()
+            .map(|s| {
+                (
+                    s.agent_id.clone(),
+                    s.binding_override.as_ref().map(to_gw_binding),
+                )
+            })
+            .collect();
 
         tokio::spawn(async move {
             engine
@@ -202,12 +220,47 @@ impl RunEngine {
                     project_id,
                     references,
                     reasoning_map,
+                    binding_map,
                     cancel_rx,
                 )
                 .await;
         });
 
         Ok(RunStartResult { run, nodes })
+    }
+
+    /// Execute a 1-click mid-write failover continuation from a previously failed run onto
+    /// `params.target_slot`, preserving workspace diff and context via Live Context Spine.
+    pub async fn handoff_continue(
+        self: &Arc<Self>,
+        params: RunHandoffContinueParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let prev_run = self
+            .store
+            .get_run(&params.run_id)
+            .map_err(RpcError::from)?;
+        let continuation_prompt = format!(
+            "Continue the previous task that was interrupted due to quota/rate limits. \
+             Inspect any existing modifications in the current workspace diff and finish cleanly without duplicating completed work:\n\n{}",
+            prev_run.prompt
+        );
+        self.start_run(RunStartParams {
+            thread_id: prev_run.thread_id,
+            prompt: continuation_prompt,
+            shape: RunShape::Single,
+            agents: vec![AgentSelection {
+                agent_id: params.target_slot.agent_id,
+                model: params.target_slot.model,
+                reasoning_effort: None,
+                role_tag: Some("Failover Continuation".to_owned()),
+                binding_override: Some(params.target_slot.binding),
+            }],
+            isolation_mode: prev_run.isolation_mode,
+            workflow_yaml: None,
+            workflow_def_id: None,
+            references: Vec::new(),
+        })
+        .await
     }
 
     fn materialize_nodes(
@@ -345,6 +398,7 @@ impl RunEngine {
         project_id: Option<String>,
         references: Vec<EntityReference>,
         reasoning_map: HashMap<String, Option<String>>,
+        binding_map: HashMap<String, Option<AgentGatewayBinding>>,
         cancel_rx: watch::Receiver<bool>,
     ) {
         if let Ok(running) =
@@ -371,6 +425,8 @@ impl RunEngine {
                         project_id.as_deref(),
                         &references,
                         &reasoning_map,
+                        &binding_map,
+                        pre_snapshot.as_ref(),
                         "Primary Answer",
                         cancel_rx.clone(),
                     )
@@ -390,6 +446,8 @@ impl RunEngine {
                     project_id.as_deref(),
                     &references,
                     &reasoning_map,
+                    &binding_map,
+                    pre_snapshot.as_ref(),
                     cancel_rx.clone(),
                 )
                 .await
@@ -402,6 +460,8 @@ impl RunEngine {
                     project_id.as_deref(),
                     &references,
                     &reasoning_map,
+                    &binding_map,
+                    pre_snapshot.as_ref(),
                     cancel_rx.clone(),
                 )
                 .await
@@ -415,6 +475,8 @@ impl RunEngine {
                     project_id.as_deref(),
                     &references,
                     &reasoning_map,
+                    &binding_map,
+                    pre_snapshot.as_ref(),
                     cancel_rx.clone(),
                 )
                 .await
@@ -547,6 +609,8 @@ impl RunEngine {
         project_id: Option<&str>,
         references: &[EntityReference],
         reasoning_map: &HashMap<String, Option<String>>,
+        binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
+        pre_snapshot: Option<&SnapshotManifest>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let isolate_each = run.shape == RunShape::Compare
@@ -562,6 +626,8 @@ impl RunEngine {
             let proj_c = project_id.map(str::to_owned);
             let refs_c = references.to_vec();
             let reason_c = reasoning_map.clone();
+            let bind_c = binding_map.clone();
+            let shared_snap = pre_snapshot.cloned();
             let cancel_c = cancel_rx.clone();
             handles.push(tokio::spawn(async move {
                 let mut exec_dir = cwd_c.clone();
@@ -604,6 +670,7 @@ impl RunEngine {
                     }
                 }
 
+                let eff_snap = before_manifest.as_ref().or(shared_snap.as_ref());
                 let output = engine
                     .execute_agent_node(
                         &run_c,
@@ -612,6 +679,8 @@ impl RunEngine {
                         proj_c.as_deref(),
                         &refs_c,
                         &reason_c,
+                        &bind_c,
+                        eff_snap,
                         &node_c.label,
                         cancel_c,
                     )
@@ -671,6 +740,8 @@ impl RunEngine {
         project_id: Option<&str>,
         references: &[EntityReference],
         reasoning_map: &HashMap<String, Option<String>>,
+        binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
+        pre_snapshot: Option<&SnapshotManifest>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let (perspectives, synth_opt) = match nodes.split_last() {
@@ -686,6 +757,8 @@ impl RunEngine {
                 project_id,
                 references,
                 reasoning_map,
+                binding_map,
+                pre_snapshot,
                 cancel_rx.clone(),
             )
             .await?;
@@ -702,6 +775,8 @@ impl RunEngine {
                 project_id,
                 references,
                 reasoning_map,
+                binding_map,
+                pre_snapshot,
                 "Cross-Discussion Synthesis",
                 cancel_rx,
             )
@@ -721,6 +796,8 @@ impl RunEngine {
         project_id: Option<&str>,
         references: &[EntityReference],
         reasoning_map: &HashMap<String, Option<String>>,
+        binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
+        pre_snapshot: Option<&SnapshotManifest>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let mut outputs: Vec<String> = Vec::new();
@@ -768,6 +845,8 @@ impl RunEngine {
                 let proj_c = project_id.map(str::to_owned);
                 let refs_c = references.to_vec();
                 let reason_c = reasoning_map.clone();
+                let bind_c = binding_map.clone();
+                let snap_c = pre_snapshot.cloned();
                 let cancel_c = cancel_rx.clone();
 
                 handles.push(tokio::spawn(async move {
@@ -782,6 +861,8 @@ impl RunEngine {
                                     proj_c.as_deref(),
                                     &refs_c,
                                     &reason_c,
+                                    &bind_c,
+                                    snap_c.as_ref(),
                                     &node.label,
                                     cancel_c,
                                 )
@@ -838,32 +919,23 @@ impl RunEngine {
         project_id: Option<&str>,
         references: &[EntityReference],
         reasoning_map: &HashMap<String, Option<String>>,
+        binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
+        pre_snapshot: Option<&SnapshotManifest>,
         role_label: &str,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
-        let agent_id = node.agent_id.as_deref().unwrap_or("legato-demo");
-        let adapter = self.agents.resolve(agent_id)?;
+        const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
-        // Live Context Spine: decide HotResume vs CrossAgentPacket vs Fresh and push receipt.
-        let prepared = prepare_agent_context(
-            &self.store,
-            &run.id,
-            &run.thread_id,
-            project_id,
-            agent_id,
-            cwd,
-            references,
-        )?;
-        if let Ok(payload) = serde_json::to_string(&prepared.receipt) {
-            let _ = self.store.append_event(
-                &run.id,
-                Some(&node.id),
-                &run.thread_id,
-                "handoff_prepared",
-                &payload,
-            );
-        }
-        self.emit(PushEvent::HandoffPrepared(prepared.receipt));
+        let initial_agent_id = node.agent_id.as_deref().unwrap_or("legato-demo");
+        let initial_override = binding_map.get(initial_agent_id).cloned().flatten();
+        let mut current_slot = current_slot_for_run(
+            &self.agents,
+            initial_agent_id,
+            initial_override.as_ref(),
+            node.model.as_deref(),
+        );
+        let mut tried_keys: Vec<String> = Vec::new();
+        let mut failover_banner: Option<(String, String)> = None;
 
         if let Ok(running) =
             self.store
@@ -872,113 +944,257 @@ impl RunEngine {
             self.emit(PushEvent::RunNodeUpdated(running));
         }
 
-        let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
-        let events_tx = self.events_tx.clone();
-        let event_seq = Arc::clone(&self.event_seq);
-        let run_id = run.id.clone();
-        let node_id = node.id.clone();
-        let thread_id = run.thread_id.clone();
-        let agent_id_opt = Some(agent_id.to_owned());
+        for _attempt in 0..MAX_FAILOVER_ATTEMPTS {
+            let slot_key = current_slot.cooldown_key();
+            tried_keys.push(slot_key.clone());
+            let agent_id = current_slot.agent_id.clone();
 
-        let forwarder = tokio::spawn(async move {
-            while let Some(chunk) = chunk_rx.recv().await {
-                let seq = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                let _ = events_tx.send((
-                    seq,
-                    PushEvent::RunDelta(RunDeltaEvent {
-                        run_id: run_id.clone(),
-                        node_id: node_id.clone(),
-                        thread_id: thread_id.clone(),
-                        agent_id: agent_id_opt.clone(),
-                        chunk,
-                        done: false,
-                    }),
-                ));
-            }
-        });
-
-        let req = AdapterRunRequest {
-            agent_id: agent_id.to_owned(),
-            model: node.model.clone(),
-            reasoning_effort: reasoning_map.get(agent_id).cloned().flatten(),
-            prompt: node
-                .input_text
-                .clone()
-                .unwrap_or_else(|| run.prompt.clone()),
-            system_context: prepared.system_context,
-            resume_session_id: prepared.resume_session_id,
-            isolation_mode: run.isolation_mode,
-            cwd: cwd.to_path_buf(),
-            role_label: role_label.to_owned(),
-        };
-
-        let result = adapter.run_streaming(req, chunk_tx).await;
-        let _ = forwarder.await;
-
-        self.emit(PushEvent::RunDelta(RunDeltaEvent {
-            run_id: run.id.clone(),
-            node_id: node.id.clone(),
-            thread_id: run.thread_id.clone(),
-            agent_id: Some(agent_id.to_owned()),
-            chunk: String::new(),
-            done: true,
-        }));
-
-        if *cancel_rx.borrow() {
-            if let Ok(cancelled) = self.store.update_run_node(
-                &node.id,
-                NodeStatus::Cancelled,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ) {
-                self.emit(PushEvent::RunNodeUpdated(cancelled));
-            }
-            return Ok(String::new());
-        }
-
-        match result {
-            Ok(out) => {
-                // Persist native CLI session binding for future hot-thread reuse.
-                if let Some(native_sid) = &out.native_session_id {
-                    let _ = self.store.upsert_native_binding(
-                        &run.thread_id,
-                        agent_id,
-                        native_sid,
-                        &cwd.display().to_string(),
-                        "{}",
-                    );
+            // Live Context Spine: decide HotResume vs CrossAgentPacket vs Fresh and push receipt.
+            let mut prepared = prepare_agent_context(
+                &self.store,
+                &run.id,
+                &run.thread_id,
+                project_id,
+                &agent_id,
+                cwd,
+                references,
+            )?;
+            if let Some((from_label, summary_line)) = failover_banner.take() {
+                prepared.receipt.mode = HandoffMode::CrossAgentPacket;
+                prepared.receipt.from_agent_id = Some(from_label.clone());
+                prepared.receipt.summary_preview = summary_line.clone();
+                let mut ctx = format!(
+                    "# Legato Automatic Cross-Subscription Failover\n\
+                     {summary_line}\n\
+                     Continue cleanly from the active context and workspace state below.\n\n"
+                );
+                if let Some(prev_ctx) = prepared.system_context.take() {
+                    ctx.push_str(&prev_ctx);
                 }
-                if let Ok(done_node) = self.store.update_run_node(
+                prepared.system_context = Some(ctx);
+                prepared.resume_session_id = None;
+            }
+            if let Ok(payload) = serde_json::to_string(&prepared.receipt) {
+                let _ = self.store.append_event(
+                    &run.id,
+                    Some(&node.id),
+                    &run.thread_id,
+                    "handoff_prepared",
+                    &payload,
+                );
+            }
+            self.emit(PushEvent::HandoffPrepared(prepared.receipt));
+
+            let adapter_res = self
+                .agents
+                .resolve_for_binding(&agent_id, Some(&current_slot.binding));
+
+            let result = match adapter_res {
+                Ok(adapter) => {
+                    let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
+                    let events_tx = self.events_tx.clone();
+                    let event_seq = Arc::clone(&self.event_seq);
+                    let run_id = run.id.clone();
+                    let node_id = node.id.clone();
+                    let thread_id = run.thread_id.clone();
+                    let agent_id_opt = Some(agent_id.clone());
+
+                    let forwarder = tokio::spawn(async move {
+                        while let Some(chunk) = chunk_rx.recv().await {
+                            let seq = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = events_tx.send((
+                                seq,
+                                PushEvent::RunDelta(RunDeltaEvent {
+                                    run_id: run_id.clone(),
+                                    node_id: node_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    agent_id: agent_id_opt.clone(),
+                                    chunk,
+                                    done: false,
+                                }),
+                            ));
+                        }
+                    });
+
+                    let req = AdapterRunRequest {
+                        agent_id: agent_id.clone(),
+                        model: current_slot.model.clone().or_else(|| node.model.clone()),
+                        reasoning_effort: reasoning_map.get(&agent_id).cloned().flatten(),
+                        prompt: node
+                            .input_text
+                            .clone()
+                            .unwrap_or_else(|| run.prompt.clone()),
+                        system_context: prepared.system_context,
+                        resume_session_id: prepared.resume_session_id,
+                        isolation_mode: run.isolation_mode,
+                        cwd: cwd.to_path_buf(),
+                        role_label: role_label.to_owned(),
+                        binding_override: Some(current_slot.binding.clone()),
+                    };
+
+                    let run_res = adapter.run_streaming(req, chunk_tx).await;
+                    let _ = forwarder.await;
+
+                    self.emit(PushEvent::RunDelta(RunDeltaEvent {
+                        run_id: run.id.clone(),
+                        node_id: node.id.clone(),
+                        thread_id: run.thread_id.clone(),
+                        agent_id: Some(agent_id.clone()),
+                        chunk: String::new(),
+                        done: true,
+                    }));
+
+                    run_res
+                }
+                Err(err) => Err(err),
+            };
+
+            if *cancel_rx.borrow() {
+                if let Ok(cancelled) = self.store.update_run_node(
                     &node.id,
-                    NodeStatus::Succeeded,
-                    Some(&out.full_text),
-                    Some(0),
-                    Some(out.tokens_in),
-                    Some(out.tokens_out),
+                    NodeStatus::Cancelled,
+                    None,
+                    None,
+                    None,
+                    None,
                     None,
                 ) {
-                    self.emit(PushEvent::RunNodeUpdated(done_node));
+                    self.emit(PushEvent::RunNodeUpdated(cancelled));
                 }
-                Ok(out.full_text)
+                return Ok(String::new());
             }
-            Err(err) => {
-                if let Ok(failed_node) = self.store.update_run_node(
-                    &node.id,
-                    NodeStatus::Failed,
-                    None,
-                    Some(1),
-                    None,
-                    None,
-                    Some("AGENT_EXECUTION_FAILED"),
-                ) {
-                    self.emit(PushEvent::RunNodeUpdated(failed_node));
+
+            match result {
+                Ok(out) => {
+                    if let Some(gw) = self.agents.gateway() {
+                        gw.slot_cooldowns.record_success(&slot_key);
+                    }
+                    // Persist native CLI session binding for future hot-thread reuse.
+                    if let Some(native_sid) = &out.native_session_id {
+                        let _ = self.store.upsert_native_binding(
+                            &run.thread_id,
+                            &agent_id,
+                            native_sid,
+                            &cwd.display().to_string(),
+                            "{}",
+                        );
+                    }
+                    if let Ok(done_node) = self.store.update_run_node(
+                        &node.id,
+                        NodeStatus::Succeeded,
+                        Some(&out.full_text),
+                        Some(0),
+                        Some(out.tokens_in),
+                        Some(out.tokens_out),
+                        None,
+                    ) {
+                        self.emit(PushEvent::RunNodeUpdated(done_node));
+                    }
+                    return Ok(out.full_text);
                 }
-                Err(err)
+                Err(err) => {
+                    let failure_kind = classify_cli_failure(&err.detail);
+                    if failure_kind.is_failover_eligible()
+                        && let Some(gw) = self.agents.gateway()
+                    {
+                        gw.slot_cooldowns
+                            .record_failure(&slot_key, failure_kind, &err.detail);
+
+                        if let Some(next_slot) = next_failover_candidate(&self.agents, &tried_keys)
+                        {
+                            let changed_files_count = if run.isolation_mode
+                                == IsolationMode::ReadOnly
+                            {
+                                0
+                            } else if let Some(before) = pre_snapshot {
+                                diff_workspace_against_manifest(&self.store, cwd, before)
+                                    .map(|d| d.files_changed.len())
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+
+                            let policy = gw.vault.get_auto_routing().failover_policy;
+                            let auto_proceed = match policy {
+                                GwFailoverPolicyMode::AlwaysAuto => true,
+                                GwFailoverPolicyMode::SmartTiered => changed_files_count == 0,
+                                GwFailoverPolicyMode::ManualOnly => false,
+                            };
+
+                            let from_label = current_slot.label.clone().unwrap_or_else(|| {
+                                format_slot_label(
+                                    &self.agents,
+                                    &current_slot.agent_id,
+                                    &current_slot.binding,
+                                )
+                            });
+                            let to_label = next_slot.label.clone().unwrap_or_else(|| {
+                                format_slot_label(
+                                    &self.agents,
+                                    &next_slot.agent_id,
+                                    &next_slot.binding,
+                                )
+                            });
+
+                            if auto_proceed {
+                                let summary = format!(
+                                    "自动接力：{from_label} 触发限额/异常 → {to_label}"
+                                );
+                                failover_banner = Some((from_label, summary));
+                                current_slot = next_slot;
+                                continue;
+                            }
+
+                            // SmartTiered mid-write (changed_files_count > 0) or ManualOnly:
+                            // Do NOT blindly mix edits — emit a crisp 1-click FailoverOffered event!
+                            let offer = FailoverOfferEvent {
+                                run_id: run.id.clone(),
+                                node_id: node.id.clone(),
+                                thread_id: run.thread_id.clone(),
+                                from_slot: from_gw_slot(&current_slot),
+                                suggested_slot: from_gw_slot(&next_slot),
+                                failure_kind: from_gw_failure_kind(failure_kind),
+                                reason: err.detail.clone(),
+                                changed_files_count,
+                                prompt: node
+                                    .input_text
+                                    .clone()
+                                    .unwrap_or_else(|| run.prompt.clone()),
+                                created_at: chrono::Utc::now().timestamp_millis(),
+                            };
+                            if let Ok(payload) = serde_json::to_string(&offer) {
+                                let _ = self.store.append_event(
+                                    &run.id,
+                                    Some(&node.id),
+                                    &run.thread_id,
+                                    "failover_offered",
+                                    &payload,
+                                );
+                            }
+                            self.emit(PushEvent::FailoverOffered(offer));
+                        }
+                    }
+
+                    if let Ok(failed_node) = self.store.update_run_node(
+                        &node.id,
+                        NodeStatus::Failed,
+                        None,
+                        Some(1),
+                        None,
+                        None,
+                        Some("AGENT_EXECUTION_FAILED"),
+                    ) {
+                        self.emit(PushEvent::RunNodeUpdated(failed_node));
+                    }
+                    return Err(err);
+                }
             }
         }
+
+        Err(RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            "all failover slots exhausted",
+        ))
     }
 
     async fn execute_command_node(
@@ -1159,14 +1375,38 @@ impl RunEngine {
     }
 }
 
-fn normalize_agent_selections(input: &[AgentSelection]) -> Vec<AgentSelection> {
+fn resolve_agent_selections(
+    agents: &AgentRegistry,
+    input: &[AgentSelection],
+    prompt: &str,
+    isolation_mode: IsolationMode,
+) -> Vec<AgentSelection> {
     if input.is_empty() {
+        let decision = resolve_auto_route(agents, prompt, isolation_mode);
         return vec![AgentSelection {
-            agent_id: "legato-demo".to_owned(),
-            model: Some("studio-v2-preview".to_owned()),
+            agent_id: decision.slot.agent_id,
+            model: decision.slot.model,
             reasoning_effort: None,
-            role_tag: None,
+            role_tag: Some(decision.reason),
+            binding_override: Some(decision.slot.binding),
         }];
     }
-    input.iter().take(4).cloned().collect()
+    input
+        .iter()
+        .take(4)
+        .map(|sel| {
+            if sel.agent_id.eq_ignore_ascii_case("auto") {
+                let decision = resolve_auto_route(agents, prompt, isolation_mode);
+                AgentSelection {
+                    agent_id: decision.slot.agent_id,
+                    model: sel.model.clone().or(decision.slot.model),
+                    reasoning_effort: sel.reasoning_effort.clone(),
+                    role_tag: sel.role_tag.clone().or(Some(decision.reason)),
+                    binding_override: sel.binding_override.clone().or(Some(decision.slot.binding)),
+                }
+            } else {
+                sel.clone()
+            }
+        })
+        .collect()
 }

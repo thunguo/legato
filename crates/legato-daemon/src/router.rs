@@ -16,19 +16,21 @@ use legato_protocol::{
     AgentBinding, AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
     AgentCliSyncParams, AgentCliSyncResult, AgentListResult, AgentSelection, AgentSetupParams,
     AgentSetupResult, ApprovalListParams, ApprovalListResult, ApprovalResolveParams,
-    ApprovalResolveResult, ApprovalStatus, DaemonHelloParams, DaemonHelloResult, DaemonStatus,
-    EntityReference, ErrorCode, FuseStrategy, GatewayStatus, GatewayWireProtocol, GitCommitParams,
-    GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams, GitStatusParams,
-    IsolationMode, PROTOCOL_VERSION, PatchApplyHunksParams, PatchApplyParams, PatchCommentParams,
-    PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult, PatchRevertParams,
-    PatchVerifyParams, ProjectCreateParams, ProviderConfigView, ProviderDeleteParams,
-    ProviderDeleteResult, ProviderHealthInfo, ProviderHealthState, ProviderListResult,
-    ProviderPresetInfo, ProviderPresetsResult, ProviderResetHealthParams, ProviderTestParams,
-    ProviderTestResult, ProviderUpsertParams, PushEvent, ReferenceKind, RoutingDeleteParams,
-    RoutingDeleteResult, RoutingGroupInfo, RoutingListResult, RoutingMemberInfo, RoutingStrategy,
-    RoutingUpsertParams, RpcError, RpcRequest, RpcResponse, RuleCategory, RuleDeleteParams,
-    RuleDeleteResult, RuleListParams, RuleListResult, RulePromoteFromRunParams, RuleUpsertParams,
-    RunCancelParams, RunCancelResult, RunCrossDiscussParams, RunFuseParams, RunFuseResult,
+    ApprovalResolveResult, ApprovalStatus, AutoRoutingGetResult, AutoRoutingPreviewParams,
+    AutoRoutingResetCooldownParams, AutoRoutingSetParams, DaemonHelloParams, DaemonHelloResult,
+    DaemonStatus, EntityReference, ErrorCode, FuseStrategy, GatewayStatus, GatewayWireProtocol,
+    GitCommitParams, GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams,
+    GitStatusParams, IsolationMode, LocalEnginesResult, PROTOCOL_VERSION, PatchApplyHunksParams,
+    PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
+    PatchGetDiffResult, PatchRevertParams, PatchVerifyParams, ProjectCreateParams,
+    ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo,
+    ProviderHealthState, ProviderListResult, ProviderPresetInfo, ProviderPresetsResult,
+    ProviderResetHealthParams, ProviderTestParams, ProviderTestResult, ProviderUpsertParams,
+    PushEvent, ReferenceKind, RoutingDeleteParams, RoutingDeleteResult, RoutingGroupInfo,
+    RoutingListResult, RoutingMemberInfo, RoutingStrategy, RoutingUpsertParams, RpcError,
+    RpcRequest, RpcResponse, RuleCategory, RuleDeleteParams, RuleDeleteResult, RuleListParams,
+    RuleListResult, RulePromoteFromRunParams, RuleUpsertParams, RunCancelParams, RunCancelResult,
+    RunCrossDiscussParams, RunFuseParams, RunFuseResult, RunHandoffContinueParams,
     RunInviteAgentParams, RunShape, RunStartParams, SetupAction, SetupPtyAckResult,
     SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams, SetupPtyWriteParams,
     ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams, SnapshotListResult,
@@ -50,6 +52,10 @@ use uuid::Uuid;
 
 use crate::adapter::{AgentRegistry, run_setup_command_streaming};
 use crate::auth_flow::{AuthFlowManager, SetupPtyManager};
+use crate::auto_routing::{
+    from_gw_auto_routing, from_gw_cooldown, from_gw_local_engine, resolve_auto_route,
+    to_gw_auto_routing,
+};
 use crate::diff_hunks::{extract_file_diff_section, parse_unified_diff};
 use crate::git_ops::{
     git_commit, git_fetch_forge_context, git_generate_commit_message, git_push, git_stage_paths,
@@ -384,6 +390,11 @@ impl DaemonState {
                     status,
                 })
             }
+            "run.handoff_continue" => {
+                let p: RunHandoffContinueParams = decode_params(params)?;
+                let result = self.run_engine.handoff_continue(p).await?;
+                encode_result(result)
+            }
             "run.cross_discuss" => {
                 let p: RunCrossDiscussParams = decode_params(params)?;
                 let source_run = self
@@ -410,6 +421,7 @@ impl DaemonState {
                                 model: n.model.clone(),
                                 reasoning_effort: None,
                                 role_tag: Some(n.label.clone()),
+                                binding_override: None,
                             })
                         })
                         .collect()
@@ -986,6 +998,74 @@ impl DaemonState {
                 })
             }
             "gateway.status" => encode_result(self.gateway_status()),
+            "gateway.detect_local_engines" => {
+                let engines = self
+                    .gateway
+                    .detect_local_engines()
+                    .await
+                    .into_iter()
+                    .map(from_gw_local_engine)
+                    .collect();
+                encode_result(LocalEnginesResult { engines })
+            }
+            "auto_routing.get" => {
+                let config = from_gw_auto_routing(&self.gateway.vault.get_auto_routing());
+                let cooldowns = self
+                    .gateway
+                    .slot_cooldowns
+                    .snapshot_all()
+                    .into_iter()
+                    .map(from_gw_cooldown)
+                    .collect();
+                encode_result(AutoRoutingGetResult { config, cooldowns })
+            }
+            "auto_routing.set" => {
+                let p: AutoRoutingSetParams = decode_params(params)?;
+                let saved = self
+                    .gateway
+                    .vault
+                    .set_auto_routing(to_gw_auto_routing(&p.config))
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+                let cooldowns = self
+                    .gateway
+                    .slot_cooldowns
+                    .snapshot_all()
+                    .into_iter()
+                    .map(from_gw_cooldown)
+                    .collect();
+                self.emit_gateway_updated();
+                encode_result(AutoRoutingGetResult {
+                    config: from_gw_auto_routing(&saved),
+                    cooldowns,
+                })
+            }
+            "auto_routing.preview" => {
+                let p: AutoRoutingPreviewParams = decode_params(params)?;
+                let decision = resolve_auto_route(
+                    &self.agents,
+                    &p.prompt,
+                    p.isolation_mode.unwrap_or(IsolationMode::DirectSnapshot),
+                );
+                encode_result(decision)
+            }
+            "auto_routing.reset_cooldown" => {
+                let p: AutoRoutingResetCooldownParams = if params.is_null() {
+                    AutoRoutingResetCooldownParams { slot_key: None }
+                } else {
+                    decode_params(params)?
+                };
+                self.gateway.slot_cooldowns.reset(p.slot_key.as_deref());
+                let config = from_gw_auto_routing(&self.gateway.vault.get_auto_routing());
+                let cooldowns = self
+                    .gateway
+                    .slot_cooldowns
+                    .snapshot_all()
+                    .into_iter()
+                    .map(from_gw_cooldown)
+                    .collect();
+                self.emit_gateway_updated();
+                encode_result(AutoRoutingGetResult { config, cooldowns })
+            }
             "provider.presets" => {
                 let presets = builtin_presets()
                     .into_iter()

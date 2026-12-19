@@ -30,6 +30,9 @@ pub struct AdapterRunRequest {
     pub isolation_mode: IsolationMode,
     pub cwd: PathBuf,
     pub role_label: String,
+    /// Optional per-run gateway binding override (used by Auto-Routing slots & failover chains
+    /// without mutating the agent's persisted default binding).
+    pub binding_override: Option<AgentGatewayBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -387,12 +390,16 @@ impl AgentAdapter for CliStreamingAdapter {
     }
 }
 
-/// Pure, testable zero-pollution scoped environment variables & prefix CLI args injected
-/// ONLY into Legato-spawned child processes (never mutates global `~/.claude` or `~/.codex`).
+/// Pure, testable zero-pollution scoped environment variables, prefix CLI args, and optional
+/// ephemeral scoped config file injected ONLY into Legato-spawned child processes
+/// (never mutates global `~/.claude`, `~/.codex`, `~/.kimi-code`, `~/.config/opencode`, or `~/.pi`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopedGatewayInjection {
     pub env: Vec<(String, String)>,
     pub prefix_args: Vec<String>,
+    /// Optional `(env_var_name, relative_file_name, file_content)` materialized into a per-run
+    /// ephemeral directory that is automatically deleted when the child process exits.
+    pub scoped_config_env: Option<(String, String, String)>,
 }
 
 #[must_use]
@@ -401,9 +408,17 @@ pub fn build_scoped_gateway_injection(
     agent_id: &str,
     target_base_url: &str,
     gateway_token: &str,
+    model_hint: Option<&str>,
 ) -> ScopedGatewayInjection {
     let mut env = Vec::new();
     let mut prefix_args = Vec::new();
+    let mut scoped_config_env = None;
+    let effective_model = model_hint
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default")
+        .unwrap_or("default");
+    let v1 = format!("{target_base_url}/v1");
+
     match dialect {
         CliDialect::ClaudeCode => {
             env.push(("ANTHROPIC_BASE_URL".to_owned(), target_base_url.to_owned()));
@@ -411,7 +426,6 @@ pub fn build_scoped_gateway_injection(
             env.push(("ANTHROPIC_API_KEY".to_owned(), String::new()));
         }
         CliDialect::Codex => {
-            let v1 = format!("{target_base_url}/v1");
             prefix_args.extend([
                 "-c".to_owned(),
                 "model_provider=\"legato\"".to_owned(),
@@ -426,25 +440,126 @@ pub fn build_scoped_gateway_injection(
             ]);
             env.push(("LEGATO_GATEWAY_TOKEN".to_owned(), gateway_token.to_owned()));
         }
-        CliDialect::GenericAcp => {
-            if agent_id == "agy" {
+        CliDialect::GenericAcp => match agent_id {
+            "agy" => {
                 env.push((
                     "GOOGLE_GEMINI_BASE_URL".to_owned(),
                     target_base_url.to_owned(),
                 ));
                 env.push(("GEMINI_API_KEY".to_owned(), gateway_token.to_owned()));
-            } else {
-                let v1 = format!("{target_base_url}/v1");
-                env.push(("OPENAI_BASE_URL".to_owned(), v1.clone()));
+                env.push(("OPENAI_BASE_URL".to_owned(), v1));
+                env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
+            }
+            "kimi" => {
+                // Scoped ephemeral `KIMI_CODE_HOME/config.toml` for modern `@moonshot-ai/kimi-code`
+                // plus legacy `KIMI_BASE_URL`/`KIMI_API_KEY` env vars — zero global `~/.kimi-code` mutation.
+                let escaped_url = v1.replace('"', "\\\"");
+                let escaped_model = effective_model.replace('"', "\\\"");
+                let toml_cfg = format!(
+                    "default_model = \"legato_default\"\n\n\
+                     [providers.legato]\n\
+                     type = \"openai_legacy\"\n\
+                     base_url = \"{escaped_url}\"\n\
+                     api_key_env = \"LEGATO_GATEWAY_TOKEN\"\n\n\
+                     [models.legato_default]\n\
+                     provider = \"legato\"\n\
+                     model = \"{escaped_model}\"\n\
+                     max_context_size = 128000\n"
+                );
+                scoped_config_env = Some((
+                    "KIMI_CODE_HOME".to_owned(),
+                    "config.toml".to_owned(),
+                    toml_cfg,
+                ));
+                env.push(("LEGATO_GATEWAY_TOKEN".to_owned(), gateway_token.to_owned()));
+                env.push(("KIMI_MODEL_NAME".to_owned(), effective_model.to_owned()));
+                env.push(("KIMI_BASE_URL".to_owned(), v1.clone()));
+                env.push(("KIMI_API_KEY".to_owned(), gateway_token.to_owned()));
+                env.push(("OPENAI_BASE_URL".to_owned(), v1));
+                env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
+            }
+            "opencode" => {
+                // Zero-pollution inline JSON override via official `OPENCODE_CONFIG_CONTENT`.
+                let cfg_json = serde_json::json!({
+                    "$schema": "https://opencode.ai/config.json",
+                    "provider": {
+                        "legato": {
+                            "npm": "@ai-sdk/openai-compatible",
+                            "name": "Legato Gateway",
+                            "options": {
+                                "baseURL": v1,
+                                "apiKey": gateway_token,
+                            },
+                            "models": {
+                                effective_model: { "name": effective_model }
+                            }
+                        }
+                    },
+                    "model": format!("legato/{effective_model}"),
+                })
+                .to_string();
+                env.push(("OPENCODE_CONFIG_CONTENT".to_owned(), cfg_json));
+                env.push(("OPENAI_BASE_URL".to_owned(), v1));
+                env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
+            }
+            "pi" => {
+                // Scoped ephemeral `PI_CODING_AGENT_DIR/models.json` — zero global `~/.pi` mutation.
+                let models_json = serde_json::json!({
+                    "providers": {
+                        "legato": {
+                            "baseUrl": v1,
+                            "api": "openai-completions",
+                            "apiKey": "$LEGATO_GATEWAY_TOKEN",
+                            "models": [{
+                                "id": effective_model,
+                                "name": effective_model,
+                                "contextWindow": 128_000
+                            }]
+                        }
+                    }
+                })
+                .to_string();
+                scoped_config_env = Some((
+                    "PI_CODING_AGENT_DIR".to_owned(),
+                    "models.json".to_owned(),
+                    models_json,
+                ));
+                env.push(("LEGATO_GATEWAY_TOKEN".to_owned(), gateway_token.to_owned()));
+                env.push(("OPENAI_BASE_URL".to_owned(), v1));
+                env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
+            }
+            "dsh" => {
+                env.push(("DEEPSEEK_BASE_URL".to_owned(), v1.clone()));
+                env.push(("DEEPSEEK_API_KEY".to_owned(), gateway_token.to_owned()));
+                env.push(("OPENAI_BASE_URL".to_owned(), v1));
+                env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
+                env.push(("ANTHROPIC_BASE_URL".to_owned(), target_base_url.to_owned()));
+                env.push(("ANTHROPIC_AUTH_TOKEN".to_owned(), gateway_token.to_owned()));
+            }
+            _ => {
+                env.push(("OPENAI_BASE_URL".to_owned(), v1));
                 env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
                 env.push(("ANTHROPIC_BASE_URL".to_owned(), target_base_url.to_owned()));
                 env.push(("ANTHROPIC_AUTH_TOKEN".to_owned(), gateway_token.to_owned()));
                 env.push(("DEEPSEEK_API_KEY".to_owned(), gateway_token.to_owned()));
                 env.push(("MOONSHOT_API_KEY".to_owned(), gateway_token.to_owned()));
             }
-        }
+        },
     }
-    ScopedGatewayInjection { env, prefix_args }
+    ScopedGatewayInjection {
+        env,
+        prefix_args,
+        scoped_config_env,
+    }
+}
+
+/// RAII cleanup guard for ephemeral per-run scoped CLI config directories.
+struct ScopedDirGuard(PathBuf);
+
+impl Drop for ScopedDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn execute_cli_subprocess(
@@ -464,27 +579,57 @@ fn execute_cli_subprocess(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    // Scoped zero-pollution Legato Gateway injection (active ONLY when agent is bound to gateway).
+    // Scoped zero-pollution Legato Gateway injection (respects per-run `binding_override`
+    // for Auto-Routing / Failover slots, falling back to agent's default binding).
     let mut resolved_model = req.model.clone();
-    if let Some(gw) = gateway
-        && let AgentGatewayBinding::LegatoGateway {
+    let mut using_gateway = false;
+    let mut _scoped_dir_guard: Option<ScopedDirGuard> = None;
+    if let Some(gw) = gateway {
+        let effective_binding = req
+            .binding_override
+            .clone()
+            .unwrap_or_else(|| gw.vault.binding_for_agent(&req.agent_id));
+        if let AgentGatewayBinding::LegatoGateway {
             target_id,
             default_model,
-        } = gw.vault.binding_for_agent(&req.agent_id)
-    {
-        let target_url = gw.target_base_url(&target_id);
-        let inj = build_scoped_gateway_injection(dialect, &req.agent_id, &target_url, &gw.token);
-        for (k, v) in inj.env {
-            cmd.env(k, v);
-        }
-        for arg in inj.prefix_args {
-            cmd.arg(arg);
-        }
-        if resolved_model
-            .as_deref()
-            .is_none_or(|m| m.is_empty() || m == "default")
+        } = effective_binding
         {
-            resolved_model = default_model;
+            using_gateway = true;
+            if resolved_model
+                .as_deref()
+                .is_none_or(|m| m.is_empty() || m == "default")
+            {
+                resolved_model = default_model;
+            }
+            let target_url = gw.target_base_url(&target_id);
+            let inj = build_scoped_gateway_injection(
+                dialect,
+                &req.agent_id,
+                &target_url,
+                &gw.token,
+                resolved_model.as_deref(),
+            );
+            for (k, v) in inj.env {
+                cmd.env(k, v);
+            }
+            for arg in inj.prefix_args {
+                cmd.arg(arg);
+            }
+            if let Some((env_key, filename, content)) = inj.scoped_config_env {
+                let unique = format!(
+                    "legato_scoped_{}_{}_{}",
+                    req.agent_id,
+                    std::process::id(),
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                );
+                let dir = std::env::temp_dir().join(unique);
+                if std::fs::create_dir_all(&dir).is_ok()
+                    && std::fs::write(dir.join(&filename), content).is_ok()
+                {
+                    cmd.env(env_key, &dir);
+                    _scoped_dir_guard = Some(ScopedDirGuard(dir));
+                }
+            }
         }
     }
 
@@ -547,20 +692,75 @@ fn execute_cli_subprocess(
             let _ = std::fs::create_dir_all(&xdg_tmp);
             cmd.env("XDG_STATE_HOME", &xdg_tmp);
             cmd.env("XDG_CACHE_HOME", &xdg_tmp);
-            if req.agent_id == "agy" {
-                cmd.args(["-p", "--output-format", "text"]);
-                if let Some(model) = &resolved_model
-                    && !model.is_empty()
-                {
-                    cmd.args(["--model", model]);
+            match req.agent_id.as_str() {
+                "agy" => {
+                    cmd.args(["-p", "--output-format", "text"]);
+                    if let Some(model) = &resolved_model
+                        && !model.is_empty()
+                    {
+                        cmd.args(["--model", model]);
+                    }
+                    if let Some(effort) = &req.reasoning_effort
+                        && !effort.is_empty()
+                    {
+                        cmd.args(["--effort", effort]);
+                    }
+                    cmd.arg(&combined_prompt);
                 }
-                if let Some(effort) = &req.reasoning_effort
-                    && !effort.is_empty()
-                {
-                    cmd.args(["--effort", effort]);
+                "kimi" => {
+                    if let Some(model) = &resolved_model
+                        && !model.is_empty()
+                        && model != "default"
+                        && !using_gateway
+                    {
+                        cmd.args(["-m", model]);
+                    }
+                    cmd.args(["-p", &combined_prompt]);
+                }
+                "opencode" => {
+                    cmd.arg("run");
+                    if using_gateway {
+                        let m = resolved_model
+                            .as_deref()
+                            .filter(|s| !s.is_empty() && *s != "default")
+                            .unwrap_or("default");
+                        cmd.args(["--model", &format!("legato/{m}")]);
+                    } else if let Some(model) = &resolved_model
+                        && !model.is_empty()
+                        && model != "default"
+                    {
+                        cmd.args(["--model", model]);
+                    }
+                    cmd.arg(&combined_prompt);
+                }
+                "pi" => {
+                    if using_gateway {
+                        let m = resolved_model
+                            .as_deref()
+                            .filter(|s| !s.is_empty() && *s != "default")
+                            .unwrap_or("default");
+                        cmd.args(["--provider", "legato", "--model", m]);
+                    } else if let Some(model) = &resolved_model
+                        && !model.is_empty()
+                        && model != "default"
+                    {
+                        cmd.args(["--model", model]);
+                    }
+                    cmd.args(["-p", &combined_prompt]);
+                }
+                "dsh" => {
+                    if let Some(model) = &resolved_model
+                        && !model.is_empty()
+                        && model != "default"
+                    {
+                        cmd.args(["--model", model]);
+                    }
+                    cmd.arg(&combined_prompt);
+                }
+                _ => {
+                    cmd.arg(&combined_prompt);
                 }
             }
-            cmd.arg(&combined_prompt);
         }
     }
 
@@ -886,13 +1086,34 @@ impl AgentRegistry {
     }
 
     pub fn resolve(&self, agent_id: &str) -> Result<Arc<dyn AgentAdapter>, RpcError> {
+        self.resolve_for_binding(agent_id, None)
+    }
+
+    /// Resolve an adapter taking an optional per-run `binding_override` into account.
+    /// A slot backed by `LegatoGateway` is executable as long as the CLI binary is installed
+    /// (even if the user never authenticated that CLI's native official account!).
+    pub fn resolve_for_binding(
+        &self,
+        agent_id: &str,
+        binding_override: Option<&AgentGatewayBinding>,
+    ) -> Result<Arc<dyn AgentAdapter>, RpcError> {
         let guard = self
             .adapters
             .read()
             .map_err(|_| RpcError::new(ErrorCode::InternalError, "agent registry lock poisoned"))?;
         if let Some(adapter) = guard.iter().find(|a| a.id() == agent_id) {
-            let avail = self.project_info(adapter.info()).availability;
-            if matches!(avail, AgentAvailability::Ready | AgentAvailability::Mock)
+            let raw = adapter.info();
+            let projected = self.project_info(raw.clone());
+            let gateway_override_ready = matches!(
+                binding_override,
+                Some(AgentGatewayBinding::LegatoGateway { .. })
+            ) && (raw.availability != AgentAvailability::MissingCli
+                || !self.live_cli_execution);
+            if gateway_override_ready
+                || matches!(
+                    projected.availability,
+                    AgentAvailability::Ready | AgentAvailability::Mock
+                )
                 || self.allow_mock_fallback
             {
                 return Ok(Arc::clone(adapter));
@@ -911,6 +1132,59 @@ impl AgentRegistry {
             ErrorCode::AgentUnavailable,
             format!("unknown agent '{agent_id}'"),
         ))
+    }
+
+    /// Check whether a specific `(agent_id, binding)` execution slot is currently runnable.
+    #[must_use]
+    pub fn is_slot_ready(&self, agent_id: &str, binding: &AgentGatewayBinding) -> bool {
+        let Ok(guard) = self.adapters.read() else {
+            return false;
+        };
+        let Some(adapter) = guard.iter().find(|a| a.id() == agent_id) else {
+            return false;
+        };
+        let raw = adapter.info();
+        match binding {
+            AgentGatewayBinding::NativeOfficial => {
+                matches!(
+                    raw.availability,
+                    AgentAvailability::Ready | AgentAvailability::Mock
+                ) || self.allow_mock_fallback
+            }
+            AgentGatewayBinding::LegatoGateway { target_id, .. } => {
+                let binary_ok =
+                    raw.availability != AgentAvailability::MissingCli || !self.live_cli_execution;
+                let target_ok = self.gateway.as_ref().is_some_and(|gw| {
+                    if let Some(gid) = target_id.strip_prefix("route:") {
+                        gw.vault
+                            .list_routing_groups()
+                            .iter()
+                            .any(|g| g.id == gid && !g.members.is_empty())
+                    } else {
+                        gw.vault
+                            .get_provider(target_id)
+                            .is_some_and(|(p, _)| p.enabled)
+                    }
+                });
+                binary_ok && target_ok
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn gateway(&self) -> Option<Arc<GatewayRuntime>> {
+        self.gateway.clone()
+    }
+
+    /// Insert or replace an adapter dynamically (used in tests for deterministic failover verification).
+    pub fn register_custom(&self, adapter: Arc<dyn AgentAdapter>) {
+        if let Ok(mut guard) = self.adapters.write() {
+            if let Some(existing) = guard.iter_mut().find(|a| a.id() == adapter.id()) {
+                *existing = adapter;
+            } else {
+                guard.push(adapter);
+            }
+        }
     }
 
     /// Look up the official install or login command for Magpie in-app setup.
@@ -1417,12 +1691,14 @@ mod tests {
     }
 
     #[test]
-    fn scoped_gateway_injection_keeps_global_cli_configs_untouched() {
+    fn scoped_gateway_injection_covers_all_seven_harnesses_without_global_mutation()
+    -> Result<(), &'static str> {
         let claude = build_scoped_gateway_injection(
             CliDialect::ClaudeCode,
             "claude",
             "http://127.0.0.1:41234/t/openrouter",
             "lgw_secret",
+            Some("claude-sonnet-4-6"),
         );
         assert!(
             claude
@@ -1444,6 +1720,7 @@ mod tests {
             "codex",
             "http://127.0.0.1:41234/t/route%3Apool",
             "lgw_secret",
+            Some("gpt-5.4"),
         );
         assert!(
             codex
@@ -1460,6 +1737,7 @@ mod tests {
             "agy",
             "http://127.0.0.1:41234/t/gemini-key",
             "lgw_secret",
+            Some("gemini-2.5-pro"),
         );
         assert!(
             agy.env.iter().any(|(k, v)| k == "GOOGLE_GEMINI_BASE_URL"
@@ -1470,5 +1748,72 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "GEMINI_API_KEY" && v == "lgw_secret")
         );
+
+        let kimi = build_scoped_gateway_injection(
+            CliDialect::GenericAcp,
+            "kimi",
+            "http://127.0.0.1:41234/t/kimi-coding",
+            "lgw_secret",
+            Some("kimi-for-coding"),
+        );
+        let (env_key, filename, cfg) = kimi
+            .scoped_config_env
+            .as_ref()
+            .ok_or("kimi scoped KIMI_CODE_HOME missing")?;
+        assert_eq!(env_key, "KIMI_CODE_HOME");
+        assert_eq!(filename, "config.toml");
+        assert!(cfg.contains("base_url = \"http://127.0.0.1:41234/t/kimi-coding/v1\""));
+        assert!(cfg.contains("model = \"kimi-for-coding\""));
+        assert!(
+            kimi.env
+                .iter()
+                .any(|(k, v)| k == "KIMI_BASE_URL"
+                    && v == "http://127.0.0.1:41234/t/kimi-coding/v1")
+        );
+
+        let opencode = build_scoped_gateway_injection(
+            CliDialect::GenericAcp,
+            "opencode",
+            "http://127.0.0.1:41234/t/glm-coding",
+            "lgw_secret",
+            Some("glm-5.4"),
+        );
+        let oc_cfg = opencode
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .ok_or("OPENCODE_CONFIG_CONTENT missing")?;
+        assert!(oc_cfg.contains("http://127.0.0.1:41234/t/glm-coding/v1"));
+        assert!(oc_cfg.contains("legato/glm-5.4"));
+
+        let pi = build_scoped_gateway_injection(
+            CliDialect::GenericAcp,
+            "pi",
+            "http://127.0.0.1:41234/t/ollama",
+            "lgw_secret",
+            Some("qwen3-coder"),
+        );
+        let (pi_key, pi_file, pi_cfg) = pi
+            .scoped_config_env
+            .as_ref()
+            .ok_or("pi scoped PI_CODING_AGENT_DIR missing")?;
+        assert_eq!(pi_key, "PI_CODING_AGENT_DIR");
+        assert_eq!(pi_file, "models.json");
+        assert!(pi_cfg.contains("http://127.0.0.1:41234/t/ollama/v1"));
+        assert!(pi_cfg.contains("qwen3-coder"));
+
+        let dsh = build_scoped_gateway_injection(
+            CliDialect::GenericAcp,
+            "dsh",
+            "http://127.0.0.1:41234/t/deepseek",
+            "lgw_secret",
+            Some("deepseek-reasoner"),
+        );
+        assert!(
+            dsh.env.iter().any(|(k, v)| k == "DEEPSEEK_BASE_URL"
+                && v == "http://127.0.0.1:41234/t/deepseek/v1")
+        );
+        Ok(())
     }
 }

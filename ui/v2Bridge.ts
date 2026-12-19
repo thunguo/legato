@@ -13,10 +13,16 @@ import {
   type AgentInfo,
   type AgentSelection,
   type Approval,
+  type AutoRouteDecision,
+  type AutoRoutingConfig,
+  type AutoRoutingGetResult,
   type DaemonStatus,
+  type ExecutionSlot,
+  type FailoverOfferEvent,
   type GatewayStatus,
   type HandoffReceipt,
   type IsolationMode,
+  type LocalEngineInfo,
   type Patch,
   PROTOCOL_VERSION,
   type ProviderConfigView,
@@ -34,6 +40,7 @@ import {
   type RunShape,
   type SetupPtyOutputEvent,
   type SetupPtyStartResult,
+  type SlotCooldownInfo,
   type TerminalBlock,
   type Thread,
   type WorkflowTemplate,
@@ -131,6 +138,7 @@ function flowNum(tpl: WorkflowTemplate): number {
 const streamByNode = new Map<string, string>();
 const streamByRun = new Map<string, string>();
 const handoffByRun = new Map<string, HandoffReceipt>();
+const failoverOfferByRun = new Map<string, FailoverOfferEvent>();
 const setupLogsByAgent = new Map<string, string[]>();
 const authStateByAgent = new Map<string, AgentAuthEvent>();
 const ptyListenersBySession = new Map<string, Set<(ev: SetupPtyOutputEvent) => void>>();
@@ -221,6 +229,9 @@ const batcher = new PushEventBatcher((events) => {
     } else if (ev.event === "handoff_prepared") {
       kind = "structural";
       handoffByRun.set(ev.data.run_id, ev.data);
+    } else if (ev.event === "failover_offered") {
+      kind = "structural";
+      failoverOfferByRun.set(ev.data.run_id, ev.data);
     } else if (ev.event === "agent_status_changed") {
       kind = "structural";
       const next = cachedAgents.filter((a) => a.id !== ev.data.id);
@@ -371,6 +382,63 @@ export async function v2RoutingDelete(id: string): Promise<boolean> {
   const res = await transport.call("routing.delete", { id });
   emitPush("structural");
   return res.deleted;
+}
+
+export async function v2DetectLocalEngines(): Promise<LocalEngineInfo[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("gateway.detect_local_engines", {});
+  return res.engines;
+}
+
+export async function v2AutoRoutingGet(): Promise<AutoRoutingGetResult> {
+  await ensureBootstrapped();
+  return transport.call("auto_routing.get", {});
+}
+
+export async function v2AutoRoutingSet(
+  config: AutoRoutingConfig,
+): Promise<AutoRoutingGetResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("auto_routing.set", { config });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2AutoRoutingPreview(
+  prompt: string,
+  isolation_mode?: IsolationMode,
+): Promise<AutoRouteDecision> {
+  await ensureBootstrapped();
+  return transport.call("auto_routing.preview", { prompt, isolation_mode });
+}
+
+export async function v2AutoRoutingResetCooldown(
+  slot_key?: string,
+): Promise<AutoRoutingGetResult> {
+  await ensureBootstrapped();
+  const res = await transport.call(
+    "auto_routing.reset_cooldown",
+    slot_key ? { slot_key } : {},
+  );
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunHandoffContinue(
+  runId: string,
+  targetSlot: ExecutionSlot,
+): Promise<{ session: number; turn: number }> {
+  await ensureBootstrapped();
+  failoverOfferByRun.delete(runId);
+  const started = await transport.call("run.handoff_continue", {
+    run_id: runId,
+    target_slot: targetSlot,
+  });
+  emitPush("structural");
+  return {
+    session: sessionNum(started.run.thread_id),
+    turn: turnNum(started.run.id),
+  };
 }
 
 export async function v2AgentBindingList(): Promise<AgentBindingEntry[]> {
@@ -1053,6 +1121,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
           (firstNode ? streamByNode.get(firstNode.id) ?? firstNode.output_md : "");
 
         const receipt = handoffByRun.get(run.id);
+        const failoverOffer = failoverOfferByRun.get(run.id) ?? null;
         const handoff = receipt
           ? {
               mode:
@@ -1063,6 +1132,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
                     : ("new" as const),
               items: receipt.rules_count + receipt.diff_files_count,
               transferred: [] as number[],
+              summary: receipt.summary_preview || undefined,
             }
           : null;
 
@@ -1147,6 +1217,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
             model: firstNode?.model ?? undefined,
           },
           handoff,
+          failoverOffer,
           round,
         };
       });
@@ -1354,10 +1425,11 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
         reasoning_effort: m.effort || undefined,
       }));
     } else {
-      const harness = daemonAgentId(String(args.harness ?? "claude"));
+      const rawHarness = String(args.harness ?? "auto");
+      const harness = rawHarness === "auto" ? "auto" : daemonAgentId(rawHarness);
       agents = [
         {
-          agent_id: harness === "auto" ? "claude" : harness,
+          agent_id: harness,
           model: typeof args.model === "string" && args.model ? args.model : undefined,
           reasoning_effort:
             typeof args.effort === "string" && args.effort ? args.effort : undefined,
@@ -1467,15 +1539,37 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       } as unknown as T;
     }
     if (action === "recommend") {
-      const ready = cachedAgents.find((a) => a.availability === "ready");
-      return {
-        id: uiHarnessId(ready?.id ?? "claude"),
-        reason: "基于本地已就绪 Agent 自动路由",
-        eligible: cachedAgents
-          .filter((a) => a.availability === "ready")
-          .map((a) => uiHarnessId(a.id)),
-        rev: 1,
-      } as unknown as T;
+      try {
+        const promptText = String(args.prompt ?? args.text ?? "");
+        const accessMode = String(args.access ?? "ask");
+        const iso: IsolationMode =
+          accessMode === "read" ? "read_only" : v2DefaultIsolation();
+        const decision = await transport.call("auto_routing.preview", {
+          prompt: promptText,
+          isolation_mode: iso,
+        });
+        const label = decision.slot.label
+          ? `${decision.reason} · ${decision.slot.label}`
+          : decision.reason;
+        return {
+          id: uiHarnessId(decision.slot.agent_id),
+          reason: label,
+          eligible: cachedAgents
+            .filter((a) => a.availability === "ready")
+            .map((a) => uiHarnessId(a.id)),
+          rev: 1,
+        } as unknown as T;
+      } catch {
+        const ready = cachedAgents.find((a) => a.availability === "ready");
+        return {
+          id: uiHarnessId(ready?.id ?? "claude"),
+          reason: "基于本地已就绪 Agent 自动路由",
+          eligible: cachedAgents
+            .filter((a) => a.availability === "ready")
+            .map((a) => uiHarnessId(a.id)),
+          rev: 1,
+        } as unknown as T;
+      }
     }
     if (action === "install" || action === "login") {
       const agentId = daemonAgentId(String(args.harness ?? args.id ?? "claude"));

@@ -6,7 +6,7 @@ import { linkedSignal, windowSize, effect, batch, cleanup, computed, signal, unt
 import {flowState,emptyWork,plannerText,explicitFlow,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import { onV2Push, v2Request } from "./v2Bridge";
-import type { AgentBinding, AuthMethodInfo } from "./generated/protocol.ts";
+import type { AgentBinding, AuthMethodInfo, FailoverOfferEvent } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
 
 export type Harness = string;
@@ -58,7 +58,8 @@ export type Turn = Omit<Job, "session"> & {
   deliveryResult?:{ok:number;empty:number;skipped:number};
   assessment?:number;criteria?:number;dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
   elapsed?:number; usage?:number; cuts?:{id:number;at:number}[]; deltaChars?:number; streamText?:string; options:{policy?:Policy;mission?:number;terminal?:string;staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];profile?:string;route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
-  handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[] } | null;
+  handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[]; summary?: string } | null;
+  failoverOffer?: FailoverOfferEvent | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
 export type Variant={original:number;turn:number;session:number};

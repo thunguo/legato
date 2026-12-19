@@ -133,6 +133,71 @@ pub fn builtin_presets() -> Vec<ProviderPreset> {
             docs_hint: "高性价比托管推理服务".to_owned(),
         },
         ProviderPreset {
+            id: "kimi-coding".to_owned(),
+            name: "Kimi Code (Coding Plan)".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            base_url: "https://api.kimi.com/coding/v1".to_owned(),
+            default_models: vec![
+                "kimi-for-coding".to_owned(),
+                "kimi-k3.1-pro".to_owned(),
+                "kimi-k3.1-pro-highspeed".to_owned(),
+            ],
+            docs_hint: "Kimi Code 官方编程套餐 API · 一份套餐跨 Claude / Codex / Kimi CLI 通用"
+                .to_owned(),
+        },
+        ProviderPreset {
+            id: "glm-coding".to_owned(),
+            name: "智谱 GLM Coding Plan".to_owned(),
+            protocol: WireProtocol::Anthropic,
+            base_url: "https://open.bigmodel.cn/api/anthropic".to_owned(),
+            default_models: vec![
+                "glm-5.4".to_owned(),
+                "glm-4.7".to_owned(),
+                "glm-4.5".to_owned(),
+            ],
+            docs_hint: "智谱官方编程套餐 · Anthropic 协议直通 Claude Code 并跨协议赋能 Codex / Kimi"
+                .to_owned(),
+        },
+        ProviderPreset {
+            id: "ark-coding".to_owned(),
+            name: "火山方舟 Coding Plan".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            base_url: "https://ark.cn-beijing.volces.com/api/coding/v3".to_owned(),
+            default_models: vec![
+                "doubao-seed-code".to_owned(),
+                "deepseek-v3".to_owned(),
+            ],
+            docs_hint: "火山方舟官方编程套餐 · 聚合 Doubao / DeepSeek / GLM / Kimi 多模型"
+                .to_owned(),
+        },
+        ProviderPreset {
+            id: "minimax-coding".to_owned(),
+            name: "MiniMax Coding Plan".to_owned(),
+            protocol: WireProtocol::Anthropic,
+            base_url: "https://api.minimax.io/anthropic".to_owned(),
+            default_models: vec!["MiniMax-M4".to_owned(), "MiniMax-M3".to_owned()],
+            docs_hint: "MiniMax M Plan 编程套餐 · 原生支持 Anthropic Prompt Caching 与跨工具复用"
+                .to_owned(),
+        },
+        ProviderPreset {
+            id: "ollama".to_owned(),
+            name: "Ollama (本地模型)".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            default_models: Vec::new(),
+            docs_hint: "本机 Ollama 推理引擎 · 无需 API Key，点击「测试连接」自动拉取本地模型"
+                .to_owned(),
+        },
+        ProviderPreset {
+            id: "lmstudio".to_owned(),
+            name: "LM Studio (本地模型)".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            base_url: "http://127.0.0.1:1234/v1".to_owned(),
+            default_models: Vec::new(),
+            docs_hint: "本机 LM Studio Local Server · 无需 API Key，自动跨协议接入全执行者"
+                .to_owned(),
+        },
+        ProviderPreset {
             id: "volcengine".to_owned(),
             name: "火山方舟 Volcengine Ark".to_owned(),
             protocol: WireProtocol::OpenAiChat,
@@ -211,11 +276,106 @@ pub struct ProviderView {
     pub updated_at: i64,
 }
 
+/// Policy governing how Legato hands off a run when a slot hits quota / rate limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailoverPolicyMode {
+    /// Auto-failover seamlessly for read-only runs or before any workspace file is modified;
+    /// if files were already modified mid-write, pause and surface a 1-click handoff offer.
+    #[default]
+    SmartTiered,
+    /// Always failover automatically to the next healthy slot in the chain.
+    AlwaysAuto,
+    /// Never failover automatically; always offer a 1-click manual handoff button.
+    ManualOnly,
+}
+
+/// Unified execution slot pairing a harness (`agent_id`) with an exact compute source
+/// (its own official subscription OR a specific Legato Gateway provider / routing pool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionSlot {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub agent_id: String,
+    #[serde(default = "default_native_binding")]
+    pub binding: AgentGatewayBinding,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_native_binding() -> AgentGatewayBinding {
+    AgentGatewayBinding::NativeOfficial
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl ExecutionSlot {
+    /// Canonical runtime cooldown key distinguishing `(agent_id, binding_target)`.
+    #[must_use]
+    pub fn cooldown_key(&self) -> String {
+        slot_cooldown_key(&self.agent_id, &self.binding)
+    }
+}
+
+/// Build the canonical cooldown tracking key for an `(agent_id, binding)` pair.
+#[must_use]
+pub fn slot_cooldown_key(agent_id: &str, binding: &AgentGatewayBinding) -> String {
+    match binding {
+        AgentGatewayBinding::NativeOfficial => format!("{agent_id}::native_official"),
+        AgentGatewayBinding::LegatoGateway { target_id, .. } => {
+            format!("{agent_id}::gateway::{target_id}")
+        }
+    }
+}
+
+/// Rule matching incoming prompts/access modes to a preferred `ExecutionSlot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRouteRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Optional filter: `"read_only"` or `"write"`; `None` matches all runs.
+    #[serde(default)]
+    pub access_filter: Option<String>,
+    pub target: ExecutionSlot,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Persisted unified auto-routing and cross-subscription failover configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AutoRoutingConfig {
+    #[serde(default)]
+    pub default_slot: Option<ExecutionSlot>,
+    #[serde(default)]
+    pub rules: Vec<AutoRouteRule>,
+    #[serde(default)]
+    pub failover_chain: Vec<ExecutionSlot>,
+    #[serde(default)]
+    pub failover_policy: FailoverPolicyMode,
+}
+
+/// Returns `true` when `base_url` points to localhost / loopback (Ollama, LM Studio, etc.).
+#[must_use]
+pub fn is_loopback_url(base_url: &str) -> bool {
+    let host = extract_host(base_url);
+    let bare = host.split(':').next().unwrap_or_default();
+    matches!(bare, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedRegistry {
     providers: Vec<ProviderRecord>,
     routing_groups: Vec<RoutingGroupRecord>,
     agent_bindings: HashMap<String, AgentGatewayBinding>,
+    #[serde(default)]
+    auto_routing: AutoRoutingConfig,
 }
 
 /// Mask an API key safely for UI display (`sk-a••••9xyz`).
@@ -390,6 +550,7 @@ impl ProviderVault {
                 AgentGatewayBinding::NativeOfficial => true,
                 AgentGatewayBinding::LegatoGateway { target_id, .. } => target_id != id,
             });
+            prune_auto_routing_target(&mut reg.auto_routing, id);
             save_registry(&self.home_dir.join("providers.json"), &reg)?;
             reg.providers.len() < before
         };
@@ -444,6 +605,7 @@ impl ProviderVault {
             AgentGatewayBinding::NativeOfficial => true,
             AgentGatewayBinding::LegatoGateway { target_id, .. } => target_id != &route_ref,
         });
+        prune_auto_routing_target(&mut reg.auto_routing, &route_ref);
         save_registry(&self.home_dir.join("providers.json"), &reg)?;
         Ok(reg.routing_groups.len() < before)
     }
@@ -484,6 +646,43 @@ impl ProviderVault {
         }
         save_registry(&self.home_dir.join("providers.json"), &reg)?;
         Ok(())
+    }
+
+    #[must_use]
+    pub fn get_auto_routing(&self) -> AutoRoutingConfig {
+        self.registry
+            .read()
+            .map(|r| r.auto_routing.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_auto_routing(&self, mut config: AutoRoutingConfig) -> Result<AutoRoutingConfig, VaultError> {
+        // Ensure every rule and failover slot has a stable non-empty ID.
+        for (idx, rule) in config.rules.iter_mut().enumerate() {
+            if rule.id.trim().is_empty() {
+                rule.id = format!("rule_{}_{}", chrono::Utc::now().timestamp_millis(), idx);
+            }
+            if rule.target.id.trim().is_empty() {
+                rule.target.id = format!("slot_rule_{idx}");
+            }
+        }
+        for (idx, slot) in config.failover_chain.iter_mut().enumerate() {
+            if slot.id.trim().is_empty() {
+                slot.id = format!("slot_{}_{}", chrono::Utc::now().timestamp_millis(), idx);
+            }
+        }
+        if let Some(def) = config.default_slot.as_mut()
+            && def.id.trim().is_empty()
+        {
+            def.id = "slot_default".to_owned();
+        }
+        let mut reg = self
+            .registry
+            .write()
+            .map_err(|_| VaultError::Invalid("registry lock poisoned".to_owned()))?;
+        reg.auto_routing = config.clone();
+        save_registry(&self.home_dir.join("providers.json"), &reg)?;
+        Ok(config)
     }
 
     /// Resolve a requested model string (supports `provider_id/model`, `route:group_id/model`,
@@ -846,6 +1045,21 @@ fn write_atomic(path: &Path, content: &str, owner_only: bool) -> Result<(), Vaul
     Ok(())
 }
 
+fn prune_auto_routing_target(cfg: &mut AutoRoutingConfig, removed_target: &str) {
+    let matches_removed = |binding: &AgentGatewayBinding| match binding {
+        AgentGatewayBinding::NativeOfficial => false,
+        AgentGatewayBinding::LegatoGateway { target_id, .. } => target_id == removed_target,
+    };
+    if let Some(def) = &cfg.default_slot
+        && matches_removed(&def.binding)
+    {
+        cfg.default_slot = None;
+    }
+    cfg.failover_chain
+        .retain(|slot| !matches_removed(&slot.binding));
+    cfg.rules.retain(|r| !matches_removed(&r.target.binding));
+}
+
 #[cfg(unix)]
 fn set_owner_only_perms(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -901,6 +1115,106 @@ mod tests {
             .ok_or_else(|| VaultError::NotFound("ds".to_owned()))?;
         assert_eq!(rec.name, "DeepSeek");
         assert_eq!(secret.as_deref(), Some("sk-super-secret-token-9876"));
+        Ok(())
+    }
+
+    #[test]
+    fn coding_plan_and_local_presets_and_auto_routing_persist_and_prune() -> Result<(), VaultError> {
+        let presets = builtin_presets();
+        for required in [
+            "kimi-coding",
+            "glm-coding",
+            "ark-coding",
+            "minimax-coding",
+            "ollama",
+            "lmstudio",
+        ] {
+            assert!(
+                presets.iter().any(|p| p.id == required),
+                "missing preset {required}"
+            );
+        }
+        assert!(is_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_url("http://localhost:1234/v1"));
+        assert!(!is_loopback_url("https://api.kimi.com/coding/v1"));
+
+        let dir = tempdir()?;
+        let vault = ProviderVault::open(dir.path())?;
+        vault.upsert_provider(
+            ProviderRecord {
+                id: "kimi_plan".to_owned(),
+                name: "Kimi Code".to_owned(),
+                preset_id: Some("kimi-coding".to_owned()),
+                protocol: WireProtocol::OpenAiChat,
+                base_url: "https://api.kimi.com/coding/v1".to_owned(),
+                enabled: true,
+                models: vec!["kimi-for-coding".to_owned()],
+                default_model: Some("kimi-for-coding".to_owned()),
+                extra_headers: HashMap::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            Some("sk-kimi-coding-plan".to_owned()),
+        )?;
+
+        let saved = vault.set_auto_routing(AutoRoutingConfig {
+            default_slot: Some(ExecutionSlot {
+                id: "s1".to_owned(),
+                label: Some("Claude Official".to_owned()),
+                agent_id: "claude".to_owned(),
+                binding: AgentGatewayBinding::NativeOfficial,
+                model: None,
+                enabled: true,
+            }),
+            rules: vec![AutoRouteRule {
+                id: "r1".to_owned(),
+                name: "Coding".to_owned(),
+                keywords: vec!["refactor".to_owned()],
+                access_filter: Some("write".to_owned()),
+                target: ExecutionSlot {
+                    id: "s_kimi".to_owned(),
+                    label: None,
+                    agent_id: "claude".to_owned(),
+                    binding: AgentGatewayBinding::LegatoGateway {
+                        target_id: "kimi_plan".to_owned(),
+                        default_model: Some("kimi-for-coding".to_owned()),
+                    },
+                    model: Some("kimi-for-coding".to_owned()),
+                    enabled: true,
+                },
+                enabled: true,
+            }],
+            failover_chain: vec![
+                ExecutionSlot {
+                    id: "f1".to_owned(),
+                    label: None,
+                    agent_id: "codex".to_owned(),
+                    binding: AgentGatewayBinding::NativeOfficial,
+                    model: None,
+                    enabled: true,
+                },
+                ExecutionSlot {
+                    id: "f2".to_owned(),
+                    label: None,
+                    agent_id: "claude".to_owned(),
+                    binding: AgentGatewayBinding::LegatoGateway {
+                        target_id: "kimi_plan".to_owned(),
+                        default_model: Some("kimi-for-coding".to_owned()),
+                    },
+                    model: None,
+                    enabled: true,
+                },
+            ],
+            failover_policy: FailoverPolicyMode::SmartTiered,
+        })?;
+        assert_eq!(saved.failover_chain.len(), 2);
+
+        // Deleting `kimi_plan` automatically prunes dangling rules & failover slots!
+        assert!(vault.delete_provider("kimi_plan")?);
+        let after = vault.get_auto_routing();
+        assert_eq!(after.rules.len(), 0);
+        assert_eq!(after.failover_chain.len(), 1);
+        assert_eq!(after.failover_chain[0].agent_id, "codex");
         Ok(())
     }
 }

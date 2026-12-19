@@ -16,14 +16,18 @@ pub mod sse;
 pub mod vault;
 
 pub use ir::WireProtocol;
-pub use resilience::{HealthState, ProviderHealthSnapshot, ResilienceTracker, RoutingStrategy};
+pub use resilience::{
+    ExecutionFailureKind, HealthState, ProviderHealthSnapshot, ResilienceTracker, RoutingStrategy,
+    SlotCooldownSnapshot, SlotCooldownTracker, classify_cli_failure,
+};
 pub use server::{
-    GatewayError, GatewayHandle, GatewayRuntime, GatewayStatusSnapshot, ProviderTestResult,
-    start_gateway,
+    GatewayError, GatewayHandle, GatewayRuntime, GatewayStatusSnapshot, LocalEngineSnapshot,
+    ProviderTestResult, start_gateway,
 };
 pub use vault::{
-    AgentGatewayBinding, ProviderPreset, ProviderRecord, ProviderVault, ProviderView,
-    RoutingGroupRecord, RoutingMember, VaultError, builtin_presets, extract_host, mask_secret,
+    AgentGatewayBinding, AutoRouteRule, AutoRoutingConfig, ExecutionSlot, FailoverPolicyMode,
+    ProviderPreset, ProviderRecord, ProviderVault, ProviderView, RoutingGroupRecord, RoutingMember,
+    VaultError, builtin_presets, extract_host, is_loopback_url, mask_secret, slot_cooldown_key,
 };
 
 #[cfg(test)]

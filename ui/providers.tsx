@@ -23,6 +23,7 @@ import type {
   AgentBinding,
   GatewayStatus,
   GatewayWireProtocol,
+  LocalEngineInfo,
   ProviderConfigView,
   ProviderHealthInfo,
   ProviderPresetInfo,
@@ -36,6 +37,7 @@ import {
   v2AgentCliRollback,
   v2AgentCliSync,
   v2CachedGatewayStatus,
+  v2DetectLocalEngines,
   v2GatewayStatus,
   v2ProviderDelete,
   v2ProviderList,
@@ -56,11 +58,11 @@ type SubView =
 
 const primaryPresetIds = [
   "openrouter",
+  "kimi-coding",
+  "glm-coding",
   "deepseek",
   "anthropic-relay",
   "openai-relay",
-  "gemini",
-  "openai-compat",
 ];
 
 const presetMeta: Record<string, { zh: string; en: string; descZh: string; descEn: string; abbr: string; icon?: string }> = {
@@ -70,6 +72,49 @@ const presetMeta: Record<string, { zh: string; en: string; descZh: string; descE
     descZh: "单 Key 聚合全厂模型",
     descEn: "All major models, one key",
     abbr: "OR",
+  },
+  "kimi-coding": {
+    zh: "Kimi Code 套餐",
+    en: "Kimi Code Plan",
+    descZh: "Coding Plan 跨工具通用",
+    descEn: "Coding Plan for all harnesses",
+    abbr: "KM",
+    icon: "kimi",
+  },
+  "glm-coding": {
+    zh: "智谱 GLM 套餐",
+    en: "GLM Coding Plan",
+    descZh: "Anthropic 协议直通 Coding Plan",
+    descEn: "Anthropic-native Coding Plan",
+    abbr: "GLM",
+  },
+  "ark-coding": {
+    zh: "火山方舟套餐",
+    en: "Ark Coding Plan",
+    descZh: "多模型官方编程套餐",
+    descEn: "Multi-model Coding Plan",
+    abbr: "ARK",
+  },
+  "minimax-coding": {
+    zh: "MiniMax 套餐",
+    en: "MiniMax M Plan",
+    descZh: "Anthropic 协议 + 缓存加速",
+    descEn: "Anthropic protocol + caching",
+    abbr: "MM",
+  },
+  ollama: {
+    zh: "Ollama 本地模型",
+    en: "Ollama (Local)",
+    descZh: "127.0.0.1:11434 · 免 Key",
+    descEn: "127.0.0.1:11434 · No key",
+    abbr: "OL",
+  },
+  lmstudio: {
+    zh: "LM Studio 本地",
+    en: "LM Studio (Local)",
+    descZh: "127.0.0.1:1234 · 免 Key",
+    descEn: "127.0.0.1:1234 · No key",
+    abbr: "LM",
   },
   deepseek: {
     zh: "DeepSeek",
@@ -113,16 +158,16 @@ const presetMeta: Record<string, { zh: string; en: string; descZh: string; descE
   moonshot: {
     zh: "Moonshot Kimi",
     en: "Moonshot Kimi",
-    descZh: "月之暗面 Kimi API",
-    descEn: "Moonshot Kimi API",
+    descZh: "月之暗面开放平台 API",
+    descEn: "Moonshot Open Platform API",
     abbr: "KM",
     icon: "kimi",
   },
   zhipu: {
     zh: "智谱 GLM",
     en: "Zhipu GLM",
-    descZh: "智谱开放平台",
-    descEn: "Zhipu Open Platform",
+    descZh: "智谱按量开放平台",
+    descEn: "Zhipu Pay-as-you-go API",
     abbr: "GLM",
   },
   siliconflow: {
@@ -226,8 +271,8 @@ function ProviderMark(p: { presetId?: string | null; name: string; protocol?: Ga
   const sz = () => p.size ?? 28;
   const meta = () => (p.presetId ? presetMeta[p.presetId] : undefined);
   const iconName = () => {
-    const explicit = meta()?.icon;
-    if (explicit) return explicit;
+    const m = meta();
+    if (m) return m.icon;
     if (p.protocol === "anthropic") return "claude";
     if (p.protocol === "gemini") return "antigravity";
     return undefined;
@@ -567,7 +612,9 @@ function ProviderDetailView(p: {
                           `已加密保存 (${p.initial.api_key_masked})，留空保持不变`,
                           `Saved (${p.initial.api_key_masked}), leave blank to keep`,
                         )
-                      : "sk-..."
+                      : /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(baseUrl().trim())
+                        ? tr("本机引擎无需 API Key（留空即可）", "No API key needed for local engines")
+                        : "sk-..."
                   }
                   autoCorrect={false}
                   onChange={(e) => apiKey.set(e.value)}
@@ -1102,6 +1149,8 @@ export function ProvidersPanel(p: Props) {
   const providers = signal<ProviderConfigView[]>([]);
   const health = signal<ProviderHealthInfo[]>([]);
   const groups = signal<RoutingGroupInfo[]>([]);
+  const localEngines = signal<LocalEngineInfo[]>([]);
+  const detectingLocal = signal(false);
   const view = signal<SubView>({ kind: "list" });
   const showMorePresets = signal(false);
   const showAllAgents = signal(false);
@@ -1208,6 +1257,59 @@ export function ProvidersPanel(p: Props) {
       gateway.set(gw);
       health.set(gw.health);
       notice.set(tr("已重置冷却与健康状态", "Provider health reset"));
+    } catch (e) {
+      notice.set((e as Error).message);
+    }
+  }
+
+  async function detectLocal() {
+    detectingLocal.set(true);
+    try {
+      const found = await v2DetectLocalEngines();
+      localEngines.set(found);
+      const runningCount = found.filter((e) => e.running).length;
+      if (runningCount === 0) {
+        notice.set(
+          tr(
+            "未检测到正在运行的本机 Ollama (11434) 或 LM Studio (1234)",
+            "No running local Ollama (11434) or LM Studio (1234) detected",
+          ),
+        );
+      } else {
+        notice.set(
+          tr(
+            `已发现 ${runningCount} 个本机推理引擎，可直接一键接入`,
+            `Detected ${runningCount} running local inference engine(s)`,
+          ),
+        );
+      }
+    } catch (e) {
+      notice.set((e as Error).message);
+    } finally {
+      detectingLocal.set(false);
+    }
+  }
+
+  async function quickAttachLocalEngine(eng: LocalEngineInfo) {
+    try {
+      await v2ProviderUpsert({
+        name: eng.name,
+        preset_id: eng.preset_id,
+        protocol: eng.protocol,
+        base_url: eng.base_url,
+        enabled: true,
+        models: eng.models,
+        default_model: eng.models[0],
+        extra_headers: {},
+      });
+      await reload();
+      await c.refresh(true);
+      notice.set(
+        tr(
+          `已接入本机 ${eng.name}（${eng.models.length} 个模型）`,
+          `Connected local ${eng.name} (${eng.models.length} models)`,
+        ),
+      );
     } catch (e) {
       notice.set((e as Error).message);
     }
@@ -1329,9 +1431,67 @@ export function ProvidersPanel(p: Props) {
               <Text style={muted(12, 560)}>
                 {providers().length > 0
                   ? tr(`已接入的服务商 (${providers().length})`, `Connected Providers (${providers().length})`)
-                  : tr("快速接入常用服务商或中转站", "Quick Connect a Provider or Relay")}
+                  : tr("快速接入常用服务商、Coding Plan 或本地引擎", "Quick Connect API, Coding Plan, or Local Engine")}
               </Text>
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                testID="detect-local-engines-btn"
+                loading={detectingLocal()}
+                onPress={() => void detectLocal()}
+              >
+                {tr("探测本地模型", "Detect Local Engines")}
+              </ActionButton>
             </View>
+
+            <If when={localEngines().some((e) => e.running)}>
+              <View style={{ gap: 6 }}>
+                <Each of={localEngines().filter((e) => e.running)} key={(e) => e.preset_id}>
+                  {(eng) => (
+                    <View
+                      testID={"local-engine-" + eng().preset_id}
+                      style={{
+                        ...row,
+                        gap: 10,
+                        height: 50,
+                        paddingHorizontal: 12,
+                        borderRadius: radii.field,
+                        borderWidth: 1,
+                        borderColor: t().line,
+                        backgroundColor: t().fill,
+                      }}
+                    >
+                      <ProviderMark
+                        presetId={eng().preset_id}
+                        name={eng().name}
+                        protocol={eng().protocol}
+                        size={26}
+                      />
+                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                        <View style={{ ...row, gap: 6 }}>
+                          <Text style={text(13, 550)}>{eng().name}</Text>
+                          <View style={{ width: 6, height: 6, borderRadius: radii.round, backgroundColor: t().success }} />
+                          <Text style={muted(11)}>{eng().latency_ms}ms</Text>
+                        </View>
+                        <Text style={{ ...muted(11), numberOfLines: 1 }}>
+                          {eng().models.length > 0
+                            ? tr(`${eng().models.length} 个本地模型可用`, `${eng().models.length} local models ready`)
+                            : eng().base_url}
+                        </Text>
+                      </View>
+                      <ActionButton
+                        variant="outline"
+                        size="xs"
+                        testID={"attach-local-" + eng().preset_id}
+                        onPress={() => void quickAttachLocalEngine(eng())}
+                      >
+                        {tr("一键接入", "Connect")}
+                      </ActionButton>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
 
             <If when={providers().length === 0}>
               <View style={{ gap: 8 }}>
@@ -1399,7 +1559,7 @@ export function ProvidersPanel(p: Props) {
                     <Text style={muted(12, 500)}>
                       {showMorePresets()
                         ? tr("收起更多服务商", "Show fewer presets")
-                        : tr("更多服务商（Kimi、智谱、硅基流动、火山方舟）", `More presets (${extraPresets().length})`)}
+                        : tr("更多服务商与本地引擎（Gemini、MiniMax、火山方舟、Ollama、LM Studio、通用中转站）", `More presets & local engines (${extraPresets().length})`)}
                     </Text>
                   </ActionButton>
                 </If>
