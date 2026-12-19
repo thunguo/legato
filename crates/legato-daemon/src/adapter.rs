@@ -7,13 +7,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use legato_gateway::{AgentGatewayBinding, GatewayRuntime};
 use legato_protocol::{
-    AgentAvailability, AgentCapabilities, AgentInfo, ErrorCode, IsolationMode, ModelInfo, RpcError,
-    SetupAction, SetupEvent, SetupStage,
+    AgentAvailability, AgentBinding, AgentCapabilities, AgentInfo, AuthMethodInfo, ErrorCode,
+    IsolationMode, ModelInfo, RpcError, SetupAction, SetupEvent, SetupStage,
 };
 use tokio::sync::mpsc;
 
-use crate::catalog_probe::probe_cli_live;
+use crate::catalog_probe::{default_auth_methods_for_agent, probe_cli_live};
 use crate::sandbox::home_dir;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -237,6 +238,8 @@ impl LocalStreamingAdapter {
                     release_date: None,
                 }],
                 reasoning_efforts: vec!["medium".to_owned()],
+                auth_methods: Vec::new(),
+                active_binding: Some(AgentBinding::NativeOfficial),
                 capabilities: AgentCapabilities {
                     streaming: true,
                     native_session_resume: true,
@@ -336,15 +339,22 @@ pub struct CliStreamingAdapter {
     info: AgentInfo,
     dialect: CliDialect,
     binary_path: PathBuf,
+    gateway: Option<Arc<GatewayRuntime>>,
 }
 
 impl CliStreamingAdapter {
     #[must_use]
-    pub fn new(info: AgentInfo, dialect: CliDialect, binary_path: PathBuf) -> Self {
+    pub fn new(
+        info: AgentInfo,
+        dialect: CliDialect,
+        binary_path: PathBuf,
+        gateway: Option<Arc<GatewayRuntime>>,
+    ) -> Self {
         Self {
             info,
             dialect,
             binary_path,
+            gateway,
         }
     }
 }
@@ -365,10 +375,11 @@ impl AgentAdapter for CliStreamingAdapter {
     ) -> BoxFuture<'_, Result<AdapterRunOutput, RpcError>> {
         let dialect = self.dialect;
         let binary_path = self.binary_path.clone();
+        let gateway = self.gateway.clone();
 
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                execute_cli_subprocess(&binary_path, dialect, &req, &chunks)
+                execute_cli_subprocess(&binary_path, dialect, gateway.as_deref(), &req, &chunks)
             })
             .await
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
@@ -376,9 +387,70 @@ impl AgentAdapter for CliStreamingAdapter {
     }
 }
 
+/// Pure, testable zero-pollution scoped environment variables & prefix CLI args injected
+/// ONLY into Legato-spawned child processes (never mutates global `~/.claude` or `~/.codex`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedGatewayInjection {
+    pub env: Vec<(String, String)>,
+    pub prefix_args: Vec<String>,
+}
+
+#[must_use]
+pub fn build_scoped_gateway_injection(
+    dialect: CliDialect,
+    agent_id: &str,
+    target_base_url: &str,
+    gateway_token: &str,
+) -> ScopedGatewayInjection {
+    let mut env = Vec::new();
+    let mut prefix_args = Vec::new();
+    match dialect {
+        CliDialect::ClaudeCode => {
+            env.push(("ANTHROPIC_BASE_URL".to_owned(), target_base_url.to_owned()));
+            env.push(("ANTHROPIC_AUTH_TOKEN".to_owned(), gateway_token.to_owned()));
+            env.push(("ANTHROPIC_API_KEY".to_owned(), String::new()));
+        }
+        CliDialect::Codex => {
+            let v1 = format!("{target_base_url}/v1");
+            prefix_args.extend([
+                "-c".to_owned(),
+                "model_provider=\"legato\"".to_owned(),
+                "-c".to_owned(),
+                "model_providers.legato.name=\"Legato Gateway\"".to_owned(),
+                "-c".to_owned(),
+                format!("model_providers.legato.base_url=\"{v1}\""),
+                "-c".to_owned(),
+                "model_providers.legato.env_key=\"LEGATO_GATEWAY_TOKEN\"".to_owned(),
+                "-c".to_owned(),
+                "model_providers.legato.wire_api=\"responses\"".to_owned(),
+            ]);
+            env.push(("LEGATO_GATEWAY_TOKEN".to_owned(), gateway_token.to_owned()));
+        }
+        CliDialect::GenericAcp => {
+            if agent_id == "agy" {
+                env.push((
+                    "GOOGLE_GEMINI_BASE_URL".to_owned(),
+                    target_base_url.to_owned(),
+                ));
+                env.push(("GEMINI_API_KEY".to_owned(), gateway_token.to_owned()));
+            } else {
+                let v1 = format!("{target_base_url}/v1");
+                env.push(("OPENAI_BASE_URL".to_owned(), v1.clone()));
+                env.push(("OPENAI_API_KEY".to_owned(), gateway_token.to_owned()));
+                env.push(("ANTHROPIC_BASE_URL".to_owned(), target_base_url.to_owned()));
+                env.push(("ANTHROPIC_AUTH_TOKEN".to_owned(), gateway_token.to_owned()));
+                env.push(("DEEPSEEK_API_KEY".to_owned(), gateway_token.to_owned()));
+                env.push(("MOONSHOT_API_KEY".to_owned(), gateway_token.to_owned()));
+            }
+        }
+    }
+    ScopedGatewayInjection { env, prefix_args }
+}
+
 fn execute_cli_subprocess(
     binary_path: &Path,
     dialect: CliDialect,
+    gateway: Option<&GatewayRuntime>,
     req: &AdapterRunRequest,
     chunks: &mpsc::UnboundedSender<String>,
 ) -> Result<AdapterRunOutput, RpcError> {
@@ -392,6 +464,30 @@ fn execute_cli_subprocess(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
+    // Scoped zero-pollution Legato Gateway injection (active ONLY when agent is bound to gateway).
+    let mut resolved_model = req.model.clone();
+    if let Some(gw) = gateway
+        && let AgentGatewayBinding::LegatoGateway {
+            target_id,
+            default_model,
+        } = gw.vault.binding_for_agent(&req.agent_id)
+    {
+        let target_url = gw.target_base_url(&target_id);
+        let inj = build_scoped_gateway_injection(dialect, &req.agent_id, &target_url, &gw.token);
+        for (k, v) in inj.env {
+            cmd.env(k, v);
+        }
+        for arg in inj.prefix_args {
+            cmd.arg(arg);
+        }
+        if resolved_model
+            .as_deref()
+            .is_none_or(|m| m.is_empty() || m == "default")
+        {
+            resolved_model = default_model;
+        }
+    }
+
     let combined_prompt = match &req.system_context {
         Some(ctx) if dialect != CliDialect::ClaudeCode => {
             format!("{ctx}\n\n---\n\nUser request:\n{}", req.prompt)
@@ -402,7 +498,7 @@ fn execute_cli_subprocess(
     match dialect {
         CliDialect::ClaudeCode => {
             cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
-            if let Some(model) = &req.model
+            if let Some(model) = &resolved_model
                 && !model.is_empty()
                 && model != "default"
             {
@@ -433,7 +529,7 @@ fn execute_cli_subprocess(
                 cmd.args(["-s", sandbox]);
             }
             cmd.arg("-C").arg(&req.cwd);
-            if let Some(model) = &req.model
+            if let Some(model) = &resolved_model
                 && !model.is_empty()
             {
                 cmd.args(["-m", model]);
@@ -453,7 +549,7 @@ fn execute_cli_subprocess(
             cmd.env("XDG_CACHE_HOME", &xdg_tmp);
             if req.agent_id == "agy" {
                 cmd.args(["-p", "--output-format", "text"]);
-                if let Some(model) = &req.model
+                if let Some(model) = &resolved_model
                     && !model.is_empty()
                 {
                     cmd.args(["--model", model]);
@@ -658,6 +754,7 @@ pub fn parse_codex_stream_line(line: &str) -> ParsedStreamLine {
 #[derive(Debug)]
 pub struct AgentRegistry {
     adapters: RwLock<Vec<Arc<dyn AgentAdapter>>>,
+    gateway: Option<Arc<GatewayRuntime>>,
     allow_mock_fallback: bool,
     live_cli_execution: bool,
     chunk_delay: Duration,
@@ -670,10 +767,13 @@ impl AgentRegistry {
         allow_mock_fallback: bool,
         live_cli_execution: bool,
         chunk_delay: Duration,
+        gateway: Option<Arc<GatewayRuntime>>,
     ) -> Self {
-        let adapters = build_discovered_adapters(live_cli_execution, chunk_delay, false);
+        let adapters =
+            build_discovered_adapters(live_cli_execution, chunk_delay, false, gateway.clone());
         Self {
             adapters: RwLock::new(adapters),
+            gateway,
             allow_mock_fallback,
             live_cli_execution,
             chunk_delay,
@@ -686,6 +786,7 @@ impl AgentRegistry {
             self.live_cli_execution,
             self.chunk_delay,
             self.live_cli_execution,
+            self.gateway.clone(),
         );
         if let Ok(mut guard) = self.adapters.write() {
             *guard = fresh;
@@ -693,12 +794,82 @@ impl AgentRegistry {
         self.list()
     }
 
+    /// Dynamically overlay any active Legato Gateway binding onto `base` in 0ms without re-probing CLIs.
+    fn project_info(&self, mut info: AgentInfo) -> AgentInfo {
+        let Some(gw) = &self.gateway else {
+            return info;
+        };
+        if info.id == "legato-demo" {
+            return info;
+        }
+        let binding = gw.vault.binding_for_agent(&info.id);
+        match binding {
+            AgentGatewayBinding::NativeOfficial => {
+                info.active_binding = Some(AgentBinding::NativeOfficial);
+                info
+            }
+            AgentGatewayBinding::LegatoGateway {
+                target_id,
+                default_model,
+            } => {
+                info.active_binding = Some(AgentBinding::LegatoGateway {
+                    target_id: target_id.clone(),
+                    default_model: default_model.clone(),
+                });
+                let (label, target_models, target_default) =
+                    resolve_gateway_target_models(gw, &target_id, default_model.as_deref());
+
+                // An agent with a binary (or in mock/test mode) bound to an enabled Legato Gateway
+                // target is immediately Ready without requiring native CLI login!
+                if info.availability != AgentAvailability::MissingCli || !self.live_cli_execution {
+                    info.availability = AgentAvailability::Ready;
+                    info.diagnostics = None;
+                }
+                info.auth_source = Some(format!("legato_gateway:{label}"));
+                if !target_models.is_empty() {
+                    let effs = if info.reasoning_efforts.is_empty() {
+                        vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()]
+                    } else {
+                        info.reasoning_efforts.clone()
+                    };
+                    let chosen_default = target_default.or_else(|| target_models.first().cloned());
+                    info.model_catalog = target_models
+                        .iter()
+                        .map(|m| ModelInfo {
+                            id: m.clone(),
+                            display_name: m.clone(),
+                            is_default: chosen_default.as_deref() == Some(m.as_str()),
+                            reasoning_efforts: effs.clone(),
+                            default_effort: effs.first().cloned(),
+                            release_date: None,
+                        })
+                        .collect();
+                    info.models = target_models;
+                    info.default_model = chosen_default;
+                    info.reasoning_efforts = effs;
+                }
+                info
+            }
+        }
+    }
+
     #[must_use]
     pub fn list(&self) -> Vec<AgentInfo> {
         self.adapters
             .read()
-            .map(|g| g.iter().map(|a| a.info()).collect())
+            .map(|g| g.iter().map(|a| self.project_info(a.info())).collect())
             .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn info_for(&self, agent_id: &str) -> Option<AgentInfo> {
+        self.list().into_iter().find(|a| a.id == agent_id)
+    }
+
+    #[must_use]
+    pub fn binary_path_for(&self, agent_id: &str) -> Option<PathBuf> {
+        let spec = KNOWN_CLI_AGENTS.iter().find(|s| s.id == agent_id)?;
+        binary_in_path(spec.binary_name)
     }
 
     #[must_use]
@@ -720,7 +891,7 @@ impl AgentRegistry {
             .read()
             .map_err(|_| RpcError::new(ErrorCode::InternalError, "agent registry lock poisoned"))?;
         if let Some(adapter) = guard.iter().find(|a| a.id() == agent_id) {
-            let avail = adapter.info().availability;
+            let avail = self.project_info(adapter.info()).availability;
             if matches!(avail, AgentAvailability::Ready | AgentAvailability::Mock)
                 || self.allow_mock_fallback
             {
@@ -896,25 +1067,104 @@ fn static_catalog(spec: &CliAgentSpec) -> Vec<ModelInfo> {
         .collect()
 }
 
+fn resolve_gateway_target_models(
+    gw: &GatewayRuntime,
+    target_id: &str,
+    binding_default: Option<&str>,
+) -> (String, Vec<String>, Option<String>) {
+    if let Some(gid) = target_id.strip_prefix("route:") {
+        let groups = gw.vault.list_routing_groups();
+        if let Some(grp) = groups.into_iter().find(|g| g.id == gid) {
+            let mut models = Vec::new();
+            for m in &grp.members {
+                if let Some(mm) = &m.model
+                    && !mm.is_empty()
+                    && !models.iter().any(|x| x == mm)
+                {
+                    models.push(mm.clone());
+                } else if let Some((prov, _)) = gw.vault.get_provider(&m.provider_id) {
+                    for pm in prov.models {
+                        if !models.iter().any(|x| x == &pm) {
+                            models.push(pm);
+                        }
+                    }
+                }
+            }
+            let def = binding_default
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| models.first().cloned());
+            return (grp.name, models, def);
+        }
+    }
+
+    if let Some((prov, _)) = gw.vault.get_provider(target_id) {
+        let mut models = prov.models.clone();
+        if let Some(dm) = &prov.default_model
+            && !dm.is_empty()
+            && !models.iter().any(|x| x == dm)
+        {
+            models.insert(0, dm.clone());
+        }
+        let def = binding_default
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(prov.default_model)
+            .or_else(|| models.first().cloned());
+        return (prov.name, models, def);
+    }
+
+    (
+        target_id.to_owned(),
+        Vec::new(),
+        binding_default.map(ToOwned::to_owned),
+    )
+}
+
 fn build_one_discovered_adapter(
     spec: &CliAgentSpec,
     live_cli_execution: bool,
     chunk_delay: Duration,
     probe_live_catalogs: bool,
+    gateway: Option<Arc<GatewayRuntime>>,
 ) -> Arc<dyn AgentAdapter> {
     let binary_path = binary_in_path(spec.binary_name);
-    let (availability, auth_source, version, diagnostics, model_catalog) = match &binary_path {
-        Some(path) => {
-            if probe_live_catalogs && live_cli_execution {
-                if let Some(outcome) = probe_cli_live(spec.id, path) {
-                    let ver = outcome.version.or_else(|| probe_binary_version(path));
-                    (
-                        outcome.availability,
-                        outcome.auth_source,
-                        ver,
-                        outcome.diagnostics,
-                        outcome.models,
-                    )
+    let (availability, auth_source, version, diagnostics, model_catalog, auth_methods) =
+        match &binary_path {
+            Some(path) => {
+                if probe_live_catalogs && live_cli_execution {
+                    if let Some(outcome) = probe_cli_live(spec.id, path) {
+                        let ver = outcome.version.or_else(|| probe_binary_version(path));
+                        let methods: Vec<AuthMethodInfo> = if outcome.auth_methods.is_empty() {
+                            default_auth_methods_for_agent(spec.id)
+                        } else {
+                            outcome.auth_methods
+                        };
+                        (
+                            outcome.availability,
+                            outcome.auth_source,
+                            ver,
+                            outcome.diagnostics,
+                            outcome.models,
+                            methods,
+                        )
+                    } else {
+                        let ver = probe_binary_version(path);
+                        let auth = detect_local_auth(spec.id);
+                        let avail = if auth.is_some() {
+                            AgentAvailability::Ready
+                        } else {
+                            AgentAvailability::NeedsAuth
+                        };
+                        (
+                            avail,
+                            auth,
+                            ver,
+                            None,
+                            Vec::new(),
+                            default_auth_methods_for_agent(spec.id),
+                        )
+                    }
                 } else {
                     let ver = probe_binary_version(path);
                     let auth = detect_local_auth(spec.id);
@@ -923,32 +1173,30 @@ fn build_one_discovered_adapter(
                     } else {
                         AgentAvailability::NeedsAuth
                     };
-                    (avail, auth, ver, None, Vec::new())
+                    let catalog = if live_cli_execution {
+                        Vec::new()
+                    } else {
+                        static_catalog(spec)
+                    };
+                    (
+                        avail,
+                        auth,
+                        ver,
+                        None,
+                        catalog,
+                        default_auth_methods_for_agent(spec.id),
+                    )
                 }
-            } else {
-                let ver = probe_binary_version(path);
-                let auth = detect_local_auth(spec.id);
-                let avail = if auth.is_some() {
-                    AgentAvailability::Ready
-                } else {
-                    AgentAvailability::NeedsAuth
-                };
-                let catalog = if live_cli_execution {
-                    Vec::new()
-                } else {
-                    static_catalog(spec)
-                };
-                (avail, auth, ver, None, catalog)
             }
-        }
-        None => (
-            AgentAvailability::MissingCli,
-            None,
-            None,
-            Some(format!("`{}` not found in PATH", spec.binary_name)),
-            Vec::new(),
-        ),
-    };
+            None => (
+                AgentAvailability::MissingCli,
+                None,
+                None,
+                Some(format!("`{}` not found in PATH", spec.binary_name)),
+                Vec::new(),
+                default_auth_methods_for_agent(spec.id),
+            ),
+        };
 
     let (default_model, models, reasoning_efforts) = if !model_catalog.is_empty() {
         let def = model_catalog
@@ -993,6 +1241,8 @@ fn build_one_discovered_adapter(
         models,
         model_catalog,
         reasoning_efforts,
+        auth_methods,
+        active_binding: Some(AgentBinding::NativeOfficial),
         capabilities: spec.capabilities,
         install_hint: Some(spec.install_hint.to_owned()),
         login_hint: Some(spec.login_hint.to_owned()),
@@ -1000,7 +1250,7 @@ fn build_one_discovered_adapter(
     };
 
     if live_cli_execution && let Some(path) = binary_path {
-        Arc::new(CliStreamingAdapter::new(info, spec.dialect, path))
+        Arc::new(CliStreamingAdapter::new(info, spec.dialect, path, gateway))
     } else {
         Arc::new(LocalStreamingAdapter::from_info(info, chunk_delay))
     }
@@ -1010,18 +1260,21 @@ fn build_discovered_adapters(
     live_cli_execution: bool,
     chunk_delay: Duration,
     probe_live_catalogs: bool,
+    gateway: Option<Arc<GatewayRuntime>>,
 ) -> Vec<Arc<dyn AgentAdapter>> {
     let mut adapters: Vec<Arc<dyn AgentAdapter>> = if probe_live_catalogs && live_cli_execution {
         std::thread::scope(|s| {
             let handles: Vec<_> = KNOWN_CLI_AGENTS
                 .iter()
                 .map(|spec| {
+                    let gw = gateway.clone();
                     s.spawn(move || {
                         build_one_discovered_adapter(
                             spec,
                             live_cli_execution,
                             chunk_delay,
                             probe_live_catalogs,
+                            gw,
                         )
                     })
                 })
@@ -1037,6 +1290,7 @@ fn build_discovered_adapters(
                     live_cli_execution,
                     chunk_delay,
                     probe_live_catalogs,
+                    gateway.clone(),
                 )
             })
             .collect()
@@ -1159,6 +1413,62 @@ mod tests {
         assert_eq!(
             extract_https_url("Open https://auth.example.com/login?code=123 in your browser"),
             Some("https://auth.example.com/login?code=123".to_owned())
+        );
+    }
+
+    #[test]
+    fn scoped_gateway_injection_keeps_global_cli_configs_untouched() {
+        let claude = build_scoped_gateway_injection(
+            CliDialect::ClaudeCode,
+            "claude",
+            "http://127.0.0.1:41234/t/openrouter",
+            "lgw_secret",
+        );
+        assert!(
+            claude
+                .env
+                .iter()
+                .any(|(k, v)| k == "ANTHROPIC_BASE_URL"
+                    && v == "http://127.0.0.1:41234/t/openrouter")
+        );
+        assert!(
+            claude
+                .env
+                .iter()
+                .any(|(k, v)| k == "ANTHROPIC_AUTH_TOKEN" && v == "lgw_secret")
+        );
+        assert!(claude.prefix_args.is_empty());
+
+        let codex = build_scoped_gateway_injection(
+            CliDialect::Codex,
+            "codex",
+            "http://127.0.0.1:41234/t/route%3Apool",
+            "lgw_secret",
+        );
+        assert!(
+            codex
+                .env
+                .iter()
+                .any(|(k, v)| k == "LEGATO_GATEWAY_TOKEN" && v == "lgw_secret")
+        );
+        assert!(codex.prefix_args.iter().any(|a| a.contains(
+            "model_providers.legato.base_url=\"http://127.0.0.1:41234/t/route%3Apool/v1\""
+        )));
+
+        let agy = build_scoped_gateway_injection(
+            CliDialect::GenericAcp,
+            "agy",
+            "http://127.0.0.1:41234/t/gemini-key",
+            "lgw_secret",
+        );
+        assert!(
+            agy.env.iter().any(|(k, v)| k == "GOOGLE_GEMINI_BASE_URL"
+                && v == "http://127.0.0.1:41234/t/gemini-key")
+        );
+        assert!(
+            agy.env
+                .iter()
+                .any(|(k, v)| k == "GEMINI_API_KEY" && v == "lgw_secret")
         );
     }
 }

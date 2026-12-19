@@ -66,6 +66,18 @@ export type ReferenceKind = "file" | "thread" | "patch" | "rule";
 export type ExternalEditor = "cursor" | "vscode" | "zed" | "finder";
 export type FuseStrategy = "adopt_candidate" | "mix_by_file" | "agent_synthesize";
 export type ForgeKind = "issue" | "pr";
+export type AuthMethodKind = "oauth_browser" | "device_code" | "api_key" | "interactive_pty";
+export type GatewayWireProtocol = "anthropic" | "openai_chat" | "openai_responses" | "gemini";
+export type ProviderHealthState = "healthy" | "cooling_down" | "circuit_open" | "auth_invalid";
+export type RoutingStrategy = "priority_order" | "round_robin" | "least_latency";
+export type AgentAuthStage =
+  | "starting"
+  | "awaiting_browser"
+  | "awaiting_device_code"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
 
 export interface TerminalBlock {{
   id: string;
@@ -410,6 +422,92 @@ export interface ModelInfo {{
   release_date: string | null;
 }}
 
+export interface AuthMethodInfo {{
+  id: string;
+  name: string;
+  description: string | null;
+  kind: AuthMethodKind;
+}}
+
+export interface ProviderPresetInfo {{
+  id: string;
+  name: string;
+  protocol: GatewayWireProtocol;
+  base_url: string;
+  default_models: string[];
+  docs_hint: string;
+}}
+
+export interface ProviderConfigView {{
+  id: string;
+  name: string;
+  preset_id: string | null;
+  protocol: GatewayWireProtocol;
+  base_url: string;
+  enabled: boolean;
+  has_api_key: boolean;
+  api_key_masked: string | null;
+  models: string[];
+  default_model: string | null;
+  extra_headers: Record<string, string>;
+  created_at: number;
+  updated_at: number;
+}}
+
+export interface ProviderHealthInfo {{
+  provider_id: string;
+  host: string;
+  state: ProviderHealthState;
+  cooldown_remaining_secs: number;
+  consecutive_failures: number;
+  ewma_ttfb_ms: number | null;
+  last_error: string | null;
+}}
+
+export interface RoutingMemberInfo {{
+  provider_id: string;
+  model: string | null;
+}}
+
+export interface RoutingGroupInfo {{
+  id: string;
+  name: string;
+  strategy: RoutingStrategy;
+  members: RoutingMemberInfo[];
+}}
+
+export type AgentBinding =
+  | {{ mode: "native_official" }}
+  | {{ mode: "legato_gateway"; target_id: string; default_model: string | null }};
+
+export interface GatewayStatus {{
+  running: boolean;
+  listen_url: string;
+  port: number;
+  provider_count: number;
+  enabled_provider_count: number;
+  routing_group_count: number;
+  health: ProviderHealthInfo[];
+}}
+
+export interface AgentAuthEvent {{
+  agent_id: string;
+  method_id: string;
+  stage: AgentAuthStage;
+  message: string;
+  auth_url: string | null;
+  device_code: string | null;
+  verification_uri: string | null;
+}}
+
+export interface SetupPtyOutputEvent {{
+  session_id: string;
+  agent_id: string;
+  chunk: string;
+  exited: boolean;
+  exit_code: number | null;
+}}
+
 export interface AgentInfo {{
   id: string;
   display_name: string;
@@ -421,6 +519,8 @@ export interface AgentInfo {{
   models: string[];
   model_catalog: ModelInfo[];
   reasoning_efforts: string[];
+  auth_methods: AuthMethodInfo[];
+  active_binding: AgentBinding | null;
   capabilities: AgentCapabilities;
   install_hint: string | null;
   login_hint: string | null;
@@ -468,6 +568,9 @@ export type PushEvent =
   | {{ event: "approval_changed"; data: Approval }}
   | {{ event: "agent_status_changed"; data: AgentInfo }}
   | {{ event: "agent_setup_progress"; data: SetupEvent }}
+  | {{ event: "agent_auth_updated"; data: AgentAuthEvent }}
+  | {{ event: "setup_pty_output"; data: SetupPtyOutputEvent }}
+  | {{ event: "gateway_updated"; data: GatewayStatus }}
   | {{ event: "terminal_output"; data: TerminalOutputEvent }}
   | {{ event: "terminal_block_updated"; data: TerminalBlock }};
 
@@ -917,6 +1020,151 @@ export interface RuleDeleteResult {{
   deleted: boolean;
 }}
 
+export interface ProviderPresetsResult {{
+  presets: ProviderPresetInfo[];
+}}
+
+export interface ProviderListResult {{
+  providers: ProviderConfigView[];
+  health: ProviderHealthInfo[];
+}}
+
+export interface ProviderUpsertParams {{
+  id?: string;
+  name: string;
+  preset_id?: string;
+  protocol: GatewayWireProtocol;
+  base_url: string;
+  api_key?: string;
+  enabled?: boolean;
+  models?: string[];
+  default_model?: string;
+  extra_headers?: Record<string, string>;
+}}
+
+export interface ProviderDeleteParams {{
+  id: string;
+}}
+
+export interface ProviderDeleteResult {{
+  deleted: boolean;
+}}
+
+export interface ProviderTestParams {{
+  id?: string;
+  protocol: GatewayWireProtocol;
+  base_url: string;
+  api_key?: string;
+  extra_headers?: Record<string, string>;
+}}
+
+export interface ProviderTestResult {{
+  ok: boolean;
+  latency_ms: number;
+  status_code: number | null;
+  models: string[];
+  error: string | null;
+}}
+
+export interface ProviderResetHealthParams {{
+  id: string;
+}}
+
+export interface RoutingListResult {{
+  groups: RoutingGroupInfo[];
+}}
+
+export interface RoutingUpsertParams {{
+  id?: string;
+  name: string;
+  strategy?: RoutingStrategy;
+  members: RoutingMemberInfo[];
+}}
+
+export interface RoutingDeleteParams {{
+  id: string;
+}}
+
+export interface RoutingDeleteResult {{
+  deleted: boolean;
+}}
+
+export interface AgentBindingEntry {{
+  agent_id: string;
+  binding: AgentBinding;
+}}
+
+export interface AgentBindingsResult {{
+  bindings: AgentBindingEntry[];
+}}
+
+export interface AgentBindingSetParams {{
+  agent_id: string;
+  binding: AgentBinding;
+}}
+
+export interface AgentCliSyncParams {{
+  agent_id: string;
+}}
+
+export interface AgentCliSyncResult {{
+  synced: boolean;
+  backup_path: string;
+  message: string;
+}}
+
+export interface AgentAuthStartParams {{
+  agent_id: string;
+  method_id: string;
+  api_key?: string;
+  base_url?: string;
+}}
+
+export interface AgentAuthStartResult {{
+  started: boolean;
+  event: AgentAuthEvent;
+}}
+
+export interface AgentAuthCancelParams {{
+  agent_id: string;
+}}
+
+export interface AgentAuthCancelResult {{
+  cancelled: boolean;
+}}
+
+export interface SetupPtyStartParams {{
+  agent_id: string;
+  command?: string;
+  cols?: number;
+  rows?: number;
+}}
+
+export interface SetupPtyStartResult {{
+  session_id: string;
+  agent_id: string;
+  command: string;
+}}
+
+export interface SetupPtyWriteParams {{
+  session_id: string;
+  data: string;
+}}
+
+export interface SetupPtyResizeParams {{
+  session_id: string;
+  cols: number;
+  rows: number;
+}}
+
+export interface SetupPtyCloseParams {{
+  session_id: string;
+}}
+
+export interface SetupPtyAckResult {{
+  ok: boolean;
+}}
+
 /** Strictly typed RPC method -> params & result map for Legato v2. */
 export interface RpcMethodMap {{
   "daemon.hello": {{ params: DaemonHelloParams; result: DaemonHelloResult }};
@@ -962,6 +1210,26 @@ export interface RpcMethodMap {{
   "agent.list": {{ params: Record<string, never>; result: AgentListResult }};
   "agent.probe": {{ params: Record<string, never>; result: AgentListResult }};
   "agent.setup": {{ params: AgentSetupParams; result: AgentSetupResult }};
+  "agent.auth_start": {{ params: AgentAuthStartParams; result: AgentAuthStartResult }};
+  "agent.auth_cancel": {{ params: AgentAuthCancelParams; result: AgentAuthCancelResult }};
+  "agent.binding_list": {{ params: Record<string, never>; result: AgentBindingsResult }};
+  "agent.binding_set": {{ params: AgentBindingSetParams; result: AgentInfo }};
+  "agent.cli_sync": {{ params: AgentCliSyncParams; result: AgentCliSyncResult }};
+  "agent.cli_rollback": {{ params: AgentCliSyncParams; result: AgentCliSyncResult }};
+  "gateway.status": {{ params: Record<string, never>; result: GatewayStatus }};
+  "provider.presets": {{ params: Record<string, never>; result: ProviderPresetsResult }};
+  "provider.list": {{ params: Record<string, never>; result: ProviderListResult }};
+  "provider.upsert": {{ params: ProviderUpsertParams; result: ProviderConfigView }};
+  "provider.delete": {{ params: ProviderDeleteParams; result: ProviderDeleteResult }};
+  "provider.test": {{ params: ProviderTestParams; result: ProviderTestResult }};
+  "provider.reset_health": {{ params: ProviderResetHealthParams; result: GatewayStatus }};
+  "routing.list": {{ params: Record<string, never>; result: RoutingListResult }};
+  "routing.upsert": {{ params: RoutingUpsertParams; result: RoutingGroupInfo }};
+  "routing.delete": {{ params: RoutingDeleteParams; result: RoutingDeleteResult }};
+  "setup_pty.start": {{ params: SetupPtyStartParams; result: SetupPtyStartResult }};
+  "setup_pty.write": {{ params: SetupPtyWriteParams; result: SetupPtyAckResult }};
+  "setup_pty.resize": {{ params: SetupPtyResizeParams; result: SetupPtyAckResult }};
+  "setup_pty.close": {{ params: SetupPtyCloseParams; result: SetupPtyAckResult }};
   "patch.get_diff": {{ params: PatchGetDiffParams; result: PatchGetDiffResult }};
   "patch.apply_hunks": {{ params: PatchApplyHunksParams; result: Patch }};
   "patch.verify": {{ params: PatchVerifyParams; result: Patch }};

@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod auth_flow;
 pub mod catalog_probe;
 pub mod client;
 pub mod context_spine;
@@ -1287,6 +1288,209 @@ diff --git a/tests.rs b/tests.rs
         assert!(st3.files.is_empty());
 
         handle.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_provider_vault_scoped_binding_and_embedded_mini_pty_work_end_to_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legato_protocol::{
+            AgentAvailability, AgentBinding, AgentBindingSetParams, AgentInfo, GatewayStatus,
+            GatewayWireProtocol, ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult,
+            ProviderListResult, ProviderPresetsResult, ProviderTestParams, ProviderTestResult,
+            ProviderUpsertParams, RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy,
+            RoutingUpsertParams, SetupPtyStartParams, SetupPtyStartResult,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Spawn a tiny mock upstream server responding to GET /v1/models
+        let mock_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mock_port = mock_listener.local_addr()?.port();
+        let mock_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mock_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"object":"list","data":[{"id":"claude-relay-pro"},{"id":"deepseek-r1"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempdir()?;
+        let handle = start_server(test_config(tmp.path(), None)).await?;
+        let client = DaemonClient::connect(&handle.socket_path).await?;
+        let mut events = client.subscribe();
+
+        // 2. Verify independent Legato gateway is running on ephemeral port (never Magpie's 3425)
+        let gw_status: GatewayStatus = client
+            .call("gateway.status", &serde_json::json!({}))
+            .await?;
+        assert!(gw_status.running);
+        assert_ne!(gw_status.port, 0);
+        assert_ne!(gw_status.port, 3425);
+
+        // 3. Verify built-in presets include OpenRouter & DeepSeek
+        let presets: ProviderPresetsResult = client
+            .call("provider.presets", &serde_json::json!({}))
+            .await?;
+        assert!(presets.presets.iter().any(|p| p.id == "openrouter"));
+        assert!(presets.presets.iter().any(|p| p.id == "deepseek"));
+
+        // 4. Test connectivity & live model discovery against mock upstream
+        let tested: ProviderTestResult = client
+            .call(
+                "provider.test",
+                &ProviderTestParams {
+                    id: None,
+                    protocol: GatewayWireProtocol::OpenAiChat,
+                    base_url: format!("http://127.0.0.1:{mock_port}/v1"),
+                    api_key: Some("sk-relay-secret-9999".to_owned()),
+                    extra_headers: std::collections::BTreeMap::new(),
+                },
+            )
+            .await?;
+        assert!(tested.ok, "provider.test failed: {:?}", tested.error);
+        assert_eq!(tested.models, vec!["claude-relay-pro", "deepseek-r1"]);
+
+        // 5. Upsert provider into encrypted vault & confirm secret is masked in provider.list
+        let saved: ProviderConfigView = client
+            .call(
+                "provider.upsert",
+                &ProviderUpsertParams {
+                    id: Some("my-relay".to_owned()),
+                    name: "My Relay".to_owned(),
+                    preset_id: Some("openai-compat".to_owned()),
+                    protocol: GatewayWireProtocol::OpenAiChat,
+                    base_url: format!("http://127.0.0.1:{mock_port}/v1"),
+                    api_key: Some("sk-relay-secret-9999".to_owned()),
+                    enabled: Some(true),
+                    models: tested.models.clone(),
+                    default_model: Some("claude-relay-pro".to_owned()),
+                    extra_headers: std::collections::BTreeMap::new(),
+                },
+            )
+            .await?;
+        assert!(saved.has_api_key);
+        assert_eq!(saved.api_key_masked.as_deref(), Some("sk-r••••9999"));
+
+        let listed: ProviderListResult =
+            client.call("provider.list", &serde_json::json!({})).await?;
+        assert_eq!(listed.providers.len(), 1);
+        assert!(!serde_json::to_string(&listed)?.contains("sk-relay-secret-9999"));
+
+        // 6. Create a routing group & bind Claude Code with zero-pollution scoped isolation
+        let grp: RoutingGroupInfo = client
+            .call(
+                "routing.upsert",
+                &RoutingUpsertParams {
+                    id: Some("ha-pool".to_owned()),
+                    name: "HA Pool".to_owned(),
+                    strategy: RoutingStrategy::PriorityOrder,
+                    members: vec![RoutingMemberInfo {
+                        provider_id: "my-relay".to_owned(),
+                        model: Some("claude-relay-pro".to_owned()),
+                    }],
+                },
+            )
+            .await?;
+        assert_eq!(grp.id, "ha-pool");
+
+        let bound_agent: AgentInfo = client
+            .call(
+                "agent.binding_set",
+                &AgentBindingSetParams {
+                    agent_id: "claude".to_owned(),
+                    binding: AgentBinding::LegatoGateway {
+                        target_id: "my-relay".to_owned(),
+                        default_model: Some("claude-relay-pro".to_owned()),
+                    },
+                },
+            )
+            .await?;
+        assert_eq!(bound_agent.availability, AgentAvailability::Ready);
+        assert_eq!(
+            bound_agent.models,
+            vec!["claude-relay-pro".to_owned(), "deepseek-r1".to_owned()]
+        );
+        assert_eq!(
+            bound_agent.default_model.as_deref(),
+            Some("claude-relay-pro")
+        );
+        assert!(
+            bound_agent
+                .auth_source
+                .as_deref()
+                .is_some_and(|s| s.contains("legato_gateway"))
+        );
+
+        // Switching back to NativeOfficial restores original catalog cleanly
+        let native_agent: AgentInfo = client
+            .call(
+                "agent.binding_set",
+                &AgentBindingSetParams {
+                    agent_id: "claude".to_owned(),
+                    binding: AgentBinding::NativeOfficial,
+                },
+            )
+            .await?;
+        assert_eq!(
+            native_agent.active_binding,
+            Some(AgentBinding::NativeOfficial)
+        );
+        assert!(native_agent.models.iter().any(|m| m == "claude-sonnet-4-6"));
+
+        // 7. Embedded zero-unsafe Mini-PTY streams real terminal output & exit code
+        let pty: SetupPtyStartResult = client
+            .call(
+                "setup_pty.start",
+                &SetupPtyStartParams {
+                    agent_id: "claude".to_owned(),
+                    command: Some("printf 'LEGATO_PTY_OK\\n'".to_owned()),
+                    cols: Some(80),
+                    rows: Some(20),
+                },
+            )
+            .await?;
+        let mut pty_text = String::new();
+        let mut pty_exited = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pty_exited && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok((_seq, PushEvent::SetupPtyOutput(ev)))) =
+                tokio::time::timeout(Duration::from_secs(2), events.recv()).await
+                && ev.session_id == pty.session_id
+            {
+                pty_text.push_str(&ev.chunk);
+                if ev.exited {
+                    assert_eq!(ev.exit_code, Some(0));
+                    pty_exited = true;
+                }
+            }
+        }
+        assert!(pty_exited, "mini-PTY did not emit exit event");
+        assert!(
+            pty_text.contains("LEGATO_PTY_OK"),
+            "unexpected mini-PTY output: {pty_text:?}"
+        );
+
+        let del: ProviderDeleteResult = client
+            .call(
+                "provider.delete",
+                &ProviderDeleteParams {
+                    id: "my-relay".to_owned(),
+                },
+            )
+            .await?;
+        assert!(del.deleted);
+
+        handle.shutdown().await;
+        mock_task.abort();
         Ok(())
     }
 }

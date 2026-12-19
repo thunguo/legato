@@ -22,10 +22,11 @@
 | [Balance](../../ui/agentChecks.tsx#L87) | — | Canvas、brandPalette | 独立 · 额度窗口及过期时间、刻度式剩余额度条 |
 | [Credits](../../ui/agentChecks.tsx#L105) | — | 主题排版与布局 | 独立 · 金额小数与币种、空余额 |
 | [AgentRow](../../ui/agentChecks.tsx#L118) | Button | AgentMark、Balance、Credits、StatusMark、Icon | 主界面 |
-| [ModelTags](../../ui/agentChecks.tsx#L149) | — | Quiet | 独立 · 模型名过长时的展开与复制 |
-| [Remedy](../../ui/agentChecks.tsx#L163) | — | Quiet | 独立 · 未登录或安装不完整时的修复入口 |
-| [Logs](../../ui/agentChecks.tsx#L191) | Button | Quiet、AgentMark、Icon | 独立 · 连接日志展开、复制与重试 |
-| [AgentChecks](../../ui/agentChecks.tsx#L246) | — | Quiet、AgentMark、StatusMark、Score、Icon、Remedy、ModelTags、Balance、Credits、Logs | 独立 · 多工具扫描、失败恢复和状态图标 |
+| [ModelTags](../../ui/agentChecks.tsx#L166) | — | Quiet | 独立 · 模型名过长时的展开与复制 |
+| [SetupMiniPty](../../ui/agentChecks.tsx#L194) | Badge、Button | Terminal、Icon | 应用内交互式安装与登录终端 |
+| [Remedy](../../ui/agentChecks.tsx#L257) | Badge、Button、Input | Quiet、SetupMiniPty | 独立 · 原生登录、内联密钥与第三方 API 绑定 |
+| [Logs](../../ui/agentChecks.tsx#L473) | Button | Quiet、AgentMark、Icon | 独立 · 连接日志展开、复制与重试 |
+| [AgentChecks](../../ui/agentChecks.tsx#L528) | — | Quiet、AgentMark、StatusMark、Score、Icon、Remedy、ModelTags、Balance、Credits、Logs | 独立 · 多工具扫描、失败恢复和状态图标 |
 
 ## [ui/agentMark.tsx](../../ui/agentMark.tsx)
 
@@ -397,6 +398,18 @@
 |---|---|---|---|
 | [Proposal](../../ui/proposal.tsx#L24) | Textarea | Button、IconButton | 路径、主界面 |
 
+## [ui/providers.tsx](../../ui/providers.tsx)
+
+第三方与非官方 API 服务商管理、主从详情配置、容灾池与按执行者隔离绑定
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [ProviderMark](../../ui/providers.tsx#L218) | — | Icon | 设置页 · 服务商品牌图标与缩写徽章 |
+| [ProviderDetailView](../../ui/providers.tsx#L254) | Button、Field、FieldLabel、Input、InputGroup、InputGroupAddon、InputGroupPasswordToggle、Select | ProviderMark、Quiet、Icon、NavigationMenu、AgentMark | 设置页 · 统一 md 表单尺寸、密钥显隐切换、可搜索模型选择与一步绑定 |
+| [FailoverPoolView](../../ui/providers.tsx#L604) | Button、Field、FieldLabel、Input、Select | Quiet、Icon | 设置页 · 统一 md 表单尺寸的多服务商容灾池编排 |
+| [AgentSourceRow](../../ui/providers.tsx#L735) | Button | AgentMark、Icon、NavigationMenu | 设置页 · 单行按执行者来源切换及菜单内显式本机 CLI 同步与恢复 |
+| [ProvidersPanel](../../ui/providers.tsx#L911) | Badge、Button、Switch | PageHeading、IconButton、Quiet、Icon、ProviderMark、ProviderDetailView、FailoverPoolView、AgentSourceRow | 设置页 · 双列精选快捷接入、零盒感独立网关状态与渐进式容灾池 |
+
 ## [ui/recipients.tsx](../../ui/recipients.tsx)
 
 单选、多选、重复实例、模型、统一强度、覆盖和撤销
@@ -503,7 +516,7 @@
 | [Shortcuts](../../ui/settings.tsx#L87) | Kbd | PageHeading | 路径 |
 | [StoragePanel](../../ui/settings.tsx#L100) | — | Button | 独立 · 计算占用、刷新与二次确认 |
 | [About](../../ui/settings.tsx#L129) | — | PageHeading | 路径 |
-| [Settings](../../ui/settings.tsx#L140) | Input、Button | Icon、IconButton、General、Spaces、StoragePanel、Shortcuts、About、HubSection | 路径、主界面 |
+| [Settings](../../ui/settings.tsx#L196) | Input、Button | Icon、IconButton、General、ProvidersPanel、Spaces、StoragePanel、Shortcuts、About、HubSection | 路径、主界面 |
 
 ## [ui/suggestions.tsx](../../ui/suggestions.tsx)
 

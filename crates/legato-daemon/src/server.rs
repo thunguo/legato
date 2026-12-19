@@ -5,6 +5,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use legato_db::Store;
+use legato_gateway::{GatewayHandle, ProviderVault, start_gateway};
 use legato_protocol::PushEvent;
 use rand::RngCore;
 use tokio::net::TcpListener;
@@ -62,6 +63,7 @@ pub struct DaemonHandle {
     pub db_path: PathBuf,
     pub state: Arc<DaemonState>,
     shutdown_tx: watch::Sender<bool>,
+    gateway: Option<GatewayHandle>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -73,9 +75,14 @@ impl DaemonHandle {
         self.shutdown_tx.clone()
     }
 
-    /// Signal graceful shutdown and await all server listeners.
+    /// Signal graceful shutdown and await all server listeners and the embedded local gateway.
     pub async fn shutdown(self) {
+        self.state.auth_flow.cancel_all();
+        self.state.setup_pty.shutdown_all();
         let _ = self.shutdown_tx.send(true);
+        if let Some(gw) = self.gateway {
+            gw.shutdown().await;
+        }
         for task in self.tasks {
             let _ = task.await;
         }
@@ -86,6 +93,11 @@ impl DaemonHandle {
         for task in self.tasks {
             let _ = task.await;
         }
+        self.state.auth_flow.cancel_all();
+        self.state.setup_pty.shutdown_all();
+        if let Some(gw) = self.gateway {
+            gw.shutdown().await;
+        }
     }
 }
 
@@ -93,18 +105,27 @@ impl DaemonHandle {
 pub enum ServerError {
     #[error("database error: {0}")]
     Db(#[from] legato_db::DbError),
+    #[error("gateway error: {0}")]
+    Gateway(#[from] legato_gateway::GatewayError),
+    #[error("vault error: {0}")]
+    Vault(#[from] legato_gateway::VaultError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// Start `legatod` with UDS listener and optional loopback WebSocket listener.
+/// Start `legatod` with UDS listener, independent loopback AI gateway, and optional WS listener.
 pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerError> {
     std::fs::create_dir_all(&config.home_dir)?;
     let store = Store::open(&config.db_path)?;
+    let vault = Arc::new(ProviderVault::open(&config.home_dir)?);
+    let gateway = start_gateway(vault).await?;
+    let gateway_rt = Arc::clone(&gateway.runtime);
+
     let agents = Arc::new(AgentRegistry::discover(
         config.allow_mock_fallback,
         config.live_cli_execution,
         config.mock_chunk_delay,
+        Some(Arc::clone(&gateway_rt)),
     ));
 
     let uds_listener = bind_uds(&config.socket_path)?;
@@ -123,6 +144,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
     let state = DaemonState::new(
         store,
         Arc::clone(&agents),
+        gateway_rt,
         DaemonRuntimeInfo {
             home_dir: config.home_dir.clone(),
             socket_path: config.socket_path.clone(),
@@ -171,6 +193,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
         db_path: config.db_path,
         state,
         shutdown_tx,
+        gateway: Some(gateway),
         tasks,
     })
 }

@@ -6,6 +6,7 @@ import { linkedSignal, windowSize, effect, batch, cleanup, computed, signal, unt
 import {flowState,emptyWork,plannerText,explicitFlow,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import { onV2Push, v2Request } from "./v2Bridge";
+import type { AgentBinding, AuthMethodInfo } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
 
 export type Harness = string;
@@ -21,7 +22,7 @@ export type Capabilities={
   state:string;current?:string;version?:string;issue?:string;reason?:string;models?:Model[];checked?:number;steps?:ProbeStep[];accountType?:string;error?:string;
   quota?:QuotaWindow[];balances?:Credit[];balanceAvailable?:boolean|null;quotaSource?:string;quotaAt?:number;quotaNote?:string;
 };
-export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:Capabilities};
+export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:Capabilities;authMethods?:AuthMethodInfo[];activeBinding?:AgentBinding|null};
 export type Profile={name:string;target:string;access:Access;prompt:string;model:string;effort:string};
 export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};

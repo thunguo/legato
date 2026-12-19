@@ -1,9 +1,24 @@
 import {radii, actionLayout} from "./design";
-import {Button as ActionButton} from "nsh-longbridge";
-import {View, Text, Canvas, signal, computed, effect, cleanup, openUrl, windowSize} from "nsh";
+import {Badge, Button as ActionButton, Input} from "nsh-longbridge";
+import {Terminal, type TerminalRef} from "nsh/base";
+import {View, Text, Canvas, Clipboard, signal, computed, effect, cleanup, openUrl, windowSize} from "nsh";
 import {request, type Agent, type Capabilities, type Client, type Model, type QuotaWindow} from "./client";
 import {tr} from "./i18n/index.ts";
-import {onV2Push, v2SetupLogs} from "./v2Bridge";
+import type {AgentAuthEvent, AuthMethodInfo, ProviderConfigView} from "./generated/protocol.ts";
+import {
+  onSetupPtyOutput,
+  onV2Push,
+  v2AgentAuthCancel,
+  v2AgentAuthStart,
+  v2AgentAuthState,
+  v2AgentBindingSet,
+  v2ProviderList,
+  v2SetupLogs,
+  v2SetupPtyClose,
+  v2SetupPtyResize,
+  v2SetupPtyStart,
+  v2SetupPtyWrite,
+} from "./v2Bridge";
 import {quotaTickColor} from "./brandPalette";
 import {center, dark, Icon, muted, row, text, theme as t} from "./common";
 import {AgentMark} from "./agentMark";
@@ -177,40 +192,357 @@ function ModelTags(p:{models:Model[]}){
   </View>;
 }
 
+function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:()=>void}){
+  const sessionId=signal<string|null>(null);
+  const runningCmd=signal(p.command||"");
+  const exited=signal<number|null>(null);
+  const err=signal("");
+  let termRef:TerminalRef|undefined;
+  let unsub:(()=>void)|undefined;
+  let alive=true;
+
+  async function launch(){
+    if(sessionId()){
+      void v2SetupPtyClose(sessionId()!);
+      sessionId.set(null);
+    }
+    unsub?.();
+    unsub=undefined;
+    exited.set(null);
+    err.set("");
+    termRef?.reset();
+    try{
+      const started=await v2SetupPtyStart(p.agentId,p.command,88,18);
+      if(!alive){void v2SetupPtyClose(started.session_id);return}
+      sessionId.set(started.session_id);
+      runningCmd.set(started.command);
+      unsub=onSetupPtyOutput(started.session_id,ev=>{
+        if(ev.chunk)termRef?.write(ev.chunk);
+        if(ev.exited){
+          exited.set(ev.exit_code??0);
+          p.onDone();
+        }
+      });
+      setTimeout(()=>termRef?.focus(),40);
+    }catch(e){
+      err.set((e as Error).message);
+    }
+  }
+
+  void launch();
+  cleanup(()=>{
+    alive=false;
+    unsub?.();
+    if(sessionId())void v2SetupPtyClose(sessionId()!);
+  });
+
+  return <View testID={"mini-pty-"+p.agentId} style={{borderRadius:radii.field,borderWidth:1,borderColor:t().border,backgroundColor:t().fill,overflow:"hidden"}}>
+    <View style={{...row,gap:8,paddingHorizontal:10,height:32,borderBottomWidth:1,borderColor:t().line}}>
+      <Icon name="terminal" size={13} color={t().primary}/>
+      <Text style={{...text(12,520),fontFamily:"Menlo",flex:1,numberOfLines:1}}>$ {runningCmd()||p.agentId}</Text>
+      <If when={exited()!==null}>
+        <Badge variant={exited()===0?"success":"destructive"}>
+          {exited()===0?tr("已完成","Exited 0"):`Exit ${exited()}`}
+        </Badge>
+      </If>
+      <ActionButton variant="ghost" size="xs" accessibilityLabel={tr("重新运行","Restart")} onPress={()=>void launch()}>
+        {tr("重跑","Restart")}
+      </ActionButton>
+      <ActionButton variant="ghost" size="xs" accessibilityLabel={tr("关闭终端","Close Terminal")} onPress={p.onClose}>
+        {tr("关闭","Close")}
+      </ActionButton>
+    </View>
+    <If when={err()}>
+      <Text style={{...text(12,480,t().danger),padding:10}}>{err()}</Text>
+    </If>
+    <Terminal
+      ref={r=>{termRef=r}}
+      style={{height:220,padding:8,backgroundColor:t().paper}}
+      fontSize={12}
+      lineHeight={17}
+      cursorBlink
+      accessibilityLabel={tr("应用内交互终端","In-App Interactive Terminal")}
+      onData={({data})=>{const sid=sessionId();if(sid)void v2SetupPtyWrite(sid,data)}}
+      onResize={({cols,rows})=>{const sid=sessionId();if(sid)void v2SetupPtyResize(sid,cols,rows)}}
+    />
+  </View>;
+}
+
 function Remedy(p:{c:Client;agent:Agent;cap:Capabilities;retry:()=>void}){
   const id=p.agent.id, key=()=>p.cap.steps?.find(s=>!s.ok)?.key;
   const login=()=>p.cap.state==="login", pi=()=>id==="pi"&&key()==="available";
   const install=()=>p.cap.issue==="missing"&&!p.agent.custom;
   const terminal=()=>!p.agent.custom&&(login()||pi());
+  const methods=computed<AuthMethodInfo[]>(()=>p.agent.authMethods??[]);
   const setupLines=signal<string[]>(v2SetupLogs(id));
-  cleanup(onV2Push(()=>{setupLines.set(v2SetupLogs(id))}));
+  const authState=signal<AgentAuthEvent|null>(v2AgentAuthState(id));
+  const activeApiMethod=signal<AuthMethodInfo|null>(null);
+  const apiKeyInput=signal("");
+  const baseUrlInput=signal("");
+  const authBusy=signal(false);
+  const authError=signal("");
+  const copied=signal(false);
+  const ptyOpen=signal(false);
+  const ptyCommand=signal<string|undefined>(undefined);
+  const providers=signal<ProviderConfigView[]>([]);
+  let lastOpenedUrl="";
+
+  void v2ProviderList().then(res=>providers.set(res.providers.filter(x=>x.enabled))).catch(()=>{});
+
+  cleanup(onV2Push(()=>{
+    setupLines.set(v2SetupLogs(id));
+    const nextAuth=v2AgentAuthState(id);
+    authState.set(nextAuth);
+    if(nextAuth?.stage==="awaiting_browser"&&nextAuth.auth_url&&nextAuth.auth_url!==lastOpenedUrl){
+      lastOpenedUrl=nextAuth.auth_url;
+      void openUrl(nextAuth.auth_url).catch(()=>{});
+    }
+    if(nextAuth?.stage==="succeeded"){
+      authBusy.set(false);
+      p.retry();
+    }else if(nextAuth?.stage==="failed"||nextAuth?.stage==="cancelled"){
+      authBusy.set(false);
+    }
+  }));
+
   const guidance=()=>{
-    if(install())return p.agent.app?"已发现桌面应用，可一键安装命令行工具或查看官方文档后重新检查。":"可尝试应用内一键安装 "+p.agent.title+" CLI，或打开安装页后重新检查。";
-    if(pi())return "在 Pi 中输入 /login，确认服务商账号和可用模型。";
-    if(login())return "在 "+p.agent.title+" 中完成登录后，重新检查。";
-    if(p.cap.issue==="sdk")return "未找到 Claude Agent SDK。请检查 Legato 的桥接依赖。";
-    if(key()==="path"&&p.agent.custom)return "请检查可执行文件的路径和权限。";
-    return p.cap.reason||"请检查本机配置后重试。";
+    const cliTitle=p.agent.title.endsWith("CLI")?p.agent.title:p.agent.title+" CLI";
+    if(install())return p.agent.app
+      ?tr("已发现桌面应用，可直接在应用内终端一键安装 CLI 后自动完成检测。","Desktop app detected. Install the CLI in-app to finish setup automatically.")
+      :tr("无需离开 Legato：可在应用内一键安装 "+cliTitle+"，或查看安装说明。","Install "+cliTitle+" right inside Legato, or open the installation guide.");
+    if(pi())return tr("可在下方内嵌终端中运行 Pi 并输入 /login，或直接绑定第三方 API 供应商。","Run /login in the embedded terminal below, or bind a third-party API provider.");
+    if(login())return tr("选择下方原生登录方式（仅在浏览器点一次确认），或直接绑定第三方 / 中转站 API 密钥。","Choose a native sign-in method below (browser confirmation only), or bind a third-party / relay API key.");
+    if(p.cap.issue==="sdk")return tr("未找到 Claude Agent SDK，请检查桥接依赖。","Claude Agent SDK not found.");
+    if(key()==="path"&&p.agent.custom)return tr("请检查可执行文件的路径和权限。","Check the executable path and permissions.");
+    return p.cap.reason||tr("请检查本机配置后重试。","Check local configuration and retry.");
   };
   const link=()=>install()?docs[id]:p.cap.issue==="node"?"https://nodejs.org/":"";
-  async function help(){
-    if(terminal()){await p.c.act("hub",{action:"login",id});return}
-    try{if(!(await openUrl(link())).opened)p.c.error.set("无法打开安装页面")}catch{p.c.error.set("无法打开安装页面")}
+
+  async function startNativeMethod(m:AuthMethodInfo){
+    authError.set("");
+    if(m.kind==="api_key"){
+      activeApiMethod.set(activeApiMethod()?.id===m.id?null:m);
+      return;
+    }
+    if(m.kind==="interactive_pty"){
+      ptyCommand.set(undefined);
+      ptyOpen.set(true);
+      return;
+    }
+    activeApiMethod.set(null);
+    authBusy.set(true);
+    try{
+      const res=await v2AgentAuthStart(id,m.id);
+      authState.set(res.event);
+      if(res.event.auth_url&&res.event.auth_url!==lastOpenedUrl){
+        lastOpenedUrl=res.event.auth_url;
+        void openUrl(res.event.auth_url).catch(()=>{});
+      }
+    }catch(e){
+      authBusy.set(false);
+      authError.set((e as Error).message);
+    }
   }
-  async function autoInstall(){
-    await p.c.act("hub",{action:"install",id},()=>p.retry());
+
+  async function submitInlineApiKey(){
+    const m=activeApiMethod();
+    if(!m||!apiKeyInput().trim()){
+      authError.set(tr("请输入 API Key","Enter an API key"));
+      return;
+    }
+    authBusy.set(true);
+    authError.set("");
+    try{
+      const res=await v2AgentAuthStart(id,m.id,apiKeyInput().trim(),baseUrlInput().trim()||undefined);
+      authState.set(res.event);
+      apiKeyInput.set("");
+      activeApiMethod.set(null);
+      p.retry();
+    }catch(e){
+      authError.set((e as Error).message);
+    }finally{
+      authBusy.set(false);
+    }
   }
-  return <View style={{marginLeft:38,gap:12,paddingBottom:15}}>
+
+  async function bindProvider(prov:ProviderConfigView){
+    authBusy.set(true);
+    authError.set("");
+    try{
+      await v2AgentBindingSet(id,{
+        mode:"legato_gateway",
+        target_id:prov.id,
+        default_model:prov.default_model??prov.models[0]??null,
+      });
+      await p.c.refresh(true);
+      p.retry();
+    }catch(e){
+      authError.set((e as Error).message);
+    }finally{
+      authBusy.set(false);
+    }
+  }
+
+  async function cancelAuth(){
+    await v2AgentAuthCancel(id);
+    authBusy.set(false);
+  }
+
+  async function copyText(val:string){
+    try{
+      await Clipboard.writeText(val);
+      copied.set(true);
+      setTimeout(()=>copied.set(false),1500);
+    }catch{}
+  }
+
+  function openPtyForInstall(){
+    const hint=id==="claude"?"npm install -g @anthropic-ai/claude-code":
+      id==="codex"?"npm install -g @openai/codex":
+      id==="opencode"?"brew install anomalyco/tap/opencode":
+      id==="kimi"?"uv tool install kimi-cli":
+      id==="pi"?"npm install -g @mariozechner/pi-coding-agent":undefined;
+    ptyCommand.set(hint);
+    ptyOpen.set(true);
+  }
+
+  const awaitingBrowser=()=>authState()?.stage==="awaiting_browser"||authState()?.stage==="starting";
+  const awaitingDevice=()=>authState()?.stage==="awaiting_device_code";
+
+  return <View style={{marginLeft:38,gap:12,paddingBottom:16}}>
     <Text style={{...muted(13),lineHeight:20}}>{guidance()}</Text>
-    <View style={{...row,gap:10,flexWrap:"wrap"}}>
-      <If when={install()}><Quiet id={"install-"+id} primary label={tr("应用内安装","Install In-App")} icon="terminal" disabled={p.c.pending()} action={()=>void autoInstall()}/></If>
-      <If when={terminal()||link()}><Quiet id="agent-help" primary={!install()} label={terminal()?(pi()?tr("在终端打开 Pi","Open Pi in Terminal"):tr("应用内登录","Sign In In-App")):tr("打开安装页","Install Docs")}
-        icon={terminal()?"terminal":"external_link"} disabled={p.c.pending()} action={()=>void help()}/></If>
-      <Quiet id={"probe-"+id} primary={!install()&&!terminal()&&!link()} icon="rotate_ccw" label={tr("重新检查","Re-check")} action={p.retry}/>
-    </View>
-    <If when={setupLines().length}>
+
+    {/* Native structured auth methods when binary is installed and needs login */}
+    <If when={terminal()&&methods().length>0}>
+      <View testID={"auth-methods-"+id} style={{...row,gap:8,flexWrap:"wrap"}}>
+        <Each of={methods()} key={m=>m.id}>{(m,idx)=>
+          <Quiet
+            id={"auth-method-"+id+"-"+m().id}
+            primary={idx()===0&&activeApiMethod()?.id!==m().id}
+            icon={m().kind==="api_key"?"shield_check":m().kind==="interactive_pty"?"terminal":"external_link"}
+            disabled={authBusy()&&!awaitingBrowser()&&!awaitingDevice()}
+            label={m().name}
+            action={()=>void startNativeMethod(m())}
+          />
+        }</Each>
+        <Quiet
+          id={"open-pty-"+id}
+          icon="terminal"
+          label={ptyOpen()?tr("收起内嵌终端","Hide Terminal"):tr("内嵌终端登录","In-App Terminal")}
+          action={()=>{ptyCommand.set(undefined);ptyOpen.set(!ptyOpen())}}
+        />
+        <Quiet id={"probe-"+id} icon="rotate_ccw" label={tr("重新检查","Re-check")} action={p.retry}/>
+      </View>
+    </If>
+
+    {/* Fallback actions when installing or non-login diagnostics */}
+    <If when={!terminal()||methods().length===0}>
+      <View style={{...row,gap:10,flexWrap:"wrap"}}>
+        <If when={install()}>
+          <Quiet id={"install-"+id} primary label={tr("在应用内终端安装","Install In-App")} icon="terminal" disabled={p.c.pending()} action={openPtyForInstall}/>
+        </If>
+        <If when={link()}>
+          <Quiet id="agent-help" primary={!install()} label={tr("打开安装页","Install Docs")} icon="external_link" disabled={p.c.pending()} action={()=>void openUrl(link())}/>
+        </If>
+        <Quiet id={"probe-"+id} primary={!install()&&!link()} icon="rotate_ccw" label={tr("重新检查","Re-check")} action={p.retry}/>
+      </View>
+    </If>
+
+    {/* Live OAuth Browser / Device Code status strip */}
+    <If when={authState()&&(awaitingBrowser()||awaitingDevice()||authState()!.stage==="failed"||authState()!.stage==="succeeded")}>
+      <View testID={"auth-status-"+id} style={{padding:12,borderRadius:radii.field,backgroundColor:t().fill,gap:8}}>
+        <View style={{...row,gap:8,flexWrap:"wrap"}}>
+          <Badge variant={authState()!.stage==="succeeded"?"success":authState()!.stage==="failed"?"destructive":"default"}>
+            {authState()!.stage==="succeeded"?tr("已授权","Authorized"):
+             authState()!.stage==="failed"?tr("未完成","Incomplete"):
+             awaitingDevice()?tr("等待设备码确认","Awaiting Device Code"):
+             tr("等待浏览器授权","Awaiting Browser")}
+          </Badge>
+          <Text style={{...text(12,480),flex:1}}>{authState()!.message}</Text>
+        </View>
+        <If when={authState()!.device_code}>
+          <View selectable style={{...row,gap:10,alignItems:"center"}}>
+            <Text style={{...text(18,650,t().primary),fontFamily:"Menlo",letterSpacing:2}}>{authState()!.device_code}</Text>
+            <ActionButton variant="outline" size="xs" onPress={()=>void copyText(authState()!.device_code!)}>
+              {copied()?tr("已复制","Copied"):tr("复制设备码","Copy Code")}
+            </ActionButton>
+          </View>
+        </If>
+        <View style={{...row,gap:8,flexWrap:"wrap"}}>
+          <If when={authState()!.auth_url||authState()!.verification_uri}>
+            <ActionButton variant="default" size="xs" onPress={()=>void openUrl((authState()!.auth_url||authState()!.verification_uri)!)}>
+              {tr("在浏览器打开授权页","Open Auth Page")}
+            </ActionButton>
+            <ActionButton variant="outline" size="xs" onPress={()=>void copyText((authState()!.auth_url||authState()!.verification_uri)!)}>
+              {copied()?tr("已复制链接","Copied"):tr("复制授权链接","Copy Link")}
+            </ActionButton>
+          </If>
+          <If when={awaitingBrowser()||awaitingDevice()}>
+            <ActionButton variant="ghost" size="xs" onPress={()=>void cancelAuth()}>
+              {tr("取消","Cancel")}
+            </ActionButton>
+          </If>
+        </View>
+      </View>
+    </If>
+
+    {/* Inline encrypted API Key entry (zero leave, zero global pollution) */}
+    <If when={activeApiMethod()}>
+      {m=><View testID={"inline-api-key-"+id} style={{padding:12,borderRadius:radii.field,backgroundColor:t().fill,gap:10}}>
+        <Text style={text(13,560)}>{m().name} · {tr("加密存入 Legato Vault（进程级隔离）","Encrypted in Legato Vault (Scoped)")}</Text>
+        <Input
+          cleanable={false}
+          testID={"inline-key-input-"+id}
+          accessibilityLabel="API Key"
+          masked
+          value={apiKeyInput()}
+          placeholder="sk-... / AIza..."
+          autoCorrect={false}
+          onChange={e=>apiKeyInput.set(e.value)}
+        />
+        <Input
+          cleanable={false}
+          testID={"inline-url-input-"+id}
+          accessibilityLabel={tr("自定义 Base URL（可选）","Custom Base URL (Optional)")}
+          value={baseUrlInput()}
+          placeholder={tr("自定义中转站 Base URL（留空使用官方地址）","Custom Relay Base URL (leave empty for official)")}
+          autoCorrect={false}
+          onChange={e=>baseUrlInput.set(e.value)}
+        />
+        <View style={{...row,gap:8}}>
+          <Quiet id={"inline-key-save-"+id} primary icon="shield_check" disabled={authBusy()} label={tr("加密保存并立即启用","Save Encrypted & Enable")} action={()=>void submitInlineApiKey()}/>
+          <Quiet label={tr("取消","Cancel")} action={()=>activeApiMethod.set(null)}/>
+        </View>
+      </View>}
+    </If>
+
+    <If when={authError()}>
+      <Text style={text(12,480,t().danger)}>{authError()}</Text>
+    </If>
+
+    {/* Quick bind to existing Legato Gateway providers OR jump to Providers & Gateway */}
+    <If when={terminal()}>
+      <View style={{...row,gap:8,flexWrap:"wrap",paddingTop:6,borderTopWidth:1,borderColor:t().line}}>
+        <Text style={muted(12)}>{tr("或使用第三方 / 中转站 API：","Or bind a third-party / relay provider:")}</Text>
+        <Each of={providers().slice(0,4)} key={x=>x.id}>{prov=>
+          <ActionButton variant="outline" size="xs" testID={"quick-bind-"+id+"-"+prov().id} onPress={()=>void bindProvider(prov())}>
+            {prov().name}
+          </ActionButton>
+        }</Each>
+        <ActionButton variant="ghost" size="xs" testID={"open-providers-from-"+id} onPress={()=>p.c.openSettings("供应商与网关")}>
+          {tr("配置供应商与网关 →","Configure Providers & Gateway →")}
+        </ActionButton>
+      </View>
+    </If>
+
+    {/* Embedded interactive Mini-PTY */}
+    <If when={ptyOpen()}>
+      <SetupMiniPty agentId={id} command={ptyCommand()} onDone={p.retry} onClose={()=>ptyOpen.set(false)}/>
+    </If>
+
+    <If when={setupLines().length&&!ptyOpen()}>
       <View selectable style={{borderRadius:radii.field,backgroundColor:t().fill,padding:10,gap:4}}>
-        <Text style={muted(11,550)}>引导输出</Text>
+        <Text style={muted(11,550)}>{tr("引导输出","Setup Output")}</Text>
         <Text style={{...text(12,400,t().copy),fontFamily:"Menlo",lineHeight:18}}>{setupLines().slice(-8).join("\n")}</Text>
       </View>
     </If>
@@ -376,8 +708,9 @@ export function AgentChecks(p:Props){
                 </View>
               </If>
               <View style={{flex:1}}/>
-              <Quiet label="在会话中使用" action={()=>{c.select(id);c.go("chat")}}/>
-              <Quiet id="checks-done" primary label="完成" action={p.back}/>
+              <Quiet label={tr("切换 API / 网关","API / Gateway")} icon="shield_check" action={()=>c.openSettings("供应商与网关")}/>
+              <Quiet label={tr("在会话中使用","Use in Chat")} action={()=>{c.select(id);c.go("chat")}}/>
+              <Quiet id="checks-done" primary label={tr("完成","Done")} action={p.back}/>
             </View>
           </If>
           <If when={p.agent.custom}>

@@ -117,5 +117,13 @@ nodes:
         assert!(ts.contains("\"run.start\""));
         assert!(ts.contains("\"approval.resolve\""));
         assert!(ts.contains("export type PushEvent"));
+        assert_eq!(
+            serde_json::to_string(&GatewayWireProtocol::OpenAiChat).unwrap_or_default(),
+            "\"openai_chat\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GatewayWireProtocol::OpenAiResponses).unwrap_or_default(),
+            "\"openai_responses\""
+        );
     }
 }

@@ -5,19 +5,35 @@
 import { Storage } from "nsh";
 import { emptyWork, type Flow, type Graph, type Node as FlowNode, type StepKind, type Work } from "./flow";
 import {
+  type AgentAuthEvent,
+  type AgentAuthStartResult,
+  type AgentBinding,
+  type AgentBindingEntry,
+  type AgentCliSyncResult,
   type AgentInfo,
   type AgentSelection,
   type Approval,
   type DaemonStatus,
+  type GatewayStatus,
   type HandoffReceipt,
   type IsolationMode,
   type Patch,
   PROTOCOL_VERSION,
+  type ProviderConfigView,
+  type ProviderListResult,
+  type ProviderPresetInfo,
+  type ProviderTestParams,
+  type ProviderTestResult,
+  type ProviderUpsertParams,
   type PushEvent,
+  type RoutingGroupInfo,
+  type RoutingUpsertParams,
   type RuleMemory,
   type Run,
   type RunNode,
   type RunShape,
+  type SetupPtyOutputEvent,
+  type SetupPtyStartResult,
   type TerminalBlock,
   type Thread,
   type WorkflowTemplate,
@@ -116,8 +132,11 @@ const streamByNode = new Map<string, string>();
 const streamByRun = new Map<string, string>();
 const handoffByRun = new Map<string, HandoffReceipt>();
 const setupLogsByAgent = new Map<string, string[]>();
+const authStateByAgent = new Map<string, AgentAuthEvent>();
+const ptyListenersBySession = new Map<string, Set<(ev: SetupPtyOutputEvent) => void>>();
 const terminalBlocks = new Map<string, TerminalBlock>();
 const terminalBuffers = new Map<string, string>();
+let cachedGatewayStatus: GatewayStatus | null = null;
 
 export type V2PushKind = "delta" | "structural";
 const pushListeners = new Set<(kind: V2PushKind) => void>();
@@ -153,6 +172,9 @@ function recordAgents(agents: AgentInfo[]): void {
     const sig = JSON.stringify([
       a.availability,
       a.version,
+      a.auth_source,
+      a.active_binding,
+      a.auth_methods?.length ?? 0,
       a.model_catalog.length,
       a.model_catalog.map((m) => [m.id, m.is_default, m.default_effort]),
     ]);
@@ -208,6 +230,12 @@ const batcher = new PushEventBatcher((events) => {
       kind = "structural";
       const prev = setupLogsByAgent.get(ev.data.agent_id) ?? [];
       setupLogsByAgent.set(ev.data.agent_id, [...prev.slice(-24), ev.data.line]);
+    } else if (ev.event === "agent_auth_updated") {
+      kind = "structural";
+      authStateByAgent.set(ev.data.agent_id, ev.data);
+    } else if (ev.event === "gateway_updated") {
+      kind = "structural";
+      cachedGatewayStatus = ev.data;
     } else if (ev.event === "terminal_output") {
       terminalBuffers.set(
         ev.data.block_id,
@@ -233,6 +261,20 @@ function ensureSubscribed(): void {
   if (subscribed) return;
   subscribed = true;
   transport.subscribe((_seq: number, ev: PushEvent) => {
+    // Deliver interactive mini-PTY chunks with zero batching latency.
+    if (ev.event === "setup_pty_output") {
+      const listeners = ptyListenersBySession.get(ev.data.session_id);
+      if (listeners) {
+        for (const fn of listeners) {
+          try {
+            fn(ev.data);
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+      }
+      if (!ev.data.exited) return;
+    }
     batcher.enqueue(ev);
   });
 }
@@ -251,6 +293,196 @@ export function v2DaemonStatus(): DaemonStatus | null {
 
 export function v2SetupLogs(agentId: string): string[] {
   return setupLogsByAgent.get(daemonAgentId(agentId)) ?? [];
+}
+
+export function v2AgentAuthState(uiAgentId: string): AgentAuthEvent | null {
+  return authStateByAgent.get(daemonAgentId(uiAgentId)) ?? null;
+}
+
+export function v2ClearAgentAuthState(uiAgentId: string): void {
+  authStateByAgent.delete(daemonAgentId(uiAgentId));
+  emitPush("structural");
+}
+
+export function v2CachedGatewayStatus(): GatewayStatus | null {
+  return cachedGatewayStatus;
+}
+
+export async function v2GatewayStatus(): Promise<GatewayStatus> {
+  await ensureBootstrapped();
+  const status = await transport.call("gateway.status", {});
+  cachedGatewayStatus = status;
+  return status;
+}
+
+export async function v2ProviderPresets(): Promise<ProviderPresetInfo[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("provider.presets", {});
+  return res.presets;
+}
+
+export async function v2ProviderList(): Promise<ProviderListResult> {
+  await ensureBootstrapped();
+  return transport.call("provider.list", {});
+}
+
+export async function v2ProviderUpsert(params: ProviderUpsertParams): Promise<ProviderConfigView> {
+  await ensureBootstrapped();
+  const saved = await transport.call("provider.upsert", params);
+  emitPush("structural");
+  return saved;
+}
+
+export async function v2ProviderDelete(id: string): Promise<boolean> {
+  await ensureBootstrapped();
+  const res = await transport.call("provider.delete", { id });
+  emitPush("structural");
+  return res.deleted;
+}
+
+export async function v2ProviderTest(params: ProviderTestParams): Promise<ProviderTestResult> {
+  await ensureBootstrapped();
+  return transport.call("provider.test", params);
+}
+
+export async function v2ProviderResetHealth(id: string): Promise<GatewayStatus> {
+  await ensureBootstrapped();
+  const st = await transport.call("provider.reset_health", { id });
+  cachedGatewayStatus = st;
+  emitPush("structural");
+  return st;
+}
+
+export async function v2RoutingList(): Promise<RoutingGroupInfo[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("routing.list", {});
+  return res.groups;
+}
+
+export async function v2RoutingUpsert(params: RoutingUpsertParams): Promise<RoutingGroupInfo> {
+  await ensureBootstrapped();
+  const grp = await transport.call("routing.upsert", params);
+  emitPush("structural");
+  return grp;
+}
+
+export async function v2RoutingDelete(id: string): Promise<boolean> {
+  await ensureBootstrapped();
+  const res = await transport.call("routing.delete", { id });
+  emitPush("structural");
+  return res.deleted;
+}
+
+export async function v2AgentBindingList(): Promise<AgentBindingEntry[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("agent.binding_list", {});
+  return res.bindings;
+}
+
+export async function v2AgentBindingSet(
+  uiAgentId: string,
+  binding: AgentBinding,
+): Promise<AgentInfo> {
+  await ensureBootstrapped();
+  const updated = await transport.call("agent.binding_set", {
+    agent_id: daemonAgentId(uiAgentId),
+    binding,
+  });
+  const next = cachedAgents.filter((a) => a.id !== updated.id);
+  next.push(updated);
+  recordAgents(next);
+  emitPush("structural");
+  return updated;
+}
+
+export async function v2AgentCliSync(uiAgentId: string): Promise<AgentCliSyncResult> {
+  await ensureBootstrapped();
+  return transport.call("agent.cli_sync", { agent_id: daemonAgentId(uiAgentId) });
+}
+
+export async function v2AgentCliRollback(uiAgentId: string): Promise<AgentCliSyncResult> {
+  await ensureBootstrapped();
+  return transport.call("agent.cli_rollback", { agent_id: daemonAgentId(uiAgentId) });
+}
+
+export async function v2AgentAuthStart(
+  uiAgentId: string,
+  methodId: string,
+  apiKey?: string,
+  baseUrl?: string,
+): Promise<AgentAuthStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("agent.auth_start", {
+    agent_id: daemonAgentId(uiAgentId),
+    method_id: methodId,
+    api_key: apiKey,
+    base_url: baseUrl,
+  });
+  authStateByAgent.set(daemonAgentId(uiAgentId), res.event);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2AgentAuthCancel(uiAgentId: string): Promise<boolean> {
+  await ensureBootstrapped();
+  const res = await transport.call("agent.auth_cancel", {
+    agent_id: daemonAgentId(uiAgentId),
+  });
+  emitPush("structural");
+  return res.cancelled;
+}
+
+export async function v2SetupPtyStart(
+  uiAgentId: string,
+  command?: string,
+  cols?: number,
+  rows?: number,
+): Promise<SetupPtyStartResult> {
+  await ensureBootstrapped();
+  return transport.call("setup_pty.start", {
+    agent_id: daemonAgentId(uiAgentId),
+    command,
+    cols,
+    rows,
+  });
+}
+
+export async function v2SetupPtyWrite(sessionId: string, data: string): Promise<boolean> {
+  const res = await transport.call("setup_pty.write", { session_id: sessionId, data });
+  return res.ok;
+}
+
+export async function v2SetupPtyResize(
+  sessionId: string,
+  cols: number,
+  rows: number,
+): Promise<boolean> {
+  const res = await transport.call("setup_pty.resize", { session_id: sessionId, cols, rows });
+  return res.ok;
+}
+
+export async function v2SetupPtyClose(sessionId: string): Promise<boolean> {
+  const res = await transport.call("setup_pty.close", { session_id: sessionId });
+  return res.ok;
+}
+
+export function onSetupPtyOutput(
+  sessionId: string,
+  listener: (ev: SetupPtyOutputEvent) => void,
+): () => void {
+  ensureSubscribed();
+  let set = ptyListenersBySession.get(sessionId);
+  if (!set) {
+    set = new Set();
+    ptyListenersBySession.set(sessionId, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) {
+      ptyListenersBySession.delete(sessionId);
+    }
+  };
 }
 
 const ISOLATION_KEY = "legato.v2.default_isolation";
@@ -518,6 +750,8 @@ function toUiAgent(agent: AgentInfo) {
     protocol: id === "pi" ? "rpc" : id === "codex" || id === "claude" ? "native" : "acp",
     usable,
     state,
+    authMethods: agent.auth_methods ?? [],
+    activeBinding: agent.active_binding ?? null,
     cap: {
       state,
       version: agent.version ?? undefined,

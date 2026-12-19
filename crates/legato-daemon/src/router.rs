@@ -1,26 +1,42 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use legato_db::Store;
+use legato_gateway::{
+    AgentGatewayBinding, GatewayRuntime, HealthState as GwHealthState, ProviderRecord,
+    ProviderView, RoutingGroupRecord, RoutingMember as GwRoutingMember,
+    RoutingStrategy as GwRoutingStrategy, WireProtocol as GwWireProtocol, builtin_presets,
+    extract_host,
+};
 use legato_protocol::{
-    AgentListResult, AgentSelection, AgentSetupParams, AgentSetupResult, ApprovalListParams,
-    ApprovalListResult, ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus,
-    DaemonHelloParams, DaemonHelloResult, DaemonStatus, EntityReference, ErrorCode, FuseStrategy,
-    GitCommitParams, GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams,
-    GitStatusParams, IsolationMode, PROTOCOL_VERSION, PatchApplyHunksParams, PatchApplyParams,
-    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult,
-    PatchRevertParams, PatchVerifyParams, ProjectCreateParams, PushEvent, ReferenceKind, RpcError,
-    RpcRequest, RpcResponse, RuleCategory, RuleDeleteParams, RuleDeleteResult, RuleListParams,
-    RuleListResult, RulePromoteFromRunParams, RuleUpsertParams, RunCancelParams, RunCancelResult,
-    RunCrossDiscussParams, RunFuseParams, RunFuseResult, RunInviteAgentParams, RunShape,
-    RunStartParams, ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams,
-    SnapshotListResult, SnapshotRestoreParams, TerminalListParams, TerminalListResult,
-    TerminalRunParams, TerminalTroubleshootParams, ThreadCreateParams, ThreadGetParams,
-    ThreadListParams, ThreadListResult, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot,
-    WorkflowDef, WorkflowListResult, WorkflowRenderYamlParams, WorkflowRenderYamlResult,
-    WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowSaveRepoResult, WorkflowTemplatesParams,
+    AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthStartParams, AgentAuthStartResult,
+    AgentBinding, AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
+    AgentCliSyncParams, AgentCliSyncResult, AgentListResult, AgentSelection, AgentSetupParams,
+    AgentSetupResult, ApprovalListParams, ApprovalListResult, ApprovalResolveParams,
+    ApprovalResolveResult, ApprovalStatus, DaemonHelloParams, DaemonHelloResult, DaemonStatus,
+    EntityReference, ErrorCode, FuseStrategy, GatewayStatus, GatewayWireProtocol, GitCommitParams,
+    GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams, GitStatusParams,
+    IsolationMode, PROTOCOL_VERSION, PatchApplyHunksParams, PatchApplyParams, PatchCommentParams,
+    PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult, PatchRevertParams,
+    PatchVerifyParams, ProjectCreateParams, ProviderConfigView, ProviderDeleteParams,
+    ProviderDeleteResult, ProviderHealthInfo, ProviderHealthState, ProviderListResult,
+    ProviderPresetInfo, ProviderPresetsResult, ProviderResetHealthParams, ProviderTestParams,
+    ProviderTestResult, ProviderUpsertParams, PushEvent, ReferenceKind, RoutingDeleteParams,
+    RoutingDeleteResult, RoutingGroupInfo, RoutingListResult, RoutingMemberInfo, RoutingStrategy,
+    RoutingUpsertParams, RpcError, RpcRequest, RpcResponse, RuleCategory, RuleDeleteParams,
+    RuleDeleteResult, RuleListParams, RuleListResult, RulePromoteFromRunParams, RuleUpsertParams,
+    RunCancelParams, RunCancelResult, RunCrossDiscussParams, RunFuseParams, RunFuseResult,
+    RunInviteAgentParams, RunShape, RunStartParams, SetupAction, SetupPtyAckResult,
+    SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams, SetupPtyWriteParams,
+    ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams, SnapshotListResult,
+    SnapshotRestoreParams, TerminalListParams, TerminalListResult, TerminalRunParams,
+    TerminalTroubleshootParams, ThreadCreateParams, ThreadGetParams, ThreadListParams,
+    ThreadListResult, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot, WorkflowDef,
+    WorkflowListResult, WorkflowRenderYamlParams, WorkflowRenderYamlResult, WorkflowSaveParams,
+    WorkflowSaveRepoParams, WorkflowSaveRepoResult, WorkflowTemplatesParams,
     WorkflowTemplatesResult, WorkflowValidateParams, WorkflowValidateResult, WorkspaceCreateParams,
     WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
     WorkspaceOpenExternalParams, WorkspaceOpenExternalResult, WorkspaceReadFileParams,
@@ -30,8 +46,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
+use uuid::Uuid;
 
 use crate::adapter::{AgentRegistry, run_setup_command_streaming};
+use crate::auth_flow::{AuthFlowManager, SetupPtyManager};
 use crate::diff_hunks::{extract_file_diff_section, parse_unified_diff};
 use crate::git_ops::{
     git_commit, git_fetch_forge_context, git_generate_commit_message, git_push, git_stage_paths,
@@ -59,6 +77,9 @@ pub struct DaemonRuntimeInfo {
 pub struct DaemonState {
     pub store: Store,
     pub agents: Arc<AgentRegistry>,
+    pub gateway: Arc<GatewayRuntime>,
+    pub auth_flow: Arc<AuthFlowManager>,
+    pub setup_pty: Arc<SetupPtyManager>,
     pub run_engine: Arc<RunEngine>,
     pub terminals: Arc<TerminalManager>,
     pub events_tx: broadcast::Sender<(u64, PushEvent)>,
@@ -72,6 +93,7 @@ impl DaemonState {
     pub fn new(
         store: Store,
         agents: Arc<AgentRegistry>,
+        gateway: Arc<GatewayRuntime>,
         runtime_info: DaemonRuntimeInfo,
         shutdown_tx: watch::Sender<bool>,
     ) -> Arc<Self> {
@@ -84,10 +106,21 @@ impl DaemonState {
             events_tx.clone(),
             Arc::clone(&event_seq),
         ));
+        let auth_flow = Arc::new(AuthFlowManager::new(
+            events_tx.clone(),
+            Arc::clone(&event_seq),
+        ));
+        let setup_pty = Arc::new(SetupPtyManager::new(
+            events_tx.clone(),
+            Arc::clone(&event_seq),
+        ));
         let terminals = Arc::new(TerminalManager::new(events_tx.clone(), event_seq));
         Arc::new(Self {
             store,
             agents,
+            gateway,
+            auth_flow,
+            setup_pty,
             run_engine,
             terminals,
             events_tx,
@@ -854,6 +887,290 @@ impl DaemonState {
                     command,
                 })
             }
+            "agent.auth_start" => {
+                let p: AgentAuthStartParams = decode_params(params)?;
+                let event = self
+                    .auth_flow
+                    .start_auth(
+                        p.agent_id,
+                        p.method_id,
+                        p.api_key,
+                        p.base_url,
+                        Arc::clone(&self.gateway),
+                        Arc::clone(&self.agents),
+                    )
+                    .await?;
+                self.emit_gateway_updated();
+                encode_result(AgentAuthStartResult {
+                    started: true,
+                    event,
+                })
+            }
+            "agent.auth_cancel" => {
+                let p: AgentAuthCancelParams = decode_params(params)?;
+                let cancelled = self.auth_flow.cancel(&p.agent_id);
+                encode_result(AgentAuthCancelResult { cancelled })
+            }
+            "agent.binding_list" => {
+                let bindings = self
+                    .gateway
+                    .vault
+                    .agent_bindings()
+                    .into_iter()
+                    .map(|(agent_id, b)| AgentBindingEntry {
+                        agent_id,
+                        binding: from_gw_binding(&b),
+                    })
+                    .collect();
+                encode_result(AgentBindingsResult { bindings })
+            }
+            "agent.binding_set" => {
+                let p: AgentBindingSetParams = decode_params(params)?;
+                self.gateway
+                    .vault
+                    .set_agent_binding(&p.agent_id, to_gw_binding(&p.binding))
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+                let info = self.agents.info_for(&p.agent_id).ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("unknown agent '{}'", p.agent_id),
+                    )
+                })?;
+                self.run_engine
+                    .emit(PushEvent::AgentStatusChanged(info.clone()));
+                self.emit_gateway_updated();
+                encode_result(info)
+            }
+            "agent.cli_sync" => {
+                let p: AgentCliSyncParams = decode_params(params)?;
+                let binding = self.gateway.vault.binding_for_agent(&p.agent_id);
+                let (target_url, default_model) = match binding {
+                    AgentGatewayBinding::LegatoGateway {
+                        target_id,
+                        default_model,
+                    } => (self.gateway.target_base_url(&target_id), default_model),
+                    AgentGatewayBinding::NativeOfficial => {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidParams,
+                            "请先将该执行者绑定到 Legato 网关供应商，再同步到本机 CLI 配置",
+                        ));
+                    }
+                };
+                let backup = self
+                    .gateway
+                    .vault
+                    .sync_global_cli_config(
+                        &p.agent_id,
+                        &target_url,
+                        &self.gateway.token,
+                        default_model.as_deref(),
+                    )
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+                encode_result(AgentCliSyncResult {
+                    synced: true,
+                    backup_path: backup.display().to_string(),
+                    message: format!("已备份原配置并同步 {} 到 Legato 网关", p.agent_id),
+                })
+            }
+            "agent.cli_rollback" => {
+                let p: AgentCliSyncParams = decode_params(params)?;
+                let restored = self
+                    .gateway
+                    .vault
+                    .rollback_global_cli_config(&p.agent_id)
+                    .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+                encode_result(AgentCliSyncResult {
+                    synced: false,
+                    backup_path: restored.display().to_string(),
+                    message: format!("已从备份恢复 {} 本机配置", p.agent_id),
+                })
+            }
+            "gateway.status" => encode_result(self.gateway_status()),
+            "provider.presets" => {
+                let presets = builtin_presets()
+                    .into_iter()
+                    .map(|p| ProviderPresetInfo {
+                        id: p.id,
+                        name: p.name,
+                        protocol: from_gw_protocol(p.protocol),
+                        base_url: p.base_url,
+                        default_models: p.default_models,
+                        docs_hint: p.docs_hint,
+                    })
+                    .collect();
+                encode_result(ProviderPresetsResult { presets })
+            }
+            "provider.list" => {
+                let providers = self
+                    .gateway
+                    .vault
+                    .list_providers()
+                    .into_iter()
+                    .map(from_gw_provider_view)
+                    .collect();
+                let health = self.gateway_status().health;
+                encode_result(ProviderListResult { providers, health })
+            }
+            "provider.upsert" => {
+                let p: ProviderUpsertParams = decode_params(params)?;
+                let id = p.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+                    format!("prov_{}", &Uuid::new_v4().simple().to_string()[..8])
+                });
+                let existing = self.gateway.vault.get_provider(&id).map(|(r, _)| r);
+                let rec = ProviderRecord {
+                    id: id.clone(),
+                    name: p.name,
+                    preset_id: p
+                        .preset_id
+                        .or_else(|| existing.as_ref().and_then(|e| e.preset_id.clone())),
+                    protocol: to_gw_protocol(p.protocol),
+                    base_url: p.base_url,
+                    enabled: p
+                        .enabled
+                        .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled)),
+                    models: p.models,
+                    default_model: p.default_model,
+                    extra_headers: p.extra_headers.into_iter().collect(),
+                    created_at: existing.as_ref().map_or(0, |e| e.created_at),
+                    updated_at: 0,
+                };
+                // Only update stored secret if user passed a non-empty api_key (blank preserves existing key when editing).
+                let secret_opt = p.api_key.filter(|k| !k.trim().is_empty());
+                let saved = self
+                    .gateway
+                    .vault
+                    .upsert_provider(rec, secret_opt)
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+                self.emit_gateway_updated();
+                self.emit_all_bound_agents_changed();
+                encode_result(from_gw_provider_view(saved))
+            }
+            "provider.delete" => {
+                let p: ProviderDeleteParams = decode_params(params)?;
+                let deleted = self
+                    .gateway
+                    .vault
+                    .delete_provider(&p.id)
+                    .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+                self.emit_gateway_updated();
+                self.emit_all_bound_agents_changed();
+                encode_result(ProviderDeleteResult { deleted })
+            }
+            "provider.test" => {
+                let p: ProviderTestParams = decode_params(params)?;
+                let resolved_key = p.api_key.filter(|k| !k.trim().is_empty()).or_else(|| {
+                    p.id.as_deref()
+                        .and_then(|id| self.gateway.vault.get_provider(id))
+                        .and_then(|(_, key)| key)
+                });
+                let headers: HashMap<String, String> = p.extra_headers.into_iter().collect();
+                let res = self
+                    .gateway
+                    .probe_provider_models(
+                        to_gw_protocol(p.protocol),
+                        &p.base_url,
+                        resolved_key.as_deref(),
+                        &headers,
+                    )
+                    .await;
+                encode_result(ProviderTestResult {
+                    ok: res.ok,
+                    latency_ms: res.latency_ms,
+                    status_code: res.status_code,
+                    models: res.models,
+                    error: res.error,
+                })
+            }
+            "provider.reset_health" => {
+                let p: ProviderResetHealthParams = decode_params(params)?;
+                if let Some((rec, _)) = self.gateway.vault.get_provider(&p.id) {
+                    self.gateway
+                        .resilience
+                        .reset_provider(&rec.id, Some(&extract_host(&rec.base_url)));
+                }
+                let status = self.gateway_status();
+                self.run_engine
+                    .emit(PushEvent::GatewayUpdated(status.clone()));
+                encode_result(status)
+            }
+            "routing.list" => {
+                let groups = self
+                    .gateway
+                    .vault
+                    .list_routing_groups()
+                    .into_iter()
+                    .map(from_gw_routing_group)
+                    .collect();
+                encode_result(RoutingListResult { groups })
+            }
+            "routing.upsert" => {
+                let p: RoutingUpsertParams = decode_params(params)?;
+                let id = p.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+                    format!("grp_{}", &Uuid::new_v4().simple().to_string()[..8])
+                });
+                let rec = RoutingGroupRecord {
+                    id,
+                    name: p.name,
+                    strategy: to_gw_strategy(p.strategy),
+                    members: p
+                        .members
+                        .into_iter()
+                        .map(|m| GwRoutingMember {
+                            provider_id: m.provider_id,
+                            model: m.model,
+                        })
+                        .collect(),
+                };
+                let saved = self
+                    .gateway
+                    .vault
+                    .upsert_routing_group(rec)
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+                self.emit_gateway_updated();
+                self.emit_all_bound_agents_changed();
+                encode_result(from_gw_routing_group(saved))
+            }
+            "routing.delete" => {
+                let p: RoutingDeleteParams = decode_params(params)?;
+                let deleted = self
+                    .gateway
+                    .vault
+                    .delete_routing_group(&p.id)
+                    .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+                self.emit_gateway_updated();
+                self.emit_all_bound_agents_changed();
+                encode_result(RoutingDeleteResult { deleted })
+            }
+            "setup_pty.start" => {
+                let p: SetupPtyStartParams = decode_params(params)?;
+                let command = match p.command.filter(|s| !s.trim().is_empty()) {
+                    Some(c) => c,
+                    None => self.agents.setup_command(&p.agent_id, SetupAction::Login)?,
+                };
+                let res = self.setup_pty.start(
+                    p.agent_id,
+                    command,
+                    p.cols.unwrap_or(96),
+                    p.rows.unwrap_or(24),
+                    Arc::clone(&self.agents),
+                )?;
+                encode_result(res)
+            }
+            "setup_pty.write" => {
+                let p: SetupPtyWriteParams = decode_params(params)?;
+                let ok = self.setup_pty.write(&p.session_id, &p.data)?;
+                encode_result(SetupPtyAckResult { ok })
+            }
+            "setup_pty.resize" => {
+                let p: SetupPtyResizeParams = decode_params(params)?;
+                let ok = self.setup_pty.resize(&p.session_id, p.cols, p.rows)?;
+                encode_result(SetupPtyAckResult { ok })
+            }
+            "setup_pty.close" => {
+                let p: SetupPtyCloseParams = decode_params(params)?;
+                let ok = self.setup_pty.close(&p.session_id);
+                encode_result(SetupPtyAckResult { ok })
+            }
             "patch.get_diff" => {
                 let p: PatchGetDiffParams = decode_params(params)?;
                 let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
@@ -1017,6 +1334,55 @@ impl DaemonState {
                 ErrorCode::MethodNotFound,
                 format!("unknown RPC method '{method}'"),
             )),
+        }
+    }
+
+    fn gateway_status(&self) -> GatewayStatus {
+        let snap = self.gateway.status_snapshot();
+        GatewayStatus {
+            running: snap.running,
+            listen_url: snap.listen_url,
+            port: snap.port,
+            provider_count: snap.provider_count,
+            enabled_provider_count: snap.enabled_provider_count,
+            routing_group_count: snap.routing_group_count,
+            health: snap
+                .health
+                .into_iter()
+                .map(|h| {
+                    let host = self
+                        .gateway
+                        .vault
+                        .get_provider(&h.provider_id)
+                        .map(|(p, _)| extract_host(&p.base_url))
+                        .unwrap_or_default();
+                    ProviderHealthInfo {
+                        provider_id: h.provider_id,
+                        host,
+                        state: match h.state {
+                            GwHealthState::Healthy => ProviderHealthState::Healthy,
+                            GwHealthState::CoolingDown => ProviderHealthState::CoolingDown,
+                            GwHealthState::CircuitOpen => ProviderHealthState::CircuitOpen,
+                            GwHealthState::AuthFailed => ProviderHealthState::AuthInvalid,
+                        },
+                        cooldown_remaining_secs: h.cooldown_remaining_secs,
+                        consecutive_failures: h.consecutive_failures,
+                        ewma_ttfb_ms: h.ewma_ttfb_ms,
+                        last_error: h.last_error,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn emit_gateway_updated(&self) {
+        self.run_engine
+            .emit(PushEvent::GatewayUpdated(self.gateway_status()));
+    }
+
+    fn emit_all_bound_agents_changed(&self) {
+        for agent in self.agents.list() {
+            self.run_engine.emit(PushEvent::AgentStatusChanged(agent));
         }
     }
 
@@ -1229,4 +1595,98 @@ fn decode_params<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
 fn encode_result<T: Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value)
         .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))
+}
+
+fn to_gw_protocol(p: GatewayWireProtocol) -> GwWireProtocol {
+    match p {
+        GatewayWireProtocol::Anthropic => GwWireProtocol::Anthropic,
+        GatewayWireProtocol::OpenAiChat => GwWireProtocol::OpenAiChat,
+        GatewayWireProtocol::OpenAiResponses => GwWireProtocol::OpenAiResponses,
+        GatewayWireProtocol::Gemini => GwWireProtocol::Gemini,
+    }
+}
+
+fn from_gw_protocol(p: GwWireProtocol) -> GatewayWireProtocol {
+    match p {
+        GwWireProtocol::Anthropic => GatewayWireProtocol::Anthropic,
+        GwWireProtocol::OpenAiChat => GatewayWireProtocol::OpenAiChat,
+        GwWireProtocol::OpenAiResponses => GatewayWireProtocol::OpenAiResponses,
+        GwWireProtocol::Gemini => GatewayWireProtocol::Gemini,
+    }
+}
+
+fn to_gw_strategy(s: RoutingStrategy) -> GwRoutingStrategy {
+    match s {
+        RoutingStrategy::PriorityOrder => GwRoutingStrategy::PriorityOrder,
+        RoutingStrategy::RoundRobin => GwRoutingStrategy::RoundRobin,
+        RoutingStrategy::LeastLatency => GwRoutingStrategy::LeastLatency,
+    }
+}
+
+fn from_gw_strategy(s: GwRoutingStrategy) -> RoutingStrategy {
+    match s {
+        GwRoutingStrategy::PriorityOrder => RoutingStrategy::PriorityOrder,
+        GwRoutingStrategy::RoundRobin => RoutingStrategy::RoundRobin,
+        GwRoutingStrategy::LeastLatency => RoutingStrategy::LeastLatency,
+    }
+}
+
+fn to_gw_binding(b: &AgentBinding) -> AgentGatewayBinding {
+    match b {
+        AgentBinding::NativeOfficial => AgentGatewayBinding::NativeOfficial,
+        AgentBinding::LegatoGateway {
+            target_id,
+            default_model,
+        } => AgentGatewayBinding::LegatoGateway {
+            target_id: target_id.clone(),
+            default_model: default_model.clone(),
+        },
+    }
+}
+
+fn from_gw_binding(b: &AgentGatewayBinding) -> AgentBinding {
+    match b {
+        AgentGatewayBinding::NativeOfficial => AgentBinding::NativeOfficial,
+        AgentGatewayBinding::LegatoGateway {
+            target_id,
+            default_model,
+        } => AgentBinding::LegatoGateway {
+            target_id: target_id.clone(),
+            default_model: default_model.clone(),
+        },
+    }
+}
+
+fn from_gw_provider_view(v: ProviderView) -> ProviderConfigView {
+    ProviderConfigView {
+        id: v.id,
+        name: v.name,
+        preset_id: v.preset_id,
+        protocol: from_gw_protocol(v.protocol),
+        base_url: v.base_url,
+        enabled: v.enabled,
+        has_api_key: v.has_api_key,
+        api_key_masked: v.api_key_masked,
+        models: v.models,
+        default_model: v.default_model,
+        extra_headers: v.extra_headers.into_iter().collect::<BTreeMap<_, _>>(),
+        created_at: v.created_at,
+        updated_at: v.updated_at,
+    }
+}
+
+fn from_gw_routing_group(g: RoutingGroupRecord) -> RoutingGroupInfo {
+    RoutingGroupInfo {
+        id: g.id,
+        name: g.name,
+        strategy: from_gw_strategy(g.strategy),
+        members: g
+            .members
+            .into_iter()
+            .map(|m| RoutingMemberInfo {
+                provider_id: m.provider_id,
+                model: m.model,
+            })
+            .collect(),
+    }
 }

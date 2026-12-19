@@ -193,5 +193,10 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
         terminalBuffers: nextBuffers,
       };
     }
+
+    case "agent_auth_updated":
+    case "setup_pty_output":
+    case "gateway_updated":
+      return state;
   }
 }

@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use legato_protocol::{AgentAvailability, ModelInfo};
+use legato_protocol::{AgentAvailability, AuthMethodInfo, AuthMethodKind, ModelInfo};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -39,7 +39,141 @@ pub struct LiveProbeOutcome {
     pub version: Option<String>,
     pub auth_source: Option<String>,
     pub models: Vec<ModelInfo>,
+    pub auth_methods: Vec<AuthMethodInfo>,
     pub diagnostics: Option<String>,
+}
+
+/// Default structured authentication methods offered in-app for each known CLI.
+#[must_use]
+pub fn default_auth_methods_for_agent(agent_id: &str) -> Vec<AuthMethodInfo> {
+    match agent_id {
+        "claude" => vec![
+            AuthMethodInfo {
+                id: "claudeai".to_owned(),
+                name: "Claude.ai (Browser OAuth)".to_owned(),
+                description: Some("Sign in with Claude Pro / Max subscription".to_owned()),
+                kind: AuthMethodKind::OauthBrowser,
+            },
+            AuthMethodInfo {
+                id: "console".to_owned(),
+                name: "Anthropic Console".to_owned(),
+                description: Some("Sign in with Anthropic Console API billing".to_owned()),
+                kind: AuthMethodKind::OauthBrowser,
+            },
+            AuthMethodInfo {
+                id: "api_key".to_owned(),
+                name: "Anthropic API Key".to_owned(),
+                description: Some(
+                    "Store encrypted in Legato Vault (zero global pollution)".to_owned(),
+                ),
+                kind: AuthMethodKind::ApiKey,
+            },
+        ],
+        "codex" => vec![
+            AuthMethodInfo {
+                id: "chatgpt".to_owned(),
+                name: "ChatGPT (Browser OAuth)".to_owned(),
+                description: Some("Official Codex app-server OAuth flow".to_owned()),
+                kind: AuthMethodKind::OauthBrowser,
+            },
+            AuthMethodInfo {
+                id: "chatgptDeviceCode".to_owned(),
+                name: "ChatGPT Device Code".to_owned(),
+                description: Some("Sign in with a one-time verification code".to_owned()),
+                kind: AuthMethodKind::DeviceCode,
+            },
+            AuthMethodInfo {
+                id: "apiKey".to_owned(),
+                name: "OpenAI API Key".to_owned(),
+                description: Some(
+                    "Store encrypted in Legato Vault (zero global pollution)".to_owned(),
+                ),
+                kind: AuthMethodKind::ApiKey,
+            },
+        ],
+        "agy" => vec![
+            AuthMethodInfo {
+                id: "oauth-personal".to_owned(),
+                name: "Continue with Google".to_owned(),
+                description: Some("ACP Google OAuth sign-in".to_owned()),
+                kind: AuthMethodKind::OauthBrowser,
+            },
+            AuthMethodInfo {
+                id: "gemini-api-key".to_owned(),
+                name: "Gemini API Key".to_owned(),
+                description: Some(
+                    "Store encrypted in Legato Vault (zero global pollution)".to_owned(),
+                ),
+                kind: AuthMethodKind::ApiKey,
+            },
+        ],
+        "dsh" => vec![AuthMethodInfo {
+            id: "api_key".to_owned(),
+            name: "DeepSeek API Key".to_owned(),
+            description: Some("Store encrypted in Legato Vault".to_owned()),
+            kind: AuthMethodKind::ApiKey,
+        }],
+        "kimi" => vec![
+            AuthMethodInfo {
+                id: "interactive_pty".to_owned(),
+                name: "In-App Terminal Login".to_owned(),
+                description: Some("Run `kimi login` inside embedded terminal".to_owned()),
+                kind: AuthMethodKind::InteractivePty,
+            },
+            AuthMethodInfo {
+                id: "api_key".to_owned(),
+                name: "Moonshot API Key".to_owned(),
+                description: Some("Store encrypted in Legato Vault".to_owned()),
+                kind: AuthMethodKind::ApiKey,
+            },
+        ],
+        _ => vec![AuthMethodInfo {
+            id: "interactive_pty".to_owned(),
+            name: "In-App Terminal Login".to_owned(),
+            description: Some("Complete login inside embedded terminal".to_owned()),
+            kind: AuthMethodKind::InteractivePty,
+        }],
+    }
+}
+
+/// Parse ACP `initialize.result.authMethods` into structured `AuthMethodInfo` entries.
+#[must_use]
+pub fn parse_acp_auth_methods(init: &Value) -> Vec<AuthMethodInfo> {
+    let mut methods = Vec::new();
+    for raw in list_val(&init["authMethods"]) {
+        let id = str_val(&raw["id"]).to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        let name = raw["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_owned();
+        let description = raw["description"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let lower_id = id.to_ascii_lowercase();
+        let lower_name = name.to_ascii_lowercase();
+        let kind = if lower_id.contains("api")
+            || lower_id.contains("key")
+            || lower_name.contains("api key")
+        {
+            AuthMethodKind::ApiKey
+        } else if lower_id.contains("device") || lower_name.contains("device") {
+            AuthMethodKind::DeviceCode
+        } else {
+            AuthMethodKind::OauthBrowser
+        };
+        methods.push(AuthMethodInfo {
+            id,
+            name,
+            description,
+            kind,
+        });
+    }
+    methods
 }
 
 const VALID_EFFORTS: &[&str] = &[
@@ -250,6 +384,7 @@ fn probe_codex_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
                     version,
                     auth_source: None,
                     models: Vec::new(),
+                    auth_methods: default_auth_methods_for_agent("codex"),
                     diagnostics: Some("Codex 需要登录".to_owned()),
                 });
             }
@@ -260,6 +395,7 @@ fn probe_codex_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
                 version,
                 auth_source: None,
                 models: Vec::new(),
+                auth_methods: default_auth_methods_for_agent("codex"),
                 diagnostics: Some("Codex 需要登录".to_owned()),
             });
         }
@@ -289,6 +425,7 @@ fn probe_codex_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
                     version,
                     auth_source: None,
                     models: Vec::new(),
+                    auth_methods: default_auth_methods_for_agent("codex"),
                     diagnostics: Some("Codex 需要登录".to_owned()),
                 });
             }
@@ -314,6 +451,7 @@ fn probe_codex_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
         version,
         auth_source: auth_source.or_else(|| Some("oauth_local".to_owned())),
         models,
+        auth_methods: default_auth_methods_for_agent("codex"),
         diagnostics: None,
     })
 }
@@ -421,6 +559,7 @@ fn probe_claude_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
                 version: None,
                 auth_source: None,
                 models: Vec::new(),
+                auth_methods: default_auth_methods_for_agent("claude"),
                 diagnostics: Some(reason),
             });
         }
@@ -446,6 +585,7 @@ fn probe_claude_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
             version,
             auth_source,
             models,
+            auth_methods: default_auth_methods_for_agent("claude"),
             diagnostics: None,
         });
     }
@@ -563,6 +703,12 @@ fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveProbeOutcome
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned);
+    let parsed_methods = parse_acp_auth_methods(&init);
+    let auth_methods = if parsed_methods.is_empty() {
+        default_auth_methods_for_agent(agent_id)
+    } else {
+        parsed_methods
+    };
 
     let sess_deadline = Instant::now() + Duration::from_secs(15);
     match acp_rpc(
@@ -579,6 +725,7 @@ fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveProbeOutcome
                 version,
                 auth_source: Some("acp_session".to_owned()),
                 models,
+                auth_methods,
                 diagnostics: None,
             })
         }
@@ -594,6 +741,7 @@ fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveProbeOutcome
                     version,
                     auth_source: None,
                     models: Vec::new(),
+                    auth_methods,
                     diagnostics: Some(format!("请先在本机完成登录 ({detail})")),
                 })
             } else {
@@ -602,6 +750,7 @@ fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveProbeOutcome
                     version,
                     auth_source: None,
                     models: Vec::new(),
+                    auth_methods,
                     diagnostics: Some(detail),
                 })
             }
@@ -748,6 +897,7 @@ fn probe_pi_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
                 version: None,
                 auth_source: None,
                 models: Vec::new(),
+                auth_methods: default_auth_methods_for_agent("pi"),
                 diagnostics: Some("请在 Pi 中完成登录".to_owned()),
             });
         }
@@ -781,6 +931,7 @@ fn probe_pi_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
             version: None,
             auth_source: (!models.is_empty()).then(|| "pi_rpc".to_owned()),
             models: dedup_models(models),
+            auth_methods: default_auth_methods_for_agent("pi"),
             diagnostics: None,
         });
     }

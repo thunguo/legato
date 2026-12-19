@@ -1,13 +1,17 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, DiffFile, EntityReference,
-    ExternalEditor, FilePatchPick, ForgeKind, FuseStrategy, HandoffReceipt, IsolationMode, Message,
-    MessageSearchHit, NodeStatus, Patch, Project, ReviewComment, RuleCategory, RuleMemory,
-    RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction, SetupEvent, SnapshotSummary,
-    TerminalBlock, TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate, Workspace,
-    WorkspaceMode,
+    AgentAuthEvent, AgentBinding, AgentInfo, AgentSelection, Approval, ApprovalStatus,
+    DaemonStatus, DiffFile, EntityReference, ExternalEditor, FilePatchPick, ForgeKind,
+    FuseStrategy, GatewayStatus, GatewayWireProtocol, HandoffReceipt, IsolationMode, Message,
+    MessageSearchHit, NodeStatus, Patch, Project, ProviderConfigView, ProviderHealthInfo,
+    ProviderPresetInfo, ReviewComment, RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy,
+    RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction,
+    SetupEvent, SetupPtyOutputEvent, SnapshotSummary, TerminalBlock, TerminalOutputEvent, Thread,
+    WorkflowRecord, WorkflowTemplate, Workspace, WorkspaceMode,
 };
 use crate::error::RpcError;
 use crate::workflow::{WorkflowDef, WorkflowValidation};
@@ -85,6 +89,9 @@ pub enum PushEvent {
     ApprovalChanged(Approval),
     AgentStatusChanged(AgentInfo),
     AgentSetupProgress(SetupEvent),
+    AgentAuthUpdated(AgentAuthEvent),
+    SetupPtyOutput(SetupPtyOutputEvent),
+    GatewayUpdated(GatewayStatus),
     TerminalOutput(TerminalOutputEvent),
     TerminalBlockUpdated(TerminalBlock),
 }
@@ -678,4 +685,197 @@ pub struct RuleDeleteResult {
 pub struct NodeStatusSummary {
     pub node_id: String,
     pub status: NodeStatus,
+}
+
+// ---------------------------------------------------------------------------
+// Independent Local Gateway, Provider Vault, Native Auth & Mini-PTY RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPresetsResult {
+    pub presets: Vec<ProviderPresetInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderListResult {
+    pub providers: Vec<ProviderConfigView>,
+    pub health: Vec<ProviderHealthInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub protocol: GatewayWireProtocol,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTestParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub protocol: GatewayWireProtocol,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub status_code: Option<u16>,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderResetHealthParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingListResult {
+    pub groups: Vec<RoutingGroupInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub strategy: RoutingStrategy,
+    pub members: Vec<RoutingMemberInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBindingEntry {
+    pub agent_id: String,
+    pub binding: AgentBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBindingsResult {
+    pub bindings: Vec<AgentBindingEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBindingSetParams {
+    pub agent_id: String,
+    pub binding: AgentBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCliSyncParams {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCliSyncResult {
+    pub synced: bool,
+    pub backup_path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuthStartParams {
+    pub agent_id: String,
+    pub method_id: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuthStartResult {
+    pub started: bool,
+    pub event: AgentAuthEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuthCancelParams {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuthCancelResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPtyStartParams {
+    pub agent_id: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPtyStartResult {
+    pub session_id: String,
+    pub agent_id: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPtyWriteParams {
+    pub session_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPtyResizeParams {
+    pub session_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPtyCloseParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPtyAckResult {
+    pub ok: bool,
 }
