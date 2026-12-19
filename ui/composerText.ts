@@ -13,13 +13,31 @@ export function composerDraft(markdown:string){
 }
 
 const primitive=/(^|\s)([@#$][^\s@#$]+(?:\s+\d+)?)(?=$|\s)/g;
+const leadingSlash=/^(\/[a-z][a-z0-9-]*)(?=\s)/;
 const markOrder=["code","strike","bold","italic"] as const;
 const markToken:Record<(typeof markOrder)[number],string>={code:"`",strike:"~~",bold:"**",italic:"*"};
 
-function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[],marks:MarkPaint[]|null){
+export type SlashMeta={icon:string;desc:string;accent:boolean};
+export const slashMeta:Record<string,SlashMeta>={
+  plan:{icon:"layers",desc:"计划模式 · 只读分析方案，不直接改文件",accent:true},
+  workflow:{icon:"workflow",desc:"工作流画布 · 按步骤编排多节点执行",accent:true},
+  files:{icon:"files",desc:"打开项目文件浏览器",accent:true},
+  review:{icon:"file_diff",desc:"查看当前会话的代码变更与 Diff",accent:true},
+  context:{icon:"layers",desc:"检查本轮发送给执行者的上下文与容量",accent:true},
+  inbox:{icon:"inbox",desc:"打开待处理的审批与通知收件箱",accent:true}
+};
+
+function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[],marks:MarkPaint[]|null,lineStart=false){
   if(typeof node.text==="string"){
     const code=inCode||node.marks?.some(mark=>mark.type==="code");
     if(!code){
+      if(lineStart){
+        const slash=leadingSlash.exec(node.text);
+        if(slash){
+          const from=pos,to=pos+slash[1].length;
+          if(head<from||head>=to)chips.push({from,to,token:slash[1]});
+        }
+      }
       primitive.lastIndex=0;
       let match:RegExpExecArray|null;
       while((match=primitive.exec(node.text))){
@@ -33,7 +51,11 @@ function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[
   }
   const code=inCode||node.type==="codeBlock";
   let next=pos+1;
-  for(const child of node.content||[])next=walk(child,next,code,head,chips,marks);
+  let start=!code&&node.type==="paragraph";
+  for(const child of node.content||[]){
+    next=walk(child,next,code,head,chips,marks,start);
+    start=!code&&child.type==="hardBreak";
+  }
   return node.content?next+1:pos+1;
 }
 
@@ -98,6 +120,32 @@ export function documentEnd(doc:DocNode){
   let pos=0;
   for(const child of doc.content||[])pos=walk(child,pos,false,-1,[],null);
   return Math.max(1,pos-1);
+}
+
+// Inspect the character immediately before a ProseMirror position so programmatic
+// trigger insertion only adds a leading space when attached to prior text or a chip.
+export function charBefore(doc:DocNode,target:number){
+  let found="";
+  function visit(node:DocNode,pos:number):number{
+    if(typeof node.text==="string"){
+      if(target>pos&&target<=pos+node.text.length)found=node.text[target-pos-1]||"";
+      return pos+node.text.length;
+    }
+    if(node.type==="chip"){
+      if(target===pos+1)found="x";
+      return pos+1;
+    }
+    if(node.type==="hardBreak"){
+      if(target===pos+1)found="\n";
+      return pos+1;
+    }
+    let next=pos+1;
+    for(const child of node.content||[])next=visit(child,next);
+    return node.content?next+1:pos+1;
+  }
+  let pos=0;
+  for(const child of doc.content||[])pos=visit(child,pos);
+  return found;
 }
 
 function signature(node:DocNode){

@@ -8,6 +8,7 @@ import {chooseFiles} from "./attachments";
 import { Image, View, Text, Scroll, computed, signal, PanResponder, effect, untracked, linkedSignal, windowSize, type ViewRef } from "nsh";
 import { DiffView } from "nsh/base";
 import {type Citation,type Client,type Material,request} from "./client";
+import type {TriggerSigil} from "./composerInput";
 import { fadeOut, reflow, theme as t, Hint, Icon, IconButton, Button, motion, ring, text, muted, row, center, singleLine } from "./common";
 
 export function dragReference(c:Client,source:()=>Citation){
@@ -51,23 +52,35 @@ function references(c:Client,query:string){
   return (needle?items.filter(m=>m.label.toLowerCase().includes(needle)):items).slice(0,60);
 }
 
-export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void;strategies?:boolean}){
+export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void;onTrigger?:(sigil:TriggerSigil)=>void;strategies?:boolean}){
   const {c}=p,open=signal(false),filter=signal("");
   let anchor!:ViewRef;
   const allItems=computed(()=>open()?references(c,p.query||""):[]);
   const items=computed(()=>filter().trim()?references(c,p.query||filter()):allItems());
   const close=()=>{fadeOut();open.set(false);filter.set("");p.focus?.()};
+  const pickTrigger=(sigil:TriggerSigil)=>{
+    fadeOut();open.set(false);filter.set("");
+    requestAnimationFrame(()=>p.onTrigger?.(sigil));
+  };
   const toggle=()=>open()?close():open.set(true);
   const itemStyle=()=>({...row,height:28,paddingHorizontal:8,borderRadius:radii.inner,gap:8,...motion(85)});
+  const keycapStyle=()=>({...center,minWidth:20,height:18,paddingHorizontal:4.5,borderRadius:4.5,backgroundColor:t().fill,borderWidth:1,borderColor:t().line,flexShrink:0});
+  const keycapText=()=>({fontFamily:"Menlo",fontSize:10.5,fontWeight:500,color:t().muted,lineHeight:13});
   const sectionLabel=()=>({...muted(10.5,500),paddingHorizontal:8,paddingTop:4,paddingBottom:3});
   const showStrategies=()=>!p.clear&&!!p.strategies;
   const hasPolicy=()=>!!c.policy();
   const canContinue=()=>!c.planning()&&!c.multi()&&!c.choice().plan&&!c.staging()&&["codex","claude"].includes(c.target())&&["read","ask"].includes(c.access());
   const modeDot=(color:string)=>({width:5,height:5,borderRadius:radii.round,backgroundColor:color,marginHorizontal:4.5,flexShrink:0} as const);
+  const triggerItems:{id:string;sigil:TriggerSigil;icon:string;label:string}[]=[
+    {id:"trigger-hash",sigil:"#",icon:"files",label:"引用文件"},
+    {id:"trigger-at",sigil:"@",icon:"laptop",label:"提及执行者"},
+    {id:"trigger-skill",sigil:"$",icon:"layers",label:"技能与 MCP"},
+    {id:"trigger-slash",sigil:"/",icon:"terminal",label:"命令与模式"}
+  ];
   return <View ref={v=>anchor=v}>
     <If when={p.clear} else={
       <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel="插入材料与执行策略"
-        tooltip={<Hint label="插入图片、文件、引用或切换执行策略"/>} expanded={open()} onPress={toggle}
+        tooltip={<Hint label="插入图片、文件、原语或切换执行策略"/>} expanded={open()} onPress={toggle}
         style={[actionLayout.square, {...center,width:28,height:28,borderRadius:radii.round,backgroundColor:open()?t().hover:"transparent"}]}>
         <Icon name="plus" size={16} color={open()?t().ink:t().muted}/>
       </ActionButton>
@@ -89,6 +102,18 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
               <Icon name="folder" size={14} color={t().muted}/>
               <Text style={text(12.5,450)}>浏览项目文件…</Text>
             </ActionButton>
+          </If>
+          <If when={!p.clear&&!!p.onTrigger}>
+            <Each of={triggerItems}>{item=>
+              <ActionButton variant="ghost" size="sm" testID={item().id} onPress={()=>pickTrigger(item().sigil)}
+                style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
+                <Icon name={item().icon} size={14} color={t().muted}/>
+                <Text style={{...text(12.5,450),flex:1}}>{item().label}</Text>
+                <View style={keycapStyle()}>
+                  <Text style={keycapText()}>{item().sigil}</Text>
+                </View>
+              </ActionButton>
+            }</Each>
           </If>
           <If when={showStrategies()}>
             <View style={{height:1,backgroundColor:t().line,marginVertical:4,marginHorizontal:6}}/>

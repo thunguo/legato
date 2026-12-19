@@ -108,8 +108,8 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [ComposerField](../../ui/composerInput.tsx#L44) | — | RichEditor、ChipView | 路径、主界面 |
-| [ComposerField.ChipView](../../ui/composerInput.tsx#L53) | — | Icon | 路径、主界面 |
+| [ComposerField](../../ui/composerInput.tsx#L55) | — | RichEditor、ChipView | 路径、主界面 |
+| [ComposerField.ChipView](../../ui/composerInput.tsx#L64) | — | AgentMark、Icon、WhisperTip | 路径、主界面 |
 
 ## [ui/common.tsx](../../ui/common.tsx)
 
@@ -511,7 +511,7 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [suggestions.Choices](../../ui/suggestions.tsx#L120) | Button | References | 路径、主界面 |
+| [suggestions.Choices](../../ui/suggestions.tsx#L194) | Button | AgentMark、Icon、References | 路径、主界面 |
 
 ## [ui/surfaces.tsx](../../ui/surfaces.tsx)
 
