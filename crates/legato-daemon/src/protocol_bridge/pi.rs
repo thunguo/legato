@@ -1,0 +1,434 @@
+use std::path::Path;
+use std::process::Stdio;
+
+use legato_protocol::{
+    AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
+    PermissionMode, RpcError,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::adapter::{AdapterRunOutput, AdapterRunRequest};
+
+use super::{
+    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, request_attention_decision,
+    wait_for_cancel,
+};
+
+/// Bidirectional Pi (`pi --mode rpc`) JSONL protocol bridge.
+///
+/// Verified against `@earendil-works/pi-coding-agent` v1.10.0 (`docs/rpc.md`, `docs/rpc-extension-ui.md`,
+/// `docs/security.md`):
+/// - Built-in tools (`read`, `bash`, `edit`, `write`) do NOT expose a per-tool confirmation gate.
+///   Legato NEVER fakes approvals for Pi; in `ReadOnly` mode it enforces `--tools read,grep,find,ls`
+///   and reports `AgentCapabilities::tool_permissions = false` honestly in the UI.
+/// - Bidirectional `extension_ui_request` dialogs (`select`, `confirm`, `input`, `editor`) ARE
+///   bridged faithfully to `AttentionBus` and answered with `extension_ui_response`.
+pub async fn run(
+    binary_path: &Path,
+    req: &AdapterRunRequest,
+    ctx: &BridgeAttentionContext,
+    prepared: &PreparedBridgeEnv,
+    perm_mode: PermissionMode,
+    chunks: &mpsc::UnboundedSender<String>,
+) -> Result<AdapterRunOutput, RpcError> {
+    let mut cmd = Command::new(binary_path);
+    cmd.current_dir(if req.cwd.is_dir() {
+        req.cwd.as_path()
+    } else {
+        Path::new(".")
+    })
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    apply_bridge_env(&mut cmd, prepared);
+
+    cmd.args(["--mode", "rpc"]);
+
+    if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--session", sid]);
+    } else {
+        cmd.arg("--no-session");
+    }
+
+    if prepared.using_gateway {
+        let model = prepared
+            .resolved_model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .unwrap_or("default");
+        cmd.args(["--provider", "legato", "--model", model]);
+    } else if let Some(model) = prepared
+        .resolved_model
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "default")
+    {
+        cmd.args(["--model", model]);
+    }
+
+    if let Some(sys) = req.system_context.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.args(["--append-system-prompt", sys]);
+    }
+
+    if perm_mode == PermissionMode::ReadOnly {
+        cmd.args(["--tools", "read,grep,find,ls"]);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed to spawn pi --mode rpc: {err}"),
+        )
+    })?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        RpcError::new(ErrorCode::InternalError, "pi rpc stdin unavailable")
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        RpcError::new(ErrorCode::InternalError, "pi rpc stdout unavailable")
+    })?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    send_jsonl(
+        &mut stdin,
+        &json!({
+            "id": "prompt-1",
+            "type": "prompt",
+            "message": req.prompt
+        }),
+    )
+    .await?;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut full_text = String::new();
+    let mut tokens_in: u64 = 0;
+    let mut tokens_out: u64 = 0;
+    let mut rpc_error: Option<String> = None;
+
+    loop {
+        let next_line = tokio::select! {
+            line = lines.next_line() => line,
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                let _ = send_jsonl(&mut stdin, &json!({ "id": "abort-1", "type": "abort" })).await;
+                let _ = child.kill().await;
+                return Err(RpcError::new(ErrorCode::AgentExecutionFailed, "pi rpc run cancelled"));
+            }
+        };
+
+        let line = match next_line {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("pi rpc stdout read error: {err}"),
+                ));
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        match val.get("type").and_then(Value::as_str) {
+            Some("response") => {
+                if val.get("command").and_then(Value::as_str) == Some("prompt") {
+                    if val.get("success").and_then(Value::as_bool) == Some(false) {
+                        rpc_error = Some(
+                            val.get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pi prompt command failed")
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                    if val.pointer("/data/disposition").and_then(Value::as_str) == Some("handled") {
+                        break;
+                    }
+                }
+            }
+            Some("message_update") => {
+                let ev = val.get("assistantMessageEvent").unwrap_or(&Value::Null);
+                if ev.get("type").and_then(Value::as_str) == Some("text_delta")
+                    && let Some(delta) = ev.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    full_text.push_str(delta);
+                    let _ = chunks.send(delta.to_owned());
+                }
+            }
+            Some("message_end") => {
+                let msg = val.get("message").unwrap_or(&Value::Null);
+                if msg.get("stopReason").and_then(Value::as_str) == Some("error")
+                    && let Some(err) = msg.get("errorMessage").and_then(Value::as_str)
+                {
+                    rpc_error = Some(err.to_owned());
+                }
+                if let Some(u) = msg.get("usage") {
+                    if let Some(i) = u
+                        .get("input")
+                        .or_else(|| u.get("inputTokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        tokens_in = tokens_in.saturating_add(i);
+                    }
+                    if let Some(o) = u
+                        .get("output")
+                        .or_else(|| u.get("outputTokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        tokens_out = tokens_out.saturating_add(o);
+                    }
+                }
+            }
+            Some("extension_ui_request") => {
+                handle_pi_extension_ui(&val, ctx, &mut stdin).await?;
+            }
+            Some("agent_settled") => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    drop(stdin);
+    let _ = child.wait().await;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = rpc_error {
+        return Err(RpcError::new(ErrorCode::AgentExecutionFailed, err));
+    }
+
+    Ok(AdapterRunOutput {
+        full_text,
+        tokens_in: i64::try_from(tokens_in).unwrap_or(i64::MAX),
+        tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
+        native_session_id: req.resume_session_id.clone(),
+        stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
+    })
+}
+
+async fn handle_pi_extension_ui(
+    val: &Value,
+    ctx: &BridgeAttentionContext,
+    stdin: &mut tokio::process::ChildStdin,
+) -> Result<(), RpcError> {
+    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+    let Some(req_id) = val.get("id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+
+    // Fire-and-forget UI methods expect no response per `docs/rpc-extension-ui.md`.
+    if !matches!(method, "select" | "confirm" | "input" | "editor") {
+        return Ok(());
+    }
+
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Pi 扩展请求交互")
+        .to_owned();
+    let question = val
+        .get("message")
+        .or_else(|| val.get("placeholder"))
+        .or_else(|| val.get("prefill"))
+        .and_then(Value::as_str)
+        .unwrap_or(&title)
+        .to_owned();
+
+    let (kind, options, supports_inline) = match method {
+        "confirm" => (
+            AttentionKind::Permission,
+            vec![
+                AttentionOption {
+                    id: "allow".to_owned(),
+                    label: "确认".to_owned(),
+                    description: None,
+                    action: Some("allow".to_owned()),
+                    high_impact: true,
+                },
+                AttentionOption {
+                    id: "deny".to_owned(),
+                    label: "取消".to_owned(),
+                    description: None,
+                    action: Some("deny".to_owned()),
+                    high_impact: false,
+                },
+            ],
+            false,
+        ),
+        "select" => {
+            let opts = val
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| AttentionOption {
+                            id: s.to_owned(),
+                            label: s.to_owned(),
+                            description: None,
+                            action: Some("answer".to_owned()),
+                            high_impact: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (AttentionKind::Question, opts, false)
+        }
+        _ => (AttentionKind::Question, Vec::new(), true),
+    };
+
+    let evidence = json!({
+        "harness": "pi",
+        "protocol": "pi_rpc_extension_ui",
+        "method": method,
+        "request": val,
+    })
+    .to_string();
+
+    let (decision, ack_tx) = request_attention_decision(
+        ctx,
+        kind,
+        title,
+        question,
+        "回答后 Pi 扩展将继续执行当前任务。".to_owned(),
+        evidence,
+        options,
+        supports_inline,
+        Some(req_id.to_owned()),
+    )
+    .await?;
+
+    let has_note = decision
+        .note
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let (wire, note_mode) = match method {
+        "confirm" => {
+            let confirmed = matches!(
+                decision.action,
+                AttentionDecisionAction::Allow | AttentionDecisionAction::AllowSimilar
+            );
+            (
+                json!({
+                    "type": "extension_ui_response",
+                    "id": req_id,
+                    "confirmed": confirmed
+                }),
+                if has_note {
+                    NoteDeliveryMode::QueuedAsNextMessage
+                } else {
+                    NoteDeliveryMode::None
+                },
+            )
+        }
+        "select" => {
+            if decision.action == AttentionDecisionAction::Deny {
+                (
+                    json!({ "type": "extension_ui_response", "id": req_id, "cancelled": true }),
+                    if has_note {
+                        NoteDeliveryMode::QueuedAsNextMessage
+                    } else {
+                        NoteDeliveryMode::None
+                    },
+                )
+            } else {
+                let value = decision
+                    .selected_option_ids
+                    .first()
+                    .cloned()
+                    .or_else(|| decision.answer_text.clone())
+                    .unwrap_or_default();
+                (
+                    json!({ "type": "extension_ui_response", "id": req_id, "value": value }),
+                    if has_note {
+                        NoteDeliveryMode::QueuedAsNextMessage
+                    } else {
+                        NoteDeliveryMode::None
+                    },
+                )
+            }
+        }
+        _ => {
+            if decision.action == AttentionDecisionAction::Deny {
+                (
+                    json!({ "type": "extension_ui_response", "id": req_id, "cancelled": true }),
+                    if has_note {
+                        NoteDeliveryMode::QueuedAsNextMessage
+                    } else {
+                        NoteDeliveryMode::None
+                    },
+                )
+            } else {
+                let mut text = decision.answer_text.clone().unwrap_or_default();
+                if let Some(note) = decision
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(note);
+                }
+                (
+                    json!({ "type": "extension_ui_response", "id": req_id, "value": text }),
+                    if has_note {
+                        NoteDeliveryMode::InlineWithResponse
+                    } else {
+                        NoteDeliveryMode::None
+                    },
+                )
+            }
+        }
+    };
+
+    match send_jsonl(stdin, &wire).await {
+        Ok(()) => {
+            let _ = ack_tx.send(Ok(note_mode));
+            Ok(())
+        }
+        Err(e) => {
+            let _ = ack_tx.send(Err(e.detail.clone()));
+            Err(e)
+        }
+    }
+}
+
+async fn send_jsonl(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<(), RpcError> {
+    let mut line = serde_json::to_string(val)
+        .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await.map_err(|e| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed writing pi rpc stdin: {e}"),
+        )
+    })?;
+    stdin.flush().await.map_err(|e| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed flushing pi rpc stdin: {e}"),
+        )
+    })
+}

@@ -21,6 +21,21 @@ pub enum IsolationMode {
     ReadOnly,
 }
 
+/// Permission confirmation policy for interactive tool calls during a Run.
+///
+/// - `Ask` (default for writable runs): mutating tools & commands route to the global Attention Bus
+///   so the user approves or denies from the Inbox without switching sessions.
+/// - `Auto`: allow workspace edits/commands automatically without prompting.
+/// - `ReadOnly`: disallow mutating tools (enforced automatically when `IsolationMode::ReadOnly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    #[default]
+    Ask,
+    Auto,
+    ReadOnly,
+}
+
 /// Polymorphic execution shape of a `Run`.
 ///
 /// One unified Run model covers Single Agent, Cross-Discussion, Multi-Model
@@ -99,23 +114,130 @@ pub enum PatchApplyStatus {
     Conflict,
 }
 
+/// All Attention Bus inbox item kinds (blocking actionable items + non-blocking activity feed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ApprovalKind {
+pub enum AttentionKind {
+    // --- Actionable (blocking, counts in Inbox badge) ---
     Permission,
     Question,
     HumanGate,
     CandidatePick,
+    FailoverOffer,
+    /// Reserved for MCP Hub (tool approval when policy = "ask").
+    McpToolApproval,
+    /// Reserved for MCP Hub (server-initiated elicitation prompt).
+    McpElicitation,
+    /// Reserved for MCP Hub (server-initiated sampling confirmation).
+    McpSampling,
+    // --- Activity feed (non-blocking, separate unread counter) ---
+    RunCompleted,
+    RunFailed,
+    HandoffDone,
+}
+
+impl AttentionKind {
+    #[must_use]
+    pub const fn is_blocking(self) -> bool {
+        !matches!(self, Self::RunCompleted | Self::RunFailed | Self::HandoffDone)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionLane {
+    Actionable,
+    Activity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum ApprovalStatus {
+pub enum AttentionStatus {
     #[default]
     Pending,
-    Approved,
-    Rejected,
+    Asking,
+    AwaitingDelivery,
+    NeedsRedo,
+    Resolved,
     Expired,
+    Unread,
+    Read,
+}
+
+impl AttentionStatus {
+    #[must_use]
+    pub const fn counts_in_badge(self, blocking: bool) -> bool {
+        blocking && matches!(self, Self::Pending | Self::NeedsRedo)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionDeliveryState {
+    #[default]
+    None,
+    Queued,
+    Delivered,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionSummaryState {
+    #[default]
+    None,
+    Summarizing,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionSummaryOutcome {
+    Succeeded,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionAskMode {
+    Bypass,
+    Queued,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionAskStatus {
+    #[default]
+    Queued,
+    Running,
+    Answered,
+    Failed,
+}
+
+/// Explicit typed decision action — approvals can ONLY be triggered by an explicit action,
+/// NEVER inferred from free-form text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionDecisionAction {
+    Allow,
+    AllowSimilar,
+    Deny,
+    Answer,
+    ChooseCandidate,
+    AcceptFailover,
+    DeclineFailover,
+}
+
+/// How an optional supplementary note attached to a decision was delivered to the harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteDeliveryMode {
+    #[default]
+    None,
+    InlineWithResponse,
+    QueuedAsNextMessage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -238,6 +360,8 @@ pub struct Message {
     pub role: MessageRole,
     pub agent_id: Option<String>,
     pub content_md: String,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub created_at: i64,
 }
 
@@ -291,24 +415,107 @@ pub struct ReviewComment {
     pub created_at: i64,
 }
 
-/// Core Concept 5: Approval Queue.
+/// Structured selectable option presented by an `AttentionItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Approval {
+pub struct AttentionOption {
     pub id: String,
-    pub run_id: String,
-    pub node_id: Option<String>,
-    pub thread_id: String,
-    pub kind: ApprovalKind,
-    pub title: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub high_impact: bool,
+}
+
+/// Model-generated structured completion summary (NEVER rule-concatenated!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionSummary {
+    pub headline: String,
     pub summary: String,
-    /// Human-readable workspace/branch badge — NEVER raw temp folder paths.
-    pub workspace_label: String,
-    pub payload_json: String,
-    pub status: ApprovalStatus,
-    pub decision_json: Option<String>,
-    pub decided_by: Option<String>,
+    pub outcome: AttentionSummaryOutcome,
+    #[serde(default)]
+    pub next_steps: Vec<String>,
+    #[serde(default)]
+    pub generated_by_agent: Option<String>,
+    #[serde(default)]
+    pub generated_by_slot: Option<String>,
+}
+
+/// Persisted user decision on a blocking `AttentionItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionDecision {
+    pub action: AttentionDecisionAction,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub answer_text: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub note_delivery: NoteDeliveryMode,
+    #[serde(default)]
+    pub chosen_node_id: Option<String>,
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+}
+
+/// One follow-up ask Q&A exchange attached to an `AttentionItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionMessage {
+    pub id: String,
+    pub item_id: String,
+    pub question: String,
+    pub responder_agent_id: Option<String>,
+    pub responder_slot_key: Option<String>,
+    pub mode: AttentionAskMode,
+    pub status: AttentionAskStatus,
+    pub answer_md: Option<String>,
+    pub bypass_run_id: Option<String>,
+    pub client_request_id: Option<String>,
     pub created_at: i64,
-    pub resolved_at: Option<i64>,
+    pub answered_at: Option<i64>,
+}
+
+/// Core Concept 5: Global Application-Level Attention Bus Item (Actionable + Activity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionItem {
+    pub id: String,
+    pub kind: AttentionKind,
+    pub blocking: bool,
+    pub status: AttentionStatus,
+    pub version: i64,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub slot_key: Option<String>,
+    pub slot_label: Option<String>,
+    pub group_key: Option<String>,
+    pub title: String,
+    pub question: String,
+    pub consequence: String,
+    pub evidence_json: String,
+    #[serde(default)]
+    pub options: Vec<AttentionOption>,
+    pub original_input: String,
+    pub summary: Option<AttentionSummary>,
+    pub summary_state: AttentionSummaryState,
+    pub summary_error: Option<String>,
+    pub decision: Option<AttentionDecision>,
+    pub decided_by: Option<String>,
+    pub delivery_state: AttentionDeliveryState,
+    pub delivery_error: Option<String>,
+    pub resolver_ref: Option<String>,
+    pub expire_reason: Option<String>,
+    pub read_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub messages: Vec<AttentionMessage>,
 }
 
 /// Core Concept 6: Rules & Memory.
@@ -891,5 +1098,9 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
     pub active_runs: usize,
     pub pending_approvals: usize,
+    #[serde(default)]
+    pub unread_activity: usize,
+    #[serde(default)]
+    pub latest_event_seq: u64,
     pub ready_agents: usize,
 }

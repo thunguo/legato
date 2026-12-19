@@ -5,8 +5,21 @@ import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,
 import { linkedSignal, windowSize, effect, batch, cleanup, computed, signal, untracked, Storage } from "nsh";
 import {flowState,emptyWork,plannerText,explicitFlow,type Work} from "./flow";
 import type { AutomationData } from "./automation";
-import { onV2Push, v2Request } from "./v2Bridge";
-import type { AgentBinding, AuthMethodInfo, FailoverOfferEvent } from "./generated/protocol.ts";
+import {
+  onV2Push,
+  v2AttentionForThread,
+  v2AttentionSnapshot,
+  v2Request,
+  v2SessionNumForThread,
+  v2TurnNumForRun,
+} from "./v2Bridge";
+import { onSystemNotificationPress } from "./systemNotify";
+import type {
+  AgentBinding,
+  AttentionItem,
+  AuthMethodInfo,
+  FailoverOfferEvent,
+} from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
 
 export type Harness = string;
@@ -60,7 +73,7 @@ export type Turn = Omit<Job, "session"> & {
   handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[]; summary?: string } | null;
   failoverOffer?: FailoverOfferEvent | null;
 };
-type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string };
+type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string; tag?: string | null };
 export type Variant={original:number;turn:number;session:number};
 export type Guidance={id:number;turn:number;body:string;state:"queued"|"sent"|"accepted"|"unknown"|"expired"|"rejected"};
 export type InteractionActivity={id:number;turn:number;kind:"interaction";data:{phase:string;request:number|null;label:string}};
@@ -75,7 +88,7 @@ export type Field = {
   type?:"boolean"|"string"|"integer"|"number";required?:boolean;description?:string;
   minimum?:number;maximum?:number;minLength?:number;maxLength?:number;
   kind?:"command"|"write"|"git";cwd?:string;project?:string;argv?:string[];patch?:string; id: string; question: string; options?: { label: string; description?: string }[]; multi: boolean; free: boolean };
-export type Question = Job & {goalTitle?:string; id: number; title: string; prompt: string; fields: Field[] };
+export type Question = Job & {goalTitle?:string; id: number; attentionId?: string; title: string; prompt: string; fields: Field[] };
 export type Checkpoint={id:number;at:number;kind:string;title:string;seq:number;files:number;roots:string[];skipped:number};
 type Desk={id:string;places:{name:string;id:string;waiting:number;questions?:Question[]}[];projects:string[];points:Checkpoint[];links:{session:number;path:string}[];branches:{parent:number;session:number;seq:number;kind:string;point?:number}[];advice:{ask:string;text:string;question:number;state:string}[]};
 type Snapshot = {coordination?:Coordination;rescues:Rescue[];reviews:Review[];desk:Desk;hub:Agent[]; opened?:string;automation:AutomationData; pendingMemory:MemoryEntry[];work:Work;decisions:Group[];
@@ -156,13 +169,42 @@ export function client() {
   const wf=flowState(()=>data().work,()=>sid());
   const decisions=computed(()=>data().reviews.filter(r=>r.state==="decision"));
   function asking(id:number){return desk().advice.some(a=>a.question===id&&activeAdvice(a.state))}
-  const badge=computed(()=>attention().length+coordination().pending.length+(data().rescues||[]).length+decisions().length+elsewhere().reduce((n,p)=>n+p.waiting,0)+data().pendingMemory.length+
-    data().decisions.length+new Set([...data().inbox.filter(q=>!asking(q.id)).map(requestKey),
-    ...data().work.inbox.filter(q=>!q.step.consult).map(flowKey)]).size);
-  const hasRequests=computed(()=>badge()>0||data().inbox.length>0||data().work.inbox.length>0);
+  const attentionRevision = signal(0);
+  const attentionItems = computed<AttentionItem[]>(() => {
+    data();
+    attentionRevision();
+    return v2AttentionSnapshot().items;
+  });
+  const badge = computed(() => {
+    data();
+    attentionRevision();
+    return v2AttentionSnapshot().actionableCount;
+  });
+  const unreadActivity = computed(() => {
+    data();
+    attentionRevision();
+    return v2AttentionSnapshot().unreadActivityCount;
+  });
+  const threadAttention = computed<AttentionItem[]>(() => {
+    data();
+    attentionRevision();
+    return sid() ? v2AttentionForThread(sid()) : [];
+  });
+  const hasRequests = computed(() => badge() > 0);
+  function openAttentionSource(item: AttentionItem) {
+    if (pending()) return;
+    const targetSession = v2SessionNumForThread(item.thread_id);
+    const targetTurn = item.run_id ? v2TurnNumForRun(item.run_id) : 0;
+    if (targetTurn > 0) {
+      jumpTurn(targetSession, targetTurn, [targetTurn], "");
+    } else {
+      switchTo(targetSession);
+    }
+  }
   const scrollOffsets=new Map<number,{y:number;turn:number;inset:number}>(),expanded=signal<Record<number,boolean>>({});
   const projectTabs=new Map<string,string>(),reviewsDraft=new Map<string,ReviewPolicy>();
   const humanDrafts=new Map<string,string>(),inboxKey=signal(""),inboxResult=signal("");
+  const inboxLane=signal<"actionable"|"activity">("actionable"),inboxWorkspace=signal<string>("__all__"),inboxShowHistory=signal(false);
   const answers=new Map<string,{feedback:string;typed:Record<string,string>;picked:Record<string,string[]>;consult:string;ask:boolean}>();
   const activity=signal<"running"|"notifications">("running"),modelOpen=signal(false),showModel=signal(true),focusMode=signal(false);
   function setFocusMode(on:boolean){
@@ -621,7 +663,15 @@ export function client() {
   let cross=0,stopped=false, reading=false, refreshAgain=false;
   let pulseAt=0;
   cleanup(onV2Push((kind) => {
+    if (kind === "structural") {
+      attentionRevision.update((n) => n + 1);
+    }
     if (!stopped) void refresh(kind === "structural");
+  }));
+  cleanup(onSystemNotificationPress((itemId) => {
+    if (stopped) return;
+    inboxKey.set(itemId);
+    go("inbox");
   }));
   async function refresh(force=false) {
     if (stopped) return;
@@ -658,6 +708,7 @@ export function client() {
       const snapshot=await request<Snapshot|null>("snapshot",{session,force:force||(desk().places.length>1&&Date.now()-cross>3500)});
       if (stopped || sid()!==session) return;
       if (snapshot) batch(() => {
+        attentionRevision.update((n) => n + 1);
         cross=Date.now();for(const a of snapshot.hub)labels[a.id]=a.title;
         if(snapshot.current) {
           const g=snapshot.current.goals?.current||0;
@@ -981,10 +1032,10 @@ export function client() {
     autoSeed.set(draft().replace(/^\s*(\/auto(?:mation)?\b|创建自动化|新建自动化)\s*/i,""));
     go("automation");
   }
-  function openInbox(ref:{turn?:number;session?:number;key?:string}){
-    const q=data().inbox.find(q=>ref.turn?q.turn===ref.turn:ref.session&&q.session===ref.session);
+  function openInbox(ref:{turn?:number;session?:number;key?:string;itemId?:string}){
     if(pending())return;
-    inboxResult.set("");inboxKey.set(q?requestKey(q):ref.key||"");
+    const targetId=ref.itemId||(ref.turn?attentionItems().find(i=>i.blocking&&i.run_id&&v2TurnNumForRun(i.run_id)===ref.turn)?.id:undefined)||ref.key||"";
+    inboxResult.set("");inboxKey.set(targetId);
     go("inbox");
   }
   function openSettings(section?:string) {
@@ -1324,7 +1375,8 @@ export function client() {
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
-    showHarnessCallout,dismissHarnessCallout,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick};
+    showHarnessCallout,dismissHarnessCallout,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
+    attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory};
 }
 export type Client = ReturnType<typeof client>;
 

@@ -115,7 +115,13 @@ nodes:
         }
         assert!(ts.contains("\"daemon.hello\""));
         assert!(ts.contains("\"run.start\""));
-        assert!(ts.contains("\"approval.resolve\""));
+        assert!(ts.contains("\"attention.list\""));
+        assert!(ts.contains("\"attention.resolve\""));
+        assert!(ts.contains("\"attention.ask\""));
+        assert!(ts.contains("\"events.replay\""));
+        assert!(ts.contains("\"attention_changed\""));
+        assert!(ts.contains("\"attention_message_added\""));
+        assert!(!ts.contains("\"approval.resolve\""));
         assert!(ts.contains("export type PushEvent"));
         assert_eq!(
             serde_json::to_string(&GatewayWireProtocol::OpenAiChat).unwrap_or_default(),

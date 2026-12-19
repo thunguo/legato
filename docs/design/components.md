@@ -56,6 +56,15 @@
 | [Raw](../../ui/assessment.tsx#L33) | Button | Icon、Note | 独立 · 原始审查内容展开与复制 |
 | [Assessment](../../ui/assessment.tsx#L46) | Button、Textarea、Input、Checkbox | Icon、Button、IconButton、Note、Selector、Option、StateLine、Reviewer、Raw、Answer | 独立 · 多条意见勾选、补充要求和修复 |
 
+## [ui/attentionCard.tsx](../../ui/attentionCard.tsx)
+
+统一收件箱详情、权限审批、执行者提问、追问记录、补充说明、模型摘要与会话内同步待办卡
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [AttentionDetail](../../ui/attentionCard.tsx#L243) | Button、Input | Icon | 收件箱右侧详情 · 三层语义抬头、居中阅读流 + 底部固定决策坞、Menlo 代码证据区、追问与摘要重试 |
+| [InlineAttentionCard](../../ui/attentionCard.tsx#L1257) | Button、Input | Icon | 会话内同步待办卡 · 轻细描边单步允许/拒绝与跳收件箱详情 |
+
 ## [ui/automation.tsx](../../ui/automation.tsx)
 
 新建、暂停、事件规则、独立运行记录
@@ -107,7 +116,7 @@
 | [ReplyStream](../../ui/chat.tsx#L285) | — | Body、OperationEntry、OperationBurst | 路径 |
 | [CodexTime](../../ui/chat.tsx#L326) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
 | [InProgress](../../ui/chat.tsx#L339) | — | Recovery、StateLine、FailureDetail、Button | 路径 |
-| [Conversation](../../ui/chat.tsx#L383) | Button | Icon、IconButton、FlowCards、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
+| [Conversation](../../ui/chat.tsx#L462) | Badge、Button | Icon、IconButton、FlowCards、InlineAttentionCard、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
 | [Chat](../../ui/chat.tsx#L602) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
 | [ActivityTrail](../../ui/chat.tsx#L626) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
 
@@ -457,13 +466,13 @@
 
 ## [ui/requests.tsx](../../ui/requests.tsx)
 
-等待、收件箱、审批结果、后台任务与空状态
+应用级收件箱（待我处理 / 动态）、跨工作空间筛选、同运行权限折叠、快捷键审批与后台任务
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Inbox](../../ui/requests.tsx#L19) | Button、Card | Receipt、Empty、Icon、Button、Request、StateLine、MissionCard、DecisionCard、Recovery、PendingMemory、Human、ReviewCard、RoundView | 路径、主界面 |
-| [Inbox.Receipt](../../ui/requests.tsx#L53) | — | Icon、IconButton | 路径 |
-| [Running](../../ui/requests.tsx#L121) | Card、Button | Empty、Icon、Button | 路径、主界面 |
+| [Inbox](../../ui/requests.tsx#L41) | Button | ReceiptBanner、AttentionDetail、Empty、Icon、IconButton、Button、Segments | 路径、主界面 · 双栏收件箱、单行分栏头、三层轻盈列表排版与同运行分组页签（工作空间筛选与历史/已读收敛至顶栏） |
+| [Inbox.ReceiptBanner](../../ui/requests.tsx#L204) | — | Icon、IconButton | 路径 |
+| [Running](../../ui/requests.tsx#L551) | Card、Button | Empty、Icon、Button | 路径、主界面 |
 
 ## [ui/results.tsx](../../ui/results.tsx)
 

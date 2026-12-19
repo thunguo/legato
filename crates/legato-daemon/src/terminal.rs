@@ -3,12 +3,13 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use legato_protocol::{ErrorCode, PushEvent, RpcError, TerminalBlock, TerminalOutputEvent};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+use crate::attention_bus::EventPublisher;
 
 const MAX_OUTPUT_CHARS: usize = 32_000;
 
@@ -17,24 +18,21 @@ const MAX_OUTPUT_CHARS: usize = 32_000;
 pub struct TerminalManager {
     blocks: Mutex<HashMap<String, TerminalBlock>>,
     order: Mutex<Vec<String>>,
-    events_tx: broadcast::Sender<(u64, PushEvent)>,
-    event_seq: Arc<AtomicU64>,
+    publisher: EventPublisher,
 }
 
 impl TerminalManager {
     #[must_use]
-    pub fn new(events_tx: broadcast::Sender<(u64, PushEvent)>, event_seq: Arc<AtomicU64>) -> Self {
+    pub fn new(publisher: EventPublisher) -> Self {
         Self {
             blocks: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
-            events_tx,
-            event_seq,
+            publisher,
         }
     }
 
     fn emit(&self, event: PushEvent) {
-        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.events_tx.send((seq, event));
+        self.publisher.emit(event);
     }
 
     pub async fn list_blocks(&self, workspace_id: &str) -> Vec<TerminalBlock> {

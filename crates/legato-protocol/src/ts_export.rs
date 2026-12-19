@@ -34,6 +34,7 @@ export interface RpcError {{
 
 export type WorkspaceMode = "calm" | "engineering";
 export type IsolationMode = "direct_snapshot" | "worktree_cow" | "read_only";
+export type PermissionMode = "ask" | "auto" | "read_only";
 export type RunShape = "single" | "discuss" | "compare" | "dag";
 export type RunStatus =
   | "queued"
@@ -54,8 +55,42 @@ export type NodeStatus =
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 export type VerificationStatus = "pending" | "running" | "passed" | "failed" | "skipped";
 export type PatchApplyStatus = "draft" | "applied" | "reverted" | "conflict";
-export type ApprovalKind = "permission" | "question" | "human_gate" | "candidate_pick";
-export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
+export type AttentionKind =
+  | "permission"
+  | "question"
+  | "human_gate"
+  | "candidate_pick"
+  | "failover_offer"
+  | "mcp_tool_approval"
+  | "mcp_elicitation"
+  | "mcp_sampling"
+  | "run_completed"
+  | "run_failed"
+  | "handoff_done";
+export type AttentionLane = "actionable" | "activity";
+export type AttentionStatus =
+  | "pending"
+  | "asking"
+  | "awaiting_delivery"
+  | "needs_redo"
+  | "resolved"
+  | "expired"
+  | "unread"
+  | "read";
+export type AttentionDeliveryState = "none" | "queued" | "delivered" | "failed";
+export type AttentionSummaryState = "none" | "summarizing" | "ready" | "failed";
+export type AttentionSummaryOutcome = "succeeded" | "partial" | "failed";
+export type AttentionAskMode = "bypass" | "queued";
+export type AttentionAskStatus = "queued" | "running" | "answered" | "failed";
+export type AttentionDecisionAction =
+  | "allow"
+  | "allow_similar"
+  | "deny"
+  | "answer"
+  | "choose_candidate"
+  | "accept_failover"
+  | "decline_failover";
+export type NoteDeliveryMode = "none" | "inline_with_response" | "queued_as_next_message";
 export type RuleScope = "global" | "project" | "thread";
 export type RuleCategory = "instruction" | "preference" | "decision" | "fact";
 export type AgentAvailability = "ready" | "missing_cli" | "needs_auth" | "unknown" | "mock";
@@ -282,6 +317,7 @@ export interface Message {{
   role: MessageRole;
   agent_id: string | null;
   content_md: string;
+  tag?: string | null;
   created_at: number;
 }}
 
@@ -330,21 +366,83 @@ export interface ReviewComment {{
   created_at: number;
 }}
 
-export interface Approval {{
+export interface AttentionOption {{
   id: string;
-  run_id: string;
-  node_id: string | null;
-  thread_id: string;
-  kind: ApprovalKind;
-  title: string;
+  label: string;
+  description?: string | null;
+  action?: string | null;
+  high_impact?: boolean;
+}}
+
+export interface AttentionSummary {{
+  headline: string;
   summary: string;
-  workspace_label: string;
-  payload_json: string;
-  status: ApprovalStatus;
-  decision_json: string | null;
-  decided_by: string | null;
+  outcome: AttentionSummaryOutcome;
+  next_steps: string[];
+  generated_by_agent?: string | null;
+  generated_by_slot?: string | null;
+}}
+
+export interface AttentionDecision {{
+  action: AttentionDecisionAction;
+  selected_option_ids: string[];
+  answer_text?: string | null;
+  note?: string | null;
+  note_delivery: NoteDeliveryMode;
+  chosen_node_id?: string | null;
+  client_request_id?: string | null;
+}}
+
+export interface AttentionMessage {{
+  id: string;
+  item_id: string;
+  question: string;
+  responder_agent_id: string | null;
+  responder_slot_key: string | null;
+  mode: AttentionAskMode;
+  status: AttentionAskStatus;
+  answer_md: string | null;
+  bypass_run_id: string | null;
+  client_request_id: string | null;
   created_at: number;
-  resolved_at: number | null;
+  answered_at: number | null;
+}}
+
+export interface AttentionItem {{
+  id: string;
+  kind: AttentionKind;
+  blocking: boolean;
+  status: AttentionStatus;
+  version: number;
+  workspace_id: string;
+  workspace_name: string;
+  thread_id: string;
+  thread_title: string;
+  run_id: string | null;
+  node_id: string | null;
+  agent_id: string | null;
+  slot_key: string | null;
+  slot_label: string | null;
+  group_key: string | null;
+  title: string;
+  question: string;
+  consequence: string;
+  evidence_json: string;
+  options: AttentionOption[];
+  original_input: string;
+  summary: AttentionSummary | null;
+  summary_state: AttentionSummaryState;
+  summary_error: string | null;
+  decision: AttentionDecision | null;
+  decided_by: string | null;
+  delivery_state: AttentionDeliveryState;
+  delivery_error: string | null;
+  resolver_ref: string | null;
+  expire_reason: string | null;
+  read_at: number | null;
+  created_at: number;
+  updated_at: number;
+  messages: AttentionMessage[];
 }}
 
 export interface RuleMemory {{
@@ -619,6 +717,8 @@ export interface DaemonStatus {{
   uptime_secs: number;
   active_runs: number;
   pending_approvals: number;
+  unread_activity: number;
+  latest_event_seq: number;
   ready_agents: number;
 }}
 
@@ -640,7 +740,8 @@ export type PushEvent =
   | {{ event: "run_delta"; data: RunDeltaEvent }}
   | {{ event: "handoff_prepared"; data: HandoffReceipt }}
   | {{ event: "patch_updated"; data: Patch }}
-  | {{ event: "approval_changed"; data: Approval }}
+  | {{ event: "attention_changed"; data: AttentionItem }}
+  | {{ event: "attention_message_added"; data: AttentionMessage }}
   | {{ event: "agent_status_changed"; data: AgentInfo }}
   | {{ event: "agent_setup_progress"; data: SetupEvent }}
   | {{ event: "agent_auth_updated"; data: AgentAuthEvent }}
@@ -737,7 +838,7 @@ export interface ThreadSnapshot {{
   runs: Run[];
   nodes: RunNode[];
   patches: Patch[];
-  approvals: Approval[];
+  attention_items: AttentionItem[];
 }}
 
 export interface ThreadSearchParams {{
@@ -755,6 +856,7 @@ export interface RunStartParams {{
   shape: RunShape;
   agents?: AgentSelection[];
   isolation_mode?: IsolationMode;
+  permission_mode?: PermissionMode | null;
   workflow_yaml?: string;
   workflow_def_id?: string;
   references?: EntityReference[];
@@ -774,26 +876,86 @@ export interface RunCancelResult {{
   status: RunStatus;
 }}
 
-export interface ApprovalListParams {{
-  status?: ApprovalStatus;
+export interface AttentionListParams {{
+  lane?: AttentionLane;
+  workspace_id?: string;
   thread_id?: string;
+  status?: AttentionStatus;
+  include_resolved?: boolean;
 }}
 
-export interface ApprovalListResult {{
-  approvals: Approval[];
+export interface AttentionListResult {{
+  items: AttentionItem[];
+  actionable_count: number;
+  unread_activity_count: number;
+  latest_seq: number;
 }}
 
-export interface ApprovalResolveParams {{
-  approval_id: string;
-  approve: boolean;
-  approve_similar_in_thread?: boolean;
-  comment?: string;
+export interface AttentionGetParams {{
+  item_id: string;
+}}
+
+export interface AttentionResolveParams {{
+  item_id: string;
+  expected_version: number;
+  client_request_id: string;
+  action: AttentionDecisionAction;
+  selected_option_ids?: string[];
+  answer_text?: string;
+  note?: string;
   chosen_node_id?: string;
+  decided_by?: string;
 }}
 
-export interface ApprovalResolveResult {{
-  approval: Approval;
+export interface AttentionResolveResult {{
+  item: AttentionItem;
+  conflict: boolean;
+  idempotent_replay: boolean;
   auto_resolved_ids: string[];
+}}
+
+export interface AttentionAskParams {{
+  item_id: string;
+  expected_version: number;
+  client_request_id: string;
+  question: string;
+}}
+
+export interface AttentionAskResult {{
+  item: AttentionItem;
+  message: AttentionMessage | null;
+  conflict: boolean;
+  idempotent_replay: boolean;
+}}
+
+export interface AttentionMarkReadParams {{
+  item_ids: string[];
+}}
+
+export interface AttentionMarkReadResult {{
+  updated_count: number;
+  unread_activity_count: number;
+}}
+
+export interface AttentionRetrySummaryParams {{
+  item_id: string;
+}}
+
+export interface EventsReplayParams {{
+  since_seq: number;
+  limit?: number;
+}}
+
+export interface SequencedPushEvent {{
+  seq: number;
+  event: PushEvent;
+}}
+
+export interface EventsReplayResult {{
+  events: SequencedPushEvent[];
+  latest_seq: number;
+  oldest_seq: number;
+  needs_snapshot: boolean;
 }}
 
 export interface RuleListParams {{
@@ -1290,8 +1452,13 @@ export interface RpcMethodMap {{
   "run.cross_discuss": {{ params: RunCrossDiscussParams; result: RunStartResult }};
   "run.invite_agent": {{ params: RunInviteAgentParams; result: RunStartResult }};
   "run.fuse": {{ params: RunFuseParams; result: RunFuseResult }};
-  "approval.list": {{ params: ApprovalListParams; result: ApprovalListResult }};
-  "approval.resolve": {{ params: ApprovalResolveParams; result: ApprovalResolveResult }};
+  "attention.list": {{ params: AttentionListParams; result: AttentionListResult }};
+  "attention.get": {{ params: AttentionGetParams; result: AttentionItem }};
+  "attention.resolve": {{ params: AttentionResolveParams; result: AttentionResolveResult }};
+  "attention.ask": {{ params: AttentionAskParams; result: AttentionAskResult }};
+  "attention.mark_read": {{ params: AttentionMarkReadParams; result: AttentionMarkReadResult }};
+  "attention.retry_summary": {{ params: AttentionRetrySummaryParams; result: AttentionItem }};
+  "events.replay": {{ params: EventsReplayParams; result: EventsReplayResult }};
   "rule.list": {{ params: RuleListParams; result: RuleListResult }};
   "rule.upsert": {{ params: RuleUpsertParams; result: RuleMemory }};
   "rule.promote_from_run": {{ params: RulePromoteFromRunParams; result: RuleMemory }};

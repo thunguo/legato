@@ -6,7 +6,7 @@ import { toast } from "nsh-longbridge";
 import {
   type AgentInfo,
   type AgentSelection,
-  type Approval,
+  type AttentionItem,
   type DaemonStatus,
   type EntityReference,
   type ExternalEditor,
@@ -249,10 +249,10 @@ export interface RightPaneStore {
 // ---------------------------------------------------------------------------
 
 export interface ApprovalStore {
-  approvals: () => Approval[];
+  approvals: () => AttentionItem[];
   pendingCount: () => number;
   resolve: (
-    approvalId: string,
+    itemId: string,
     approve: boolean,
     options?: { approveSimilarInThread?: boolean; comment?: string },
   ) => Promise<void>;
@@ -392,10 +392,10 @@ export function AppProviders(props: {
         client_version: "2.0.0-alpha.1",
         protocol_version: PROTOCOL_VERSION,
       });
-      const [wsRes, agentRes, apprRes, ruleRes] = await Promise.all([
+      const [wsRes, agentRes, attnRes, ruleRes] = await Promise.all([
         transport.call("workspace.list", {}),
         transport.call("agent.list", {}),
-        transport.call("approval.list", {}),
+        transport.call("attention.list", { include_resolved: true }),
         transport.call("rule.list", {}),
       ]);
 
@@ -426,7 +426,7 @@ export function AppProviders(props: {
         ...view(),
         daemonStatus: hello.status,
         agents: agentRes.agents,
-        approvals: apprRes.approvals,
+        attentionItems: attnRes.items,
         threads: threadRes.threads,
       });
 
@@ -1178,16 +1178,24 @@ export function AppProviders(props: {
   };
 
   const approvalStore: ApprovalStore = {
-    approvals: () => view().approvals,
+    approvals: () => view().attentionItems,
     pendingCount: () =>
-      view().approvals.filter((a: Approval) => a.status === "pending").length,
-    resolve: async (approvalId, approve, options) => {
+      view().attentionItems.filter(
+        (a: AttentionItem) => a.blocking && (a.status === "pending" || a.status === "needs_redo"),
+      ).length,
+    resolve: async (itemId, approve, options) => {
       try {
-        const res = await transport.call("approval.resolve", {
-          approval_id: approvalId,
-          approve,
-          approve_similar_in_thread: options?.approveSimilarInThread ?? false,
-          comment: options?.comment,
+        const current = view().attentionItems.find((a) => a.id === itemId);
+        const res = await transport.call("attention.resolve", {
+          item_id: itemId,
+          expected_version: current?.version ?? 1,
+          client_request_id: `store_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+          action: approve
+            ? options?.approveSimilarInThread
+              ? "allow_similar"
+              : "allow"
+            : "deny",
+          note: options?.comment,
         });
         if (approve && res.auto_resolved_ids.length > 0) {
           toast(

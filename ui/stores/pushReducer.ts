@@ -1,6 +1,6 @@
 import type {
   AgentInfo,
-  Approval,
+  AttentionItem,
   DaemonStatus,
   FailoverOfferEvent,
   HandoffReceipt,
@@ -21,7 +21,7 @@ export interface ThreadRuntimeView {
   runs: Run[];
   nodes: RunNode[];
   patches: Patch[];
-  approvals: Approval[];
+  attentionItems: AttentionItem[];
   agents: AgentInfo[];
   daemonStatus: DaemonStatus | null;
   /** Live streaming chunk accumulator keyed by `node_id`. */
@@ -30,7 +30,7 @@ export interface ThreadRuntimeView {
   handoffsByRun: Record<string, HandoffReceipt>;
   /** Pending mid-write failover handoff offers keyed by `run_id`. */
   failoverOffersByRun: Record<string, FailoverOfferEvent>;
-  /** Streaming Magpie setup logs keyed by `agent_id`. */
+  /** Streaming setup logs keyed by `agent_id`. */
   setupLogsByAgent: Record<string, SetupEvent[]>;
   /** OSC-133 terminal blocks ordered oldest -> newest. */
   terminalBlocks: TerminalBlock[];
@@ -46,7 +46,7 @@ export function createEmptyRuntimeView(): ThreadRuntimeView {
     runs: [],
     nodes: [],
     patches: [],
-    approvals: [],
+    attentionItems: [],
     agents: [],
     daemonStatus: null,
     streamingBuffers: {},
@@ -142,11 +142,25 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
       };
     }
 
-    case "approval_changed":
+    case "attention_changed":
       return {
         ...state,
-        approvals: upsertById(state.approvals, push.data, true),
+        attentionItems: upsertById(state.attentionItems, push.data, true),
       };
+
+    case "attention_message_added": {
+      const msg = push.data;
+      const idx = state.attentionItems.findIndex((i) => i.id === msg.item_id);
+      if (idx === -1) return state;
+      const target = state.attentionItems[idx];
+      const nextMsgs = upsertById(target.messages ?? [], msg);
+      const nextItems = state.attentionItems.slice();
+      nextItems[idx] = { ...target, messages: nextMsgs };
+      return {
+        ...state,
+        attentionItems: nextItems,
+      };
+    }
 
     case "handoff_prepared":
       return {

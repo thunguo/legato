@@ -10,6 +10,7 @@ import { View, Text, Scroll, signal, computed, effect, linkedSignal, keymap, win
 import {type Client, nameOf,request} from "./client";
 import {locale, setLocale, tr} from "./i18n/index.ts";
 import {v2DaemonStatus,v2DefaultIsolation,v2SetDefaultIsolation} from "./v2Bridge";
+import {setSystemNotificationsEnabled,systemNotificationsEnabled} from "./systemNotify";
 import type {IsolationMode} from "./generated/protocol.ts";
 import { Button, Icon, IconButton, text, muted, row, theme as t, dark } from "./common";
 import {NavigationMenu, menuTrigger} from "./navigationMenu";
@@ -118,8 +119,8 @@ function General(p:Props){
   <Option id="toggle-model-label" label={tr("显示模型名称与推理强度","Show Model & Reasoning Effort")} hint={tr("关闭后仍可从「模型」调整。","You can still adjust them anytime from the model picker.")}
    on={c.showModel()} change={on=>c.showModel.set(on)}/>
   <Text style={{...muted(12,550),marginTop:24,marginBottom:9}}>{tr("通知与后台运行","Notifications & Background")}</Text>
-  <Option id="settings-notify" label={tr("系统通知","System Notifications")} hint={tr("有任务结果或需要你处理时提醒。","Notify when runs finish or approvals need your attention.")}
-   on={!!automation().notify} disabled={!c.ready()||c.pending()} change={on=>change("notify",on)}/>
+  <Option id="settings-notify" label={tr("系统通知","System Notifications")} hint={tr("应用在后台时，有待办审批或任务完成摘要通过 macOS 系统通知提醒。","Deliver macOS notifications for pending decisions and completed summaries while Legato is in the background.")}
+   on={systemNotificationsEnabled()} change={on=>{setSystemNotificationsEnabled(on);if(c.ready()&&!c.pending())change("notify",on)}}/>
   <Option id="settings-login" label={tr("登录时启动本地服务","Start Local Daemon at Login")} hint={tr("下次登录 Mac 时自动启动。关闭窗口后，任务仍可继续。","Keep legatod running in the background after closing the window.")}
    on={automation().login} disabled={!c.ready()||c.pending()} change={on=>change("login",on)}/>
  </View>;

@@ -15,6 +15,7 @@ use legato_protocol::{
 use tokio::sync::mpsc;
 
 use crate::catalog_probe::{default_auth_methods_for_agent, probe_cli_live};
+use crate::protocol_bridge::{BridgeAttentionContext, run_bidirectional};
 use crate::sandbox::home_dir;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -33,6 +34,10 @@ pub struct AdapterRunRequest {
     /// Optional per-run gateway binding override (used by Auto-Routing slots & failover chains
     /// without mutating the agent's persisted default binding).
     pub binding_override: Option<AgentGatewayBinding>,
+    /// Optional interactive Attention Bus context. When present on a normal user turn,
+    /// `CliStreamingAdapter` runs the Harness's live bidirectional protocol bridge so mid-run
+    /// permission prompts and questions flow into the global Inbox.
+    pub attention_ctx: Option<BridgeAttentionContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +53,11 @@ pub struct AdapterRunOutput {
 pub trait AgentAdapter: Send + Sync + std::fmt::Debug {
     fn id(&self) -> &str;
     fn info(&self) -> AgentInfo;
+    /// Whether this adapter supports opening a concurrent read-only bypass run while
+    /// another run on the same thread is suspended awaiting user input.
+    fn supports_read_only_bypass(&self) -> bool {
+        true
+    }
     fn run_streaming(
         &self,
         req: AdapterRunRequest,
@@ -202,7 +212,9 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
-            tool_permissions: true,
+            // Verified against Pi v1.10.0 (`docs/security.md`): built-in tools execute without
+            // a per-tool approval prompt (read-only mode enforces `--tools read,grep,find,ls`).
+            tool_permissions: false,
             structured_diff: true,
             vision: false,
             cost_reporting: false,
@@ -289,6 +301,46 @@ impl AgentAdapter for LocalStreamingAdapter {
         let delay = self.chunk_delay;
 
         Box::pin(async move {
+            // Structured JSON summary response when invoked as a model for hidden completion summaries.
+            if req.role_label == "LegatoHiddenSummary" {
+                let is_failed = req.prompt.contains("Run status: failed");
+                let outcome = if is_failed { "failed" } else { "succeeded" };
+                let headline = if is_failed {
+                    format!("{display_name} 运行失败")
+                } else {
+                    format!("{display_name} 已完成任务")
+                };
+                let summary_json = serde_json::json!({
+                    "headline": headline,
+                    "summary": format!("{display_name} (`{model}`) 已在 `{}` 完成本次执行，可在原会话查看完整结果。", req.cwd.display()),
+                    "outcome": outcome,
+                    "next_steps": if is_failed { vec!["查看错误详情并重试"] } else { vec!["检查改动或继续下一轮对话"] }
+                })
+                .to_string();
+                let _ = chunks.send(summary_json.clone());
+                return Ok(AdapterRunOutput {
+                    full_text: summary_json,
+                    native_session_id: None,
+                    tokens_in: 32,
+                    tokens_out: 48,
+                    stderr_diagnostics: None,
+                });
+            }
+
+            if req.role_label == "LegatoBypassAsk" {
+                let answer = format!(
+                    "（{display_name} 只读旁路回答）已检查当前请求上下文：可安全回滚并在确认后继续执行。"
+                );
+                let _ = chunks.send(answer.clone());
+                return Ok(AdapterRunOutput {
+                    full_text: answer,
+                    native_session_id: None,
+                    tokens_in: 24,
+                    tokens_out: 28,
+                    stderr_diagnostics: None,
+                });
+            }
+
             let prompt_preview: String = req.prompt.chars().take(120).collect();
             let mode_note = if let Some(sid) = &req.resume_session_id {
                 format!("Hot-resumed native session `{sid}`.")
@@ -381,6 +433,22 @@ impl AgentAdapter for CliStreamingAdapter {
         let gateway = self.gateway.clone();
 
         Box::pin(async move {
+            let is_internal_hidden = req.role_label == "LegatoHiddenSummary"
+                || req.role_label == "LegatoBypassAsk";
+            if !is_internal_hidden
+                && let Some(ctx) = req.attention_ctx.as_ref()
+            {
+                return run_bidirectional(
+                    &binary_path,
+                    dialect,
+                    gateway.as_deref(),
+                    &req,
+                    ctx,
+                    &chunks,
+                    None,
+                )
+                .await;
+            }
             tokio::task::spawn_blocking(move || {
                 execute_cli_subprocess(&binary_path, dialect, gateway.as_deref(), &req, &chunks)
             })
@@ -2475,6 +2543,7 @@ else:
                     target_id: "mock-openai".to_owned(),
                     default_model: Some("mock-model-7".to_owned()),
                 }),
+                attention_ctx: None,
             };
 
             let (tx, _rx) = mpsc::unbounded_channel();
@@ -2590,6 +2659,7 @@ else:
                     target_id: "mock-live".to_owned(),
                     default_model: Some("mock-live-model".to_owned()),
                 }),
+                attention_ctx: None,
             };
 
             let (tx, _rx) = mpsc::unbounded_channel();

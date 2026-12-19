@@ -11,7 +11,7 @@ import {dragReference} from "./references";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
 import { locale, setLocale, toggleLocale, tr } from "./i18n/index.ts";
-import { v2DaemonStatus, v2ProbeAgents } from "./v2Bridge";
+import { v2AttentionMarkRead, v2DaemonStatus, v2ProbeAgents, v2Workspaces } from "./v2Bridge";
 import { theme as t, Icon, IconButton, text, muted, row, dark, ring } from "./common";
 import type { IconName } from "./icons";
 
@@ -73,12 +73,12 @@ export function Sidebar(p:Props) {
   const selected=(active:boolean)=>({
     backgroundColor:active?t().selected:undefined,
   });
-  function NavItem(q:{id?:string;label:string;icon:IconName;action:()=>void;active:boolean;count?:number;keyHint?:string}) {
+  function NavItem(q:{id?:string;label:string;icon:IconName;action:()=>void;active:boolean;count?:number;dot?:boolean;keyHint?:string}) {
     return <ActionButton variant="ghost" size="sm" testID={q.id} onPress={()=>q.action()} accessibilityLabel={q.label} selected={q.active}
       style={[actionLayout.row, {...row,...selected(q.active),height:37,paddingHorizontal:11,gap:11}]}>
       <Icon name={q.icon} size={17} color={q.active?t().primary:t().copy}/>
       <Text style={{...text(14,q.active?600:500),flex:1}}>{q.label}</Text>
-      <If when={q.icon==="activity"&&c.data().automation.notes.some(n=>!n.seen)}><View accessibilityLabel="有未读通知" style={{width:6,height:6,borderRadius:radii.round,backgroundColor:t().primary}}/></If>
+      <If when={q.dot}><View accessibilityLabel={tr("有未读动态","Unread activity")} style={{width:6,height:6,borderRadius:radii.round,backgroundColor:t().primary}}/></If>
       <If when={q.keyHint}><Kbd>{q.keyHint!}</Kbd></If>
       <If when={q.count}><Badge variant={q.icon==="inbox"?"default":"secondary"}>{String(q.count)}</Badge></If>
     </ActionButton>;
@@ -130,7 +130,7 @@ export function Sidebar(p:Props) {
     <View style={{marginTop:4}}>
       <NavItem label={tr("新会话","New Chat")} icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint="⌘ N" action={()=>nav.newChat()}/>
       <NavItem id="search" label={tr("搜索","Search")} icon="search" active={false} keyHint="⇧⌘ F" action={nav.search}/>
-      <NavItem label={tr("收件箱","Inbox")} icon="inbox" active={c.page()==="inbox"} count={c.badge()} keyHint={c.badge()?undefined:"⌘ I"} action={()=>c.go("inbox")}/>
+      <NavItem id="nav-inbox" label={tr("收件箱","Inbox")} icon="inbox" active={c.page()==="inbox"} count={c.badge()} dot={!c.badge()&&c.unreadActivity()>0} keyHint={c.badge()?undefined:"⌘ I"} action={()=>c.go("inbox")}/>
       <NavItem id="rules-memory" label={tr("规则与记忆","Rules & Memory")} icon="layers" active={c.page()==="personal"&&c.settingsSection()==="记忆"} action={()=>c.openSettings("记忆")}/>
     </View>
     <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
@@ -198,7 +198,35 @@ export function Header(p:Props) {
     if(!title().trim())return;
     void c.act("rename",{session:c.sid(),title:title()},()=>naming.set(false));
   }
-  const more=menuTrigger(),projects=menuTrigger();
+  const more=menuTrigger(),projects=menuTrigger(),inboxSpaces=menuTrigger();
+  const inboxWorkspaceItems=computed(()=>{
+    const items=c.attentionItems();
+    const lane=c.inboxLane();
+    const inLane=(i:(typeof items)[number])=>
+      lane==="actionable"
+        ? i.blocking&&(c.inboxShowHistory()?true:(i.status==="pending"||i.status==="needs_redo"))
+        : !i.blocking;
+    const seen=new Map<string,string>();
+    for(const w of v2Workspaces())seen.set(w.id,w.name);
+    for(const it of items){if(it.workspace_id&&!seen.has(it.workspace_id))seen.set(it.workspace_id,it.workspace_name||it.workspace_id);}
+    const total=items.filter(inLane).length;
+    return [
+      {id:"inbox-ws-all",label:tr("全部工作空间","All Workspaces"),icon:"layers" as IconName,selected:c.inboxWorkspace()==="__all__",hint:total?String(total):undefined,action:()=>c.inboxWorkspace.set("__all__")},
+      ...[...seen.entries()].map(([id,name])=>{
+        const count=items.filter(i=>i.workspace_id===id&&inLane(i)).length;
+        return {id:"inbox-ws-"+id,label:name,icon:"folder" as IconName,selected:c.inboxWorkspace()===id,hint:count?String(count):undefined,action:()=>c.inboxWorkspace.set(id)};
+      })
+    ];
+  });
+  const inboxWorkspaceLabel=()=>{
+    const cur=c.inboxWorkspace();
+    if(cur==="__all__")return tr("全部工作空间","All Workspaces");
+    return inboxWorkspaceItems().find(i=>i.id==="inbox-ws-"+cur)?.label||cur;
+  };
+  const inboxUnreadInScope=computed(()=>{
+    const ws=c.inboxWorkspace();
+    return c.attentionItems().filter(i=>!i.blocking&&i.read_at==null&&(ws==="__all__"||i.workspace_id===ws));
+  });
   function commands():MenuRow[]{
     const chat=c.page()==="chat"&&!!c.sid(),root=c.selected()?.cwd;
     const list:MenuRow[]=[
@@ -238,6 +266,19 @@ export function Header(p:Props) {
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" id="back" label={c.pages().at(-1)&&c.pages().at(-1)!=="chat"?tr("返回上一页","Back"):tr("返回会话","Back to Chat")} action={c.back}/>
       <Text style={text(15,600)}>{c.page()==="desk"?(c.deskTab()==="空间"?tr("工作空间","Workspaces"):c.deskTab()==="项目"?tr("关联项目","Linked Projects"):c.deskTab()==="搜索"?tr("搜索消息","Search"):c.deskTab()+" · "+(c.current()?.title||tr("当前会话","Current Chat"))):c.page()==="automation"?tr("自动化","Automation"):c.page()==="notifications"?tr("活动","Activity"):c.page()==="personal"?tr("设置","Settings"):c.page()==="project"?tr("项目主页","Project"):c.page()==="inbox"?tr("收件箱","Inbox"):tr("运行中","Running")}</Text>
+      <If when={c.page()==="inbox"}>
+        <View style={{width:1,height:14,backgroundColor:t().line,marginHorizontal:2}}/>
+        <ActionButton variant="ghost" size="sm" testID="inbox-workspace-filter" ref={inboxSpaces.ref} onPress={inboxSpaces.toggle} expanded={inboxSpaces.open()}
+          accessibilityLabel={tr("按工作空间筛选","Filter by workspace")}
+          style={[actionLayout.row,{...row,height:28,paddingHorizontal:8,gap:6,borderRadius:radii.field,backgroundColor:c.inboxWorkspace()!=="__all__"?t().faint:inboxSpaces.open()?t().hover:"transparent"}]}>
+          <Icon name="layers" size={13} color={c.inboxWorkspace()!=="__all__"?t().primary:t().muted}/>
+          <Text style={{...text(12.5,500,c.inboxWorkspace()!=="__all__"?t().primary:t().copy),maxWidth:160,numberOfLines:1}}>{inboxWorkspaceLabel()}</Text>
+          <Icon name="chevron_down" size={11} color={c.inboxWorkspace()!=="__all__"?t().primary:t().muted}/>
+        </ActionButton>
+        <If when={inboxSpaces.open()}>
+          <NavigationMenu trigger={inboxSpaces} width={224} title={tr("工作空间范围","Workspace Scope")} items={inboxWorkspaceItems()}/>
+        </If>
+      </If>
       <If when={c.page()==="running"||c.page()==="notifications"}>
         <View style={{width:196,flexShrink:1}}>
           <Segments id="activity-type" label="活动分类" tabs compact selected={c.page()==="running"?0:1}
@@ -273,9 +314,28 @@ export function Header(p:Props) {
       </View>
     </If>
     <View style={{flex:1}}/>
+    <If when={c.page()==="inbox"&&c.inboxLane()==="actionable"}>
+      <ActionButton variant="ghost" size="sm" testID="inbox-toggle-history" onPress={()=>c.inboxShowHistory.update(v=>!v)}
+        accessibilityLabel={c.inboxShowHistory()?tr("仅显示待处理","Show open items only"):tr("显示已处理历史","Include resolved history")}
+        style={[actionLayout.row,{...row,height:28,paddingHorizontal:8,gap:5,borderRadius:radii.field,backgroundColor:c.inboxShowHistory()?t().faint:"transparent"}]}>
+        <Icon name="clock_3" size={13} color={c.inboxShowHistory()?t().primary:t().muted}/>
+        <Text style={text(12.5,500,c.inboxShowHistory()?t().primary:t().muted)}>
+          {c.inboxShowHistory()?tr("含已处理","History On"):tr("含已处理","History")}
+        </Text>
+      </ActionButton>
+    </If>
+    <If when={c.page()==="inbox"&&c.inboxLane()==="activity"&&inboxUnreadInScope().length>0}>
+      <ActionButton variant="ghost" size="sm" testID="inbox-mark-all-read"
+        onPress={()=>void v2AttentionMarkRead(inboxUnreadInScope().map(i=>i.id)).catch(()=>{})}
+        accessibilityLabel={tr("全部标为已读","Mark all as read")}
+        style={[actionLayout.row,{...row,height:28,paddingHorizontal:8,gap:5,borderRadius:radii.field}]}>
+        <Icon name="check" size={13} color={t().muted}/>
+        <Text style={muted(12.5,500)}>{tr("全部已读","Mark all read")}</Text>
+      </ActionButton>
+    </If>
     <If when={c.page()!=="chat"&&c.pages().length&&c.pages().at(-1)!=="chat"}>
-      <ActionButton variant="ghost" size="sm" accessibilityLabel="返回会话" onPress={()=>c.go("chat")}
-      style={[actionLayout.stack, {padding:6}]}><Text style={muted(12,500)}>返回会话</Text></ActionButton>
+      <ActionButton variant="ghost" size="sm" accessibilityLabel={tr("返回会话","Back to Chat")} onPress={()=>c.go("chat")}
+      style={[actionLayout.stack, {padding:6}]}><Text style={muted(12,500)}>{tr("返回会话","Back to Chat")}</Text></ActionButton>
     </If>
     <If when={c.page()==="chat"&&c.pages().length>0}><IconButton id="previous-page" icon="chevron_left" label="返回上一页" action={c.back}/></If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().primary} action={()=>c.go("inbox")}/></If>

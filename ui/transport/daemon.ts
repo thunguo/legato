@@ -29,7 +29,7 @@ export interface DaemonTransport {
     method: M,
     params: RpcMethodMap[M]["params"],
   ): Promise<RpcMethodMap[M]["result"]>;
-  subscribe(handler: PushHandler): () => void;
+  subscribe(handler: PushHandler, onReconnect?: () => void): () => void;
   pickFolder(): Promise<string | null>;
 }
 
@@ -68,31 +68,53 @@ export class NativeDaemonTransport implements DaemonTransport {
     return parseNativeEnvelope<RpcMethodMap[M]["result"]>(raw);
   }
 
-  subscribe(handler: PushHandler): () => void {
+  subscribe(handler: PushHandler, onReconnect?: () => void): () => void {
     let active = true;
     let subscriptionId: string | null = null;
+    let connectedOnce = false;
 
     void (async () => {
-      try {
-        const subRaw = await Daemon.subscribe();
-        const { subscription_id } = parseNativeEnvelope<{ subscription_id: string }>(subRaw);
-        subscriptionId = subscription_id;
+      let backoffMs = 300;
+      while (active) {
+        try {
+          const subRaw = await Daemon.subscribe();
+          const { subscription_id } = parseNativeEnvelope<{ subscription_id: string }>(subRaw);
+          subscriptionId = subscription_id;
+          backoffMs = 300;
+          if (connectedOnce) {
+            try {
+              onReconnect?.();
+            } catch {
+              // Isolate reconnect handler errors.
+            }
+          }
+          connectedOnce = true;
 
-        while (active && subscriptionId) {
-          const nextRaw = await Daemon.nextEvent(subscriptionId);
-          if (!active) break;
-          const payload = parseNativeEnvelope<{
-            closed: boolean;
-            seq?: number;
-            push?: PushEvent;
-          }>(nextRaw);
-          if (payload.closed) break;
-          if (typeof payload.seq === "number" && payload.push) {
-            handler(payload.seq, payload.push);
+          while (active && subscriptionId) {
+            const nextRaw = await Daemon.nextEvent(subscriptionId);
+            if (!active) break;
+            const payload = parseNativeEnvelope<{
+              closed: boolean;
+              seq?: number;
+              push?: PushEvent;
+            }>(nextRaw);
+            if (payload.closed) break;
+            if (typeof payload.seq === "number" && payload.push) {
+              handler(payload.seq, payload.push);
+            }
+          }
+        } catch {
+          // Daemon restarting or hot-upgrading; retry with bounded backoff.
+        } finally {
+          if (subscriptionId) {
+            const old = subscriptionId;
+            subscriptionId = null;
+            void Daemon.unsubscribe(old).catch(() => {});
           }
         }
-      } catch {
-        // Disconnect errors are surfaced via connection store reconnect cycle.
+        if (!active) break;
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 3000);
       }
     })();
 
@@ -211,7 +233,7 @@ export class WebSocketDaemonTransport implements DaemonTransport {
     });
   }
 
-  subscribe(handler: PushHandler): () => void {
+  subscribe(handler: PushHandler, _onReconnect?: () => void): () => void {
     this.listeners.add(handler);
     void this.ensureSocket().catch(() => {});
     return () => {

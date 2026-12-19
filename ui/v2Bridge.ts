@@ -12,7 +12,15 @@ import {
   type AgentCliSyncResult,
   type AgentInfo,
   type AgentSelection,
-  type Approval,
+  type AttentionAskParams,
+  type AttentionAskResult,
+  type AttentionDecisionAction,
+  type AttentionItem,
+  type AttentionListParams,
+  type AttentionListResult,
+  type AttentionMarkReadResult,
+  type AttentionResolveParams,
+  type AttentionResolveResult,
   type AutoRouteDecision,
   type AutoRoutingConfig,
   type AutoRoutingGetResult,
@@ -24,6 +32,7 @@ import {
   type IsolationMode,
   type LocalEngineInfo,
   type Patch,
+  type PermissionMode,
   PROTOCOL_VERSION,
   type ProviderConfigView,
   type ProviderListResult,
@@ -47,6 +56,15 @@ import {
   type Workspace,
 } from "./generated/protocol.ts";
 import { PushEventBatcher } from "./stores/deltaBatcher.ts";
+import {
+  countActionableAttention,
+  countUnreadActivity,
+} from "./stores/inboxLogic.ts";
+import {
+  dismissItemNotification,
+  maybeNotifyAttentionItem,
+  syncAppDockBadge,
+} from "./systemNotify.ts";
 import { createDefaultTransport, DaemonRpcError } from "./transport/daemon.ts";
 import { errorMessage } from "./i18n/index.ts";
 
@@ -145,6 +163,128 @@ const ptyListenersBySession = new Map<string, Set<(ev: SetupPtyOutputEvent) => v
 const terminalBlocks = new Map<string, TerminalBlock>();
 const terminalBuffers = new Map<string, string>();
 let cachedGatewayStatus: GatewayStatus | null = null;
+const attentionItemsById = new Map<string, AttentionItem>();
+let lastDurableSeq = 0;
+let replaying = false;
+
+function nextClientRequestId(prefix = "ui"): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `${prefix}_${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fallback below.
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+}
+
+function upsertAttentionItemCache(item: AttentionItem): void {
+  attentionItemsById.set(item.id, item);
+  const all = [...attentionItemsById.values()];
+  syncAppDockBadge(countActionableAttention(all));
+  if (item.status === "resolved" || item.status === "expired") {
+    dismissItemNotification(item.id);
+  } else {
+    void maybeNotifyAttentionItem(item);
+  }
+}
+
+function applyDurableEvent(ev: PushEvent): V2PushKind {
+  let kind: V2PushKind = "delta";
+  if (ev.event === "run_delta") {
+    streamByNode.set(ev.data.node_id, (streamByNode.get(ev.data.node_id) ?? "") + ev.data.chunk);
+    streamByRun.set(ev.data.run_id, (streamByRun.get(ev.data.run_id) ?? "") + ev.data.chunk);
+  } else if (ev.event === "run_node_updated") {
+    kind = "structural";
+    if (ev.data.output_md) streamByNode.set(ev.data.id, ev.data.output_md);
+  } else if (ev.event === "run_updated") {
+    kind = "structural";
+    if (
+      ev.data.status === "succeeded" ||
+      ev.data.status === "failed" ||
+      ev.data.status === "cancelled"
+    ) {
+      streamByRun.delete(ev.data.id);
+    }
+  } else if (ev.event === "handoff_prepared") {
+    kind = "structural";
+    handoffByRun.set(ev.data.run_id, ev.data);
+  } else if (ev.event === "failover_offered") {
+    kind = "structural";
+    failoverOfferByRun.set(ev.data.run_id, ev.data);
+  } else if (ev.event === "attention_changed") {
+    kind = "structural";
+    upsertAttentionItemCache(ev.data);
+  } else if (ev.event === "attention_message_added") {
+    kind = "structural";
+    const msg = ev.data;
+    const existing = attentionItemsById.get(msg.item_id);
+    if (existing) {
+      const idx = existing.messages.findIndex((m) => m.id === msg.id);
+      const nextMsgs =
+        idx === -1
+          ? [...existing.messages, msg]
+          : existing.messages.map((m, i) => (i === idx ? msg : m));
+      attentionItemsById.set(msg.item_id, { ...existing, messages: nextMsgs });
+    }
+  } else if (ev.event === "agent_status_changed") {
+    kind = "structural";
+    const next = cachedAgents.filter((a) => a.id !== ev.data.id);
+    next.push(ev.data);
+    recordAgents(next);
+  } else if (ev.event === "agent_setup_progress") {
+    kind = "structural";
+    const prev = setupLogsByAgent.get(ev.data.agent_id) ?? [];
+    setupLogsByAgent.set(ev.data.agent_id, [...prev.slice(-24), ev.data.line]);
+  } else if (ev.event === "agent_auth_updated") {
+    kind = "structural";
+    authStateByAgent.set(ev.data.agent_id, ev.data);
+  } else if (ev.event === "gateway_updated") {
+    kind = "structural";
+    cachedGatewayStatus = ev.data;
+  } else if (ev.event === "terminal_output") {
+    terminalBuffers.set(
+      ev.data.block_id,
+      (terminalBuffers.get(ev.data.block_id) ?? "") + ev.data.chunk,
+    );
+  } else if (ev.event === "terminal_block_updated") {
+    kind = "structural";
+    terminalBlocks.set(ev.data.id, ev.data);
+  } else {
+    kind = "structural";
+  }
+  return kind;
+}
+
+async function replayMissedEventsAfterReconnect(): Promise<void> {
+  if (replaying) return;
+  replaying = true;
+  try {
+    const res = await transport.call("events.replay", {
+      since_seq: lastDurableSeq,
+      limit: 500,
+    });
+    if (res.needs_snapshot) {
+      await v2AttentionRefresh();
+    } else {
+      for (const item of res.events) {
+        if (item.seq > lastDurableSeq) {
+          lastDurableSeq = item.seq;
+          applyDurableEvent(item.event);
+        }
+      }
+      if (res.latest_seq > lastDurableSeq) {
+        lastDurableSeq = res.latest_seq;
+      }
+    }
+    emitPush("structural");
+  } catch {
+    // Fallback to full attention refresh on reconnect errors.
+    await v2AttentionRefresh().catch(() => {});
+  } finally {
+    replaying = false;
+  }
+}
 
 export type V2PushKind = "delta" | "structural";
 const pushListeners = new Set<(kind: V2PushKind) => void>();
@@ -211,51 +351,7 @@ async function probeAgentsDedup(): Promise<AgentInfo[]> {
 const batcher = new PushEventBatcher((events) => {
   let kind: V2PushKind = "delta";
   for (const ev of events) {
-    if (ev.event === "run_delta") {
-      streamByNode.set(ev.data.node_id, (streamByNode.get(ev.data.node_id) ?? "") + ev.data.chunk);
-      streamByRun.set(ev.data.run_id, (streamByRun.get(ev.data.run_id) ?? "") + ev.data.chunk);
-    } else if (ev.event === "run_node_updated") {
-      kind = "structural";
-      if (ev.data.output_md) streamByNode.set(ev.data.id, ev.data.output_md);
-    } else if (ev.event === "run_updated") {
-      kind = "structural";
-      if (
-        ev.data.status === "succeeded" ||
-        ev.data.status === "failed" ||
-        ev.data.status === "cancelled"
-      ) {
-        streamByRun.delete(ev.data.id);
-      }
-    } else if (ev.event === "handoff_prepared") {
-      kind = "structural";
-      handoffByRun.set(ev.data.run_id, ev.data);
-    } else if (ev.event === "failover_offered") {
-      kind = "structural";
-      failoverOfferByRun.set(ev.data.run_id, ev.data);
-    } else if (ev.event === "agent_status_changed") {
-      kind = "structural";
-      const next = cachedAgents.filter((a) => a.id !== ev.data.id);
-      next.push(ev.data);
-      recordAgents(next);
-    } else if (ev.event === "agent_setup_progress") {
-      kind = "structural";
-      const prev = setupLogsByAgent.get(ev.data.agent_id) ?? [];
-      setupLogsByAgent.set(ev.data.agent_id, [...prev.slice(-24), ev.data.line]);
-    } else if (ev.event === "agent_auth_updated") {
-      kind = "structural";
-      authStateByAgent.set(ev.data.agent_id, ev.data);
-    } else if (ev.event === "gateway_updated") {
-      kind = "structural";
-      cachedGatewayStatus = ev.data;
-    } else if (ev.event === "terminal_output") {
-      terminalBuffers.set(
-        ev.data.block_id,
-        (terminalBuffers.get(ev.data.block_id) ?? "") + ev.data.chunk,
-      );
-    } else if (ev.event === "terminal_block_updated") {
-      kind = "structural";
-      terminalBlocks.set(ev.data.id, ev.data);
-    } else {
+    if (applyDurableEvent(ev) === "structural") {
       kind = "structural";
     }
   }
@@ -271,23 +367,37 @@ const batcher = new PushEventBatcher((events) => {
 function ensureSubscribed(): void {
   if (subscribed) return;
   subscribed = true;
-  transport.subscribe((_seq: number, ev: PushEvent) => {
-    // Deliver interactive mini-PTY chunks with zero batching latency.
-    if (ev.event === "setup_pty_output") {
-      const listeners = ptyListenersBySession.get(ev.data.session_id);
-      if (listeners) {
-        for (const fn of listeners) {
-          try {
-            fn(ev.data);
-          } catch {
-            // Isolate listener errors.
-          }
+  transport.subscribe(
+    (seq: number, ev: PushEvent) => {
+      if (seq > 0) {
+        if (lastDurableSeq > 0 && seq > lastDurableSeq + 1) {
+          // Detected sequence gap: trigger background replay to recover any missed state events.
+          void replayMissedEventsAfterReconnect();
+        }
+        if (seq > lastDurableSeq) {
+          lastDurableSeq = seq;
         }
       }
-      if (!ev.data.exited) return;
-    }
-    batcher.enqueue(ev);
-  });
+      // Deliver interactive mini-PTY chunks with zero batching latency.
+      if (ev.event === "setup_pty_output") {
+        const listeners = ptyListenersBySession.get(ev.data.session_id);
+        if (listeners) {
+          for (const fn of listeners) {
+            try {
+              fn(ev.data);
+            } catch {
+              // Isolate listener errors.
+            }
+          }
+        }
+        if (!ev.data.exited) return;
+      }
+      batcher.enqueue(ev);
+    },
+    () => {
+      void replayMissedEventsAfterReconnect();
+    },
+  );
 }
 
 export function onV2Push(listener: (kind: V2PushKind) => void): () => void {
@@ -300,6 +410,123 @@ export function onV2Push(listener: (kind: V2PushKind) => void): () => void {
 
 export function v2DaemonStatus(): DaemonStatus | null {
   return cachedStatus;
+}
+
+export function v2Workspaces(): Workspace[] {
+  return cachedWorkspaces;
+}
+
+export function v2SessionNumForThread(threadId: string): number {
+  return sessionNum(threadId);
+}
+
+export function v2TurnNumForRun(runId: string): number {
+  return turnNum(runId);
+}
+
+export function v2AttentionSnapshot(): {
+  items: AttentionItem[];
+  actionableCount: number;
+  unreadActivityCount: number;
+  latestSeq: number;
+} {
+  const items = [...attentionItemsById.values()].sort((a, b) => b.updated_at - a.updated_at);
+  return {
+    items,
+    actionableCount: countActionableAttention(items),
+    unreadActivityCount: countUnreadActivity(items),
+    latestSeq: lastDurableSeq,
+  };
+}
+
+export function v2AttentionForThread(session: number): AttentionItem[] {
+  const threadId = threadNumToUuid.get(session);
+  if (!threadId) return [];
+  return [...attentionItemsById.values()]
+    .filter((i) => i.thread_id === threadId)
+    .sort((a, b) => b.created_at - a.created_at);
+}
+
+export async function v2AttentionRefresh(
+  params?: AttentionListParams,
+): Promise<AttentionListResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("attention.list", {
+    include_resolved: true,
+    ...params,
+  });
+  if (!params?.workspace_id && !params?.thread_id && !params?.lane && !params?.status) {
+    attentionItemsById.clear();
+  }
+  for (const item of res.items) {
+    attentionItemsById.set(item.id, item);
+  }
+  if (res.latest_seq > lastDurableSeq) {
+    lastDurableSeq = res.latest_seq;
+  }
+  syncAppDockBadge(res.actionable_count);
+  return res;
+}
+
+export async function v2AttentionGet(itemId: string): Promise<AttentionItem> {
+  await ensureBootstrapped();
+  const item = await transport.call("attention.get", { item_id: itemId });
+  attentionItemsById.set(item.id, item);
+  return item;
+}
+
+export async function v2AttentionResolve(
+  params: Omit<AttentionResolveParams, "client_request_id"> & { client_request_id?: string },
+): Promise<AttentionResolveResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("attention.resolve", {
+    ...params,
+    client_request_id: params.client_request_id || nextClientRequestId("resolve"),
+  });
+  upsertAttentionItemCache(res.item);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2AttentionAsk(
+  params: Omit<AttentionAskParams, "client_request_id"> & { client_request_id?: string },
+): Promise<AttentionAskResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("attention.ask", {
+    ...params,
+    client_request_id: params.client_request_id || nextClientRequestId("ask"),
+  });
+  attentionItemsById.set(res.item.id, res.item);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2AttentionMarkRead(itemIds: string[]): Promise<AttentionMarkReadResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("attention.mark_read", { item_ids: itemIds });
+  const now = Date.now();
+  for (const id of itemIds) {
+    const it = attentionItemsById.get(id);
+    if (it && it.read_at == null) {
+      attentionItemsById.set(id, { ...it, read_at: now });
+    }
+  }
+  emitPush("structural");
+  return res;
+}
+
+export async function v2AttentionRetrySummary(itemId: string): Promise<AttentionItem> {
+  await ensureBootstrapped();
+  const item = await transport.call("attention.retry_summary", { item_id: itemId });
+  attentionItemsById.set(item.id, item);
+  emitPush("structural");
+  return item;
+}
+
+export function v2AgentSupportsToolPermissions(uiAgentId: string): boolean {
+  const id = daemonAgentId(uiAgentId);
+  const found = cachedAgents.find((a) => a.id === id);
+  return found ? found.capabilities.tool_permissions : id !== "pi";
 }
 
 export function v2SetupLogs(agentId: string): string[] {
@@ -863,31 +1090,31 @@ async function resolveWorkspaceByPathOrCreate(path?: string | null): Promise<Wor
   return workspaceForPath()!;
 }
 
-function mapApprovalToQuestion(appr: Approval) {
-  const sid = sessionNum(appr.thread_id);
-  const tid = turnNum(appr.run_id);
-  const qid = questionNum(appr.id);
+function mapAttentionToLegacyQuestion(item: AttentionItem) {
+  const sid = sessionNum(item.thread_id);
+  const tid = item.run_id ? turnNum(item.run_id) : 0;
+  const qid = questionNum(item.id);
   return {
     id: qid,
+    attentionId: item.id,
     session: sid,
     turn: tid,
-    state: appr.status === "pending" ? "waiting" : "done",
-    harness: "claude",
-    title: appr.title,
-    prompt: appr.summary,
+    state: item.status === "pending" || item.status === "needs_redo" ? "waiting" : "done",
+    harness: uiHarnessId(item.agent_id ?? "claude"),
+    title: item.title,
+    prompt: item.question,
     fields: [
       {
         id: "decision",
         interaction: "confirmation" as const,
-        blocking: true,
-        question: appr.summary,
-        message: appr.payload_json,
-        project: appr.workspace_label,
-        options: [
-          { label: "批准继续", description: "允许并继续当前执行" },
-          { label: "本会话同类放行", description: "同时批准本会话内的同类待批请求" },
-          { label: "拒绝", description: "拒绝该请求" },
-        ],
+        blocking: item.blocking,
+        question: item.question,
+        message: item.consequence || item.evidence_json,
+        project: item.workspace_name,
+        options: item.options.map((o) => ({
+          label: o.label,
+          description: o.description ?? "",
+        })),
         multi: false,
         free: true,
       },
@@ -1002,15 +1229,26 @@ function graphToWorkflowYaml(graph: Graph): string {
 async function buildSnapshot(args: Record<string, unknown>) {
   await ensureBootstrapped();
 
-  const [status, wsRes, agentRes, apprRes, tplRes] = await Promise.all([
+  const [status, wsRes, agentRes, attnRes, tplRes] = await Promise.all([
     transport.call("daemon.status", {}),
     transport.call("workspace.list", {}),
     transport.call("agent.list", {}),
-    transport.call("approval.list", {}),
+    transport.call("attention.list", { include_resolved: true }),
     transport.call("workflow.templates", { workspace_id: activeWorkspaceId ?? undefined }),
   ]);
 
   cachedStatus = status;
+  if (status.latest_event_seq > lastDurableSeq) {
+    lastDurableSeq = status.latest_event_seq;
+  }
+  attentionItemsById.clear();
+  for (const item of attnRes.items) {
+    attentionItemsById.set(item.id, item);
+  }
+  if (attnRes.latest_seq > lastDurableSeq) {
+    lastDurableSeq = attnRes.latest_seq;
+  }
+  syncAppDockBadge(attnRes.actionable_count);
   if (wsRes.workspaces.length > 0) cachedWorkspaces = wsRes.workspaces;
   recordAgents(agentRes.agents);
   cachedTemplates = tplRes.templates;
@@ -1227,6 +1465,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
         seq: number;
         role: "user" | "assistant";
         body: string;
+        tag?: string | null;
       }[] = [];
       let seq = 1;
       for (const run of snap.runs) {
@@ -1244,6 +1483,20 @@ async function buildSnapshot(args: Record<string, unknown>) {
               seq: seq++,
               role: "assistant",
               body: combined,
+            });
+          }
+        }
+        for (const tagged of snap.messages) {
+          if (
+            tagged.run_id === run.id &&
+            (tagged.tag === "followup_question" || tagged.tag === "followup_answer")
+          ) {
+            messages.push({
+              turn: tnum,
+              seq: seq++,
+              role: tagged.role === "user" ? "user" : "assistant",
+              body: tagged.content_md,
+              tag: tagged.tag,
             });
           }
         }
@@ -1288,8 +1541,10 @@ async function buildSnapshot(args: Record<string, unknown>) {
     tools[a.id] = a.usable;
   }
 
-  const pendingApprovals = apprRes.approvals.filter((a) => a.status === "pending");
-  const inbox = pendingApprovals.map(mapApprovalToQuestion);
+  const actionableItems = attnRes.items.filter(
+    (a) => a.blocking && (a.status === "pending" || a.status === "needs_redo"),
+  );
+  const inbox = actionableItems.map(mapAttentionToLegacyQuestion);
 
   const projectPaths = cachedWorkspaces
     .map((w) => w.root_path)
@@ -1298,7 +1553,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
   const places = cachedWorkspaces.map((w) => ({
     id: w.id,
     name: w.name,
-    waiting: pendingApprovals.filter((a) => a.workspace_label === w.name).length,
+    waiting: actionableItems.filter((a) => a.workspace_id === w.id).length,
   }));
 
   const templateFlows = cachedTemplates.map((tpl) =>
@@ -1447,6 +1702,12 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
         : shape === "compare"
           ? "worktree_cow"
           : defaultIso;
+    const permissionMode: PermissionMode =
+      access === "read" || planMode
+        ? "read_only"
+        : access === "full" || access === "auto" || access === "write"
+          ? "auto"
+          : "ask";
 
     const started = await transport.call("run.start", {
       thread_id: threadUuid,
@@ -1454,6 +1715,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       shape,
       agents,
       isolation_mode: isolation,
+      permission_mode: permissionMode,
       references: [],
     });
 
@@ -1700,17 +1962,37 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
 
   if (op === "answer") {
     const qid = Number(args.id || 0);
-    const uuid = approvalNumToUuid.get(qid);
+    const uuid =
+      typeof args.item_id === "string" && args.item_id
+        ? args.item_id
+        : approvalNumToUuid.get(qid);
     if (uuid) {
-      const decision = JSON.stringify(args.answers ?? args.decision ?? "");
-      const approve = !decision.includes("拒绝") && !decision.includes("reject");
-      const similar = Boolean(args.similar) || decision.includes("同类放行");
-      await transport.call("approval.resolve", {
-        approval_id: uuid,
-        approve,
-        approve_similar_in_thread: similar,
+      // Explicit action contract ONLY — never infer approval from free-form text!
+      const rawAction = String(args.action ?? "");
+      const validActions: AttentionDecisionAction[] = [
+        "allow",
+        "allow_similar",
+        "deny",
+        "answer",
+        "choose_candidate",
+        "accept_failover",
+        "decline_failover",
+      ];
+      if (!validActions.includes(rawAction as AttentionDecisionAction)) {
+        throw new Error(`explicit decision action required, got "${rawAction}"`);
+      }
+      const current = attentionItemsById.get(uuid);
+      await v2AttentionResolve({
+        item_id: uuid,
+        expected_version: Number(args.expected_version ?? current?.version ?? 1),
+        action: rawAction as AttentionDecisionAction,
+        selected_option_ids: Array.isArray(args.selected_option_ids)
+          ? (args.selected_option_ids as string[])
+          : undefined,
+        answer_text: typeof args.answer_text === "string" ? args.answer_text : undefined,
+        note: typeof args.note === "string" ? args.note : undefined,
+        chosen_node_id: typeof args.chosen_node_id === "string" ? args.chosen_node_id : undefined,
       });
-      emitPush("structural");
     }
     return { ok: true } as unknown as T;
   }

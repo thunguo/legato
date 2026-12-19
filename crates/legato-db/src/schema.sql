@@ -1,4 +1,4 @@
--- Legato v2 Clean-Slate Schema: 15 strongly-typed core tables + FTS5 message index.
+-- Legato v2 Clean-Slate Schema: 17 strongly-typed core tables + FTS5 message index.
 -- Requires SQLite WAL mode and PRAGMA foreign_keys = ON.
 
 -- 1. Workspaces (top-level Calm Studio or Engineering ADE space)
@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role       TEXT NOT NULL,
     agent_id   TEXT,
     content_md TEXT NOT NULL,
+    tag        TEXT,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread_created ON messages(thread_id, created_at ASC);
@@ -121,17 +122,18 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content_md ON messages 
     VALUES (new.id, new.thread_id, new.content_md);
 END;
 
--- 7. Events (append-only audit & replay log for runs)
+-- 7. Events (append-only audit & durable push-event replay log)
 CREATE TABLE IF NOT EXISTS events (
     seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id       TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    run_id       TEXT REFERENCES runs(id) ON DELETE CASCADE,
     node_id      TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
-    thread_id    TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    thread_id    TEXT REFERENCES threads(id) ON DELETE CASCADE,
     event_type   TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(event_type, seq ASC);
 
 -- 8. Snapshots (workspace rollback checkpoints before/after runs)
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -188,25 +190,83 @@ CREATE TABLE IF NOT EXISTS review_comments (
 );
 CREATE INDEX IF NOT EXISTS idx_review_comments_patch ON review_comments(patch_id);
 
--- 12. Approvals (unified inbox: permission, question, human_gate, candidate_pick)
-CREATE TABLE IF NOT EXISTS approvals (
-    id              TEXT PRIMARY KEY NOT NULL,
-    run_id          TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    node_id         TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
-    thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind            TEXT NOT NULL,
-    title           TEXT NOT NULL,
-    summary         TEXT NOT NULL,
-    workspace_label TEXT NOT NULL,
-    payload_json    TEXT NOT NULL DEFAULT '{}',
-    status          TEXT NOT NULL DEFAULT 'pending',
-    decision_json   TEXT,
-    decided_by      TEXT,
-    created_at      INTEGER NOT NULL,
-    resolved_at     INTEGER
+-- 12. Attention Items (global Attention Bus: actionable approvals/questions + activity feed)
+CREATE TABLE IF NOT EXISTS attention_items (
+    id                     TEXT PRIMARY KEY NOT NULL,
+    kind                   TEXT NOT NULL,
+    blocking               INTEGER NOT NULL DEFAULT 1,
+    status                 TEXT NOT NULL DEFAULT 'pending',
+    version                INTEGER NOT NULL DEFAULT 1,
+    workspace_id           TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    workspace_name         TEXT NOT NULL DEFAULT '',
+    thread_id              TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    thread_title           TEXT NOT NULL DEFAULT '',
+    run_id                 TEXT REFERENCES runs(id) ON DELETE CASCADE,
+    node_id                TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    agent_id               TEXT,
+    slot_key               TEXT,
+    slot_label             TEXT,
+    group_key              TEXT,
+    title                  TEXT NOT NULL,
+    question               TEXT NOT NULL DEFAULT '',
+    consequence            TEXT NOT NULL DEFAULT '',
+    evidence_json          TEXT NOT NULL DEFAULT '{}',
+    options_json           TEXT NOT NULL DEFAULT '[]',
+    original_input         TEXT NOT NULL DEFAULT '',
+    summary_json           TEXT,
+    summary_state          TEXT NOT NULL DEFAULT 'none',
+    summary_error          TEXT,
+    decision_json          TEXT,
+    decided_by             TEXT,
+    delivery_state         TEXT NOT NULL DEFAULT 'none',
+    delivery_error         TEXT,
+    resolver_ref           TEXT,
+    expire_reason          TEXT,
+    last_client_request_id TEXT,
+    read_at                INTEGER,
+    created_at             INTEGER NOT NULL,
+    updated_at             INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_approvals_thread ON approvals(thread_id);
+CREATE INDEX IF NOT EXISTS idx_attention_items_lane_status ON attention_items(blocking, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attention_items_workspace ON attention_items(workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attention_items_thread ON attention_items(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attention_items_run ON attention_items(run_id);
+
+-- 13. Attention Messages (follow-up ask Q&A history on an attention item)
+CREATE TABLE IF NOT EXISTS attention_messages (
+    id                 TEXT PRIMARY KEY NOT NULL,
+    item_id            TEXT NOT NULL REFERENCES attention_items(id) ON DELETE CASCADE,
+    question           TEXT NOT NULL,
+    responder_agent_id TEXT,
+    responder_slot_key TEXT,
+    mode               TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'queued',
+    answer_md          TEXT,
+    bypass_run_id      TEXT,
+    client_request_id  TEXT,
+    created_at         INTEGER NOT NULL,
+    answered_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_attention_messages_item ON attention_messages(item_id, created_at ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attention_messages_idemp
+    ON attention_messages(item_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
+
+-- 14. Attention Outbox (durable decision delivery queue with idempotent client_request_id)
+CREATE TABLE IF NOT EXISTS attention_outbox (
+    id                TEXT PRIMARY KEY NOT NULL,
+    item_id           TEXT NOT NULL REFERENCES attention_items(id) ON DELETE CASCADE,
+    item_version      INTEGER NOT NULL,
+    client_request_id TEXT NOT NULL UNIQUE,
+    payload_json      TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    last_error        TEXT,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    delivered_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_attention_outbox_status ON attention_outbox(status, created_at ASC);
 
 -- 13. Rules & Memory (layered global / project / thread context)
 CREATE TABLE IF NOT EXISTS rules_memory (

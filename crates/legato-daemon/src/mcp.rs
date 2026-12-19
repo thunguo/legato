@@ -69,7 +69,7 @@ pub async fn handle_mcp_request(client: &DaemonClient, req: &Value) -> Option<Va
                 },
                 {
                     "name": "legato_get_thread_context",
-                    "description": "Fetch messages, runs, patches, and approvals for a specific Legato thread.",
+                    "description": "Fetch messages, runs, patches, and attention items for a specific Legato thread.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {

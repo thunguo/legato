@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use legato_db::Store;
@@ -15,12 +14,13 @@ use legato_protocol::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthStartParams, AgentAuthStartResult,
     AgentBinding, AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
     AgentCliSyncParams, AgentCliSyncResult, AgentListResult, AgentSelection, AgentSetupParams,
-    AgentSetupResult, ApprovalListParams, ApprovalListResult, ApprovalResolveParams,
-    ApprovalResolveResult, ApprovalStatus, AutoRoutingGetResult, AutoRoutingPreviewParams,
+    AgentSetupResult, AttentionAskParams, AttentionDecisionAction, AttentionGetParams,
+    AttentionKind, AttentionListParams, AttentionMarkReadParams, AttentionResolveParams,
+    AttentionRetrySummaryParams, AttentionStatus, AutoRoutingGetResult, AutoRoutingPreviewParams,
     AutoRoutingResetCooldownParams, AutoRoutingSetParams, DaemonHelloParams, DaemonHelloResult,
-    DaemonStatus, EntityReference, ErrorCode, FuseStrategy, GatewayStatus, GatewayWireProtocol,
-    GitCommitParams, GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams,
-    GitStatusParams, IsolationMode, LocalEnginesResult, PROTOCOL_VERSION, PatchApplyHunksParams,
+    DaemonStatus, EntityReference, ErrorCode, EventsReplayParams, FailoverOfferEvent, FuseStrategy, GatewayStatus, GatewayWireProtocol, GitCommitParams,
+    GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams, GitStatusParams,
+    IsolationMode, LocalEnginesResult, NoteDeliveryMode, PROTOCOL_VERSION, PatchApplyHunksParams,
     PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
     PatchGetDiffResult, PatchRevertParams, PatchVerifyParams, ProjectCreateParams,
     ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo,
@@ -51,6 +51,7 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::adapter::{AgentRegistry, run_setup_command_streaming};
+use crate::attention_bus::{AttentionBus, EventPublisher, ExternalDeliveryFn};
 use crate::auth_flow::{AuthFlowManager, SetupPtyManager};
 use crate::auto_routing::{
     from_gw_auto_routing, from_gw_cooldown, from_gw_local_engine, resolve_auto_route,
@@ -84,6 +85,8 @@ pub struct DaemonState {
     pub store: Store,
     pub agents: Arc<AgentRegistry>,
     pub gateway: Arc<GatewayRuntime>,
+    pub publisher: EventPublisher,
+    pub attention: Arc<AttentionBus>,
     pub auth_flow: Arc<AuthFlowManager>,
     pub setup_pty: Arc<SetupPtyManager>,
     pub run_engine: Arc<RunEngine>,
@@ -104,27 +107,27 @@ impl DaemonState {
         shutdown_tx: watch::Sender<bool>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(1024);
-        let event_seq = Arc::new(AtomicU64::new(0));
+        let publisher = EventPublisher::new(store.clone(), events_tx.clone());
+        let attention = Arc::new(AttentionBus::new(store.clone(), publisher.clone()));
+        // Reconcile non-terminal blocking items after restart / hot upgrade before accepting RPCs.
+        let _ = attention.reconcile_on_startup();
+
         let run_engine = Arc::new(RunEngine::new(
             store.clone(),
             Arc::clone(&agents),
             runtime_info.home_dir.clone(),
-            events_tx.clone(),
-            Arc::clone(&event_seq),
+            publisher.clone(),
+            Arc::clone(&attention),
         ));
-        let auth_flow = Arc::new(AuthFlowManager::new(
-            events_tx.clone(),
-            Arc::clone(&event_seq),
-        ));
-        let setup_pty = Arc::new(SetupPtyManager::new(
-            events_tx.clone(),
-            Arc::clone(&event_seq),
-        ));
-        let terminals = Arc::new(TerminalManager::new(events_tx.clone(), event_seq));
+        let auth_flow = Arc::new(AuthFlowManager::new(publisher.clone()));
+        let setup_pty = Arc::new(SetupPtyManager::new(publisher.clone()));
+        let terminals = Arc::new(TerminalManager::new(publisher.clone()));
         Arc::new(Self {
             store,
             agents,
             gateway,
+            publisher,
+            attention,
             auth_flow,
             setup_pty,
             run_engine,
@@ -138,7 +141,9 @@ impl DaemonState {
 
     pub async fn status(&self) -> DaemonStatus {
         let active_runs = self.run_engine.active_run_count().await;
-        let pending_approvals = self.store.count_pending_approvals().unwrap_or(0);
+        let pending_approvals = self.store.count_actionable_attention().unwrap_or(0);
+        let unread_activity = self.store.count_unread_activity().unwrap_or(0);
+        let latest_event_seq = self.publisher.latest_seq();
         DaemonStatus {
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -149,6 +154,8 @@ impl DaemonState {
             uptime_secs: self.started_at.elapsed().as_secs(),
             active_runs,
             pending_approvals,
+            unread_activity,
+            latest_event_seq,
             ready_agents: self.agents.count_ready(),
         }
     }
@@ -356,9 +363,13 @@ impl DaemonState {
                     .store
                     .list_patches(&p.thread_id)
                     .map_err(RpcError::from)?;
-                let approvals = self
+                let attention_items = self
                     .store
-                    .list_approvals(None, Some(&p.thread_id))
+                    .list_attention_items(&AttentionListParams {
+                        thread_id: Some(p.thread_id.clone()),
+                        include_resolved: true,
+                        ..Default::default()
+                    })
                     .map_err(RpcError::from)?;
                 encode_result(ThreadSnapshot {
                     thread,
@@ -366,7 +377,7 @@ impl DaemonState {
                     runs,
                     nodes,
                     patches,
-                    approvals,
+                    attention_items,
                 })
             }
             "thread.search" => {
@@ -465,6 +476,7 @@ impl DaemonState {
                         isolation_mode: IsolationMode::ReadOnly,
                         workflow_yaml: None,
                         workflow_def_id: None,
+                        permission_mode: None,
                         references: refs,
                     })
                     .await?;
@@ -490,6 +502,7 @@ impl DaemonState {
                         isolation_mode: source_run.isolation_mode,
                         workflow_yaml: None,
                         workflow_def_id: None,
+                        permission_mode: None,
                         references: vec![],
                     })
                     .await?;
@@ -500,63 +513,72 @@ impl DaemonState {
                 let result = self.handle_run_fuse(p).await?;
                 encode_result(result)
             }
-            "approval.list" => {
-                let p: ApprovalListParams = if params.is_null() {
-                    ApprovalListParams::default()
+            "attention.list" => {
+                let p: AttentionListParams = if params.is_null() {
+                    AttentionListParams::default()
                 } else {
                     decode_params(params)?
                 };
-                let approvals = self
-                    .store
-                    .list_approvals(p.status, p.thread_id.as_deref())
-                    .map_err(RpcError::from)?;
-                encode_result(ApprovalListResult { approvals })
+                encode_result(self.attention.list(&p)?)
             }
-            "approval.resolve" => {
-                let p: ApprovalResolveParams = decode_params(params)?;
-                let decision_json = serde_json::to_string(&p)
-                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-                let approval = self
-                    .store
-                    .resolve_approval(&p.approval_id, p.approve, &decision_json, "user")
-                    .map_err(RpcError::from)?;
-                self.run_engine
-                    .emit(PushEvent::ApprovalChanged(approval.clone()));
-                self.run_engine
-                    .notify_approval_resolved(&approval.id, p.approve)
-                    .await;
+            "attention.get" => {
+                let p: AttentionGetParams = decode_params(params)?;
+                encode_result(self.attention.get(&p.item_id)?)
+            }
+            "attention.resolve" => {
+                let p: AttentionResolveParams = decode_params(params)?;
+                let state = Arc::clone(self);
+                let external: ExternalDeliveryFn = Box::new(move |item, decision| {
+                    let st = Arc::clone(&state);
+                    Box::pin(async move { st.deliver_external_attention(item, decision).await })
+                });
+                let result = self.attention.resolve(p, Some(external)).await?;
 
-                // Optional Linear-style Shift+Cmd+Enter: auto-approve similar pending items in same thread.
-                let mut auto_resolved_ids = Vec::new();
-                if p.approve && p.approve_similar_in_thread {
-                    let peers = self
-                        .store
-                        .list_approvals(Some(ApprovalStatus::Pending), Some(&approval.thread_id))
-                        .map_err(RpcError::from)?;
-                    for peer in peers {
-                        if peer.id != approval.id
-                            && peer.kind == approval.kind
-                            && let Ok(resolved_peer) = self.store.resolve_approval(
-                                &peer.id,
-                                true,
-                                r#"{"auto_resolved_by":"approve_similar_in_thread"}"#,
-                                "user",
-                            )
-                        {
-                            self.run_engine
-                                .emit(PushEvent::ApprovalChanged(resolved_peer.clone()));
-                            self.run_engine
-                                .notify_approval_resolved(&resolved_peer.id, true)
-                                .await;
-                            auto_resolved_ids.push(resolved_peer.id);
-                        }
-                    }
+                // If delivery succeeded and the user's supplementary note could not be sent inline
+                // with the protocol response, dispatch/queue it as the next user message in the thread.
+                if !result.conflict
+                    && !result.idempotent_replay
+                    && result.item.status == AttentionStatus::Resolved
+                    && let Some(dec) = &result.item.decision
+                    && dec.note_delivery == NoteDeliveryMode::QueuedAsNextMessage
+                    && let Some(note) = dec.note.as_deref()
+                    && !note.trim().is_empty()
+                {
+                    self.run_engine
+                        .enqueue_supplementary_note(
+                            &result.item.thread_id,
+                            note.to_owned(),
+                            result.item.agent_id.clone(),
+                            None,
+                        )
+                        .await;
                 }
-
-                encode_result(ApprovalResolveResult {
-                    approval,
-                    auto_resolved_ids,
-                })
+                encode_result(result)
+            }
+            "attention.ask" => {
+                let p: AttentionAskParams = decode_params(params)?;
+                encode_result(self.run_engine.ask_followup(p).await?)
+            }
+            "attention.mark_read" => {
+                let p: AttentionMarkReadParams = decode_params(params)?;
+                encode_result(self.attention.mark_read(&p.item_ids)?)
+            }
+            "attention.retry_summary" => {
+                let p: AttentionRetrySummaryParams = decode_params(params)?;
+                encode_result(self.run_engine.retry_item_summary(&p.item_id).await?)
+            }
+            "events.replay" => {
+                let p: EventsReplayParams = if params.is_null() {
+                    EventsReplayParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                let limit = usize::try_from(p.limit.unwrap_or(500)).unwrap_or(500);
+                let replay = self
+                    .store
+                    .replay_push_events(p.since_seq, limit)
+                    .map_err(RpcError::from)?;
+                encode_result(replay)
             }
             "rule.list" => {
                 let p: RuleListParams = if params.is_null() {
@@ -768,6 +790,7 @@ impl DaemonState {
                         isolation_mode: IsolationMode::DirectSnapshot,
                         workflow_yaml: None,
                         workflow_def_id: None,
+                        permission_mode: None,
                         references: vec![],
                     })
                     .await?;
@@ -1381,6 +1404,7 @@ impl DaemonState {
                         isolation_mode: IsolationMode::DirectSnapshot,
                         workflow_yaml: None,
                         workflow_def_id: None,
+                        permission_mode: None,
                         references: vec![EntityReference {
                             kind: ReferenceKind::Patch,
                             id: patch.id,
@@ -1495,6 +1519,111 @@ impl DaemonState {
             .get_workspace(workspace_id)
             .map_err(RpcError::from)?;
         Ok(PathBuf::from(ws.root_path))
+    }
+
+    async fn deliver_external_attention(
+        self: &Arc<Self>,
+        item: legato_protocol::AttentionItem,
+        decision: legato_protocol::AttentionDecision,
+    ) -> Result<NoteDeliveryMode, String> {
+        let has_note = decision
+            .note
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        match item.kind {
+            AttentionKind::HumanGate => {
+                let run_id = item
+                    .run_id
+                    .as_deref()
+                    .ok_or_else(|| "human_gate missing run_id".to_owned())?;
+                let node_id = item
+                    .node_id
+                    .as_deref()
+                    .or(item.resolver_ref.as_deref())
+                    .ok_or_else(|| "human_gate missing node_id".to_owned())?;
+                let approved = matches!(
+                    decision.action,
+                    AttentionDecisionAction::Allow | AttentionDecisionAction::AllowSimilar
+                );
+                self.run_engine
+                    .resume_reattached_dag_gate(run_id, node_id, approved, decision.note.as_deref())
+                    .await
+                    .map_err(|e| e.detail)?;
+                Ok(if has_note {
+                    NoteDeliveryMode::InlineWithResponse
+                } else {
+                    NoteDeliveryMode::None
+                })
+            }
+            AttentionKind::FailoverOffer => {
+                if matches!(
+                    decision.action,
+                    AttentionDecisionAction::AcceptFailover | AttentionDecisionAction::Allow
+                ) {
+                    let offer: FailoverOfferEvent = serde_json::from_str(&item.evidence_json)
+                        .map_err(|e| format!("invalid failover_offer evidence: {e}"))?;
+                    self.run_engine
+                        .handoff_continue(RunHandoffContinueParams {
+                            run_id: offer.run_id,
+                            target_slot: offer.suggested_slot,
+                        })
+                        .await
+                        .map_err(|e| e.detail)?;
+                }
+                Ok(if has_note {
+                    NoteDeliveryMode::QueuedAsNextMessage
+                } else {
+                    NoteDeliveryMode::None
+                })
+            }
+            AttentionKind::CandidatePick => {
+                if decision.action == AttentionDecisionAction::ChooseCandidate
+                    && let Some(run_id) = item.run_id.as_deref()
+                {
+                    let chosen_node = decision
+                        .chosen_node_id
+                        .clone()
+                        .or_else(|| decision.selected_option_ids.first().cloned());
+                    if let Some(node_id) = chosen_node {
+                        let patches = self
+                            .store
+                            .list_patches_for_run(run_id)
+                            .unwrap_or_default();
+                        if let Some(patch) = patches
+                            .into_iter()
+                            .find(|p| p.node_id.as_deref() == Some(node_id.as_str()))
+                        {
+                            self.handle_run_fuse(RunFuseParams {
+                                source_run_id: run_id.to_owned(),
+                                strategy: FuseStrategy::AdoptCandidate,
+                                adopt_patch_id: Some(patch.id),
+                                file_picks: Vec::new(),
+                                synthesizer: None,
+                                instructions: None,
+                                apply_immediately: true,
+                            })
+                            .await
+                            .map_err(|e| e.detail)?;
+                        }
+                    }
+                }
+                Ok(if has_note {
+                    NoteDeliveryMode::QueuedAsNextMessage
+                } else {
+                    NoteDeliveryMode::None
+                })
+            }
+            AttentionKind::Permission
+            | AttentionKind::Question
+            | AttentionKind::McpToolApproval
+            | AttentionKind::McpElicitation
+            | AttentionKind::McpSampling => {
+                Err("目标执行进程已不存在，无法投递决定".to_owned())
+            }
+            AttentionKind::RunCompleted
+            | AttentionKind::RunFailed
+            | AttentionKind::HandoffDone => Err("动态通知不需要审批决定".to_owned()),
+        }
     }
 
     async fn handle_run_fuse(
@@ -1654,6 +1783,7 @@ impl DaemonState {
                         isolation_mode: IsolationMode::WorktreeCow,
                         workflow_yaml: None,
                         workflow_def_id: None,
+                        permission_mode: None,
                         references: refs,
                     })
                     .await?;

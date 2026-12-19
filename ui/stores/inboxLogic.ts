@@ -1,3 +1,5 @@
+import type { AttentionItem } from "../generated/protocol.ts";
+
 export type InboxKeyAction =
   | "next"
   | "prev"
@@ -13,12 +15,12 @@ export interface KeyModifiers {
 }
 
 /**
- * Resolve Linear-grade keyboard shortcuts for the unified Approval Inbox:
- * - `j` / `ArrowDown` -> select next pending item
- * - `k` / `ArrowUp` -> select previous pending item
+ * Resolve Linear-grade keyboard shortcuts for the unified Attention Inbox:
+ * - `j` / `ArrowDown` -> select next item
+ * - `k` / `ArrowUp` -> select previous item
  * - `Cmd+Enter` / `Ctrl+Enter` -> approve selected item
  * - `Shift+Cmd+Enter` / `Shift+Ctrl+Enter` -> approve selected + similar items in same thread
- * - `r` -> reject / request changes
+ * - `r` -> reject / deny
  * - `Escape` -> clear selection
  */
 export function resolveInboxShortcut(
@@ -49,7 +51,7 @@ export function resolveInboxShortcut(
   }
 }
 
-/** Move cursor deterministically across a list of pending approval IDs. */
+/** Move cursor deterministically across a list of inbox entry keys. */
 export function moveInboxCursor(
   ids: string[],
   currentId: string | null,
@@ -65,4 +67,91 @@ export function moveInboxCursor(
     return ids[(idx + 1) % ids.length];
   }
   return ids[(idx - 1 + ids.length) % ids.length];
+}
+
+/** Only blocking items in `pending` or `needs_redo` count toward the Inbox badge. */
+export function isActionableAttention(item: AttentionItem): boolean {
+  return (
+    item.blocking &&
+    (item.status === "pending" || item.status === "needs_redo" || item.status === "awaiting_delivery")
+  );
+}
+
+/** Count blocking items that need user attention (sidebar badge + macOS Dock badge). */
+export function countActionableAttention(items: AttentionItem[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (item.blocking && (item.status === "pending" || item.status === "needs_redo")) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** Count unread non-blocking activity items (shown separately from the actionable badge). */
+export function countUnreadActivity(items: AttentionItem[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (!item.blocking && item.read_at == null) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export interface InboxEntryGroup {
+  key: string;
+  primary: AttentionItem;
+  items: AttentionItem[];
+  isPermissionGroup: boolean;
+}
+
+/**
+ * Group consecutive pending `permission` items sharing the same `group_key` (`run_id`)
+ * into one list entry while keeping every other item standalone.
+ * Preserves deterministic ordering (newest / highest urgency first).
+ */
+export function groupAttentionEntries(items: AttentionItem[]): InboxEntryGroup[] {
+  const groups: InboxEntryGroup[] = [];
+  const permGroupByKey = new Map<string, InboxEntryGroup>();
+
+  for (const item of items) {
+    const rawGroup = item.group_key || item.run_id;
+    if (
+      item.kind === "permission" &&
+      item.blocking &&
+      item.status === "pending" &&
+      rawGroup
+    ) {
+      const gkey = `perm-group:${rawGroup}`;
+      const existing = permGroupByKey.get(gkey);
+      if (existing) {
+        existing.items.push(item);
+        continue;
+      }
+      const created: InboxEntryGroup = {
+        key: gkey,
+        primary: item,
+        items: [item],
+        isPermissionGroup: true,
+      };
+      permGroupByKey.set(gkey, created);
+      groups.push(created);
+    } else {
+      groups.push({
+        key: item.id,
+        primary: item,
+        items: [item],
+        isPermissionGroup: false,
+      });
+    }
+  }
+
+  for (const group of groups) {
+    if (group.isPermissionGroup && group.items.length < 2) {
+      group.isPermissionGroup = false;
+    }
+  }
+
+  return groups;
 }

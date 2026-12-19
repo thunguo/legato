@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,10 +14,10 @@ use legato_protocol::{
     SetupPtyStartResult,
 };
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::adapter::{AgentRegistry, extract_https_url};
+use crate::attention_bus::EventPublisher;
 use crate::sandbox::home_dir;
 
 /// Minimal zero-`unsafe` Python 3 PTY bridge (stdlib only: `pty`, `termios`, `fcntl`, `select`).
@@ -222,23 +222,20 @@ impl ActiveAuthHandle {
 #[derive(Debug)]
 pub struct AuthFlowManager {
     active: Mutex<HashMap<String, Arc<ActiveAuthHandle>>>,
-    events_tx: broadcast::Sender<(u64, PushEvent)>,
-    event_seq: Arc<AtomicU64>,
+    publisher: EventPublisher,
 }
 
 impl AuthFlowManager {
     #[must_use]
-    pub fn new(events_tx: broadcast::Sender<(u64, PushEvent)>, event_seq: Arc<AtomicU64>) -> Self {
+    pub fn new(publisher: EventPublisher) -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
-            events_tx,
-            event_seq,
+            publisher,
         }
     }
 
     fn emit(&self, ev: PushEvent) {
-        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.events_tx.send((seq, ev));
+        self.publisher.emit(ev);
     }
 
     fn emit_auth(&self, ev: AgentAuthEvent) {
@@ -783,27 +780,22 @@ fn run_acp_authenticate(
 
     // Scan stderr concurrently for OAuth URLs emitted by ACP CLIs.
     if let Some(stderr) = child.stderr.take() {
-        let events_tx = mgr.events_tx.clone();
-        let event_seq = Arc::clone(&mgr.event_seq);
+        let publisher = mgr.publisher.clone();
         let aid = agent_id.to_owned();
         let mid = method_id.to_owned();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let clean = strip_ansi(&line);
                 if let Some(url) = extract_https_url(&clean) {
-                    let seq = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = events_tx.send((
-                        seq,
-                        PushEvent::AgentAuthUpdated(AgentAuthEvent {
-                            agent_id: aid.clone(),
-                            method_id: mid.clone(),
-                            stage: AgentAuthStage::AwaitingBrowser,
-                            message: "请在浏览器中完成授权，授权完成后将自动同步状态".to_owned(),
-                            auth_url: Some(url),
-                            device_code: None,
-                            verification_uri: None,
-                        }),
-                    ));
+                    publisher.emit(PushEvent::AgentAuthUpdated(AgentAuthEvent {
+                        agent_id: aid.clone(),
+                        method_id: mid.clone(),
+                        stage: AgentAuthStage::AwaitingBrowser,
+                        message: "请在浏览器中完成授权，授权完成后将自动同步状态".to_owned(),
+                        auth_url: Some(url),
+                        device_code: None,
+                        verification_uri: None,
+                    }));
                 }
             }
         });
@@ -1072,17 +1064,15 @@ impl PtySession {
 #[derive(Debug)]
 pub struct SetupPtyManager {
     sessions: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
-    events_tx: broadcast::Sender<(u64, PushEvent)>,
-    event_seq: Arc<AtomicU64>,
+    publisher: EventPublisher,
 }
 
 impl SetupPtyManager {
     #[must_use]
-    pub fn new(events_tx: broadcast::Sender<(u64, PushEvent)>, event_seq: Arc<AtomicU64>) -> Self {
+    pub fn new(publisher: EventPublisher) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            events_tx,
-            event_seq,
+            publisher,
         }
     }
 
@@ -1129,8 +1119,7 @@ impl SetupPtyManager {
         }
 
         let sessions = Arc::clone(&self.sessions);
-        let events_tx = self.events_tx.clone();
-        let event_seq = Arc::clone(&self.event_seq);
+        let publisher = self.publisher.clone();
         let sid = session_id.clone();
         let aid = agent_id.clone();
 
@@ -1144,17 +1133,13 @@ impl SetupPtyManager {
                     && let Ok(bytes) = B64.decode(b64)
                 {
                     let chunk = String::from_utf8_lossy(&bytes).into_owned();
-                    let seq = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = events_tx.send((
-                        seq,
-                        PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
-                            session_id: sid.clone(),
-                            agent_id: aid.clone(),
-                            chunk,
-                            exited: false,
-                            exit_code: None,
-                        }),
-                    ));
+                    publisher.emit(PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
+                        session_id: sid.clone(),
+                        agent_id: aid.clone(),
+                        chunk,
+                        exited: false,
+                        exit_code: None,
+                    }));
                 }
                 if let Some(code) = val["e"].as_i64() {
                     exit_code = Some(i32::try_from(code).unwrap_or(-1));
@@ -1167,23 +1152,18 @@ impl SetupPtyManager {
                 map.remove(&sid);
             }
 
-            let seq = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = events_tx.send((
-                seq,
-                PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
-                    session_id: sid,
-                    agent_id: aid.clone(),
-                    chunk: String::new(),
-                    exited: true,
-                    exit_code,
-                }),
-            ));
+            publisher.emit(PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
+                session_id: sid,
+                agent_id: aid.clone(),
+                chunk: String::new(),
+                exited: true,
+                exit_code,
+            }));
 
             // Automatically re-probe agents on PTY completion so the UI flips to Ready immediately!
             std::thread::sleep(Duration::from_millis(120));
             for info in agents.refresh() {
-                let seq2 = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                let _ = events_tx.send((seq2, PushEvent::AgentStatusChanged(info)));
+                publisher.emit(PushEvent::AgentStatusChanged(info));
             }
         });
 

@@ -1,200 +1,681 @@
-import { Card, Button as ActionButton, Kbd } from "nsh-longbridge";
-import { actionLayout } from "./design";
-
-import {MissionCard,DecisionCard} from "./mission";
-import {StateLine,reveal} from "./surfaces";
-import {Recovery} from "./continuity";
-import {requestKey,flowKey} from "./workbench";
-import {ReviewCard} from "./review";
-import { View, Text, Scroll, effect, computed, keymap, windowSize } from "nsh";
-import { Request, pendingLabel } from "./interaction";
-import { PendingMemory } from "./memory";
-import { Human } from "./workflow";
-import { RoundView } from './team';
-import { type Client, jobDestination, jobName, folderName,nameOf, states, letter } from "./client";
+import {
+  Button as ActionButton,
+  Card,
+} from "nsh-longbridge";
+import { View, Text, Scroll, signal, effect, computed, keymap, windowSize } from "nsh";
+import type { AttentionItem } from "./generated/protocol.ts";
+import { actionLayout, radii } from "./design";
+import { reveal } from "./surfaces";
+import { AttentionDetail, kindAccentColor, kindLabel } from "./attentionCard";
+import { Segments } from "./controls";
+import { pendingLabel } from "./interaction";
+import { type Client, jobDestination, jobName, states, letter } from "./client";
 import { tr } from "./i18n/index.ts";
-import { reflow, Button, Empty, Icon, IconButton, column, row, theme as t, muted, text } from "./common";
+import {
+  groupAttentionEntries,
+  isActionableAttention,
+  moveInboxCursor,
+  type InboxEntryGroup,
+} from "./stores/inboxLogic.ts";
+import { v2AttentionResolve } from "./v2Bridge";
+import { Button, Empty, Icon, IconButton, column, row, theme as t, muted, text } from "./common";
 
-type Props={c:Client};
+type Props = { c: Client };
 
-export function Inbox(p:Props){
-  const {c}=p;
-  const items=computed(()=>{
-    const list=new Map<string,{key:string;title:string;source:string;count:number;pending:number;waiting:boolean}>();
-    function append(key:string,title:string,source:string,waiting=false){
-      const old=list.get(key);
-      list.set(key,{key,title:old?.title||title,source:old?.source||source,count:(old?.count||0)+1,pending:(old?.pending||0)+(waiting?0:1),waiting:waiting&&(old?.waiting??true)});
-    }
-    for(const m of c.attention())append("mission-"+m.id,m.title,m.reason);
-    for(const d of c.coordination().pending)append("decision-"+d.id,d.topic,"确认决定 · "+d.body);
-    for(const r of c.data().rescues||[])append("rescue-"+r.turn,r.title,"待接管 · "+nameOf(r.harness)+" → "+nameOf(r.target));
-    for(const q of c.data().inbox)append(requestKey(q),
-      q.outcome==="check"?q.prompt:q.fields[0]?.question||q.title,
-      jobName(q)+(q.goalTitle?" · "+q.goalTitle:"")+(q.task?" · #"+q.task:"")+" · "+q.title,c.asking(q.id));
-    for(const q of c.data().work.inbox)append(flowKey(q),q.step.title,q.title,!!q.step.consult);
-    for(const m of c.data().pendingMemory)append("memory-"+m.id,m.body,"确认个人记忆");
-    for(const r of c.decisions())append("review-"+r.id,r.reason||"审查结果","持续审查 · "+folderName(r.root));
-    for(const g of c.data().decisions)append("team-"+g.anchor,g.title,g.mode==="talk"?"讨论已暂停 · "+g.members.length+" 位参与者":"选择候选 · "+g.members.length+" 份结果");
-    for(const place of c.elsewhere())append("space-"+place.id,place.name,"其他工作空间 · "+place.waiting+" 项待处理");
-    return [...list.values()].sort((a,b)=>Number(a.waiting)-Number(b.waiting));
-  });
-  // Pin the initial choice once so a refresh never swaps cards under the pointer.
-  type Selection={requested:string;key:string};
-  const selection=computed<Selection>((previous:Selection|undefined)=>{
-    const requested=c.inboxKey();
-    if(previous?.key&&previous.requested===requested)return previous;
-    const list=items();
-    return {requested,key:list.find(i=>i.key===requested)?.key||list[0]?.key||""};
-  });
-  const active=()=>selection().key;
-  function select(key:string){
-    if(c.pending()||!key)return;
-    c.inboxResult.set("");c.inboxKey.set(key);
-  }
-  function step(delta:number){
-    const list=items();
-    if(!list.length)return;
-    const idx=list.findIndex(i=>i.key===active());
-    const next=list[(idx<0?0:idx+delta+list.length)%list.length];
-    if(next)select(next.key);
-  }
-  function resolveActive(approve:boolean,similar=false){
-    const q=c.data().inbox.find(item=>requestKey(item)===active());
-    if(!q||c.pending())return;
-    void c.act("answer",{id:q.id,decision:approve?(similar?"同类放行":"允许"):"拒绝",similar},()=>{
-      c.inboxResult.set(approve?(similar?"已放行本会话同类操作":"已允许本次操作"):"已拒绝本次操作");
-    });
-  }
-  effect(()=>{
-    if(c.page()!=="inbox"||c.launcher())return;
-    return keymap.bind({
-      j:()=>step(1),
-      down:()=>step(1),
-      k:()=>step(-1),
-      up:()=>step(-1),
-      "mod+enter":()=>resolveActive(true,false),
-      "mod+shift+enter":()=>resolveActive(true,true),
-      r:()=>resolveActive(false,false),
-    },{when:"notEditing"});
-  });
-  function Receipt(){
-    const appear=reveal(140,3);
-    return <View style={{...row,...appear(),paddingHorizontal:22,gap:9,marginBottom:6}}>
-      <Icon name="check" color={t().success}/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{c.inboxResult()}</Text>
-      <IconButton label="关闭处理结果" icon="x" action={()=>c.inboxResult.set("")}/>
-    </View>;
-  }
-  let body:import("nsh").ViewRef|undefined,lastGroup="",lastCount=0;
-  effect(()=>{
-    const key=active(),count=items().find(i=>i.key===key)?.count||0;
-    if(key===lastGroup&&count>0&&count!==lastCount)reflow(body);
-    lastGroup=key;lastCount=count;
-  });
-  const wide=()=>windowSize().width-(c.visibleSide()?244:0)>=786;
-  return <View style={{flex:1,minHeight:0}}>
-    <If when={c.inboxResult()}><Receipt/></If>
-    <If when={items().length} else={<Empty title={tr("没有待处理的请求","No pending requests")} icon="inbox" detail={tr("需要你回答的问题和审批会出现在这里。","Questions, approvals, and workflow gates appear here.")}/>}>
-    <View style={{flex:1,flexDirection:wide()?"row":"column"}}>
-      <Scroll style={{width:wide()?254:"100%",maxHeight:wide()?"100%":123,borderRightWidth:wide()?1:0,borderBottomWidth:wide()?0:1,borderColor:t().line}} contentStyle={{paddingHorizontal:12,paddingVertical:10,gap:4}}>
-        <If when={wide()}>
-          <View style={{...row,gap:6,paddingHorizontal:6,paddingBottom:8,flexWrap:"wrap"}}>
-            <Kbd>J</Kbd><Kbd>K</Kbd><Text style={muted(11)}>{tr("切换","Nav")}</Text>
-            <Kbd>⌘↵</Kbd><Text style={muted(11)}>{tr("允许","Allow")}</Text>
-            <Kbd>⇧⌘↵</Kbd><Text style={muted(11)}>{tr("同类","Similar")}</Text>
-            <Kbd>R</Kbd><Text style={muted(11)}>{tr("拒绝","Reject")}</Text>
-          </View>
-        </If>
-        <Each of={items()} key={i=>i.key}>{i=>
-          <ActionButton variant="ghost" size="sm" testID={"request-"+i().key} onPress={()=>select(i().key)} selected={active()===i().key}
-      style={[actionLayout.stack, {padding:12,gap:6,backgroundColor:active()===i().key?t().faint:"transparent"}]}>
-            <Text style={{...text(14,530),numberOfLines:wide()?2:1,lineHeight:20}}>{i().count>1?(i().pending<i().count?i().pending+" / "+i().count+" 待答":i().count+" 项")+" · "+i().title:i().title}</Text>
-            <View style={{...row,gap:6}}>
-             <Icon name={i().waiting?"clock_3":i().key.startsWith("mission-")?"git_branch":i().key.startsWith("decision-")?"layers":"inbox"} size={13} color={active()===i().key?t().primary:t().muted}/>
-             <Text style={{...muted(12),numberOfLines:1,flex:1}}>{i().waiting?"等待回复 · ":""}{i().source}</Text>
-            </View>
-          </ActionButton>
-        }</Each>
-      </Scroll>
-      <If when={!items().some(i=>i.key===active())}>
-        <View style={{flex:1,alignItems:"center",justifyContent:"center",gap:14,padding:18}}>
-          <Text style={muted(14)}>{c.inboxResult()?"本组已处理完毕":"原请求已更新或移除"}</Text>
-          <Button id="next-request" label="查看下一项" disabled={c.pending()} action={()=>select(items()[0]?.key||"")}/>
-        </View>
-      </If>
-      <Each of={items().some(i=>i.key===active())?[active()]:[]} key={key=>key}>{key=>
-      <Scroll style={{flex:1,minWidth:0}} contentStyle={{padding:wide()?24:14,paddingTop:12}}>
-      <View ref={v=>body=v} style={{...column,gap:14}}>
-        <Each of={c.elsewhere().filter(i=>key()==="space-"+i.id)} key={p=>p.id}>{p=>
-         <View style={{gap:10}}><View style={{...row,gap:8}}><Icon name="layers"/><Text style={{...text(14,550),flex:1}}>{p().name} · {p().waiting} 项待处理</Text><Button label="进入空间" action={()=>void c.switchSpace(p().id,"inbox")}/></View>
-          <Each of={p().questions||[]} key={q=>[q.session,q.turn,q.id].join("/")}>{q=><Request c={c} q={q()} space={p().id}/>}</Each>
-         </View>
-        }</Each>
-        <If when={(items().find(i=>i.key===key())?.count||0)>1}><StateLine icon="inbox" tone="waiting" title={"同组 "+items().find(i=>i.key===key())?.count+" 项请求"} detail="可逐项处理。追问会保留原请求，等待你的决定。"/></If>
-        <Each of={c.attention().filter(r=>key()==="mission-"+r.id)} key={r=>r.id}>{r=><MissionCard c={c} run={r()} inbox/>}</Each>
-        <Each of={c.coordination().pending.filter(d=>key()==="decision-"+d.id)} key={d=>d.id}>{d=><DecisionCard c={c} item={d()} inbox/>}</Each>
-        <Each of={(c.data().rescues||[]).filter(r=>key()==="rescue-"+r.turn)} key={r=>r.turn}>{r=>
-          <Card style={{padding:16,gap:10}}>
-            <Text style={text(15,550)}>{r().prompt}</Text>
-            <Text style={muted(13)}>{nameOf(r().harness)} · {r().reason}</Text>
-            <Recovery c={c} session={r().session} turn={r().turn} harness={r().harness} target={r().target} access={r().access}/>
-          </Card>
-        }</Each>
-        <Each of={c.data().inbox.filter(q=>requestKey(q)===key())} key={q=>[q.session,q.turn,q.id].join("/")}>{q=><Request c={c} q={q()}/>}</Each>
-        <Each of={c.data().pendingMemory.filter(m=>key()==="memory-"+m.id)} key={m=>m.id}>{m=><PendingMemory c={c} m={m()}/>}</Each>
-        <Each of={c.data().work.inbox.filter(q=>key()===flowKey(q))} key={q=>q.node}>{q=><Human c={c} q={q()}/>}</Each>
-        <Each of={c.decisions().filter(r=>key()==="review-"+r.id)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()} inbox/>}</Each>
-        <Each of={c.data().decisions.filter(g=>key()==="team-"+g.anchor)} key={g=>g.anchor}>{g=>
-          <Card style={{gap:12,padding:16}}><RoundView c={c} g={g()} inbox/></Card>
-        }</Each>
-      </View>
-      </Scroll>
-      }</Each>
-    </View>
-    </If>
-  </View>;
+function formatShortAge(ms: number): string {
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return tr("刚刚", "now");
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  return `${Math.floor(sec / 86400)}d`;
 }
-export function Running(p:Props){
-  const {c}=p;
-  function status(flow:number,paused?:boolean){
-    const d=c.data(),jobs=d.active.filter(j=>j.flow===flow);
-    if(d.worker&&jobs.some(j=>j.state==="running"))return "正在执行";
-    if(jobs.some(j=>j.state==="waiting")||d.work.inbox.some(q=>q.flow===flow)||d.decisions.some(q=>q.flow===flow))return "等待决定";
-    if(paused||jobs.some(j=>j.state==="blocked"))return "已暂停";
-    return d.worker?"排队中":"本地服务已停止";
+
+/**
+ * Global Application-Level Attention Bus Inbox.
+ *
+ * - Two unified lanes: `待我处理` (blocking items only — feeds sidebar & Dock badge)
+ *   and `动态` (completion notifications & auto-handoff receipts with separate unread count).
+ * - Aggregates across ALL workspaces with an explicit workspace filter.
+ * - Zero v1 legacy empty sources (`coordination`, `rescues`, `reviews`, `pendingMemory`, `work.inbox`).
+ */
+export function Inbox(p: Props) {
+  const { c } = p;
+  const lane = c.inboxLane;
+  const workspaceFilter = c.inboxWorkspace;
+  const showHistory = c.inboxShowHistory;
+  const groupBusy = signal(false);
+  const groupTabId = signal<string>("");
+
+  // Switch lane automatically ONLY when an external navigation (e.g. macOS notification press
+  // or inline "Open in Inbox") targets a new item id — never bounce manual tab clicks.
+  let lastAutoNavigatedKey = "";
+  effect(() => {
+    const requested = c.inboxKey();
+    if (!requested || requested === lastAutoNavigatedKey) return;
+    const match = c.attentionItems().find((i) => i.id === requested);
+    if (match) {
+      lastAutoNavigatedKey = requested;
+      const targetLane = match.blocking ? "actionable" : "activity";
+      if (lane() !== targetLane) lane.set(targetLane);
+    }
+  });
+
+  const scopedItems = computed<AttentionItem[]>(() => {
+    const ws = workspaceFilter();
+    const all = c.attentionItems();
+    return ws === "__all__" ? all : all.filter((i) => i.workspace_id === ws);
+  });
+
+  const actionableList = computed<AttentionItem[]>(() =>
+    scopedItems().filter((i) =>
+      i.blocking && (showHistory() ? true : isActionableAttention(i)),
+    ),
+  );
+
+  const activityList = computed<AttentionItem[]>(() =>
+    scopedItems().filter((i) => !i.blocking),
+  );
+
+  const actionableBadge = computed(() =>
+    scopedItems().filter((i) => i.blocking && (i.status === "pending" || i.status === "needs_redo"))
+      .length,
+  );
+  const activityUnread = computed(() =>
+    activityList().filter((i) => i.read_at == null).length,
+  );
+
+  const entries = computed<InboxEntryGroup[]>(() =>
+    lane() === "actionable"
+      ? groupAttentionEntries(actionableList())
+      : activityList().map((item) => ({
+          key: item.id,
+          primary: item,
+          items: [item],
+          isPermissionGroup: false,
+        })),
+  );
+
+  const selectedKey = computed(() => {
+    const list = entries();
+    const req = c.inboxKey();
+    if (req) {
+      const exact = list.find(
+        (g) => g.key === req || g.items.some((item) => item.id === req),
+      );
+      if (exact) return exact.key;
+    }
+    return list[0]?.key ?? "";
+  });
+
+  const activeGroup = computed<InboxEntryGroup | null>(
+    () => entries().find((g) => g.key === selectedKey()) ?? null,
+  );
+
+  function selectEntry(key: string) {
+    if (!key) return;
+    lastAutoNavigatedKey = key;
+    c.inboxResult.set("");
+    c.inboxKey.set(key);
   }
-  return <If when={c.data().work.running.length||c.data().active.some(j=>!j.flow)} else={<Empty title="没有运行中的任务" icon="activity" detail="执行、排队和等待回答的任务会出现在这里。"/>}>
-    <Scroll style={{flex:1}} contentStyle={{padding:28}}>
-      <View style={{...column,gap:10}}>
-        <Each of={c.data().work.running} key={w=>w.flow}>{w=>
-          <Card style={{padding:16,gap:12,...row}}><Icon name="git_branch" color={t().primary}/>
-            <View style={{flex:1,gap:4}}>
-              <Text style={{...text(14,550),numberOfLines:1}}>{w().title}</Text>
-              <Text style={muted()}>工作流 · {status(w().flow,w().paused)}</Text>
-            </View>
-            <If when={c.data().inbox.some(q=>q.flow===w().flow)}><Button label="去处理" action={()=>c.openInbox({turn:c.data().inbox.find(q=>q.flow===w().flow)?.turn})}/></If>
-            <Button label="查看画布" action={()=>{c.switchTo(w().session);c.openFlow(w().flow)}}/>
-          </Card>
-        }</Each>
-        <Each of={c.data().active.filter(j=>!j.flow)} key={j=>j.turn}>{j=>
-          <Card style={{padding:16,gap:12,...row}}>
-            <Icon name={j().outcome==="check"?"terminal":j().harness} size={23}/>
-            <ActionButton variant="ghost" size="sm" onPress={()=>c.openJob(j())}
-      style={[actionLayout.stack, {gap:4,flex:1}]}>
-              <Text style={{...text(14,550),numberOfLines:1}}>{c.data().sessions.find(s=>s.session===j().session)?.title}</Text>
-              <If when={j().staged&&j().preview}><Text style={{...muted(12),numberOfLines:1}}>{j().preview}</Text></If>
-              <Text style={muted()}>{j().slot!=null?letter(j().slot!)+" · ":""}{jobName(j())}{j().task?" · #"+j().task:""} · {!c.data().worker&&j().state==="running"?"本地服务已停止":j().state==="waiting"?pendingLabel(c.data().inbox,j().turn).state:states[j().state]}</Text>
-            </ActionButton>
-            <If when={c.data().inbox.some(q=>q.turn===j().turn)} else={<Button label={"查看"+jobDestination(j())} action={()=>c.openJob(j())}/>}>
-              <Button label={pendingLabel(c.data().inbox,j().turn).action} primary action={()=>c.openInbox({turn:j().turn})}/>
-            </If>
-            <If when={j().staged&&(j().state==="queued"||j().state==="blocked")} else={
-              <Button label={j().state==="queued"||j().state==="blocked"?"取消":"停止"} disabled={c.pending()} action={()=>void c.act("cancel",{id:j().turn})}/>
-            }>
-              <Button label="查看队列" action={()=>{c.switchTo(j().session);c.organizer.set("queue")}}/>
-            </If>
-          </Card>
-        }</Each>
+
+  function stepCursor(dir: "next" | "prev") {
+    const keys = entries().map((e) => e.key);
+    const next = moveInboxCursor(keys, selectedKey() || null, dir);
+    if (next) selectEntry(next);
+  }
+
+  async function resolveActiveShortcut(action: "allow" | "allow_similar" | "deny") {
+    const grp = activeGroup();
+    if (!grp || lane() !== "actionable") return;
+    const target = grp.primary;
+    if (
+      target.kind !== "permission" &&
+      target.kind !== "human_gate" &&
+      target.kind !== "mcp_tool_approval"
+    ) {
+      return;
+    }
+    if (target.status !== "pending" && target.status !== "needs_redo") return;
+    try {
+      const res = await v2AttentionResolve({
+        item_id: target.id,
+        expected_version: target.version,
+        action,
+      });
+      if (!res.conflict) {
+        c.inboxResult.set(
+          action === "allow"
+            ? tr(`已允许 · ${target.title}`, `Allowed · ${target.title}`)
+            : action === "allow_similar"
+              ? tr(`已同类放行 · ${target.title}`, `Allowed similar · ${target.title}`)
+              : tr(`已拒绝 · ${target.title}`, `Denied · ${target.title}`),
+        );
+      }
+    } catch {
+      // Detail view surfaces detailed errors.
+    }
+  }
+
+  async function resolveWholeGroup(grp: InboxEntryGroup, action: "allow" | "deny") {
+    if (groupBusy()) return;
+    groupBusy.set(true);
+    try {
+      let resolved = 0;
+      for (const item of grp.items) {
+        if (item.status !== "pending" && item.status !== "needs_redo") continue;
+        const res = await v2AttentionResolve({
+          item_id: item.id,
+          expected_version: item.version,
+          action,
+        });
+        if (!res.conflict) resolved += 1;
+      }
+      if (resolved > 0) {
+        c.inboxResult.set(
+          action === "allow"
+            ? tr(`已允许本组 ${resolved} 项权限请求`, `Allowed ${resolved} requests in group`)
+            : tr(`已拒绝本组 ${resolved} 项权限请求`, `Denied ${resolved} requests in group`),
+        );
+      }
+    } finally {
+      groupBusy.set(false);
+    }
+  }
+
+  effect(() => {
+    if (c.page() !== "inbox" || c.launcher()) return;
+    return keymap.bind(
+      {
+        j: () => stepCursor("next"),
+        down: () => stepCursor("next"),
+        k: () => stepCursor("prev"),
+        up: () => stepCursor("prev"),
+        "mod+enter": () => void resolveActiveShortcut("allow"),
+        "mod+shift+enter": () => void resolveActiveShortcut("allow_similar"),
+        r: () => void resolveActiveShortcut("deny"),
+        escape: () => c.inboxResult.set(""),
+      },
+      { when: "notEditing" },
+    );
+  });
+
+  const wide = () => windowSize().width - (c.visibleSide() ? 244 : 0) >= 786;
+
+  function ReceiptBanner() {
+    const appear = reveal(140, 3);
+    return (
+      <View
+        style={{
+          ...row,
+          ...appear(),
+          paddingHorizontal: 20,
+          paddingVertical: 6,
+          gap: 8,
+          borderBottomWidth: 1,
+          borderColor: t().line,
+        }}
+      >
+        <Icon name="check" size={14} color={t().success} />
+        <Text style={{ ...muted(13), flex: 1, numberOfLines: 1 }}>{c.inboxResult()}</Text>
+        <IconButton
+          label={tr("关闭处理结果", "Dismiss receipt")}
+          icon="x"
+          action={() => c.inboxResult.set("")}
+        />
       </View>
-    </Scroll>
-  </If>;
+    );
+  }
+
+  const actionableTabLabel = () =>
+    actionableBadge() > 0
+      ? tr(`待我处理 · ${actionableBadge()}`, `Action Needed · ${actionableBadge()}`)
+      : tr("待我处理", "Action Needed");
+  const activityTabLabel = () =>
+    activityUnread() > 0
+      ? tr(`动态 · ${activityUnread()}`, `Activity · ${activityUnread()}`)
+      : tr("动态", "Activity");
+
+  return (
+    <View testID="inbox-root" style={{ flex: 1, minHeight: 0 }}>
+      <If when={c.inboxResult()}>
+        <ReceiptBanner />
+      </If>
+
+      <View style={{ flex: 1, minHeight: 0, flexDirection: wide() ? "row" : "column" }}>
+        {/* Left Master List Pane — serene full-height source list with single hairline divider */}
+        <View
+          style={{
+            width: wide() ? 320 : "100%",
+            maxHeight: wide() ? "100%" : 228,
+            borderRightWidth: wide() ? 1 : 0,
+            borderBottomWidth: wide() ? 0 : 1,
+            borderColor: t().line,
+            flexDirection: "column",
+          }}
+        >
+          {/* Clean single-row Lane Switcher — parent workspace filter lives in the macOS window toolbar */}
+          <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 10 }}>
+            <Segments
+              id="inbox-lane-tabs"
+              label={tr("收件箱分栏", "Inbox lanes")}
+              tabs
+              compact
+              selected={lane() === "actionable" ? 0 : 1}
+              testId={(i) => (i === 0 ? "inbox-tab-actionable" : "inbox-tab-activity")}
+              options={[actionableTabLabel(), activityTabLabel()]}
+              change={(i) => {
+                lane.set(i === 0 ? "actionable" : "activity");
+                lastAutoNavigatedKey = "";
+                c.inboxKey.set("");
+                c.inboxResult.set("");
+              }}
+            />
+          </View>
+
+          <View style={{ height: 1, backgroundColor: t().line }} />
+
+          <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 8, paddingVertical: 8, gap: 2 }}>
+            <If
+              when={entries().length > 0}
+              else={
+                <View style={{ paddingVertical: 36, paddingHorizontal: 16, gap: 8, alignItems: "center" }}>
+                  <Icon name="inbox" size={20} color={t().muted} />
+                  <Text style={muted(13, 500)}>
+                    {lane() === "actionable"
+                      ? tr("暂无待处理项", "All caught up")
+                      : tr("暂无动态通知", "No recent activity")}
+                  </Text>
+                </View>
+              }
+            >
+              <Each of={entries()} key={(e) => e.key}>
+                {(entry) => {
+                  const isSel = () => selectedKey() === entry().key;
+                  const head = () => entry().primary;
+                  const unread = () => !head().blocking && head().read_at == null;
+                  const askingNow = () =>
+                    head().messages.some((m) => m.status === "running" || m.status === "queued");
+                  const rowTitle = () => {
+                    const it = head();
+                    if (!it.blocking && it.summary_state === "ready" && it.summary?.headline) {
+                      return it.summary.headline;
+                    }
+                    if (!it.blocking && it.summary_state === "failed") {
+                      return tr(
+                        `摘要生成失败 · ${it.thread_title}`,
+                        `Summary failed · ${it.thread_title}`,
+                      );
+                    }
+                    return it.title;
+                  };
+                  const statusNote = () => {
+                    const it = head();
+                    if (entry().items.length > 1) {
+                      return tr(`${entry().items.length} 项权限待决定`, `${entry().items.length} permissions`);
+                    }
+                    if (askingNow()) return tr("追问中", "Asking");
+                    if (it.status === "needs_redo") return tr("需重新确认", "Needs redo");
+                    if (it.status === "expired") return tr("已过期", "Expired");
+                    if (it.status === "resolved") return tr("已处理", "Resolved");
+                    if (!it.blocking && it.summary_state === "failed") return tr("摘要失败", "Summary failed");
+                    if (!it.blocking && it.summary_state === "summarizing") return tr("生成摘要中", "Summarizing");
+                    const askCount = it.messages.length;
+                    return askCount > 0
+                      ? `${kindLabel(it.kind)} · ${tr(`${askCount} 条追问`, `${askCount} Q&A`)}`
+                      : kindLabel(it.kind);
+                  };
+                  return (
+                    <ActionButton
+                      variant="ghost"
+                      size="sm"
+                      testID={"inbox-row-" + entry().key}
+                      selected={isSel()}
+                      onPress={() => {
+                        groupTabId.set("");
+                        selectEntry(entry().key);
+                      }}
+                      style={[
+                        actionLayout.stack,
+                        {
+                          paddingHorizontal: 10,
+                          paddingVertical: 9,
+                          borderRadius: radii.field,
+                          borderWidth: 1,
+                          borderColor: isSel() ? t().line : "transparent",
+                          backgroundColor: isSel() ? t().selected : "transparent",
+                        },
+                      ]}
+                    >
+                      <View style={{ ...row, gap: 10, width: "100%", alignItems: "flex-start" }}>
+                        <View style={{ width: 18, alignItems: "center", paddingTop: 2 }}>
+                          <Icon
+                            name={head().agent_id || "inbox"}
+                            size={15}
+                            color={isSel() ? t().ink : t().copy}
+                          />
+                        </View>
+                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                          <View style={{ ...row, gap: 6, width: "100%", alignItems: "center" }}>
+                            <Text style={{ ...muted(11.5, 400), flex: 1, numberOfLines: 1 }}>
+                              {`${head().workspace_name} · ${head().thread_title}`}
+                            </Text>
+                            <Text style={muted(11, 400)}>{formatShortAge(head().updated_at)}</Text>
+                            <If when={unread()}>
+                              <View
+                                accessibilityLabel={tr("未读", "Unread")}
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: radii.round,
+                                  backgroundColor: t().primary,
+                                }}
+                              />
+                            </If>
+                          </View>
+                          <Text
+                            style={{
+                              ...text(13, unread() || isSel() ? 600 : 400),
+                              lineHeight: 18,
+                              numberOfLines: 2,
+                            }}
+                          >
+                            {rowTitle()}
+                          </Text>
+                          <View style={{ ...row, gap: 6, alignItems: "center", paddingTop: 1 }}>
+                            <View
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: radii.round,
+                                backgroundColor: kindAccentColor(head()),
+                              }}
+                            />
+                            <Text style={{ ...muted(11.5, 400), numberOfLines: 1 }}>
+                              {statusNote()}
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+                    </ActionButton>
+                  );
+                }}
+              </Each>
+            </If>
+          </Scroll>
+        </View>
+
+        {/* Right Detail Pane */}
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column" }}>
+          <If
+            when={activeGroup()}
+            else={
+              <Empty
+                title={
+                  lane() === "actionable"
+                    ? tr("没有待处理的请求", "No pending requests")
+                    : tr("暂无运行动态", "No activity yet")
+                }
+                icon="inbox"
+                detail={
+                  lane() === "actionable"
+                    ? tr(
+                        "并行会话中的权限确认、执行者提问、工作流审批和接力确认都会汇总到这里，你可以直接处理而不必切换会话。",
+                        "Permissions, agent questions, workflow gates, and failover offers from all parallel sessions appear here.",
+                      )
+                    : tr(
+                        "会话完成后的结构化结果摘要和自动接力回执会展示在这里。",
+                        "Structured model summaries of finished runs and automatic handoff receipts appear here.",
+                      )
+                }
+              />
+            }
+          >
+            {(grp) => {
+              const activeItem = () =>
+                grp().items.find((it) => it.id === groupTabId()) ?? grp().items[0];
+              return (
+                <View style={{ flex: 1, minHeight: 0, flexDirection: "column" }}>
+                  {/* Grouped Multi-Permission Bar — clean switcher tabs + secondary batch actions (1 primary CTA per viewport) */}
+                  <If when={grp().items.length > 1}>
+                    <View
+                      style={{
+                        borderBottomWidth: 1,
+                        borderColor: t().line,
+                        paddingHorizontal: wide() ? 32 : 16,
+                        paddingVertical: 10,
+                        backgroundColor: t().fill,
+                      }}
+                    >
+                      <View style={{ width: "100%", maxWidth: 680, alignSelf: "center", gap: 8 }}>
+                        <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: radii.round,
+                              backgroundColor: t().warning,
+                            }}
+                          />
+                          <Text style={{ ...text(12.5, 500, t().ink), flex: 1 }}>
+                            {tr(
+                              `同一次运行 · ${grp().items.length} 项待审批权限`,
+                              `Same run · ${grp().items.length} pending permissions`,
+                            )}
+                          </Text>
+                          <ActionButton
+                            variant="outline"
+                            size="xs"
+                            testID="inbox-group-allow-all"
+                            disabled={groupBusy()}
+                            onPress={() => void resolveWholeGroup(grp(), "allow")}
+                            style={{ backgroundColor: t().raised }}
+                          >
+                            {tr("全部允许", "Allow All")}
+                          </ActionButton>
+                          <ActionButton
+                            variant="outline"
+                            size="xs"
+                            testID="inbox-group-deny-all"
+                            disabled={groupBusy()}
+                            onPress={() => void resolveWholeGroup(grp(), "deny")}
+                            style={{ borderColor: t().danger + "55" }}
+                          >
+                            <Text style={text(12, 500, t().danger)}>
+                              {tr("全部拒绝", "Deny All")}
+                            </Text>
+                          </ActionButton>
+                        </View>
+                        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+                          <Each of={grp().items} key={(it) => it.id}>
+                            {(it, idx) => {
+                              const currentTab = () => activeItem()?.id === it().id;
+                              return (
+                                <ActionButton
+                                  variant="ghost"
+                                  size="xs"
+                                  selected={currentTab()}
+                                  testID={"inbox-group-tab-" + it().id}
+                                  onPress={() => groupTabId.set(it().id)}
+                                  style={[
+                                    actionLayout.row,
+                                    {
+                                      ...row,
+                                      gap: 6,
+                                      paddingHorizontal: 10,
+                                      height: 26,
+                                      borderRadius: radii.field,
+                                      borderWidth: 1,
+                                      borderColor: currentTab() ? t().primary : t().line,
+                                      backgroundColor: currentTab() ? t().raised : "transparent",
+                                      maxWidth: 280,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      ...text(12, currentTab() ? 500 : 400, currentTab() ? t().ink : t().muted),
+                                      numberOfLines: 1,
+                                    }}
+                                  >
+                                    {`${idx() + 1}. ${it().title}`}
+                                  </Text>
+                                </ActionButton>
+                              );
+                            }}
+                          </Each>
+                        </View>
+                      </View>
+                    </View>
+                  </If>
+
+                  <If when={activeItem()}>
+                    {(it) => (
+                      <AttentionDetail
+                        c={c}
+                        item={it()}
+                        wide={wide()}
+                        onResolved={(msg) => c.inboxResult.set(msg)}
+                      />
+                    )}
+                  </If>
+                </View>
+              );
+            }}
+          </If>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+export function Running(p: Props) {
+  const { c } = p;
+  function status(flow: number, paused?: boolean) {
+    const d = c.data(),
+      jobs = d.active.filter((j) => j.flow === flow);
+    if (d.worker && jobs.some((j) => j.state === "running")) return tr("正在执行", "Running");
+    if (
+      jobs.some((j) => j.state === "waiting") ||
+      d.work.inbox.some((q) => q.flow === flow) ||
+      d.decisions.some((q) => q.flow === flow)
+    )
+      return tr("等待决定", "Waiting");
+    if (paused || jobs.some((j) => j.state === "blocked")) return tr("已暂停", "Paused");
+    return d.worker ? tr("排队中", "Queued") : tr("本地服务已停止", "Daemon stopped");
+  }
+  return (
+    <If
+      when={c.data().work.running.length || c.data().active.some((j) => !j.flow)}
+      else={
+        <Empty
+          title={tr("没有运行中的任务", "No running tasks")}
+          icon="activity"
+          detail={tr(
+            "执行、排队和等待回答的任务会出现在这里。",
+            "Active, queued, and waiting runs appear here.",
+          )}
+        />
+      }
+    >
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 28 }}>
+        <View style={{ ...column, gap: 10 }}>
+          <Each of={c.data().work.running} key={(w) => w.flow}>
+            {(w) => (
+              <Card style={{ padding: 16, gap: 12, ...row }}>
+                <Icon name="git_branch" color={t().primary} />
+                <View style={{ flex: 1, gap: 4 }}>
+                  <Text style={{ ...text(14, 550), numberOfLines: 1 }}>{w().title}</Text>
+                  <Text style={muted()}>
+                    {tr("工作流", "Workflow")} · {status(w().flow, w().paused)}
+                  </Text>
+                </View>
+                <If when={c.data().inbox.some((q) => q.flow === w().flow)}>
+                  <Button
+                    label={tr("去处理", "Review")}
+                    action={() =>
+                      c.openInbox({ turn: c.data().inbox.find((q) => q.flow === w().flow)?.turn })
+                    }
+                  />
+                </If>
+                <Button
+                  label={tr("查看画布", "Canvas")}
+                  action={() => {
+                    c.switchTo(w().session);
+                    c.openFlow(w().flow);
+                  }}
+                />
+              </Card>
+            )}
+          </Each>
+          <Each of={c.data().active.filter((j) => !j.flow)} key={(j) => j.turn}>
+            {(j) => (
+              <Card style={{ padding: 16, gap: 12, ...row }}>
+                <Icon name={j().outcome === "check" ? "terminal" : j().harness} size={23} />
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => c.openJob(j())}
+                  style={[actionLayout.stack, { gap: 4, flex: 1 }]}
+                >
+                  <Text style={{ ...text(14, 550), numberOfLines: 1 }}>
+                    {c.data().sessions.find((s) => s.session === j().session)?.title}
+                  </Text>
+                  <If when={j().staged && j().preview}>
+                    <Text style={{ ...muted(12), numberOfLines: 1 }}>{j().preview}</Text>
+                  </If>
+                  <Text style={muted()}>
+                    {j().slot != null ? letter(j().slot!) + " · " : ""}
+                    {jobName(j())}
+                    {j().task ? " · #" + j().task : ""} ·{" "}
+                    {!c.data().worker && j().state === "running"
+                      ? tr("本地服务已停止", "Daemon stopped")
+                      : j().state === "waiting"
+                        ? pendingLabel(c.data().inbox, j().turn).state
+                        : states[j().state]}
+                  </Text>
+                </ActionButton>
+                <If
+                  when={c.data().inbox.some((q) => q.turn === j().turn)}
+                  else={
+                    <Button
+                      label={tr("查看", "Open") + jobDestination(j())}
+                      action={() => c.openJob(j())}
+                    />
+                  }
+                >
+                  <Button
+                    label={pendingLabel(c.data().inbox, j().turn).action}
+                    primary
+                    action={() => c.openInbox({ turn: j().turn })}
+                  />
+                </If>
+                <If
+                  when={j().staged && (j().state === "queued" || j().state === "blocked")}
+                  else={
+                    <Button
+                      label={
+                        j().state === "queued" || j().state === "blocked"
+                          ? tr("取消", "Cancel")
+                          : tr("停止", "Stop")
+                      }
+                      disabled={c.pending()}
+                      action={() => void c.act("cancel", { id: j().turn })}
+                    />
+                  }
+                >
+                  <Button
+                    label={tr("查看队列", "Queue")}
+                    action={() => {
+                      c.switchTo(j().session);
+                      c.organizer.set("queue");
+                    }}
+                  />
+                </If>
+              </Card>
+            )}
+          </Each>
+        </View>
+      </Scroll>
+    </If>
+  );
 }

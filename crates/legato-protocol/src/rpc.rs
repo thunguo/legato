@@ -4,13 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AgentAuthEvent, AgentBinding, AgentInfo, AgentSelection, Approval, ApprovalStatus,
-    AutoRoutingConfig, DaemonStatus, DiffFile, EntityReference, ExecutionSlot, ExternalEditor,
-    FailoverOfferEvent, FilePatchPick, ForgeKind, FuseStrategy, GatewayStatus, GatewayWireProtocol,
-    HandoffReceipt, IsolationMode, LocalEngineInfo, Message, MessageSearchHit, NodeStatus, Patch,
-    Project, ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, ReviewComment,
-    RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run,
-    RunNode, RunShape, RunStatus, SetupAction, SetupEvent, SetupPtyOutputEvent, SlotCooldownInfo,
+    AgentAuthEvent, AgentBinding, AgentInfo, AgentSelection, AttentionDecisionAction,
+    AttentionItem, AttentionLane, AttentionMessage, AttentionStatus, AutoRoutingConfig,
+    DaemonStatus, DiffFile, EntityReference, ExecutionSlot, ExternalEditor, FailoverOfferEvent,
+    FilePatchPick, ForgeKind, FuseStrategy, GatewayStatus, GatewayWireProtocol, HandoffReceipt,
+    IsolationMode, LocalEngineInfo, Message, MessageSearchHit, NodeStatus, Patch, PermissionMode,
+    Project,
+    ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, ReviewComment, RoutingGroupInfo,
+    RoutingMemberInfo, RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run, RunNode,
+    RunShape, RunStatus, SetupAction, SetupEvent, SetupPtyOutputEvent, SlotCooldownInfo,
     SnapshotSummary, TerminalBlock, TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate,
     Workspace, WorkspaceMode,
 };
@@ -78,6 +80,7 @@ impl RpcResponse {
 /// Unidirectional server -> client real-time push event (zero polling).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum PushEvent {
     DaemonStatus(DaemonStatus),
     ThreadUpdated(Thread),
@@ -87,7 +90,8 @@ pub enum PushEvent {
     RunDelta(RunDeltaEvent),
     HandoffPrepared(HandoffReceipt),
     PatchUpdated(Patch),
-    ApprovalChanged(Approval),
+    AttentionChanged(AttentionItem),
+    AttentionMessageAdded(AttentionMessage),
     AgentStatusChanged(AgentInfo),
     AgentSetupProgress(SetupEvent),
     AgentAuthUpdated(AgentAuthEvent),
@@ -211,7 +215,7 @@ pub struct ThreadSnapshot {
     pub runs: Vec<Run>,
     pub nodes: Vec<RunNode>,
     pub patches: Vec<Patch>,
-    pub approvals: Vec<Approval>,
+    pub attention_items: Vec<AttentionItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +239,8 @@ pub struct RunStartParams {
     pub agents: Vec<AgentSelection>,
     #[serde(default)]
     pub isolation_mode: IsolationMode,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub workflow_yaml: Option<String>,
     #[serde(default)]
@@ -260,36 +266,119 @@ pub struct RunCancelResult {
     pub status: RunStatus,
 }
 
+// ---------------------------------------------------------------------------
+// Application-Level Attention Bus & Reliable Replay RPCs
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ApprovalListParams {
+pub struct AttentionListParams {
     #[serde(default)]
-    pub status: Option<ApprovalStatus>,
+    pub lane: Option<AttentionLane>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<AttentionStatus>,
+    #[serde(default)]
+    pub include_resolved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalListResult {
-    pub approvals: Vec<Approval>,
+pub struct AttentionListResult {
+    pub items: Vec<AttentionItem>,
+    pub actionable_count: usize,
+    pub unread_activity_count: usize,
+    pub latest_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalResolveParams {
-    pub approval_id: String,
-    pub approve: bool,
+pub struct AttentionGetParams {
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionResolveParams {
+    pub item_id: String,
+    pub expected_version: i64,
+    pub client_request_id: String,
+    pub action: AttentionDecisionAction,
     #[serde(default)]
-    pub approve_similar_in_thread: bool,
+    pub selected_option_ids: Vec<String>,
     #[serde(default)]
-    pub comment: Option<String>,
+    pub answer_text: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
     #[serde(default)]
     pub chosen_node_id: Option<String>,
+    #[serde(default)]
+    pub decided_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalResolveResult {
-    pub approval: Approval,
+pub struct AttentionResolveResult {
+    pub item: AttentionItem,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub idempotent_replay: bool,
     #[serde(default)]
     pub auto_resolved_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionAskParams {
+    pub item_id: String,
+    pub expected_version: i64,
+    pub client_request_id: String,
+    pub question: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionAskResult {
+    pub item: AttentionItem,
+    pub message: Option<AttentionMessage>,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionMarkReadParams {
+    pub item_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionMarkReadResult {
+    pub updated_count: usize,
+    pub unread_activity_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionRetrySummaryParams {
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EventsReplayParams {
+    pub since_seq: u64,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequencedPushEvent {
+    pub seq: u64,
+    pub event: PushEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsReplayResult {
+    pub events: Vec<SequencedPushEvent>,
+    pub latest_seq: u64,
+    pub oldest_seq: u64,
+    pub needs_snapshot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

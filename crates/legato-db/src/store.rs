@@ -3,11 +3,14 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use legato_protocol::{
-    Approval, ApprovalKind, ApprovalStatus, ErrorCode, IsolationMode, Message, MessageRole,
-    MessageSearchHit, NodeKind, NodeStatus, Patch, PatchApplyStatus, PatchFileSummary, Project,
+    AttentionAskMode, AttentionAskParams, AttentionAskStatus, AttentionDecision, AttentionItem,
+    AttentionKind, AttentionLane, AttentionListParams, AttentionMessage, AttentionOption,
+    AttentionResolveParams, AttentionStatus, AttentionSummary, AttentionSummaryState, ErrorCode,
+    EventsReplayResult, IsolationMode, Message, MessageRole, MessageSearchHit, NodeKind,
+    NodeStatus, NoteDeliveryMode, Patch, PatchApplyStatus, PatchFileSummary, Project, PushEvent,
     ReviewComment, RpcError, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape,
-    RunStatus, SnapshotSummary, Thread, VerificationStatus, WorkflowRecord, Workspace,
-    WorkspaceMode,
+    RunStatus, SequencedPushEvent, SnapshotSummary, Thread, VerificationStatus, WorkflowRecord,
+    Workspace, WorkspaceMode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,82 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
+const MAX_RETAINED_PUSH_EVENTS: i64 = 10_000;
+
+/// Input descriptor for creating a new `AttentionItem` via `AttentionBus::raise`.
+#[derive(Debug, Clone)]
+pub struct NewAttentionItem {
+    pub kind: AttentionKind,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub slot_key: Option<String>,
+    pub slot_label: Option<String>,
+    pub group_key: Option<String>,
+    pub title: String,
+    pub question: String,
+    pub consequence: String,
+    pub evidence_json: String,
+    pub options: Vec<AttentionOption>,
+    pub original_input: String,
+    pub summary: Option<AttentionSummary>,
+    pub summary_state: AttentionSummaryState,
+    pub resolver_ref: Option<String>,
+}
+
+/// Persisted outbox row for durable decision delivery.
+#[derive(Debug, Clone)]
+pub struct AttentionOutboxEntry {
+    pub id: String,
+    pub item_id: String,
+    pub item_version: i64,
+    pub client_request_id: String,
+    pub payload_json: String,
+    pub status: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub delivered_at: Option<i64>,
+}
+
+/// Result of atomically recording a user resolve decision into `attention_items` + `attention_outbox`.
+#[derive(Debug, Clone)]
+pub enum BeginResolveOutcome {
+    Accepted {
+        item: AttentionItem,
+        outbox_id: String,
+        decision: AttentionDecision,
+    },
+    IdempotentReplay {
+        item: AttentionItem,
+        outbox_id: String,
+        outbox_status: String,
+    },
+    Conflict {
+        latest_item: AttentionItem,
+    },
+}
+
+/// Result of atomically recording a follow-up ask question on an `AttentionItem`.
+#[derive(Debug, Clone)]
+pub enum CreateAskOutcome {
+    Created {
+        item: AttentionItem,
+        message: AttentionMessage,
+    },
+    IdempotentReplay {
+        item: AttentionItem,
+        message: AttentionMessage,
+    },
+    Conflict {
+        latest_item: AttentionItem,
+    },
+}
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -73,10 +152,158 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        Self::migrate_before_schema(&conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::migrate_legacy_approvals(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Upgrade existing SQLite databases in-place before running `SCHEMA_SQL`.
+    fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
+        // 1. Add nullable `tag` column to `messages` for follow-up Q&A badges without polluting `last_assistant_agent`.
+        let has_messages: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_messages {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !cols.iter().any(|c| c == "tag") {
+                conn.execute("ALTER TABLE messages ADD COLUMN tag TEXT", [])?;
+            }
+        }
+
+        // 2. Make `events.run_id` and `events.thread_id` nullable so global PushEvents can persist seqs cleanly.
+        let has_events: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='events')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_events {
+            let mut stmt = conn.prepare("PRAGMA table_info(events)")?;
+            let mut run_id_notnull = false;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?)))? {
+                if let Ok((name, notnull)) = row
+                    && name == "run_id"
+                    && notnull != 0
+                {
+                    run_id_notnull = true;
+                }
+            }
+            drop(stmt);
+            if run_id_notnull {
+                conn.pragma_update(None, "foreign_keys", "OFF")?;
+                conn.execute_batch(
+                    "BEGIN TRANSACTION;
+                     CREATE TABLE events_v2 (
+                         seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                         run_id       TEXT REFERENCES runs(id) ON DELETE CASCADE,
+                         node_id      TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+                         thread_id    TEXT REFERENCES threads(id) ON DELETE CASCADE,
+                         event_type   TEXT NOT NULL,
+                         payload_json TEXT NOT NULL,
+                         created_at   INTEGER NOT NULL
+                     );
+                     INSERT INTO events_v2 (seq, run_id, node_id, thread_id, event_type, payload_json, created_at)
+                     SELECT seq, run_id, node_id, thread_id, event_type, payload_json, created_at FROM events;
+                     DROP TABLE events;
+                     ALTER TABLE events_v2 RENAME TO events;
+                     CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
+                     CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(event_type, seq ASC);
+                     COMMIT;",
+                )?;
+                conn.pragma_update(None, "foreign_keys", "ON")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Migrate any rows from legacy `approvals` table into `attention_items`, then drop `approvals`
+    /// so Legato maintains strictly one authoritative Inbox data source.
+    fn migrate_legacy_approvals(conn: &Connection) -> DbResult<()> {
+        let has_approvals: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='approvals')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_approvals {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "BEGIN TRANSACTION;
+             INSERT OR IGNORE INTO attention_items (
+                 id, kind, blocking, status, version,
+                 workspace_id, workspace_name, thread_id, thread_title,
+                 run_id, node_id, agent_id, slot_key, slot_label, group_key,
+                 title, question, consequence, evidence_json, options_json,
+                 original_input, summary_json, summary_state, summary_error,
+                 decision_json, decided_by, delivery_state, delivery_error,
+                 resolver_ref, expire_reason, last_client_request_id, read_at,
+                 created_at, updated_at
+             )
+             SELECT
+                 a.id,
+                 a.kind,
+                 1,
+                 CASE a.status
+                     WHEN 'approved' THEN 'resolved'
+                     WHEN 'rejected' THEN 'resolved'
+                     WHEN 'expired' THEN 'expired'
+                     ELSE 'pending'
+                 END,
+                 1,
+                 t.workspace_id,
+                 COALESCE(w.name, a.workspace_label),
+                 a.thread_id,
+                 COALESCE(t.title, ''),
+                 a.run_id,
+                 a.node_id,
+                 r.primary_agent_id,
+                 NULL,
+                 NULL,
+                 a.run_id,
+                 a.title,
+                 a.summary,
+                 '',
+                 a.payload_json,
+                 '[]',
+                 COALESCE(r.prompt, ''),
+                 NULL,
+                 'none',
+                 NULL,
+                 a.decision_json,
+                 a.decided_by,
+                 CASE a.status
+                     WHEN 'approved' THEN 'delivered'
+                     WHEN 'rejected' THEN 'delivered'
+                     ELSE 'none'
+                 END,
+                 NULL,
+                 a.node_id,
+                 CASE WHEN a.status = 'expired' THEN 'migrated_expired' ELSE NULL END,
+                 NULL,
+                 a.resolved_at,
+                 a.created_at,
+                 COALESCE(a.resolved_at, a.created_at)
+             FROM approvals a
+             JOIN threads t ON t.id = a.thread_id
+             LEFT JOIN workspaces w ON w.id = t.workspace_id
+             LEFT JOIN runs r ON r.id = a.run_id;
+             DROP TABLE approvals;
+             COMMIT;",
+        )?;
+        Ok(())
     }
 
     fn lock(&self) -> DbResult<std::sync::MutexGuard<'_, Connection>> {
@@ -354,6 +581,20 @@ impl Store {
         agent_id: Option<&str>,
         content_md: &str,
     ) -> DbResult<Message> {
+        self.append_tagged_message(thread_id, run_id, node_id, role, agent_id, content_md, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_tagged_message(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        role: MessageRole,
+        agent_id: Option<&str>,
+        content_md: &str,
+        tag: Option<&str>,
+    ) -> DbResult<Message> {
         let conn = self.lock()?;
         let now = now_ms();
         let msg = Message {
@@ -364,11 +605,12 @@ impl Store {
             role,
             agent_id: agent_id.map(str::to_owned),
             content_md: content_md.to_owned(),
+            tag: tag.map(str::to_owned),
             created_at: now,
         };
         conn.execute(
-            "INSERT INTO messages (id, thread_id, run_id, node_id, role, agent_id, content_md, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (id, thread_id, run_id, node_id, role, agent_id, content_md, tag, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 msg.id,
                 msg.thread_id,
@@ -377,6 +619,7 @@ impl Store {
                 enum_to_str(&msg.role)?,
                 msg.agent_id,
                 msg.content_md,
+                msg.tag,
                 msg.created_at,
             ],
         )?;
@@ -390,7 +633,7 @@ impl Store {
     pub fn list_messages(&self, thread_id: &str) -> DbResult<Vec<Message>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, run_id, node_id, role, agent_id, content_md, created_at
+            "SELECT id, thread_id, run_id, node_id, role, agent_id, content_md, tag, created_at
              FROM messages WHERE thread_id = ?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt
@@ -404,7 +647,7 @@ impl Store {
         let agent = conn
             .query_row(
                 "SELECT agent_id FROM messages
-                 WHERE thread_id = ?1 AND role = 'assistant' AND agent_id IS NOT NULL
+                 WHERE thread_id = ?1 AND role = 'assistant' AND agent_id IS NOT NULL AND tag IS NULL
                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 params![thread_id],
                 |row| row.get::<_, String>(0),
@@ -803,6 +1046,118 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Return the highest persisted sequence number in `events` (0 if empty).
+    pub fn max_event_seq(&self) -> DbResult<u64> {
+        let conn = self.lock()?;
+        let max_seq: Option<i64> =
+            conn.query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
+        Ok(max_seq.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+    }
+
+    /// Persist a durable `PushEvent` with a monotonic database-backed sequence number for `events.replay`.
+    pub fn persist_push_event(
+        &self,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        thread_id: Option<&str>,
+        event: &PushEvent,
+    ) -> DbResult<u64> {
+        let payload = serde_json::to_string(event)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO events (run_id, node_id, thread_id, event_type, payload_json, created_at)
+             VALUES (?1, ?2, ?3, 'push_event', ?4, ?5)",
+            params![run_id, node_id, thread_id, payload, now_ms()],
+        )?;
+        let seq_i64 = conn.last_insert_rowid();
+        // Keep the replay buffer bounded while preserving recent durable push history.
+        if seq_i64 > MAX_RETAINED_PUSH_EVENTS && seq_i64 % 500 == 0 {
+            let cutoff = seq_i64 - MAX_RETAINED_PUSH_EVENTS;
+            let _ = conn.execute(
+                "DELETE FROM events WHERE event_type = 'push_event' AND seq <= ?1",
+                params![cutoff],
+            );
+        }
+        Ok(u64::try_from(seq_i64).unwrap_or(0))
+    }
+
+    /// Replay persisted `PushEvent` frames strictly after `since_seq`.
+    /// Sets `needs_snapshot = true` if the gap exceeds retained history or `limit`.
+    pub fn replay_push_events(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> DbResult<EventsReplayResult> {
+        let conn = self.lock()?;
+        let latest_seq: u64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE event_type = 'push_event'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| u64::try_from(v).unwrap_or(0))?;
+        let oldest_seq: u64 = conn
+            .query_row(
+                "SELECT COALESCE(MIN(seq), 0) FROM events WHERE event_type = 'push_event'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| u64::try_from(v).unwrap_or(0))?;
+
+        if latest_seq == 0 || since_seq >= latest_seq {
+            return Ok(EventsReplayResult {
+                events: Vec::new(),
+                latest_seq,
+                oldest_seq,
+                needs_snapshot: false,
+            });
+        }
+
+        // If the client's cursor fell behind the oldest retained push event (and oldest_seq > 1),
+        // or since_seq == 0 with more events than `limit`, instruct client to fall back to snapshot.
+        if oldest_seq > 1 && since_seq + 1 < oldest_seq {
+            return Ok(EventsReplayResult {
+                events: Vec::new(),
+                latest_seq,
+                oldest_seq,
+                needs_snapshot: true,
+            });
+        }
+
+        let capped = limit.clamp(1, 2000);
+        let since_i64 = i64::try_from(since_seq).unwrap_or(i64::MAX);
+        let query_limit = i64::try_from(capped + 1).unwrap_or(2001);
+        let mut stmt = conn.prepare(
+            "SELECT seq, payload_json
+             FROM events
+             WHERE event_type = 'push_event' AND seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let mut events = Vec::new();
+        for row in stmt.query_map(params![since_i64, query_limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (seq_i64, payload) = row?;
+            if let Ok(event) = serde_json::from_str::<PushEvent>(&payload) {
+                events.push(SequencedPushEvent {
+                    seq: u64::try_from(seq_i64).unwrap_or(0),
+                    event,
+                });
+            }
+        }
+        let needs_snapshot = events.len() > capped;
+        if needs_snapshot {
+            events.truncate(capped);
+        }
+        Ok(EventsReplayResult {
+            events,
+            latest_seq,
+            oldest_seq,
+            needs_snapshot,
+        })
+    }
+
     pub fn update_run_base_snapshot(&self, run_id: &str, snapshot_id: &str) -> DbResult<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -1139,149 +1494,623 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
-    // Approvals (Unified Inbox — Idempotent State Transition)
+    // Global Attention Bus (`attention_items`, `attention_messages`, `attention_outbox`)
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_approval(
-        &self,
-        run_id: &str,
-        node_id: Option<&str>,
-        thread_id: &str,
-        kind: ApprovalKind,
-        title: &str,
-        summary: &str,
-        workspace_label: &str,
-        payload_json: &str,
-    ) -> DbResult<Approval> {
+    pub fn create_attention_item(&self, input: NewAttentionItem) -> DbResult<AttentionItem> {
         let conn = self.lock()?;
-        let approval = Approval {
-            id: new_id("appr"),
-            run_id: run_id.to_owned(),
-            node_id: node_id.map(str::to_owned),
-            thread_id: thread_id.to_owned(),
-            kind,
-            title: title.to_owned(),
-            summary: summary.to_owned(),
-            workspace_label: workspace_label.to_owned(),
-            payload_json: payload_json.to_owned(),
-            status: ApprovalStatus::Pending,
-            decision_json: None,
-            decided_by: None,
-            created_at: now_ms(),
-            resolved_at: None,
+        let now = now_ms();
+        let blocking = input.kind.is_blocking();
+        let status = if blocking {
+            AttentionStatus::Pending
+        } else {
+            AttentionStatus::Unread
         };
+        let id = new_id("attn");
+        let options_json = serde_json::to_string(&input.options)?;
+        let summary_json = input
+            .summary
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         conn.execute(
-            "INSERT INTO approvals (
-                id, run_id, node_id, thread_id, kind, title, summary,
-                workspace_label, payload_json, status, decision_json,
-                decided_by, created_at, resolved_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, NULL)",
+            "INSERT INTO attention_items (
+                id, kind, blocking, status, version,
+                workspace_id, workspace_name, thread_id, thread_title,
+                run_id, node_id, agent_id, slot_key, slot_label, group_key,
+                title, question, consequence, evidence_json, options_json,
+                original_input, summary_json, summary_state, summary_error,
+                decision_json, decided_by, delivery_state, delivery_error,
+                resolver_ref, expire_reason, last_client_request_id, read_at,
+                created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, 1,
+                ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, NULL,
+                NULL, NULL, 'none', NULL,
+                ?23, NULL, NULL, NULL,
+                ?24, ?24
+             )",
             params![
-                approval.id,
-                approval.run_id,
-                approval.node_id,
-                approval.thread_id,
-                enum_to_str(&approval.kind)?,
-                approval.title,
-                approval.summary,
-                approval.workspace_label,
-                approval.payload_json,
-                enum_to_str(&approval.status)?,
-                approval.created_at,
+                id,
+                enum_to_str(&input.kind)?,
+                i32::from(blocking),
+                enum_to_str(&status)?,
+                input.workspace_id,
+                input.workspace_name,
+                input.thread_id,
+                input.thread_title,
+                input.run_id,
+                input.node_id,
+                input.agent_id,
+                input.slot_key,
+                input.slot_label,
+                input.group_key,
+                input.title,
+                input.question,
+                input.consequence,
+                input.evidence_json,
+                options_json,
+                input.original_input,
+                summary_json,
+                enum_to_str(&input.summary_state)?,
+                input.resolver_ref,
+                now,
             ],
         )?;
-        Ok(approval)
+        drop(conn);
+        self.get_attention_item(&id)
     }
 
-    pub fn get_approval(&self, approval_id: &str) -> DbResult<Approval> {
+    pub fn get_attention_item(&self, item_id: &str) -> DbResult<AttentionItem> {
         let conn = self.lock()?;
-        conn.query_row(
-            "SELECT id, run_id, node_id, thread_id, kind, title, summary,
-                    workspace_label, payload_json, status, decision_json,
-                    decided_by, created_at, resolved_at
-             FROM approvals WHERE id = ?1",
-            params![approval_id],
-            map_approval,
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound(format!("approval {approval_id}")))
+        get_attention_item_conn(&conn, item_id)
     }
 
-    pub fn list_approvals(
+    pub fn list_attention_items(
         &self,
-        status: Option<ApprovalStatus>,
-        thread_id: Option<&str>,
-    ) -> DbResult<Vec<Approval>> {
+        params_in: &AttentionListParams,
+    ) -> DbResult<Vec<AttentionItem>> {
         let conn = self.lock()?;
-        let status_str = status.map(|s| enum_to_str(&s)).transpose()?;
+        let blocking_filter: Option<i32> = params_in.lane.map(|lane| match lane {
+            AttentionLane::Actionable => 1,
+            AttentionLane::Activity => 0,
+        });
+        let status_filter = params_in.status.map(|s| enum_to_str(&s)).transpose()?;
+        let include_resolved = i32::from(params_in.include_resolved);
         let mut stmt = conn.prepare(
-            "SELECT id, run_id, node_id, thread_id, kind, title, summary,
-                    workspace_label, payload_json, status, decision_json,
-                    decided_by, created_at, resolved_at
-             FROM approvals
-             WHERE (?1 IS NULL OR status = ?1)
-               AND (?2 IS NULL OR thread_id = ?2)
-             ORDER BY created_at DESC",
+            "SELECT id, kind, blocking, status, version,
+                    workspace_id, workspace_name, thread_id, thread_title,
+                    run_id, node_id, agent_id, slot_key, slot_label, group_key,
+                    title, question, consequence, evidence_json, options_json,
+                    original_input, summary_json, summary_state, summary_error,
+                    decision_json, decided_by, delivery_state, delivery_error,
+                    resolver_ref, expire_reason, read_at, created_at, updated_at
+             FROM attention_items
+             WHERE (?1 IS NULL OR blocking = ?1)
+               AND (?2 IS NULL OR workspace_id = ?2)
+               AND (?3 IS NULL OR thread_id = ?3)
+               AND (?4 IS NULL OR status = ?4)
+               AND (?5 = 1 OR blocking = 0 OR status NOT IN ('resolved', 'expired'))
+             ORDER BY
+               CASE WHEN blocking = 1 AND status IN ('pending', 'needs_redo', 'asking', 'awaiting_delivery') THEN 0 ELSE 1 END ASC,
+               created_at DESC",
         )?;
-        let rows = stmt
-            .query_map(params![status_str, thread_id], map_approval)?
+        let mut items = stmt
+            .query_map(
+                params![
+                    blocking_filter,
+                    params_in.workspace_id,
+                    params_in.thread_id,
+                    status_filter,
+                    include_resolved,
+                ],
+                map_attention_item,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        for item in &mut items {
+            item.messages = list_attention_messages_conn(&conn, &item.id)?;
+        }
+        Ok(items)
     }
 
-    pub fn count_pending_approvals(&self) -> DbResult<usize> {
+    pub fn count_actionable_attention(&self) -> DbResult<usize> {
         let conn = self.lock()?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'",
+            "SELECT COUNT(*) FROM attention_items
+             WHERE blocking = 1 AND status IN ('pending', 'needs_redo')",
             [],
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Resolve a pending approval once; subsequent attempts return `ApprovalAlreadyResolved`.
-    pub fn resolve_approval(
-        &self,
-        approval_id: &str,
-        approve: bool,
-        decision_json: &str,
-        decided_by: &str,
-    ) -> DbResult<Approval> {
+    pub fn count_unread_activity(&self) -> DbResult<usize> {
         let conn = self.lock()?;
-        let existing_status: Option<String> = conn
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM attention_items
+             WHERE blocking = 0 AND status = 'unread'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Atomically validate idempotency (`client_request_id`) and optimistic concurrency
+    /// (`expected_version`), persist the user's explicit decision into `attention_items`,
+    /// and enqueue a durable outbox record in `attention_outbox`.
+    pub fn begin_attention_resolve(
+        &self,
+        p: &AttentionResolveParams,
+        note_delivery: NoteDeliveryMode,
+    ) -> DbResult<BeginResolveOutcome> {
+        let conn = self.lock()?;
+        // 1. Idempotency check by `client_request_id` in outbox.
+        if let Some((outbox_id, existing_item_id, outbox_status)) = conn
             .query_row(
-                "SELECT status FROM approvals WHERE id = ?1",
-                params![approval_id],
-                |row| row.get(0),
+                "SELECT id, item_id, status FROM attention_outbox WHERE client_request_id = ?1",
+                params![p.client_request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
-            .optional()?;
-        match existing_status.as_deref() {
-            None => return Err(DbError::NotFound(format!("approval {approval_id}"))),
-            Some("pending") => {}
-            Some(_) => return Err(DbError::ApprovalAlreadyResolved(approval_id.to_owned())),
+            .optional()?
+        {
+            let item = get_attention_item_conn(&conn, &existing_item_id)?;
+            return Ok(BeginResolveOutcome::IdempotentReplay {
+                item,
+                outbox_id,
+                outbox_status,
+            });
         }
 
-        let next_status = if approve {
-            ApprovalStatus::Approved
-        } else {
-            ApprovalStatus::Rejected
+        // 2. Load current item & enforce optimistic version + resolvable state.
+        let current = get_attention_item_conn(&conn, &p.item_id)?;
+        let resolvable = matches!(
+            current.status,
+            AttentionStatus::Pending | AttentionStatus::Asking | AttentionStatus::NeedsRedo
+        );
+        if !resolvable || current.version != p.expected_version {
+            return Ok(BeginResolveOutcome::Conflict {
+                latest_item: current,
+            });
+        }
+
+        let decision = AttentionDecision {
+            action: p.action,
+            selected_option_ids: p.selected_option_ids.clone(),
+            answer_text: p.answer_text.clone(),
+            note: p.note.clone().filter(|s| !s.trim().is_empty()),
+            note_delivery,
+            chosen_node_id: p.chosen_node_id.clone(),
+            client_request_id: Some(p.client_request_id.clone()),
         };
+        let decision_json = serde_json::to_string(&decision)?;
+        let next_version = current.version + 1;
+        let outbox_id = new_id("outbox");
+        let now = now_ms();
+        let decided_by = p.decided_by.as_deref().unwrap_or("user");
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<()> = (|| {
+            let changed = conn.execute(
+                "UPDATE attention_items
+                 SET status = 'awaiting_delivery',
+                     version = ?1,
+                     decision_json = ?2,
+                     decided_by = ?3,
+                     delivery_state = 'queued',
+                     delivery_error = NULL,
+                     last_client_request_id = ?4,
+                     updated_at = ?5
+                 WHERE id = ?6 AND version = ?7",
+                params![
+                    next_version,
+                    decision_json,
+                    decided_by,
+                    p.client_request_id,
+                    now,
+                    p.item_id,
+                    p.expected_version,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+            }
+            conn.execute(
+                "INSERT INTO attention_outbox (
+                    id, item_id, item_version, client_request_id, payload_json,
+                    status, attempts, last_error, created_at, updated_at, delivered_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, NULL, ?6, ?6, NULL)",
+                params![
+                    outbox_id,
+                    p.item_id,
+                    next_version,
+                    p.client_request_id,
+                    decision_json,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+            }
+            Err(_) => {
+                let _ = conn.execute("ROLLBACK", []);
+                let latest = get_attention_item_conn(&conn, &p.item_id)?;
+                return Ok(BeginResolveOutcome::Conflict {
+                    latest_item: latest,
+                });
+            }
+        }
+        let updated = get_attention_item_conn(&conn, &p.item_id)?;
+        Ok(BeginResolveOutcome::Accepted {
+            item: updated,
+            outbox_id,
+            decision,
+        })
+    }
+
+    /// Mark an outbox delivery acknowledged by the target resolver and transition item -> `resolved`.
+    pub fn mark_outbox_delivered(&self, outbox_id: &str, item_id: &str) -> DbResult<AttentionItem> {
+        let conn = self.lock()?;
         let now = now_ms();
         conn.execute(
-            "UPDATE approvals
-             SET status = ?1, decision_json = ?2, decided_by = ?3, resolved_at = ?4
-             WHERE id = ?5 AND status = 'pending'",
+            "UPDATE attention_outbox
+             SET status = 'delivered', attempts = attempts + 1, last_error = NULL,
+                 updated_at = ?1, delivered_at = ?1
+             WHERE id = ?2",
+            params![now, outbox_id],
+        )?;
+        conn.execute(
+            "UPDATE attention_items
+             SET status = 'resolved', delivery_state = 'delivered', delivery_error = NULL,
+                 version = version + 1, read_at = COALESCE(read_at, ?1), updated_at = ?1
+             WHERE id = ?2",
+            params![now, item_id],
+        )?;
+        get_attention_item_conn(&conn, item_id)
+    }
+
+    /// Record a delivery error while keeping the outbox row retryable with the same `client_request_id`.
+    pub fn mark_outbox_failed(
+        &self,
+        outbox_id: &str,
+        item_id: &str,
+        error: &str,
+    ) -> DbResult<AttentionItem> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE attention_outbox
+             SET status = 'failed', attempts = attempts + 1, last_error = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![error, now, outbox_id],
+        )?;
+        conn.execute(
+            "UPDATE attention_items
+             SET delivery_state = 'failed', delivery_error = ?1, version = version + 1, updated_at = ?2
+             WHERE id = ?3",
+            params![error, now, item_id],
+        )?;
+        get_attention_item_conn(&conn, item_id)
+    }
+
+    /// Update the persisted `note_delivery` mode on an item's decision after delivery finishes.
+    pub fn update_decision_note_delivery(
+        &self,
+        item_id: &str,
+        note_delivery: NoteDeliveryMode,
+    ) -> DbResult<AttentionItem> {
+        let conn = self.lock()?;
+        let item = get_attention_item_conn(&conn, item_id)?;
+        if let Some(mut dec) = item.decision {
+            dec.note_delivery = note_delivery;
+            let json = serde_json::to_string(&dec)?;
+            conn.execute(
+                "UPDATE attention_items SET decision_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![json, now_ms(), item_id],
+            )?;
+        }
+        get_attention_item_conn(&conn, item_id)
+    }
+
+    pub fn list_pending_outbox(&self) -> DbResult<Vec<AttentionOutboxEntry>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, item_id, item_version, client_request_id, payload_json,
+                    status, attempts, last_error, created_at, updated_at, delivered_at
+             FROM attention_outbox
+             WHERE status IN ('pending', 'failed')
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(AttentionOutboxEntry {
+                    id: row.get(0)?,
+                    item_id: row.get(1)?,
+                    item_version: row.get(2)?,
+                    client_request_id: row.get(3)?,
+                    payload_json: row.get(4)?,
+                    status: row.get(5)?,
+                    attempts: row.get(6)?,
+                    last_error: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                    delivered_at: row.get(10)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Atomically create a follow-up ask record (`bypass` or `queued`) with idempotency & version check.
+    pub fn create_attention_ask(
+        &self,
+        p: &AttentionAskParams,
+        responder_agent_id: Option<&str>,
+        responder_slot_key: Option<&str>,
+        mode: AttentionAskMode,
+    ) -> DbResult<CreateAskOutcome> {
+        let conn = self.lock()?;
+        // 1. Idempotency check by `(item_id, client_request_id)`.
+        if let Some(existing_msg) = conn
+            .query_row(
+                "SELECT id, item_id, question, responder_agent_id, responder_slot_key,
+                        mode, status, answer_md, bypass_run_id, client_request_id,
+                        created_at, answered_at
+                 FROM attention_messages
+                 WHERE item_id = ?1 AND client_request_id = ?2",
+                params![p.item_id, p.client_request_id],
+                map_attention_message,
+            )
+            .optional()?
+        {
+            let item = get_attention_item_conn(&conn, &p.item_id)?;
+            return Ok(CreateAskOutcome::IdempotentReplay {
+                item,
+                message: existing_msg,
+            });
+        }
+
+        let current = get_attention_item_conn(&conn, &p.item_id)?;
+        let askable = matches!(
+            current.status,
+            AttentionStatus::Pending | AttentionStatus::Asking | AttentionStatus::NeedsRedo
+        );
+        if !askable || current.version != p.expected_version {
+            return Ok(CreateAskOutcome::Conflict {
+                latest_item: current,
+            });
+        }
+
+        let msg_id = new_id("amsg");
+        let init_status = match mode {
+            AttentionAskMode::Bypass => AttentionAskStatus::Running,
+            AttentionAskMode::Queued => AttentionAskStatus::Queued,
+        };
+        let next_item_status = match mode {
+            AttentionAskMode::Bypass => AttentionStatus::Asking,
+            AttentionAskMode::Queued => AttentionStatus::Asking,
+        };
+        let now = now_ms();
+
+        conn.execute(
+            "INSERT INTO attention_messages (
+                id, item_id, question, responder_agent_id, responder_slot_key,
+                mode, status, answer_md, bypass_run_id, client_request_id,
+                created_at, answered_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, NULL)",
             params![
-                enum_to_str(&next_status)?,
-                decision_json,
-                decided_by,
+                msg_id,
+                p.item_id,
+                p.question,
+                responder_agent_id,
+                responder_slot_key,
+                enum_to_str(&mode)?,
+                enum_to_str(&init_status)?,
+                p.client_request_id,
                 now,
-                approval_id,
             ],
         )?;
-        drop(conn);
-        self.get_approval(approval_id)
+        conn.execute(
+            "UPDATE attention_items
+             SET status = ?1, version = version + 1, updated_at = ?2
+             WHERE id = ?3",
+            params![enum_to_str(&next_item_status)?, now, p.item_id],
+        )?;
+        let item = get_attention_item_conn(&conn, &p.item_id)?;
+        let msg = get_attention_message_conn(&conn, &msg_id)?;
+        Ok(CreateAskOutcome::Created { item, message: msg })
+    }
+
+    pub fn complete_attention_ask(
+        &self,
+        message_id: &str,
+        status: AttentionAskStatus,
+        answer_md: Option<&str>,
+        bypass_run_id: Option<&str>,
+    ) -> DbResult<(AttentionItem, AttentionMessage)> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        let existing = get_attention_message_conn(&conn, message_id)?;
+        conn.execute(
+            "UPDATE attention_messages
+             SET status = ?1,
+                 answer_md = COALESCE(?2, answer_md),
+                 bypass_run_id = COALESCE(?3, bypass_run_id),
+                 answered_at = CASE WHEN ?1 IN ('answered', 'failed') THEN ?4 ELSE answered_at END
+             WHERE id = ?5",
+            params![
+                enum_to_str(&status)?,
+                answer_md,
+                bypass_run_id,
+                now,
+                message_id,
+            ],
+        )?;
+        // Return item from `asking` back to `pending` once answered or failed (if not already resolved/expired).
+        conn.execute(
+            "UPDATE attention_items
+             SET status = 'pending', version = version + 1, updated_at = ?1
+             WHERE id = ?2 AND status = 'asking'",
+            params![now, existing.item_id],
+        )?;
+        let item = get_attention_item_conn(&conn, &existing.item_id)?;
+        let msg = get_attention_message_conn(&conn, message_id)?;
+        Ok((item, msg))
+    }
+
+    pub fn list_queued_asks_for_thread(&self, thread_id: &str) -> DbResult<Vec<AttentionMessage>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.item_id, m.question, m.responder_agent_id, m.responder_slot_key,
+                    m.mode, m.status, m.answer_md, m.bypass_run_id, m.client_request_id,
+                    m.created_at, m.answered_at
+             FROM attention_messages m
+             JOIN attention_items i ON i.id = m.item_id
+             WHERE i.thread_id = ?1 AND m.mode = 'queued' AND m.status = 'queued'
+             ORDER BY m.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], map_attention_message)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_attention_summary(
+        &self,
+        item_id: &str,
+        state: AttentionSummaryState,
+        summary: Option<&AttentionSummary>,
+        error: Option<&str>,
+    ) -> DbResult<AttentionItem> {
+        let conn = self.lock()?;
+        let summary_json = summary.map(serde_json::to_string).transpose()?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE attention_items
+             SET summary_state = ?1,
+                 summary_json = COALESCE(?2, summary_json),
+                 summary_error = ?3,
+                 version = version + 1,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![enum_to_str(&state)?, summary_json, error, now, item_id],
+        )?;
+        get_attention_item_conn(&conn, item_id)
+    }
+
+    pub fn mark_attention_read(&self, item_ids: &[String]) -> DbResult<(usize, usize)> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        let mut updated = 0usize;
+        for id in item_ids {
+            let changed = conn.execute(
+                "UPDATE attention_items
+                 SET status = CASE WHEN blocking = 0 AND status = 'unread' THEN 'read' ELSE status END,
+                     read_at = COALESCE(read_at, ?1),
+                     updated_at = ?1
+                 WHERE id = ?2 AND (read_at IS NULL OR (blocking = 0 AND status = 'unread'))",
+                params![now, id],
+            )?;
+            updated += changed;
+        }
+        let unread: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM attention_items WHERE blocking = 0 AND status = 'unread'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((updated, usize::try_from(unread).unwrap_or(0)))
+    }
+
+    pub fn expire_attention_item(&self, item_id: &str, reason: &str) -> DbResult<AttentionItem> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE attention_items
+             SET status = 'expired', expire_reason = ?1, version = version + 1, updated_at = ?2
+             WHERE id = ?3 AND blocking = 1 AND status NOT IN ('resolved', 'expired')",
+            params![reason, now, item_id],
+        )?;
+        get_attention_item_conn(&conn, item_id)
+    }
+
+    pub fn mark_attention_needs_redo(
+        &self,
+        item_id: &str,
+        reason: &str,
+    ) -> DbResult<AttentionItem> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE attention_items
+             SET status = 'needs_redo', expire_reason = ?1, version = version + 1, updated_at = ?2
+             WHERE id = ?3 AND blocking = 1 AND status NOT IN ('resolved', 'expired')",
+            params![reason, now, item_id],
+        )?;
+        get_attention_item_conn(&conn, item_id)
+    }
+
+    pub fn list_non_terminal_blocking_attention(&self) -> DbResult<Vec<AttentionItem>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, blocking, status, version,
+                    workspace_id, workspace_name, thread_id, thread_title,
+                    run_id, node_id, agent_id, slot_key, slot_label, group_key,
+                    title, question, consequence, evidence_json, options_json,
+                    original_input, summary_json, summary_state, summary_error,
+                    decision_json, decided_by, delivery_state, delivery_error,
+                    resolver_ref, expire_reason, read_at, created_at, updated_at
+             FROM attention_items
+             WHERE blocking = 1 AND status NOT IN ('resolved', 'expired')
+             ORDER BY created_at ASC",
+        )?;
+        let mut items = stmt
+            .query_map([], map_attention_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for item in &mut items {
+            item.messages = list_attention_messages_conn(&conn, &item.id)?;
+        }
+        Ok(items)
+    }
+
+    pub fn list_pending_similar_attention(
+        &self,
+        thread_id: &str,
+        kind: AttentionKind,
+        exclude_id: &str,
+    ) -> DbResult<Vec<AttentionItem>> {
+        let conn = self.lock()?;
+        let kind_str = enum_to_str(&kind)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, blocking, status, version,
+                    workspace_id, workspace_name, thread_id, thread_title,
+                    run_id, node_id, agent_id, slot_key, slot_label, group_key,
+                    title, question, consequence, evidence_json, options_json,
+                    original_input, summary_json, summary_state, summary_error,
+                    decision_json, decided_by, delivery_state, delivery_error,
+                    resolver_ref, expire_reason, read_at, created_at, updated_at
+             FROM attention_items
+             WHERE thread_id = ?1 AND kind = ?2 AND id != ?3
+               AND blocking = 1 AND status IN ('pending', 'needs_redo')
+             ORDER BY created_at ASC",
+        )?;
+        let mut items = stmt
+            .query_map(params![thread_id, kind_str, exclude_id], map_attention_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for item in &mut items {
+            item.messages = list_attention_messages_conn(&conn, &item.id)?;
+        }
+        Ok(items)
     }
 
     // -----------------------------------------------------------------------
@@ -1627,7 +2456,8 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         role: str_to_enum(&role)?,
         agent_id: row.get(5)?,
         content_md: row.get(6)?,
-        created_at: row.get(7)?,
+        tag: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 
@@ -1663,24 +2493,130 @@ fn map_patch(row: &Row<'_>) -> rusqlite::Result<Patch> {
     })
 }
 
-fn map_approval(row: &Row<'_>) -> rusqlite::Result<Approval> {
-    let kind: String = row.get(4)?;
-    let status: String = row.get(9)?;
-    Ok(Approval {
+fn get_attention_item_conn(conn: &Connection, item_id: &str) -> DbResult<AttentionItem> {
+    let mut item = conn
+        .query_row(
+            "SELECT id, kind, blocking, status, version,
+                    workspace_id, workspace_name, thread_id, thread_title,
+                    run_id, node_id, agent_id, slot_key, slot_label, group_key,
+                    title, question, consequence, evidence_json, options_json,
+                    original_input, summary_json, summary_state, summary_error,
+                    decision_json, decided_by, delivery_state, delivery_error,
+                    resolver_ref, expire_reason, read_at, created_at, updated_at
+             FROM attention_items WHERE id = ?1",
+            params![item_id],
+            map_attention_item,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("attention_item {item_id}")))?;
+    item.messages = list_attention_messages_conn(conn, &item.id)?;
+    Ok(item)
+}
+
+fn list_attention_messages_conn(
+    conn: &Connection,
+    item_id: &str,
+) -> DbResult<Vec<AttentionMessage>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, item_id, question, responder_agent_id, responder_slot_key,
+                mode, status, answer_md, bypass_run_id, client_request_id,
+                created_at, answered_at
+         FROM attention_messages
+         WHERE item_id = ?1
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![item_id], map_attention_message)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn get_attention_message_conn(
+    conn: &Connection,
+    message_id: &str,
+) -> DbResult<AttentionMessage> {
+    conn.query_row(
+        "SELECT id, item_id, question, responder_agent_id, responder_slot_key,
+                mode, status, answer_md, bypass_run_id, client_request_id,
+                created_at, answered_at
+         FROM attention_messages WHERE id = ?1",
+        params![message_id],
+        map_attention_message,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound(format!("attention_message {message_id}")))
+}
+
+fn map_attention_message(row: &Row<'_>) -> rusqlite::Result<AttentionMessage> {
+    let mode: String = row.get(5)?;
+    let status: String = row.get(6)?;
+    Ok(AttentionMessage {
         id: row.get(0)?,
-        run_id: row.get(1)?,
-        node_id: row.get(2)?,
-        thread_id: row.get(3)?,
-        kind: str_to_enum(&kind)?,
-        title: row.get(5)?,
-        summary: row.get(6)?,
-        workspace_label: row.get(7)?,
-        payload_json: row.get(8)?,
+        item_id: row.get(1)?,
+        question: row.get(2)?,
+        responder_agent_id: row.get(3)?,
+        responder_slot_key: row.get(4)?,
+        mode: str_to_enum(&mode)?,
         status: str_to_enum(&status)?,
-        decision_json: row.get(10)?,
-        decided_by: row.get(11)?,
-        created_at: row.get(12)?,
-        resolved_at: row.get(13)?,
+        answer_md: row.get(7)?,
+        bypass_run_id: row.get(8)?,
+        client_request_id: row.get(9)?,
+        created_at: row.get(10)?,
+        answered_at: row.get(11)?,
+    })
+}
+
+fn map_attention_item(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
+    let kind: String = row.get(1)?;
+    let blocking: i64 = row.get(2)?;
+    let status: String = row.get(3)?;
+    let options_json: String = row.get(19)?;
+    let summary_json: Option<String> = row.get(21)?;
+    let summary_state: String = row.get(22)?;
+    let decision_json: Option<String> = row.get(24)?;
+    let delivery_state: String = row.get(26)?;
+    let options: Vec<AttentionOption> = serde_json::from_str(&options_json).unwrap_or_default();
+    let summary: Option<AttentionSummary> = summary_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let decision: Option<AttentionDecision> = decision_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    Ok(AttentionItem {
+        id: row.get(0)?,
+        kind: str_to_enum(&kind)?,
+        blocking: blocking != 0,
+        status: str_to_enum(&status)?,
+        version: row.get(4)?,
+        workspace_id: row.get(5)?,
+        workspace_name: row.get(6)?,
+        thread_id: row.get(7)?,
+        thread_title: row.get(8)?,
+        run_id: row.get(9)?,
+        node_id: row.get(10)?,
+        agent_id: row.get(11)?,
+        slot_key: row.get(12)?,
+        slot_label: row.get(13)?,
+        group_key: row.get(14)?,
+        title: row.get(15)?,
+        question: row.get(16)?,
+        consequence: row.get(17)?,
+        evidence_json: row.get(18)?,
+        options,
+        original_input: row.get(20)?,
+        summary,
+        summary_state: str_to_enum(&summary_state)?,
+        summary_error: row.get(23)?,
+        decision,
+        decided_by: row.get(25)?,
+        delivery_state: str_to_enum(&delivery_state)?,
+        delivery_error: row.get(27)?,
+        resolver_ref: row.get(28)?,
+        expire_reason: row.get(29)?,
+        read_at: row.get(30)?,
+        created_at: row.get(31)?,
+        updated_at: row.get(32)?,
+        messages: Vec::new(),
     })
 }
 

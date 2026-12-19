@@ -1,5 +1,5 @@
 import { radii, actionLayout, design, markdownOptions, markdownStyles } from "./design";
-import { Button as ActionButton, InputGroup, InputGroupAddon } from "nsh-longbridge";
+import { Badge, Button as ActionButton, InputGroup, InputGroupAddon } from "nsh-longbridge";
 
 import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
@@ -7,6 +7,7 @@ import {Segments} from "./controls";
 import {type Operation, burstIcon, burstSummary, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
 import {StateLine} from "./surfaces";
 import { Request, pendingLabel } from "./interaction";
+import { InlineAttentionCard } from "./attentionCard";
 import {Proposal} from "./proposal";
 import {Goals} from "./goals";
 import {Organizer,Recovery} from "./continuity";
@@ -30,7 +31,11 @@ import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { TextView } from "nsh/base";
 import { type Client, type InteractionActivity, type Turn, type CodexStatus, nameOf, states, folderName } from "./client";
 import { tr } from "./i18n/index.ts";
-import { v2RunHandoffContinue } from "./v2Bridge";
+import {
+  v2AgentSupportsToolPermissions,
+  v2RunHandoffContinue,
+  v2TurnNumForRun,
+} from "./v2Bridge";
 import { QuietButton } from "./formControls";
 import { Button, Hint, Icon, IconButton, motion, singleAction, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
@@ -69,10 +74,12 @@ function SendOptions(p:Props){
 
 function ComposerStatus(p:{c:Client;focus:()=>void}){
   const {c,focus}=p;
+  const noToolPermissions=computed(()=>!c.multi()&&c.access()==="ask"&&c.target()!=="auto"&&!v2AgentSupportsToolPermissions(c.target()));
   const parts=computed(()=>{
     const items:string[]=[];
     if(c.importing())items.push("读取本机附件");
     else if(c.imageWarning())items.push(c.imageWarning());
+    if(noToolPermissions())items.push(tr(`${nameOf(c.target())} 内置工具不支持单步审批，询问模式下工具将直接执行（只读模式会限制为只读工具）`, `${nameOf(c.target())} built-in tools do not support per-step approval; tools run directly in Ask mode (Read-only restricts tools)`));
     if(c.planning())items.push((c.wf.intent()>0?"调整 · "+(c.wf.current()?.title||"工作流"):"新工作流")+" · "+nameOf(c.target())+" 拟图");
     if(c.multi()&&c.mode()==="talk")items.push(c.nextSpeaker()?"下一位 "+letter(c.nextSpeaker()!.slot)+" · "+nameOf(c.nextSpeaker()!.prefs.harness):nameOf(c.team()[0]?.harness)+" 主持");
     if(c.lineDraft())items.push("行级请求 · 已保留原草稿");
@@ -89,8 +96,8 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     return items;
   });
   const tip=computed(()=>c.steerable()?"引导会补充到当前任务。排队会等待结果，并行会从当前进度独立开始。":c.choice().plan?"计划模式会等当前任务结束后再发送。":"排队会等待结果，并行会从当前进度独立开始。");
-  const tone=computed(()=>c.queue()||c.intentChoice()?"accent":c.missing()||c.imageWarning()?"warning":"neutral");
-  const iconName=()=>c.queue()?"activity":c.missing()||c.imageWarning()?"circle_alert":c.planning()?"workflow":c.target()==="auto"?"git_branch":c.intentChoice()?"layers":"layers";
+  const tone=computed(()=>c.queue()||c.intentChoice()?"accent":c.missing()||c.imageWarning()||noToolPermissions()?"warning":"neutral");
+  const iconName=()=>c.queue()?"activity":c.missing()||c.imageWarning()||noToolPermissions()?"circle_alert":c.planning()?"workflow":c.target()==="auto"?"git_branch":c.intentChoice()?"layers":"layers";
   const barStyle=()=>({
     ...row,gap:8,minWidth:0,minHeight:36,flexWrap:"wrap" as const,
     paddingHorizontal:12,paddingVertical:6,borderRadius:design.radius.sheet,borderWidth:1,
@@ -362,7 +369,7 @@ function CodexTime(p:{info:CodexStatus}){
   </View>;
 }
 
-function InProgress(p:{c:Client;turn:Turn}){
+function InProgress(p:{c:Client;turn:Turn;hasAttentionCard?:boolean}){
   const {c}=p;
   const ended=()=>["failed","cancelled","unknown"].includes(p.turn.state);
 
@@ -437,7 +444,7 @@ function InProgress(p:{c:Client;turn:Turn}){
           )}
         </If>
       </View>
-      <If when={p.turn.state==="waiting"}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
+      <If when={p.turn.state==="waiting"&&!p.hasAttentionCard}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
       <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
       <If when={p.turn.state==="queued"||p.turn.state==="blocked"}><Button label="取消任务" action={()=>void c.act("cancel",{id:p.turn.turn})}/></If>
       <If when={ended()&&!c.draft()}><Button label="放回输入框" action={()=>void c.reuse(p.turn,true)}/></If>
@@ -459,6 +466,9 @@ function Conversation(p:Props) {
   let restoring=true,closed=false;
   let lastJump:ReturnType<typeof c.location>=null;
   const hit=computed(()=>c.location()?.session===session?c.location():null);
+  const activeAttention=computed(()=>c.threadAttention().filter((item)=>item.blocking&&(item.status==="pending"||item.status==="needs_redo"||item.status==="awaiting_delivery")));
+  const unlinkedAttention=computed(()=>activeAttention().filter((item)=>!item.run_id||!c.stream().some((t)=>t.turn===v2TurnNumForRun(item.run_id!))));
+  const attentionForTurn=(turnNum:number)=>activeAttention().filter((item)=>item.run_id&&v2TurnNumForRun(item.run_id)===turnNum);
   // Group only adjacent completed checks on one run. All original turns remain
   // in the session and a search hit or a direct link reveals its exact turn.
   const history=signal<number[]>([]);
@@ -528,11 +538,14 @@ function Conversation(p:Props) {
       estimatedItemSize={288} initialScrollAtEnd={!saved&&!hit()} maintainVisibleContentPosition={{autoscrollToBottomThreshold:0.08,animated:false}}
       header={()=><View style={{...column,paddingHorizontal:22,gap:10}}>
         <FlowCards c={c} after={0}/>
-        <Each of={c.data().inbox.filter(q=>q.session===c.sid()&&!c.stream().some(item=>item.turn===q.turn||item.turn===q.anchor))} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
+        <Each of={unlinkedAttention()} key={item=>item.id}>{item=>
+          <InlineAttentionCard c={c} item={item()}/>
+        }</Each>
+        <Each of={c.data().inbox.filter(q=>!q.attentionId&&q.session===c.sid()&&!c.stream().some(item=>item.turn===q.turn||item.turn===q.anchor))} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
           <Request c={c} q={q()} inline/>
         }</Each>
       </View>}
-      contentStyle={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<520?16:36,paddingTop:20,paddingBottom:22}}
+      contentStyle={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<520?16:36,paddingTop:20,paddingBottom:48}}
       onScroll={e=>{
         if(c.sid()!==session||!c.current()||!e.size.height||restoring)return;
         const id=++scrollSerial;
@@ -552,8 +565,30 @@ function Conversation(p:Props) {
           });
         }
       }}>
-      {item=><Each of={[item()]} key={v=>v.turn}>{turn=>
-          <View testID={"turn-"+turn().turn} style={{...column,gap:13,paddingBottom:28}}>
+      {item=><Each of={[item()]} key={v=>v.turn}>{turn=>{
+          const inboxLocated=()=>hit()?.turn===turn().turn&&!hit()?.query;
+          return <View testID={"turn-"+turn().turn} style={{
+            ...column,
+            gap:13,
+            paddingBottom:28,
+            ...(inboxLocated()?{
+              borderWidth:1,
+              borderColor:t().primary+"44",
+              borderRadius:radii.composer,
+              backgroundColor:t().faint,
+              paddingHorizontal:16,
+              paddingTop:12,
+              paddingBottom:18,
+              marginBottom:14,
+            }:{})
+          }}>
+            <If when={inboxLocated()}>
+              <View testID={"turn-located-"+turn().turn} style={{...row,gap:8,alignItems:"center"}}>
+                <Icon name="inbox" size={13} color={t().primary}/>
+                <Text style={{...text(12,560,t().primary),flex:1}}>{tr("来自收件箱定位","Located from Inbox")}</Text>
+                <IconButton id={"clear-locate-"+turn().turn} icon="x" size={12} label={tr("清除高亮","Dismiss highlight")} action={()=>c.location.set(null)}/>
+              </View>
+            </If>
             <If when={hit()?.turn===turn().turn&&hit()?.query}><View style={{backgroundColor:t().faint,padding:9,borderRadius:radii.field}}>
               <Text style={text(13,500,t().primary)}>{matchText(turn().messages,hit()?.query||"")}</Text>
             </View></If>
@@ -618,14 +653,42 @@ function Conversation(p:Props) {
                   <Text style={{...muted(12,500),flex:1,numberOfLines:2,color:["failed","unsupported","unknown","denied"].includes(e().data.phase)?t().warning:e().data.phase==="window"?t().success:t().muted}}>{e().data.label}</Text>
                 </View>
               }</Each>
-              <If when={!turn().messages.some(m=>m.role==="assistant")&&(!!turn().partial||!!c.feedback(turn().turn)?.items.length)}>
+              <If when={!turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer")&&(!!turn().partial||!!c.feedback(turn().turn)?.items.length)}>
                 <ReplyStream c={c} turn={turn()} body={turn().partial||""} live/>
               </If>
-              <Each of={turn().messages.filter(m=>m.role!=="user"&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
-                <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
-                  <If when={turn().options.terminal} else={<ReplyStream c={c} turn={turn()} body={m().body} tools={m().seq===turn().messages.findLast(item=>item.role==="assistant")?.seq} quote={v=>c.selection("reply-"+m().seq,"回答 #"+turn().turn+" · 消息 "+m().seq,v,turn().turn)}/>}>
-                    <TerminalMessage value={m().body}/>
+              <Each of={turn().messages.filter(m=>(m.role!=="user"||m.tag==="followup_question")&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
+                <If when={m().tag==="followup_question"||m().tag==="followup_answer"} else={
+                  <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
+                    <If when={turn().options.terminal} else={<ReplyStream c={c} turn={turn()} body={m().body} tools={m().seq===turn().messages.findLast(item=>item.role==="assistant"&&item.tag!=="followup_answer")?.seq} quote={v=>c.selection("reply-"+m().seq,"回答 #"+turn().turn+" · 消息 "+m().seq,v,turn().turn)}/>}>
+                      <TerminalMessage value={m().body}/>
+                    </If>
                   </If>
+                }>
+                  <View
+                    testID={"followup-msg-"+m().seq}
+                    selectable
+                    style={{
+                      gap:5,
+                      paddingHorizontal:14,
+                      paddingVertical:10,
+                      borderRadius:radii.sheet,
+                      backgroundColor:t().fill,
+                      alignSelf:m().tag==="followup_question"?"flex-end":"stretch",
+                      maxWidth:m().tag==="followup_question"?"82%":"100%",
+                    }}
+                  >
+                    <View style={{...row,gap:6,alignItems:"center"}}>
+                      <Badge variant={m().tag==="followup_question"?"outline":"secondary"}>
+                        {m().tag==="followup_question"?tr("追问","Follow-up"):tr("追问回复","Follow-up Reply")}
+                      </Badge>
+                      <Text style={muted(11.5)}>
+                        {m().tag==="followup_question"?tr("来自收件箱","From Inbox"):tr("只读旁路答复","Read-only bypass")}
+                      </Text>
+                    </View>
+                    <If when={m().tag==="followup_answer"} else={<Text style={{...text(13.5,440,t().ink),lineHeight:21}}>{m().body}</Text>}>
+                      <Body value={m().body}/>
+                    </If>
+                  </View>
                 </If>
               }</Each>
               <If when={turn().written||turn().checks||turn().assessment||c.changes().some(e=>e.turn===turn().turn)}>
@@ -633,7 +696,7 @@ function Conversation(p:Props) {
               </If>
               <TurnActions c={c} turn={turn()}>
               <View style={{...row,gap:3,flexWrap:"wrap"}}>
-              <If when={turn().messages.find(m=>m.role==="assistant")}>{m=><View style={{...row,gap:2}}>
+              <If when={turn().messages.find(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>{m=><View style={{...row,gap:2}}>
                     <Copy value={m().body}/>
                     <If when={turn().handoff?.items!==undefined}><IconButton id={"receipt-"+turn().turn} icon="layers" size={14} label="核对此轮输入" action={()=>void c.inspectTurn(turn().turn)}/></If>
                     <IconButton id={"branch-"+m().seq} label="从此回答创建分支" icon="git_branch" size={14} action={()=>c.manage("分支",m().seq)}/>
@@ -655,17 +718,20 @@ function Conversation(p:Props) {
                 <ActivityTrail c={c} turn={turn().turn} waiting={turn().state==="waiting"}/>
                 </View>
               </If>
-              <If when={turn().state!=="done"}><InProgress c={c} turn={turn()}/></If>
+              <If when={turn().state!=="done"&&!(turn().state==="waiting"&&attentionForTurn(turn().turn).length>0)}><InProgress c={c} turn={turn()} hasAttentionCard={attentionForTurn(turn().turn).length>0}/></If>
             </View>
             </If>
             </If>
-            <Each of={c.data().inbox.filter(q=>q.turn===turn().turn||q.anchor===turn().turn)} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
+            <Each of={attentionForTurn(turn().turn)} key={item=>item.id}>{item=>
+              <InlineAttentionCard c={c} item={item()}/>
+            }</Each>
+            <Each of={c.data().inbox.filter(q=>!q.attentionId&&(q.turn===turn().turn||q.anchor===turn().turn))} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
               <Request c={c} q={q()} inline/>
             }</Each>
             <Each of={c.data().reviews.filter(r=>r.owner===c.sid()&&r.origin===turn().turn)} key={r=>r.id}>{r=><ReviewCard c={c} r={r()}/>}</Each>
             <FlowCards c={c} after={turn().turn}/>
-          </View>
-      }</Each>}
+          </View>;
+      }}</Each>}
     </List>
     <If when={!follow()}><View style={{position:"absolute",bottom:10,alignSelf:"center",backgroundColor:t().raised,borderRadius:radii.composer,boxShadow:t().shadow}}>
       <IconButton id="jump-latest" icon="arrow_down" label="回到最新消息" action={()=>{c.location.set(null);follow.set(true);end();}}/>

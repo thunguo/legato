@@ -1,0 +1,769 @@
+use std::path::Path;
+use std::process::Stdio;
+
+use legato_protocol::{
+    AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
+    PermissionMode, RpcError,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::adapter::{AdapterRunOutput, AdapterRunRequest};
+
+use super::{
+    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, request_attention_decision,
+    wait_for_cancel,
+};
+
+/// Bidirectional Codex `app-server` JSON-RPC bridge.
+///
+/// Verified against `codex app-server generate-json-schema` (v0.172.0):
+/// - Handshake: `initialize` -> `initialized` -> `thread/start` (or `thread/resume`) -> `turn/start`
+/// - Streaming: `item/agentMessage/delta`, `thread/tokenUsage/updated`, `turn/completed`
+/// - Server requests routed to `AttentionBus`:
+///   - `item/commandExecution/requestApproval` & `execCommandApproval`
+///   - `item/fileChange/requestApproval` & `applyPatchApproval`
+///   - `item/tool/requestUserInput`
+///   - `mcpServer/elicitation/request` & `item/permissions/requestApproval`
+pub async fn run(
+    binary_path: &Path,
+    req: &AdapterRunRequest,
+    ctx: &BridgeAttentionContext,
+    prepared: &PreparedBridgeEnv,
+    perm_mode: PermissionMode,
+    chunks: &mpsc::UnboundedSender<String>,
+) -> Result<AdapterRunOutput, RpcError> {
+    let mut cmd = Command::new(binary_path);
+    cmd.current_dir(if req.cwd.is_dir() {
+        req.cwd.as_path()
+    } else {
+        Path::new(".")
+    })
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    apply_bridge_env(&mut cmd, prepared);
+
+    cmd.arg("app-server");
+    for arg in &prepared.prefix_args {
+        cmd.arg(arg);
+    }
+    if let Some(model) = prepared.resolved_model.as_deref().filter(|m| !m.is_empty()) {
+        cmd.args(["-c", &format!("model=\"{model}\"")]);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed to spawn codex app-server: {err}"),
+        )
+    })?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        RpcError::new(ErrorCode::InternalError, "codex bridge stdin unavailable")
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        RpcError::new(ErrorCode::InternalError, "codex bridge stdout unavailable")
+    })?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    // 1. Initialize handshake.
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "legato",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "experimentalApi": true
+                }
+            }
+        }),
+    )
+    .await?;
+
+    let approval_policy = match perm_mode {
+        PermissionMode::Ask => "untrusted",
+        PermissionMode::Auto | PermissionMode::ReadOnly => "never",
+    };
+    let sandbox_mode = match perm_mode {
+        PermissionMode::ReadOnly => "read-only",
+        PermissionMode::Ask | PermissionMode::Auto => "workspace-write",
+    };
+    let cwd_str = req.cwd.display().to_string();
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut thread_id: Option<String> = None;
+    let mut turn_id: Option<String> = None;
+    let mut full_text = String::new();
+    let mut tokens_in: u64 = 0;
+    let mut tokens_out: u64 = 0;
+    let mut pending_resume = req
+        .resume_session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut turn_error: Option<String> = None;
+
+    loop {
+        let next_line = tokio::select! {
+            line = lines.next_line() => line,
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                if let (Some(tid), Some(turn)) = (&thread_id, &turn_id) {
+                    let _ = send_rpc(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": 99,
+                            "method": "turn/interrupt",
+                            "params": { "threadId": tid, "turnId": turn }
+                        }),
+                    )
+                    .await;
+                }
+                let _ = child.kill().await;
+                return Err(RpcError::new(ErrorCode::AgentExecutionFailed, "codex run cancelled"));
+            }
+        };
+
+        let line = match next_line {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("codex app-server read error: {err}"),
+                ));
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        // Case A: Server-initiated JSON-RPC Request (has both `id` and `method`).
+        if msg.get("method").is_some() && msg.get("id").is_some() {
+            handle_codex_server_request(&msg, ctx, perm_mode, &mut stdin).await?;
+            continue;
+        }
+
+        // Case B: Response to our client requests (id = 1, 2, 3, 4).
+        if let Some(id_num) = msg.get("id").and_then(Value::as_i64) {
+            if id_num == 1 {
+                if let Some(err) = msg.get("error") {
+                    let _ = child.kill().await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!("codex initialize failed: {err}"),
+                    ));
+                }
+                send_rpc(
+                    &mut stdin,
+                    &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                )
+                .await?;
+                if let Some(res_id) = pending_resume.take() {
+                    let mut params = json!({
+                        "threadId": res_id,
+                        "cwd": cwd_str,
+                        "approvalPolicy": approval_policy,
+                        "sandbox": sandbox_mode,
+                    });
+                    if let Some(m) = prepared.resolved_model.as_deref().filter(|s| !s.is_empty()) {
+                        params["model"] = Value::String(m.to_owned());
+                    }
+                    if let Some(sys) = req.system_context.as_deref().filter(|s| !s.trim().is_empty()) {
+                        params["developerInstructions"] = Value::String(sys.to_owned());
+                    }
+                    send_rpc(
+                        &mut stdin,
+                        &json!({ "jsonrpc": "2.0", "id": 2, "method": "thread/resume", "params": params }),
+                    )
+                    .await?;
+                } else {
+                    send_thread_start(
+                        &mut stdin,
+                        2,
+                        &cwd_str,
+                        approval_policy,
+                        sandbox_mode,
+                        prepared.resolved_model.as_deref(),
+                        req.system_context.as_deref(),
+                    )
+                    .await?;
+                }
+            } else if id_num == 2 {
+                if msg.get("error").is_some() {
+                    // Fallback from thread/resume failure to fresh thread/start.
+                    send_thread_start(
+                        &mut stdin,
+                        3,
+                        &cwd_str,
+                        approval_policy,
+                        sandbox_mode,
+                        prepared.resolved_model.as_deref(),
+                        req.system_context.as_deref(),
+                    )
+                    .await?;
+                } else if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
+                    thread_id = Some(tid.to_owned());
+                    send_turn_start(&mut stdin, 4, tid, req, prepared.resolved_model.as_deref())
+                        .await?;
+                }
+            } else if id_num == 3 {
+                if let Some(err) = msg.get("error") {
+                    let _ = child.kill().await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!("codex thread/start failed: {err}"),
+                    ));
+                }
+                if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
+                    thread_id = Some(tid.to_owned());
+                    send_turn_start(&mut stdin, 4, tid, req, prepared.resolved_model.as_deref())
+                        .await?;
+                }
+            } else if id_num == 4 {
+                if let Some(err) = msg.get("error") {
+                    let _ = child.kill().await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!("codex turn/start failed: {err}"),
+                    ));
+                }
+                if let Some(t) = msg.pointer("/result/turn/id").and_then(Value::as_str) {
+                    turn_id = Some(t.to_owned());
+                }
+            }
+            continue;
+        }
+
+        // Case C: Server notifications.
+        match msg.get("method").and_then(Value::as_str) {
+            Some("item/agentMessage/delta") => {
+                if let Some(delta) = msg
+                    .pointer("/params/delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    full_text.push_str(delta);
+                    let _ = chunks.send(delta.to_owned());
+                }
+            }
+            Some("thread/tokenUsage/updated") => {
+                if let Some(u) = msg.pointer("/params/tokenUsage/last") {
+                    if let Some(i) = u.get("inputTokens").and_then(Value::as_u64) {
+                        tokens_in = i;
+                    }
+                    if let Some(o) = u.get("outputTokens").and_then(Value::as_u64) {
+                        tokens_out = o;
+                    }
+                }
+            }
+            Some("error") => {
+                if let Some(m) = msg
+                    .pointer("/params/error/message")
+                    .or_else(|| msg.pointer("/params/message"))
+                    .and_then(Value::as_str)
+                {
+                    turn_error = Some(m.to_owned());
+                }
+            }
+            Some("turn/completed") => {
+                let turn = msg.pointer("/params/turn").unwrap_or(&Value::Null);
+                let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "failed" {
+                    let err_msg = turn
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .or(turn_error.as_deref())
+                        .unwrap_or("codex turn failed")
+                        .to_owned();
+                    turn_error = Some(err_msg);
+                } else if full_text.is_empty()
+                    && let Some(items) = turn.get("items").and_then(Value::as_array)
+                {
+                    for item in items {
+                        if item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                            && let Some(t) = item.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            full_text.push_str(t);
+                            let _ = chunks.send(t.to_owned());
+                        }
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = turn_error {
+        return Err(RpcError::new(ErrorCode::AgentExecutionFailed, err));
+    }
+
+    Ok(AdapterRunOutput {
+        full_text,
+        tokens_in: i64::try_from(tokens_in).unwrap_or(i64::MAX),
+        tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
+        native_session_id: thread_id,
+        stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
+    })
+}
+
+async fn send_thread_start(
+    stdin: &mut tokio::process::ChildStdin,
+    id: i64,
+    cwd: &str,
+    approval_policy: &str,
+    sandbox_mode: &str,
+    model: Option<&str>,
+    system_context: Option<&str>,
+) -> Result<(), RpcError> {
+    let mut params = json!({
+        "cwd": cwd,
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox_mode,
+    });
+    if let Some(m) = model.filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_owned());
+    }
+    if let Some(sys) = system_context.filter(|s| !s.trim().is_empty()) {
+        params["developerInstructions"] = Value::String(sys.to_owned());
+    }
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": "thread/start", "params": params }),
+    )
+    .await
+}
+
+async fn send_turn_start(
+    stdin: &mut tokio::process::ChildStdin,
+    id: i64,
+    thread_id: &str,
+    req: &AdapterRunRequest,
+    model: Option<&str>,
+) -> Result<(), RpcError> {
+    let mut params = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": req.prompt }],
+    });
+    if let Some(m) = model.filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_owned());
+    }
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .filter(|e| !e.is_empty())
+    {
+        params["effort"] = Value::String(effort.to_owned());
+    }
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": "turn/start", "params": params }),
+    )
+    .await
+}
+
+async fn handle_codex_server_request(
+    msg: &Value,
+    ctx: &BridgeAttentionContext,
+    perm_mode: PermissionMode,
+    stdin: &mut tokio::process::ChildStdin,
+) -> Result<(), RpcError> {
+    let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").unwrap_or(&Value::Null);
+
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            if perm_mode == PermissionMode::Auto {
+                return send_rpc(
+                    stdin,
+                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
+                )
+                .await;
+            }
+            if perm_mode == PermissionMode::ReadOnly {
+                return send_rpc(
+                    stdin,
+                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "decline" } }),
+                )
+                .await;
+            }
+
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("(command)");
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex CLI 请求执行命令");
+            let amendment = params.get("proposedExecpolicyAmendment").cloned();
+            let options = vec![
+                AttentionOption {
+                    id: "allow".to_owned(),
+                    label: "允许本次".to_owned(),
+                    description: Some("仅放行本次命令执行".to_owned()),
+                    action: Some("allow".to_owned()),
+                    high_impact: true,
+                },
+                AttentionOption {
+                    id: "allow_similar".to_owned(),
+                    label: "本会话同类放行".to_owned(),
+                    description: Some("允许本会话内匹配的同类命令".to_owned()),
+                    action: Some("allow_similar".to_owned()),
+                    high_impact: true,
+                },
+                AttentionOption {
+                    id: "deny".to_owned(),
+                    label: "拒绝".to_owned(),
+                    description: Some("拒绝本次命令，Codex 将尝试替代方案".to_owned()),
+                    action: Some("deny".to_owned()),
+                    high_impact: false,
+                },
+            ];
+            let evidence = json!({
+                "harness": "codex",
+                "protocol": "app_server",
+                "method": method,
+                "command": command,
+                "cwd": params.get("cwd"),
+                "reason": reason,
+                "params": params,
+            })
+            .to_string();
+
+            let (decision, ack_tx) = request_attention_decision(
+                ctx,
+                AttentionKind::Permission,
+                format!("Codex 执行命令 · {}", truncate_chars(command, 64)),
+                reason.to_owned(),
+                "允许后将在工作区执行该 Shell 命令，可能修改文件或依赖。".to_owned(),
+                evidence,
+                options,
+                false,
+                Some(req_id.to_string()),
+            )
+            .await?;
+
+            let decision_val = match decision.action {
+                AttentionDecisionAction::Allow => json!("accept"),
+                AttentionDecisionAction::AllowSimilar => {
+                    if let Some(am) = amendment.filter(|v| v.is_array()) {
+                        json!({
+                            "acceptWithExecpolicyAmendment": {
+                                "execpolicy_amendment": am
+                            }
+                        })
+                    } else {
+                        json!("acceptForSession")
+                    }
+                }
+                _ => json!("decline"),
+            };
+
+            let has_note = decision
+                .note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let note_mode = if has_note {
+                NoteDeliveryMode::QueuedAsNextMessage
+            } else {
+                NoteDeliveryMode::None
+            };
+            let res = send_rpc(
+                stdin,
+                &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": decision_val } }),
+            )
+            .await;
+            match res {
+                Ok(()) => {
+                    let _ = ack_tx.send(Ok(note_mode));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = ack_tx.send(Err(e.detail.clone()));
+                    Err(e)
+                }
+            }
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            if perm_mode == PermissionMode::Auto {
+                return send_rpc(
+                    stdin,
+                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
+                )
+                .await;
+            }
+            if perm_mode == PermissionMode::ReadOnly {
+                return send_rpc(
+                    stdin,
+                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "decline" } }),
+                )
+                .await;
+            }
+
+            let grant_root = params
+                .get("grantRoot")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex CLI 请求修改工作区文件");
+            let options = vec![
+                AttentionOption {
+                    id: "allow".to_owned(),
+                    label: "允许修改".to_owned(),
+                    description: Some("应用本次文件变更".to_owned()),
+                    action: Some("allow".to_owned()),
+                    high_impact: true,
+                },
+                AttentionOption {
+                    id: "allow_similar".to_owned(),
+                    label: "本会话自动放行".to_owned(),
+                    description: Some("允许本会话内后续文件修改".to_owned()),
+                    action: Some("allow_similar".to_owned()),
+                    high_impact: true,
+                },
+                AttentionOption {
+                    id: "deny".to_owned(),
+                    label: "拒绝".to_owned(),
+                    description: Some("拒绝本次文件修改".to_owned()),
+                    action: Some("deny".to_owned()),
+                    high_impact: false,
+                },
+            ];
+            let title = if grant_root.is_empty() {
+                "Codex 请求修改文件".to_owned()
+            } else {
+                format!("Codex 修改文件 · {}", truncate_chars(grant_root, 56))
+            };
+            let evidence = json!({
+                "harness": "codex",
+                "protocol": "app_server",
+                "method": method,
+                "grantRoot": grant_root,
+                "reason": reason,
+                "params": params,
+            })
+            .to_string();
+
+            let (decision, ack_tx) = request_attention_decision(
+                ctx,
+                AttentionKind::Permission,
+                title,
+                reason.to_owned(),
+                "允许后将把补丁写入工作区文件。".to_owned(),
+                evidence,
+                options,
+                false,
+                Some(req_id.to_string()),
+            )
+            .await?;
+
+            let dec_str = match decision.action {
+                AttentionDecisionAction::Allow => "accept",
+                AttentionDecisionAction::AllowSimilar => "acceptForSession",
+                _ => "decline",
+            };
+            let has_note = decision
+                .note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let note_mode = if has_note {
+                NoteDeliveryMode::QueuedAsNextMessage
+            } else {
+                NoteDeliveryMode::None
+            };
+            let res = send_rpc(
+                stdin,
+                &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": dec_str } }),
+            )
+            .await;
+            match res {
+                Ok(()) => {
+                    let _ = ack_tx.send(Ok(note_mode));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = ack_tx.send(Err(e.detail.clone()));
+                    Err(e)
+                }
+            }
+        }
+        "item/tool/requestUserInput" => {
+            let questions = params
+                .get("questions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let first = questions.first().unwrap_or(&Value::Null);
+            let title = first
+                .get("header")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex 提问")
+                .to_owned();
+            let question = first
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("请回答 Codex 的问题")
+                .to_owned();
+            let mut options = Vec::new();
+            if let Some(opts) = first.get("options").and_then(Value::as_array) {
+                for o in opts {
+                    if let Some(label) = o.get("label").and_then(Value::as_str) {
+                        options.push(AttentionOption {
+                            id: label.to_owned(),
+                            label: label.to_owned(),
+                            description: o
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            action: Some("answer".to_owned()),
+                            high_impact: false,
+                        });
+                    }
+                }
+            }
+            let evidence = json!({
+                "harness": "codex",
+                "protocol": "app_server",
+                "method": method,
+                "questions": questions,
+            })
+            .to_string();
+
+            let (decision, ack_tx) = request_attention_decision(
+                ctx,
+                AttentionKind::Question,
+                title,
+                question,
+                "提交回答后 Codex 将根据你的输入继续当前任务。".to_owned(),
+                evidence,
+                options,
+                true,
+                Some(req_id.to_string()),
+            )
+            .await?;
+
+            let mut answers_vec = decision.selected_option_ids.clone();
+            if let Some(ans) = decision
+                .answer_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                answers_vec.push(ans.to_owned());
+            }
+            if let Some(note) = decision
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                answers_vec.push(note.to_owned());
+            }
+
+            let mut answers_map = serde_json::Map::new();
+            for q in &questions {
+                if let Some(qid) = q.get("id").and_then(Value::as_str) {
+                    answers_map.insert(qid.to_owned(), json!({ "answers": answers_vec }));
+                }
+            }
+            let has_note = decision
+                .note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let note_mode = if has_note {
+                NoteDeliveryMode::InlineWithResponse
+            } else {
+                NoteDeliveryMode::None
+            };
+            let res = send_rpc(
+                stdin,
+                &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "answers": answers_map } }),
+            )
+            .await;
+            match res {
+                Ok(()) => {
+                    let _ = ack_tx.send(Ok(note_mode));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = ack_tx.send(Err(e.detail.clone()));
+                    Err(e)
+                }
+            }
+        }
+        _ => {
+            // Decline unsupported server requests cleanly so Codex never deadlocks waiting for a reply.
+            send_rpc(
+                stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32601, "message": format!("unsupported host request: {method}") }
+                }),
+            )
+            .await
+        }
+    }
+}
+
+async fn send_rpc(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<(), RpcError> {
+    let mut line = serde_json::to_string(val)
+        .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await.map_err(|e| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed writing codex app-server stdin: {e}"),
+        )
+    })?;
+    stdin.flush().await.map_err(|e| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed flushing codex app-server stdin: {e}"),
+        )
+    })
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}

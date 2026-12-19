@@ -66,7 +66,7 @@ test("pushReducer accumulates live RunDelta chunks and flushes on RunNode comple
   assert.equal(state.streamingBuffers.node_1, undefined);
 });
 
-test("pushReducer updates approvals and filters foreign thread messages", () => {
+test("pushReducer updates attention items, follow-up messages, and filters foreign thread messages", () => {
   let state = {
     ...createEmptyRuntimeView(),
     activeThreadId: "thr_active",
@@ -82,32 +82,75 @@ test("pushReducer updates approvals and filters foreign thread messages", () => 
       role: "user",
       agent_id: null,
       content_md: "ignored",
+      tag: null,
       created_at: 1,
     },
   });
   assert.equal(state.messages.length, 0);
 
   state = applyPushEvent(state, {
-    event: "approval_changed",
+    event: "attention_changed",
     data: {
-      id: "appr_1",
+      id: "attn_1",
+      kind: "human_gate",
+      blocking: true,
+      status: "pending",
+      version: 1,
+      workspace_id: "ws_1",
+      workspace_name: "Legato · v2",
+      thread_id: "thr_other",
+      thread_title: "Release check",
       run_id: "run_1",
       node_id: "node_gate",
-      thread_id: "thr_other",
-      kind: "human_gate",
+      agent_id: "claude",
+      slot_key: "claude:official",
       title: "Approve release",
-      summary: "All tests passed",
-      workspace_label: "Legato · v2",
-      payload_json: "{}",
-      status: "pending",
-      decision_json: null,
-      decided_by: null,
+      original_input: "Run release check and publish",
+      question: "All tests passed — proceed with release?",
+      consequence: "Publishes tag v2.0",
+      evidence_json: "{}",
+      options: [],
+      allow_free_input: true,
+      allow_similar_key: null,
+      group_key: null,
+      supports_inline_note: true,
+      decision: null,
+      delivery_state: "none",
+      delivery_error: null,
+      expire_reason: null,
+      summary: null,
+      summary_state: "none",
+      summary_error: null,
+      messages: [],
+      read_at: null,
       created_at: 1,
+      updated_at: 1,
       resolved_at: null,
     },
   });
-  assert.equal(state.approvals.length, 1);
-  assert.equal(state.approvals[0].workspace_label, "Legato · v2");
+  assert.equal(state.attentionItems.length, 1);
+  assert.equal(state.attentionItems[0].workspace_name, "Legato · v2");
+
+  state = applyPushEvent(state, {
+    event: "attention_message_added",
+    data: {
+      id: "amsg_1",
+      item_id: "attn_1",
+      role: "user",
+      content: "Did clippy pass too?",
+      agent_id: "claude",
+      slot_key: "claude:official",
+      mode: "bypass",
+      status: "answered",
+      answer: "Yes, zero warnings.",
+      bypass_run_id: "run_bypass_1",
+      client_request_id: "req_ask_1",
+      created_at: 2,
+      answered_at: 3,
+    },
+  });
+  assert.equal(state.attentionItems[0].messages.length, 1);
+  assert.equal(state.attentionItems[0].messages[0]?.answer, "Yes, zero warnings.");
 });
 
 test("pushReducer tracks Live Context Spine handoff receipts and Magpie setup progress", () => {
