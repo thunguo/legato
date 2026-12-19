@@ -1,68 +1,69 @@
-import { mount, View, Text, cleanup } from "nsh";
-import {mainTitleBar} from "./ui/windowBar";
-import { Window, Application } from "nsh/desktop";
-import { Desk } from './ui/desk';
-import { client,epoch } from "./ui/client";
-import { Sidebar, Header, navigation } from "./ui/navigation";
+import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { Toaster } from "nsh-longbridge";
+import { ApprovalInbox } from "./ui/components/ApprovalInbox.tsx";
+import { Composer } from "./ui/components/Composer.tsx";
+import { Header } from "./ui/components/Header.tsx";
+import { RightWorkspace } from "./ui/components/RightWorkspace.tsx";
+import { SettingsView } from "./ui/components/SettingsView.tsx";
+import { Sidebar } from "./ui/components/Sidebar.tsx";
+import { Timeline } from "./ui/components/Timeline.tsx";
+import { palette } from "./ui/design.ts";
+import { AppProviders, useWorkspace } from "./ui/stores/index.tsx";
+import { mainTitleBar } from "./ui/windowBar.ts";
 
-import {OutlinePanel} from "./ui/outline";
-import {Launcher} from "./ui/launcher";
-import {Dock} from "./ui/terminal";
-import { Panel } from "./ui/panel";
-import { Chat } from "./ui/chat";
-import { Automation, Notifications } from "./ui/automation";
-import { MemoryPage } from "./ui/memory";
-import { Inbox, Running } from "./ui/requests";
-import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
+function AppShell() {
+  const ws = useWorkspace();
 
-let saveOnClose:(()=>Promise<void>)|undefined;
-function App(){
-  const c=client();
-  saveOnClose=c.flushDraft;
-  cleanup(Application.on("quit",c.flushDraft));
-  cleanup(()=>{if(saveOnClose===c.flushDraft)saveOnClose=undefined});
-  const nav=navigation(c);
-  return <View style={{flex:1,flexDirection:"row"}}>
-    <If when={c.visibleSide()}><Sidebar c={c} nav={nav}/></If>
-    <View style={{flex:1,minWidth:0,backgroundColor:theme().paper}}>
-     <View style={{flex:1,minHeight:0,flexDirection:c.dockLeft()?"row-reverse":"row"}}>
-      <View style={{flex:1,minWidth:0,display:c.compactPanel()?"none":"flex",flexDirection:"column"}}>
+  return (
+    <View
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        backgroundColor: palette().background,
+      }}
+    >
+      <Sidebar />
 
-      <Header c={c} nav={nav}/>
-      <If when={c.error()}>
-        <View role="alert" style={{...row,paddingHorizontal:22,paddingVertical:4,gap:8}}>
-          <Icon name="circle_alert" color={theme().warning}/>
-          <Text style={{...text(13,400,theme().warning),flex:1}}>{c.error()}</Text>
-          <IconButton icon="x" label="关闭提示" action={()=>c.error.set("")}/>
-        </View>
-      </If>
-      <If when={c.ready()&&!c.data().worker&&c.data().active.some(j=>j.state!=="blocked")}>
-        <View style={{...row,paddingHorizontal:22,paddingVertical:5,gap:8}}>
-          <Text style={{...text(13,400,theme().warning),flex:1}}>本地服务已停止，任务状态需要核对。</Text>
-          <Button label="启动服务" action={()=>void c.act("start")}/>
-        </View>
-      </If>
-      <If when={c.page()==="chat"}><Chat c={c}/></If>
+      <View style={{ flex: 1, minWidth: 0, flexDirection: "column" }}>
+        <Header />
 
-      <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
-      <If when={c.page()==="desk"}><Desk c={c}/></If>
-      <If when={c.page()==="inbox"}><Inbox c={c}/></If>
-      <If when={c.page()==="automation"||c.keepAutomation()}>
-        <View style={{flex:1,display:c.page()==="automation"?"flex":"none",flexDirection:"column"}}><Automation c={c}/></View>
-      </If>
-      <If when={c.page()==="notifications"}><Notifications c={c}/></If>
-      <If when={c.page()==="running"}><Running c={c}/></If>
+        <If when={ws.page() === "threads"}>
+          <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "column" }}>
+              <Timeline />
+              <Composer />
+            </View>
+            <RightWorkspace />
+          </View>
+        </If>
+
+        <If when={ws.page() === "approvals"}>
+          <ApprovalInbox />
+        </If>
+
+        <If when={ws.page() === "settings"}>
+          <SettingsView />
+        </If>
       </View>
-      <Panel c={c}/>
-     </View>
-     <Dock c={c}/>
+
+      <Toaster />
     </View>
-    <If when={c.launcher()}><If when={c.launcher()==="outline"} else={<Launcher c={c}/>}><OutlinePanel c={c}/></If></If>
-  </View>;
+  );
 }
 
-mount(()=><Window id="main" onClosePress={()=>void saveOnClose?.()} title="Legato" titleBar={mainTitleBar}
-  defaultSize={{width:1220,height:790}} minSize={{width:820,height:540}} restoreBounds defaultPosition="center">
-  <Each of={[epoch()]} key={id=>id}>{_id=><App/>}</Each>
-</Window>);
-
+mount(() => (
+  <Window
+    id="main"
+    title="Legato"
+    titleBar={mainTitleBar}
+    defaultSize={{ width: 1240, height: 800 }}
+    minSize={{ width: 840, height: 560 }}
+    restoreBounds
+    defaultPosition="center"
+  >
+    <AppProviders>
+      <AppShell />
+    </AppProviders>
+  </Window>
+));

@@ -1,8 +1,8 @@
 {
   "name": "Legato",
   "id": "com.legato.app",
-  "version": "0.21.0",
-  "build": 34,
+  "version": "2.0.0-alpha.1",
+  "build": 1,
   "theme": "ui/theme.json",
   "nsh": ">=0.10.0",
   "dependencies": {

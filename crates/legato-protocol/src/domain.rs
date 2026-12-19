@@ -1,0 +1,387 @@
+use serde::{Deserialize, Serialize};
+
+/// Progressive UI & workspace mode: Calm Studio vs Engineering ADE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    #[default]
+    Calm,
+    Engineering,
+}
+
+/// Isolation policy when running an agent against a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationMode {
+    #[default]
+    DirectSnapshot,
+    WorktreeCow,
+    ReadOnly,
+}
+
+/// Polymorphic execution shape of a `Run`.
+///
+/// One unified Run model covers Single Agent, Cross-Discussion, Multi-Model
+/// Comparison, and Declarative DAG workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RunShape {
+    #[default]
+    Single,
+    Discuss,
+    Compare,
+    Dag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    #[default]
+    Queued,
+    Running,
+    WaitingApproval,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// The three and only three node kinds in Legato v2's declarative DAG model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Agent,
+    Command,
+    Gate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStatus {
+    #[default]
+    Pending,
+    Running,
+    WaitingApproval,
+    Succeeded,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    User,
+    Assistant,
+    System,
+    Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchApplyStatus {
+    #[default]
+    Draft,
+    Applied,
+    Reverted,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Permission,
+    Question,
+    HumanGate,
+    CandidatePick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleScope {
+    Global,
+    Project,
+    Thread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleCategory {
+    Instruction,
+    Preference,
+    Decision,
+    Fact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAvailability {
+    Ready,
+    MissingCli,
+    NeedsAuth,
+    #[default]
+    Unknown,
+    Mock,
+}
+
+/// Core Concept 1: Workspace / Project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub mode: WorkspaceMode,
+    pub default_isolation: IsolationMode,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub path: String,
+    pub git_remote: Option<String>,
+    pub default_branch: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Core Concept 2: Thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub workspace_id: String,
+    pub project_id: Option<String>,
+    pub title: String,
+    pub mode: WorkspaceMode,
+    pub pinned: bool,
+    pub archived: bool,
+    pub active_run_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Core Concept 3: Polymorphic Run (`single | discuss | compare | dag`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub thread_id: String,
+    pub shape: RunShape,
+    pub status: RunStatus,
+    pub isolation_mode: IsolationMode,
+    pub prompt: String,
+    pub primary_agent_id: Option<String>,
+    pub workflow_def_id: Option<String>,
+    pub base_snapshot_id: Option<String>,
+    pub summary_md: Option<String>,
+    pub error_code: Option<String>,
+    pub error_detail: Option<String>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunNode {
+    pub id: String,
+    pub run_id: String,
+    pub node_key: String,
+    pub kind: NodeKind,
+    pub label: String,
+    pub agent_id: Option<String>,
+    pub model: Option<String>,
+    pub status: NodeStatus,
+    pub deps: Vec<String>,
+    pub worktree_path: Option<String>,
+    pub input_text: Option<String>,
+    pub output_md: String,
+    pub exit_code: Option<i32>,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub cost_usd: f64,
+    pub error_code: Option<String>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub role: MessageRole,
+    pub agent_id: Option<String>,
+    pub content_md: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSearchHit {
+    pub message_id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub snippet: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchFileSummary {
+    pub path: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub status: String,
+}
+
+/// Core Concept 4: Patch & Verify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    pub id: String,
+    pub run_id: String,
+    pub node_id: Option<String>,
+    pub thread_id: String,
+    pub title: String,
+    pub summary: String,
+    pub base_ref: Option<String>,
+    pub target_branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub diff_blob_hash: String,
+    pub files_changed: Vec<PatchFileSummary>,
+    pub verification_status: VerificationStatus,
+    pub verification_log: Option<String>,
+    pub apply_status: PatchApplyStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewComment {
+    pub id: String,
+    pub patch_id: String,
+    pub file_path: String,
+    pub line_number: u32,
+    pub author: String,
+    pub body: String,
+    pub resolved: bool,
+    pub created_at: i64,
+}
+
+/// Core Concept 5: Approval Queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    pub run_id: String,
+    pub node_id: Option<String>,
+    pub thread_id: String,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub summary: String,
+    /// Human-readable workspace/branch badge — NEVER raw temp folder paths.
+    pub workspace_label: String,
+    pub payload_json: String,
+    pub status: ApprovalStatus,
+    pub decision_json: Option<String>,
+    pub decided_by: Option<String>,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+/// Core Concept 6: Rules & Memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleMemory {
+    pub id: String,
+    pub scope: RuleScope,
+    pub scope_id: Option<String>,
+    pub category: RuleCategory,
+    pub title: String,
+    pub content_md: String,
+    pub pinned: bool,
+    pub source_run_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Stored declarative workflow definition (with optional cron schedule).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRecord {
+    pub id: String,
+    pub workspace_id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub yaml_source: String,
+    pub schedule_cron: Option<String>,
+    pub schedule_enabled: bool,
+    pub next_run_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Explicitly declared adapter capabilities so UI degrades cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AgentCapabilities {
+    pub streaming: bool,
+    pub native_session_resume: bool,
+    pub tool_permissions: bool,
+    pub structured_diff: bool,
+    pub vision: bool,
+    pub cost_reporting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub id: String,
+    pub display_name: String,
+    pub binary_name: String,
+    pub availability: AgentAvailability,
+    pub version: Option<String>,
+    pub default_model: Option<String>,
+    pub models: Vec<String>,
+    pub capabilities: AgentCapabilities,
+    pub install_hint: Option<String>,
+    pub login_hint: Option<String>,
+}
+
+/// Agent + optional model choice passed by the Composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSelection {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub pid: u32,
+    pub socket_path: String,
+    pub ws_url: Option<String>,
+    pub db_path: String,
+    pub uptime_secs: u64,
+    pub active_runs: usize,
+    pub pending_approvals: usize,
+    pub ready_agents: usize,
+}

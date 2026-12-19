@@ -1,14 +1,20 @@
 [package]
 name = "legato-native"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Thin NSH 0.10.0 native module bridging the UI to legatod via UDS JSON-RPC 2.0 + zero-polling Push Event Stream."
 
-[workspace]
+[lints]
+workspace = true
 
 [dependencies]
+futures-channel.workspace = true
+legato-protocol.workspace = true
 nsh-core = "0.10.0"
-futures-channel = "0.3"
+serde_json.workspace = true
 
-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
-legato-runtime = { path = "../../runtime" }
+[target.'cfg(unix)'.dependencies]
+legato-daemon.workspace = true
+tokio.workspace = true
+uuid.workspace = true

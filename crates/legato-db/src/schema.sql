@@ -1,0 +1,251 @@
+-- Legato v2 Clean-Slate Schema: 15 strongly-typed core tables + FTS5 message index.
+-- Requires SQLite WAL mode and PRAGMA foreign_keys = ON.
+
+-- 1. Workspaces (top-level Calm Studio or Engineering ADE space)
+CREATE TABLE IF NOT EXISTS workspaces (
+    id                TEXT PRIMARY KEY NOT NULL,
+    name              TEXT NOT NULL,
+    root_path         TEXT NOT NULL UNIQUE,
+    mode              TEXT NOT NULL DEFAULT 'calm',
+    default_isolation TEXT NOT NULL DEFAULT 'direct_snapshot',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+-- 2. Projects (Git repositories or scoped folders inside a workspace)
+CREATE TABLE IF NOT EXISTS projects (
+    id             TEXT PRIMARY KEY NOT NULL,
+    workspace_id   TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name           TEXT NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
+    git_remote     TEXT,
+    default_branch TEXT,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects(workspace_id);
+
+-- 3. Threads (the primary user-facing conversation and task container)
+CREATE TABLE IF NOT EXISTS threads (
+    id            TEXT PRIMARY KEY NOT NULL,
+    workspace_id  TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_id    TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title         TEXT NOT NULL,
+    mode          TEXT NOT NULL DEFAULT 'calm',
+    pinned        INTEGER NOT NULL DEFAULT 0,
+    archived      INTEGER NOT NULL DEFAULT 0,
+    active_run_id TEXT,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_threads_workspace_updated ON threads(workspace_id, updated_at DESC);
+
+-- 4. Runs (polymorphic execution: single | discuss | compare | dag)
+CREATE TABLE IF NOT EXISTS runs (
+    id               TEXT PRIMARY KEY NOT NULL,
+    thread_id        TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    shape            TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    isolation_mode   TEXT NOT NULL,
+    prompt           TEXT NOT NULL,
+    primary_agent_id TEXT,
+    workflow_def_id  TEXT,
+    base_snapshot_id TEXT,
+    summary_md       TEXT,
+    error_code       TEXT,
+    error_detail     TEXT,
+    started_at       INTEGER,
+    finished_at      INTEGER,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_thread_created ON runs(thread_id, created_at DESC);
+
+-- 5. Run Nodes (individual agent, command, or gate nodes within a Run)
+CREATE TABLE IF NOT EXISTS run_nodes (
+    id            TEXT PRIMARY KEY NOT NULL,
+    run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_key      TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    label         TEXT NOT NULL,
+    agent_id      TEXT,
+    model         TEXT,
+    status        TEXT NOT NULL,
+    deps_json     TEXT NOT NULL DEFAULT '[]',
+    worktree_path TEXT,
+    input_text    TEXT,
+    output_md     TEXT NOT NULL DEFAULT '',
+    exit_code     INTEGER,
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL NOT NULL DEFAULT 0.0,
+    error_code    TEXT,
+    started_at    INTEGER,
+    finished_at   INTEGER,
+    UNIQUE(run_id, node_key)
+);
+CREATE INDEX IF NOT EXISTS idx_run_nodes_run ON run_nodes(run_id);
+
+-- 6. Messages + FTS5 full-text search index
+CREATE TABLE IF NOT EXISTS messages (
+    id         TEXT PRIMARY KEY NOT NULL,
+    thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id     TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    node_id    TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    role       TEXT NOT NULL,
+    agent_id   TEXT,
+    content_md TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_created ON messages(thread_id, created_at ASC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED,
+    thread_id UNINDEXED,
+    content_md,
+    tokenize = 'unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(message_id, thread_id, content_md)
+    VALUES (new.id, new.thread_id, new.content_md);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content_md ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+    INSERT INTO messages_fts(message_id, thread_id, content_md)
+    VALUES (new.id, new.thread_id, new.content_md);
+END;
+
+-- 7. Events (append-only audit & replay log for runs)
+CREATE TABLE IF NOT EXISTS events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id       TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id      TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    thread_id    TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    event_type   TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq ASC);
+
+-- 8. Snapshots (workspace rollback checkpoints before/after runs)
+CREATE TABLE IF NOT EXISTS snapshots (
+    id                 TEXT PRIMARY KEY NOT NULL,
+    thread_id          TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id             TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    kind               TEXT NOT NULL,
+    git_head           TEXT,
+    tree_manifest_json TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_thread ON snapshots(thread_id, created_at DESC);
+
+-- 9. Blob Store (content-addressed SHA-256 blobs for diffs, snapshots, artifacts)
+CREATE TABLE IF NOT EXISTS blob_store (
+    hash       TEXT PRIMARY KEY NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    content    BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+-- 10. Patches (first-class Patch & Verify deliverable)
+CREATE TABLE IF NOT EXISTS patches (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    run_id              TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id             TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    title               TEXT NOT NULL,
+    summary             TEXT NOT NULL,
+    base_ref            TEXT,
+    target_branch       TEXT,
+    worktree_path       TEXT,
+    diff_blob_hash      TEXT NOT NULL REFERENCES blob_store(hash),
+    files_changed_json  TEXT NOT NULL DEFAULT '[]',
+    verification_status TEXT NOT NULL DEFAULT 'pending',
+    verification_log    TEXT,
+    apply_status        TEXT NOT NULL DEFAULT 'draft',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_patches_thread ON patches(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_patches_run ON patches(run_id);
+
+-- 11. Review Comments (inline file/line comments on a Patch)
+CREATE TABLE IF NOT EXISTS review_comments (
+    id          TEXT PRIMARY KEY NOT NULL,
+    patch_id    TEXT NOT NULL REFERENCES patches(id) ON DELETE CASCADE,
+    file_path   TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    author      TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    resolved    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_comments_patch ON review_comments(patch_id);
+
+-- 12. Approvals (unified inbox: permission, question, human_gate, candidate_pick)
+CREATE TABLE IF NOT EXISTS approvals (
+    id              TEXT PRIMARY KEY NOT NULL,
+    run_id          TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id         TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    summary         TEXT NOT NULL,
+    workspace_label TEXT NOT NULL,
+    payload_json    TEXT NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'pending',
+    decision_json   TEXT,
+    decided_by      TEXT,
+    created_at      INTEGER NOT NULL,
+    resolved_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_thread ON approvals(thread_id);
+
+-- 13. Rules & Memory (layered global / project / thread context)
+CREATE TABLE IF NOT EXISTS rules_memory (
+    id            TEXT PRIMARY KEY NOT NULL,
+    scope         TEXT NOT NULL,
+    scope_id      TEXT,
+    category      TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    content_md    TEXT NOT NULL,
+    pinned        INTEGER NOT NULL DEFAULT 0,
+    source_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rules_scope ON rules_memory(scope, scope_id);
+
+-- 14. Native Bindings (maps Legato thread + agent to native CLI session IDs)
+CREATE TABLE IF NOT EXISTS native_bindings (
+    id                TEXT PRIMARY KEY NOT NULL,
+    thread_id         TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id          TEXT NOT NULL,
+    native_session_id TEXT NOT NULL,
+    cwd               TEXT NOT NULL,
+    metadata_json     TEXT NOT NULL DEFAULT '{}',
+    last_used_at      INTEGER NOT NULL,
+    UNIQUE(thread_id, agent_id)
+);
+
+-- 15. Workflow Definitions (declarative YAML DAGs with optional cron schedules)
+CREATE TABLE IF NOT EXISTS workflow_defs (
+    id               TEXT PRIMARY KEY NOT NULL,
+    workspace_id     TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    name             TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    yaml_source      TEXT NOT NULL,
+    schedule_cron    TEXT,
+    schedule_enabled INTEGER NOT NULL DEFAULT 0,
+    next_run_at      INTEGER,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_defs_workspace ON workflow_defs(workspace_id);

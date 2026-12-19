@@ -1,0 +1,351 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::domain::{
+    AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, IsolationMode, Message,
+    MessageSearchHit, NodeStatus, Patch, Project, ReviewComment, RuleCategory, RuleMemory,
+    RuleScope, Run, RunNode, RunShape, RunStatus, Thread, WorkflowRecord, Workspace, WorkspaceMode,
+};
+use crate::error::RpcError;
+use crate::workflow::{WorkflowDef, WorkflowValidation};
+
+/// Protocol major version negotiated in `daemon.hello`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// JSON-RPC 2.0 request envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    pub id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl RpcRequest {
+    #[must_use]
+    pub fn new(id: impl Into<String>, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// JSON-RPC 2.0 response envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    #[must_use]
+    pub fn ok(id: impl Into<String>, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id: id.into(),
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn err(id: impl Into<String>, error: RpcError) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id: id.into(),
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Unidirectional server -> client real-time push event (zero polling).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum PushEvent {
+    DaemonStatus(DaemonStatus),
+    ThreadUpdated(Thread),
+    MessageCreated(Message),
+    RunUpdated(Run),
+    RunNodeUpdated(RunNode),
+    RunDelta(RunDeltaEvent),
+    PatchUpdated(Patch),
+    ApprovalChanged(Approval),
+    AgentStatusChanged(AgentInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDeltaEvent {
+    pub run_id: String,
+    pub node_id: String,
+    pub thread_id: String,
+    pub agent_id: Option<String>,
+    pub chunk: String,
+    pub done: bool,
+}
+
+/// Multiplexed frame carried over UDS (NDJSON) or WebSocket (JSON text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum WireFrame {
+    Response { response: RpcResponse },
+    Push { seq: u64, push: Box<PushEvent> },
+}
+
+// ---------------------------------------------------------------------------
+// Typed RPC Parameters & Results
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonHelloParams {
+    pub client_name: String,
+    pub client_version: String,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonHelloResult {
+    pub compatible: bool,
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub status: DaemonStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ShutdownForUpgradeParams {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub grace_period_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownForUpgradeResult {
+    pub accepted: bool,
+    pub drained_runs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCreateParams {
+    pub name: String,
+    pub root_path: String,
+    #[serde(default)]
+    pub mode: WorkspaceMode,
+    #[serde(default)]
+    pub default_isolation: IsolationMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListResult {
+    pub workspaces: Vec<Workspace>,
+    pub projects: Vec<Project>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCreateParams {
+    pub workspace_id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub git_remote: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCreateParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub mode: WorkspaceMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ThreadListParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadListResult {
+    pub threads: Vec<Thread>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadGetParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub thread: Thread,
+    pub messages: Vec<Message>,
+    pub runs: Vec<Run>,
+    pub nodes: Vec<RunNode>,
+    pub patches: Vec<Patch>,
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSearchResult {
+    pub hits: Vec<MessageSearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStartParams {
+    pub thread_id: String,
+    pub prompt: String,
+    pub shape: RunShape,
+    #[serde(default)]
+    pub agents: Vec<AgentSelection>,
+    #[serde(default)]
+    pub isolation_mode: IsolationMode,
+    #[serde(default)]
+    pub workflow_yaml: Option<String>,
+    #[serde(default)]
+    pub workflow_def_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunStartResult {
+    pub run: Run,
+    pub nodes: Vec<RunNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCancelParams {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCancelResult {
+    pub run_id: String,
+    pub status: RunStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ApprovalListParams {
+    #[serde(default)]
+    pub status: Option<ApprovalStatus>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalListResult {
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalResolveParams {
+    pub approval_id: String,
+    pub approve: bool,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub chosen_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalResolveResult {
+    pub approval: Approval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RuleListParams {
+    #[serde(default)]
+    pub scope: Option<RuleScope>,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleListResult {
+    pub rules: Vec<RuleMemory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub scope: RuleScope,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    pub category: RuleCategory,
+    pub title: String,
+    pub content_md: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowValidateParams {
+    pub yaml_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowValidateResult {
+    pub parsed: Option<WorkflowDef>,
+    pub validation: WorkflowValidation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSaveParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub yaml_source: String,
+    #[serde(default)]
+    pub schedule_cron: Option<String>,
+    #[serde(default)]
+    pub schedule_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowListResult {
+    pub workflows: Vec<WorkflowRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentListResult {
+    pub agents: Vec<AgentInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchGetDiffParams {
+    pub patch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchGetDiffResult {
+    pub patch: Patch,
+    pub diff_text: String,
+    pub comments: Vec<ReviewComment>,
+}
+
+/// Summary of a node status change (used in tests and lightweight clients).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatusSummary {
+    pub node_id: String,
+    pub status: NodeStatus,
+}

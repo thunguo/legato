@@ -1,90 +1,372 @@
-//! The desktop bridge serializes local operations on a dedicated worker.
-//! No shell command, SQL statement or model credential crosses the TSX boundary.
+//! Thin NSH 0.10.0 native bridge between the Legato UI and `legatod`.
+//!
+//! Architecture boundary:
+//! - ZERO direct SQLite access
+//! - ZERO polling timers (`next_event` asynchronously awaits real server push frames)
+//! - Structured `ErrorCode` JSON responses (never localized prose)
+
+#[cfg(not(unix))]
+use legato_protocol::ErrorCode;
+use legato_protocol::RpcError;
 use nsh_core::prelude::*;
+use serde_json::{Value, json};
 
 #[native_module("legato-native")]
 fn native(registry: &mut Registry) {
-    registry.module::<Runtime>();
+    registry.module::<Daemon>();
 }
 
-/// Local desktop session and task operations.
+/// Asynchronous client bridge to the local Legato v2 daemon (`legatod`).
+#[derive(Debug)]
 #[module]
-pub struct Runtime;
+pub struct Daemon;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-mod local {
+fn encode_ok(value: Value) -> String {
+    serde_json::to_string(&json!({ "ok": true, "data": value }))
+        .unwrap_or_else(|_| r#"{"ok":false,"error":{"code":"INTERNAL_ERROR","jsonrpc_code":-32603,"detail":"encode failed"}}"#.to_owned())
+}
+
+fn encode_err(err: RpcError) -> String {
+    serde_json::to_string(&json!({ "ok": false, "error": err }))
+        .unwrap_or_else(|_| r#"{"ok":false,"error":{"code":"INTERNAL_ERROR","jsonrpc_code":-32603,"detail":"encode failed"}}"#.to_owned())
+}
+
+#[cfg(unix)]
+mod desktop {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+
     use futures_channel::oneshot;
-    use legato_runtime::client::{Client, pick_folder};
-    use std::sync::{OnceLock, mpsc};
+    use legato_daemon::{DaemonClient, DaemonConfig, DaemonHandle, start_server};
+    use legato_protocol::{ErrorCode, PushEvent, RpcError};
+    use serde_json::{Value, json};
+    use tokio::runtime::Runtime;
+    use tokio::sync::{Mutex, broadcast};
+    use uuid::Uuid;
 
-    type Request = (String, oneshot::Sender<String>);
-    static QUEUE: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
-    const ERROR: &str = r#"{"error":"无法打开本地会话服务，请检查数据目录及权限"}"#;
+    use super::{encode_err, encode_ok};
 
-    pub async fn request(input: String) -> String {
-        let queue = QUEUE.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Request>();
-            std::thread::spawn(move || {
-                let mut client = None;
-                for (input, reply) in rx {
-                    if client.is_none() {
-                        match Client::open() {
-                            Ok(c)=>client=Some(c),
-                            Err(e)=>{
-                                let _ = reply.send(if e.to_string().contains("旧版 Legato") {
-                                    r#"{"error":"请先在旧版 Legato 的本机菜单停止 Runtime，等任务结束后再升级"}"#.into()
-                                } else { ERROR.into() });
-                                continue;
-                            }
+    type PushReceiver = Arc<Mutex<broadcast::Receiver<(u64, PushEvent)>>>;
+
+    struct BridgeState {
+        runtime: Runtime,
+        client: Mutex<Option<DaemonClient>>,
+        embedded: Mutex<Option<DaemonHandle>>,
+        subscriptions: Mutex<HashMap<String, PushReceiver>>,
+    }
+
+    static BRIDGE: OnceLock<Result<Arc<BridgeState>, String>> = OnceLock::new();
+
+    fn state() -> Result<Arc<BridgeState>, RpcError> {
+        let initialized = BRIDGE.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("legato-native")
+                .build()
+                .map(|runtime| {
+                    Arc::new(BridgeState {
+                        runtime,
+                        client: Mutex::new(None),
+                        embedded: Mutex::new(None),
+                        subscriptions: Mutex::new(HashMap::new()),
+                    })
+                })
+                .map_err(|err| err.to_string())
+        });
+        match initialized {
+            Ok(st) => Ok(Arc::clone(st)),
+            Err(msg) => Err(RpcError::new(ErrorCode::DaemonUnavailable, msg.clone())),
+        }
+    }
+
+    async fn ensure_client(st: &BridgeState) -> Result<DaemonClient, RpcError> {
+        {
+            let guard = st.client.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone());
+            }
+        }
+
+        let config = DaemonConfig::default_home();
+        let client = match DaemonClient::connect(&config.socket_path).await {
+            Ok(c) => c,
+            Err(_) => {
+                // Start an in-process legatod server listening on the standard UDS socket
+                // so desktop UI always boots cleanly without manual daemon setup.
+                let mut emb_guard = st.embedded.lock().await;
+                if emb_guard.is_none() {
+                    let handle = start_server(config.clone()).await.map_err(|err| {
+                        RpcError::new(ErrorCode::DaemonUnavailable, err.to_string())
+                    })?;
+                    *emb_guard = Some(handle);
+                }
+                DaemonClient::connect(&config.socket_path).await?
+            }
+        };
+
+        // Negotiate protocol version handshake immediately on connect.
+        let _ = client
+            .hello("legato-desktop", env!("CARGO_PKG_VERSION"))
+            .await?;
+        let mut guard = st.client.lock().await;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+
+    pub async fn call(method: String, params_json: String) -> String {
+        let st = match state() {
+            Ok(s) => s,
+            Err(err) => return encode_err(err),
+        };
+        let params: Value = if params_json.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(&params_json) {
+                Ok(v) => v,
+                Err(err) => {
+                    return encode_err(RpcError::new(ErrorCode::InvalidParams, err.to_string()));
+                }
+            }
+        };
+
+        let (tx, rx) = oneshot::channel();
+        st.runtime.spawn({
+            let st = Arc::clone(&st);
+            async move {
+                let res = async {
+                    let client = ensure_client(&st).await?;
+                    client.raw_call(&method, params).await
+                }
+                .await;
+                let _ = tx.send(match res {
+                    Ok(v) => encode_ok(v),
+                    Err(err) => {
+                        if err.code == ErrorCode::DaemonUnavailable {
+                            *st.client.lock().await = None;
+                        }
+                        encode_err(err)
+                    }
+                });
+            }
+        });
+
+        rx.await.unwrap_or_else(|_| {
+            encode_err(RpcError::new(
+                ErrorCode::DaemonUnavailable,
+                "native call channel dropped",
+            ))
+        })
+    }
+
+    pub async fn subscribe() -> String {
+        let st = match state() {
+            Ok(s) => s,
+            Err(err) => return encode_err(err),
+        };
+        let (tx, rx) = oneshot::channel();
+        st.runtime.spawn({
+            let st = Arc::clone(&st);
+            async move {
+                let res = async {
+                    let client = ensure_client(&st).await?;
+                    let sub_id = format!("sub_{}", Uuid::new_v4().simple());
+                    let receiver = Arc::new(Mutex::new(client.subscribe()));
+                    st.subscriptions
+                        .lock()
+                        .await
+                        .insert(sub_id.clone(), receiver);
+                    Ok::<_, RpcError>(json!({ "subscription_id": sub_id }))
+                }
+                .await;
+                let _ = tx.send(match res {
+                    Ok(v) => encode_ok(v),
+                    Err(err) => encode_err(err),
+                });
+            }
+        });
+        rx.await.unwrap_or_else(|_| {
+            encode_err(RpcError::new(
+                ErrorCode::DaemonUnavailable,
+                "subscribe channel dropped",
+            ))
+        })
+    }
+
+    /// Zero-polling push wait: suspends asynchronously until `legatod` emits a PushEvent.
+    pub async fn next_event(subscription_id: String) -> String {
+        let st = match state() {
+            Ok(s) => s,
+            Err(err) => return encode_err(err),
+        };
+        let (tx, rx) = oneshot::channel();
+        st.runtime.spawn({
+            let st = Arc::clone(&st);
+            async move {
+                let receiver = st.subscriptions.lock().await.get(&subscription_id).cloned();
+                let Some(receiver) = receiver else {
+                    let _ = tx.send(encode_ok(json!({ "closed": true })));
+                    return;
+                };
+                let mut guard = receiver.lock().await;
+                let payload = loop {
+                    match guard.recv().await {
+                        Ok((seq, push)) => {
+                            break encode_ok(json!({ "closed": false, "seq": seq, "push": push }));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            st.subscriptions.lock().await.remove(&subscription_id);
+                            break encode_ok(json!({ "closed": true }));
                         }
                     }
-                    let answer = match &mut client {
-                        Some(c) => c.request(&input),
-                        None => ERROR.into(),
-                    };
-                    let _ = reply.send(answer);
-                }
-            });
-            tx
-        });
-        let (reply, value) = oneshot::channel();
-        if input == "pickFolder" {
-            std::thread::spawn(move || {
-                let answer = match pick_folder() {
-                    Ok(value) => format!("{{\"data\":{value}}}"),
-                    Err(_) => r#"{"error":"无法打开目录选择器"}"#.to_owned(),
                 };
-                let _ = reply.send(answer);
-            });
-        } else if ["models", "forge", "git"]
-            .iter()
-            .any(|op| input.starts_with(&format!(r#"{{"op":"{op}","#)))
+                let _ = tx.send(payload);
+            }
+        });
+        rx.await
+            .unwrap_or_else(|_| encode_ok(json!({ "closed": true })))
+    }
+
+    pub async fn unsubscribe(subscription_id: String) -> String {
+        let st = match state() {
+            Ok(s) => s,
+            Err(err) => return encode_err(err),
+        };
+        let (tx, rx) = oneshot::channel();
+        st.runtime.spawn({
+            let st = Arc::clone(&st);
+            async move {
+                let removed = st
+                    .subscriptions
+                    .lock()
+                    .await
+                    .remove(&subscription_id)
+                    .is_some();
+                let _ = tx.send(encode_ok(json!({ "removed": removed })));
+            }
+        });
+        rx.await
+            .unwrap_or_else(|_| encode_ok(json!({ "removed": false })))
+    }
+
+    pub async fn pick_folder() -> String {
+        #[cfg(target_os = "macos")]
         {
-            std::thread::spawn(move || {
-                let value = Client::open()
-                    .map(|mut c| c.request(&input))
-                    .unwrap_or_else(|_| ERROR.to_owned());
-                let _ = reply.send(value);
+            let st = match state() {
+                Ok(s) => s,
+                Err(err) => return encode_err(err),
+            };
+            let (tx, rx) = oneshot::channel();
+            st.runtime.spawn(async move {
+                let output = tokio::task::spawn_blocking(|| {
+                    std::process::Command::new("osascript")
+                        .args([
+                            "-e",
+                            "POSIX path of (choose folder with prompt \"Select Workspace Folder\")",
+                        ])
+                        .output()
+                })
+                .await;
+                let response = match output {
+                    Ok(Ok(out)) if out.status.success() => {
+                        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        encode_ok(json!({ "path": path }))
+                    }
+                    Ok(Ok(_)) => encode_ok(json!({ "path": Value::Null })),
+                    Ok(Err(err)) => encode_err(RpcError::new(ErrorCode::IoError, err.to_string())),
+                    Err(err) => {
+                        encode_err(RpcError::new(ErrorCode::InternalError, err.to_string()))
+                    }
+                };
+                let _ = tx.send(response);
             });
-        } else if queue.send((input, reply)).is_err() {
-            return ERROR.into();
+            rx.await
+                .unwrap_or_else(|_| encode_ok(json!({ "path": Value::Null })))
         }
-        value.await.unwrap_or_else(|_| ERROR.into())
+        #[cfg(not(target_os = "macos"))]
+        {
+            encode_err(RpcError::new(
+                ErrorCode::UnsupportedPlatform,
+                "native folder picker is currently implemented for macOS",
+            ))
+        }
     }
 }
 
 #[module]
-impl Runtime {
-    /// Exchange one JSON request with the local Legato Runtime.
-    pub async fn request(input: String) -> String {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl Daemon {
+    /// Invoke a typed JSON-RPC 2.0 method on `legatod`.
+    pub async fn call(method: String, params_json: String) -> String {
+        #[cfg(unix)]
         {
-            local::request(input).await
+            desktop::call(method, params_json).await
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(unix))]
         {
-            let _ = input;
-            r#"{"error":"此设备尚未连接桌面 Runtime"}"#.into()
+            let _ = (method, params_json);
+            encode_err(RpcError::new(
+                ErrorCode::UnsupportedPlatform,
+                "use WebSocket transport on non-desktop platforms",
+            ))
+        }
+    }
+
+    /// Open a zero-polling push event subscription on `legatod`.
+    pub async fn subscribe() -> String {
+        #[cfg(unix)]
+        {
+            desktop::subscribe().await
+        }
+        #[cfg(not(unix))]
+        {
+            encode_err(RpcError::new(
+                ErrorCode::UnsupportedPlatform,
+                "use WebSocket transport on non-desktop platforms",
+            ))
+        }
+    }
+
+    /// Await the next real-time push event for `subscription_id` (zero polling).
+    pub async fn next_event(subscription_id: String) -> String {
+        #[cfg(unix)]
+        {
+            desktop::next_event(subscription_id).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = subscription_id;
+            encode_err(RpcError::new(
+                ErrorCode::UnsupportedPlatform,
+                "use WebSocket transport on non-desktop platforms",
+            ))
+        }
+    }
+
+    /// Close an active push subscription.
+    pub async fn unsubscribe(subscription_id: String) -> String {
+        #[cfg(unix)]
+        {
+            desktop::unsubscribe(subscription_id).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = subscription_id;
+            encode_ok(json!({ "removed": false }))
+        }
+    }
+
+    /// Open the OS native workspace folder chooser.
+    pub async fn pick_folder() -> String {
+        #[cfg(unix)]
+        {
+            desktop::pick_folder().await
+        }
+        #[cfg(not(unix))]
+        {
+            encode_err(RpcError::new(
+                ErrorCode::UnsupportedPlatform,
+                "folder picker unavailable on this platform",
+            ))
         }
     }
 }

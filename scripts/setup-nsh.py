@@ -99,12 +99,20 @@ def verify(folder, name):
 
 
 def prepare():
+    import sys
+
+    force = "--force" in sys.argv[1:]
     packages = json.loads((ROOT / "nsh.lock").read_text())["packages"]
     if not any(p["name"] == "nsh-longbridge" and p.get("commit") == REV for p in packages):
         raise SystemExit("Recheck the Longbridge patches after changing nsh.lock")
     current = CONFIG.read_text() if CONFIG.exists() else None
-    if CONFIG.with_suffix("").exists() or (current is not None and current != SETTING and current not in PREVIOUS_SETTINGS):
-        raise SystemExit("Existing local Cargo config, refusing to overwrite " + str(CONFIG))
+    if CONFIG.with_suffix("").exists() or (
+        not force and current is not None and current != SETTING and current not in PREVIOUS_SETTINGS
+    ):
+        raise SystemExit(
+            f"Existing local Cargo config at {CONFIG}. Re-run with --force to replace, "
+            f"or manually add:\n  {SETTING.strip()}"
+        )
     FIXES.mkdir(parents=True, exist_ok=True)
     changed = current != SETTING
     for name in FILES:

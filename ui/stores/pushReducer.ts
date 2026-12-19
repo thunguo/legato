@@ -1,0 +1,138 @@
+import type {
+  AgentInfo,
+  Approval,
+  DaemonStatus,
+  Message,
+  Patch,
+  PushEvent,
+  Run,
+  RunNode,
+  Thread,
+} from "../generated/protocol.ts";
+
+export interface ThreadRuntimeView {
+  threads: Thread[];
+  activeThreadId: string | null;
+  messages: Message[];
+  runs: Run[];
+  nodes: RunNode[];
+  patches: Patch[];
+  approvals: Approval[];
+  agents: AgentInfo[];
+  daemonStatus: DaemonStatus | null;
+  /** Live streaming chunk accumulator keyed by `node_id`. */
+  streamingBuffers: Record<string, string>;
+}
+
+export function createEmptyRuntimeView(): ThreadRuntimeView {
+  return {
+    threads: [],
+    activeThreadId: null,
+    messages: [],
+    runs: [],
+    nodes: [],
+    patches: [],
+    approvals: [],
+    agents: [],
+    daemonStatus: null,
+    streamingBuffers: {},
+  };
+}
+
+function upsertById<T extends { id: string }>(items: T[], item: T, prepend = false): T[] {
+  const index = items.findIndex((existing) => existing.id === item.id);
+  if (index === -1) {
+    return prepend ? [item, ...items] : [...items, item];
+  }
+  const next = items.slice();
+  next[index] = item;
+  return next;
+}
+
+/** Pure deterministic reducer for server-pushed `PushEvent` frames (zero polling). */
+export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): ThreadRuntimeView {
+  switch (push.event) {
+    case "daemon_status":
+      return { ...state, daemonStatus: push.data };
+
+    case "thread_updated":
+      return {
+        ...state,
+        threads: upsertById(state.threads, push.data, true),
+      };
+
+    case "message_created": {
+      if (state.activeThreadId && push.data.thread_id !== state.activeThreadId) {
+        return state;
+      }
+      return {
+        ...state,
+        messages: upsertById(state.messages, push.data),
+      };
+    }
+
+    case "run_updated": {
+      if (state.activeThreadId && push.data.thread_id !== state.activeThreadId) {
+        return state;
+      }
+      return {
+        ...state,
+        runs: upsertById(state.runs, push.data, true),
+      };
+    }
+
+    case "run_node_updated": {
+      const nextBuffers = { ...state.streamingBuffers };
+      if (
+        push.data.status === "succeeded" ||
+        push.data.status === "failed" ||
+        push.data.status === "cancelled"
+      ) {
+        delete nextBuffers[push.data.id];
+      }
+      return {
+        ...state,
+        nodes: upsertById(state.nodes, push.data),
+        streamingBuffers: nextBuffers,
+      };
+    }
+
+    case "run_delta": {
+      const prev = state.streamingBuffers[push.data.node_id] ?? "";
+      const nextBuffers = { ...state.streamingBuffers };
+      if (push.data.done) {
+        if (push.data.chunk) {
+          nextBuffers[push.data.node_id] = prev + push.data.chunk;
+        }
+      } else {
+        nextBuffers[push.data.node_id] = prev + push.data.chunk;
+      }
+      return {
+        ...state,
+        streamingBuffers: nextBuffers,
+      };
+    }
+
+    case "patch_updated": {
+      if (state.activeThreadId && push.data.thread_id !== state.activeThreadId) {
+        return state;
+      }
+      return {
+        ...state,
+        patches: upsertById(state.patches, push.data, true),
+      };
+    }
+
+    case "approval_changed":
+      return {
+        ...state,
+        approvals: upsertById(state.approvals, push.data, true),
+      };
+
+    case "agent_status_changed":
+      return {
+        ...state,
+        agents: upsertById(state.agents, push.data),
+      };
+  }
+}
