@@ -27,27 +27,60 @@ pub struct PreparedContext {
 /// 2. Cross-agent switch (e.g. Claude -> Codex) -> compact structured handoff packet
 ///    carrying active Rules & Memory, repo `AGENTS.md`/`CLAUDE.md`, recent turns,
 ///    live workspace diff summary, explicit `@` references, and `legato_context` MCP hint.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_agent_context(
     store: &Store,
     run_id: &str,
     thread_id: &str,
     project_id: Option<&str>,
     target_agent_id: &str,
+    target_slot_key: Option<&str>,
     cwd: &Path,
     references: &[EntityReference],
 ) -> Result<PreparedContext, RpcError> {
     let from_agent_id = store
         .last_assistant_agent(thread_id)
         .map_err(RpcError::from)?;
-    let native_session = store
-        .get_native_session_id(thread_id, target_agent_id)
+    let binding_row = store
+        .get_native_binding(thread_id, target_agent_id)
         .map_err(RpcError::from)?;
+    let (stored_session_id, stored_slot_key) = match binding_row {
+        Some((sid, meta_json)) => {
+            let slot = serde_json::from_str::<serde_json::Value>(&meta_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("slot_key")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned)
+                });
+            (Some(sid), slot)
+        }
+        None => (None, None),
+    };
+
+    // Never reuse a native CLI session across different compute sources (e.g. Official <-> Gateway
+    // or Provider A <-> Provider B); cross-source native session resumption is unreliable.
+    let source_switched = match (
+        stored_session_id.is_some(),
+        stored_slot_key.as_deref(),
+        target_slot_key,
+    ) {
+        (true, Some(prev_key), Some(cur_key)) => prev_key != cur_key,
+        (true, None, Some(cur_key)) => !cur_key.ends_with("::native_official"),
+        _ => false,
+    };
+    let native_session = if source_switched {
+        None
+    } else {
+        stored_session_id
+    };
 
     let rules = collect_active_rules(store, project_id, thread_id)?;
     let (diff_files_count, diff_stat_text) = git_diff_stat(cwd);
 
-    // 1. Hot resume when continuing with the exact same agent and no new explicit @ chips.
-    if from_agent_id.as_deref() == Some(target_agent_id)
+    // 1. Hot resume when continuing with the exact same agent AND compute source and no new explicit @ chips.
+    if !source_switched
+        && from_agent_id.as_deref() == Some(target_agent_id)
         && native_session.is_some()
         && references.is_empty()
     {
@@ -70,11 +103,12 @@ pub fn prepare_agent_context(
         });
     }
 
-    // 2. Cross-agent handoff or fresh turn with rules/repo instructions/references.
+    // 2. Cross-agent / cross-source handoff or fresh turn with rules/repo instructions/references.
     let is_cross_agent = from_agent_id
         .as_deref()
         .is_some_and(|prev| prev != target_agent_id);
-    let mode = if is_cross_agent {
+    let is_handoff = is_cross_agent || source_switched;
+    let mode = if is_handoff {
         HandoffMode::CrossAgentPacket
     } else {
         HandoffMode::Fresh
@@ -83,7 +117,11 @@ pub fn prepare_agent_context(
     let mut packet = String::new();
     packet.push_str("# Legato Live Context Spine\n\n");
 
-    if let Some(prev) = &from_agent_id
+    if source_switched {
+        packet.push_str(&format!(
+            "Continuing thread `{thread_id}` on `{target_agent_id}` with a new compute source (fresh native session).\n\n"
+        ));
+    } else if let Some(prev) = &from_agent_id
         && is_cross_agent
     {
         packet.push_str(&format!(
@@ -110,8 +148,8 @@ pub fn prepare_agent_context(
         packet.push_str("\n\n");
     }
 
-    // Include incremental recent conversation turns for cross-agent continuity.
-    if is_cross_agent {
+    // Include incremental recent conversation turns for cross-agent or cross-source continuity.
+    if is_handoff {
         let messages = store.list_messages(thread_id).map_err(RpcError::from)?;
         let recent: Vec<_> = messages
             .iter()
@@ -186,15 +224,22 @@ pub fn prepare_agent_context(
         "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`) for deeper history.\n",
     );
 
-    let summary_preview = match (&from_agent_id, mode) {
-        (Some(prev), HandoffMode::CrossAgentPacket) => format!(
-            "Synced context {prev} -> {target_agent_id} ({} rules, {diff_files_count} diff files)",
+    let summary_preview = if source_switched {
+        format!(
+            "Switched compute source for {target_agent_id} -> fresh session ({} rules, {diff_files_count} diff files)",
             rules.len()
-        ),
-        _ => format!(
-            "Prepared fresh context for {target_agent_id} ({} rules, {diff_files_count} diff files)",
-            rules.len()
-        ),
+        )
+    } else {
+        match (&from_agent_id, mode) {
+            (Some(prev), HandoffMode::CrossAgentPacket) => format!(
+                "Synced context {prev} -> {target_agent_id} ({} rules, {diff_files_count} diff files)",
+                rules.len()
+            ),
+            _ => format!(
+                "Prepared fresh context for {target_agent_id} ({} rules, {diff_files_count} diff files)",
+                rules.len()
+            ),
+        }
     };
 
     let receipt = HandoffReceipt {

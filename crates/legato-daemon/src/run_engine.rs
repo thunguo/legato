@@ -956,6 +956,7 @@ impl RunEngine {
                 &run.thread_id,
                 project_id,
                 &agent_id,
+                Some(&slot_key),
                 cwd,
                 references,
             )?;
@@ -1069,14 +1070,16 @@ impl RunEngine {
                     if let Some(gw) = self.agents.gateway() {
                         gw.slot_cooldowns.record_success(&slot_key);
                     }
-                    // Persist native CLI session binding for future hot-thread reuse.
+                    // Persist native CLI session binding tagged with exact slot_key (agent + compute source)
+                    // so switching compute source never reuses an incompatible native session.
                     if let Some(native_sid) = &out.native_session_id {
+                        let meta_json = serde_json::json!({ "slot_key": slot_key }).to_string();
                         let _ = self.store.upsert_native_binding(
                             &run.thread_id,
                             &agent_id,
                             native_sid,
                             &cwd.display().to_string(),
-                            "{}",
+                            &meta_json,
                         );
                     }
                     if let Ok(done_node) = self.store.update_run_node(

@@ -1400,15 +1400,25 @@ impl Store {
         thread_id: &str,
         agent_id: &str,
     ) -> DbResult<Option<String>> {
+        Ok(self
+            .get_native_binding(thread_id, agent_id)?
+            .map(|(session_id, _)| session_id))
+    }
+
+    pub fn get_native_binding(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+    ) -> DbResult<Option<(String, String)>> {
         let conn = self.lock()?;
-        let session = conn
+        let binding = conn
             .query_row(
-                "SELECT native_session_id FROM native_bindings WHERE thread_id = ?1 AND agent_id = ?2",
+                "SELECT native_session_id, metadata_json FROM native_bindings WHERE thread_id = ?1 AND agent_id = ?2",
                 params![thread_id, agent_id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?;
-        Ok(session)
+        Ok(binding)
     }
 
     #[allow(clippy::too_many_arguments)]

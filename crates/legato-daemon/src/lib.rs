@@ -1834,4 +1834,198 @@ diff --git a/tests.rs b/tests.rs
         handle.shutdown().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn cross_source_switch_isolates_native_session_for_same_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legato_protocol::AgentBinding;
+        let tmp = tempdir()?;
+        let ws_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&ws_dir)?;
+
+        let handle = start_server(test_config(tmp.path(), None)).await?;
+        let client = DaemonClient::connect(&handle.socket_path).await?;
+        let mut events = client.subscribe();
+
+        let ws: Workspace = client
+            .call(
+                "workspace.create",
+                &WorkspaceCreateParams {
+                    name: "CrossSourceRepo".to_owned(),
+                    root_path: ws_dir.display().to_string(),
+                    mode: WorkspaceMode::Engineering,
+                    default_isolation: IsolationMode::ReadOnly,
+                },
+            )
+            .await?;
+        let thread: Thread = client
+            .call(
+                "thread.create",
+                &ThreadCreateParams {
+                    workspace_id: ws.id,
+                    project_id: None,
+                    title: "Cross-Source Isolation".to_owned(),
+                    mode: WorkspaceMode::Engineering,
+                },
+            )
+            .await?;
+
+        // Turn 1: Claude Official -> Fresh (persists native session tagged with `claude::native_official`)
+        let r1: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id.clone(),
+                    prompt: "Turn 1 on official subscription".to_owned(),
+                    shape: RunShape::Single,
+                    agents: vec![AgentSelection {
+                        agent_id: "claude".to_owned(),
+                        model: Some("claude-sonnet-4-6".to_owned()),
+                        reasoning_effort: None,
+                        role_tag: None,
+                        binding_override: Some(AgentBinding::NativeOfficial),
+                    }],
+                    isolation_mode: IsolationMode::ReadOnly,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: Vec::new(),
+                },
+            )
+            .await?;
+        let ev1 = wait_run_succeeded(&mut events, &r1.run.id).await;
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            PushEvent::HandoffPrepared(h) if h.mode == HandoffMode::Fresh
+        )));
+
+        // Turn 2: Claude Official again -> HotResume allowed (same agent + same source)
+        let r2: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id.clone(),
+                    prompt: "Turn 2 still official".to_owned(),
+                    shape: RunShape::Single,
+                    agents: vec![AgentSelection {
+                        agent_id: "claude".to_owned(),
+                        model: Some("claude-sonnet-4-6".to_owned()),
+                        reasoning_effort: None,
+                        role_tag: None,
+                        binding_override: Some(AgentBinding::NativeOfficial),
+                    }],
+                    isolation_mode: IsolationMode::ReadOnly,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: Vec::new(),
+                },
+            )
+            .await?;
+        let ev2 = wait_run_succeeded(&mut events, &r2.run.id).await;
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            PushEvent::HandoffPrepared(h) if h.mode == HandoffMode::HotResume
+        )));
+
+        // Turn 3: Same agent (`claude`), DIFFERENT compute source (`prov_kimi`) ->
+        // MUST NOT HotResume; must start a fresh native session with Context Spine handoff packet!
+        let r3: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id.clone(),
+                    prompt: "Turn 3 switched to Kimi Coding Plan".to_owned(),
+                    shape: RunShape::Single,
+                    agents: vec![AgentSelection {
+                        agent_id: "claude".to_owned(),
+                        model: Some("kimi-for-coding".to_owned()),
+                        reasoning_effort: None,
+                        role_tag: None,
+                        binding_override: Some(AgentBinding::LegatoGateway {
+                            target_id: "prov_kimi".to_owned(),
+                            default_model: Some("kimi-for-coding".to_owned()),
+                        }),
+                    }],
+                    isolation_mode: IsolationMode::ReadOnly,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: Vec::new(),
+                },
+            )
+            .await?;
+        let ev3 = wait_run_succeeded(&mut events, &r3.run.id).await;
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            PushEvent::HandoffPrepared(h)
+                if h.mode == HandoffMode::CrossAgentPacket
+                    && h.to_agent_id == "claude"
+                    && h.summary_preview.contains("Switched compute source")
+        )));
+
+        // Turn 4: Same agent (`claude`), SAME gateway source (`prov_kimi`) -> HotResume allowed again!
+        let r4: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id.clone(),
+                    prompt: "Turn 4 stays on Kimi Coding Plan".to_owned(),
+                    shape: RunShape::Single,
+                    agents: vec![AgentSelection {
+                        agent_id: "claude".to_owned(),
+                        model: Some("kimi-for-coding".to_owned()),
+                        reasoning_effort: None,
+                        role_tag: None,
+                        binding_override: Some(AgentBinding::LegatoGateway {
+                            target_id: "prov_kimi".to_owned(),
+                            default_model: Some("kimi-for-coding".to_owned()),
+                        }),
+                    }],
+                    isolation_mode: IsolationMode::ReadOnly,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: Vec::new(),
+                },
+            )
+            .await?;
+        let ev4 = wait_run_succeeded(&mut events, &r4.run.id).await;
+        assert!(ev4.iter().any(|e| matches!(
+            e,
+            PushEvent::HandoffPrepared(h) if h.mode == HandoffMode::HotResume
+        )));
+
+        // Turn 5: Same agent (`claude`), switched to another gateway provider (`prov_glm`) -> fresh session!
+        let r5: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id,
+                    prompt: "Turn 5 switched to GLM Coding Plan".to_owned(),
+                    shape: RunShape::Single,
+                    agents: vec![AgentSelection {
+                        agent_id: "claude".to_owned(),
+                        model: Some("glm-5.4".to_owned()),
+                        reasoning_effort: None,
+                        role_tag: None,
+                        binding_override: Some(AgentBinding::LegatoGateway {
+                            target_id: "prov_glm".to_owned(),
+                            default_model: Some("glm-5.4".to_owned()),
+                        }),
+                    }],
+                    isolation_mode: IsolationMode::ReadOnly,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: Vec::new(),
+                },
+            )
+            .await?;
+        let ev5 = wait_run_succeeded(&mut events, &r5.run.id).await;
+        assert!(ev5.iter().any(|e| matches!(
+            e,
+            PushEvent::HandoffPrepared(h)
+                if h.mode == HandoffMode::CrossAgentPacket
+                    && h.summary_preview.contains("Switched compute source")
+        )));
+
+        handle.shutdown().await;
+        Ok(())
+    }
 }

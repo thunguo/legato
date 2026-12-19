@@ -106,8 +106,20 @@ impl GatewayRuntime {
     /// routes deterministically without custom headers or global config mutation.
     #[must_use]
     pub fn target_base_url(&self, target_id: &str) -> String {
+        self.target_base_url_with_model(target_id, None)
+    }
+
+    /// Scoped per-agent base URL with an optional upstream model override encoded as `/m/<b64>`,
+    /// used by harnesses (like Antigravity `agy`) that enforce a fixed wire model ID on outbound requests.
+    #[must_use]
+    pub fn target_base_url_with_model(&self, target_id: &str, model: Option<&str>) -> String {
         let encoded = target_id.replace(':', "%3A");
-        format!("{}/t/{encoded}", self.base_url())
+        if let Some(m) = model.filter(|s| !s.is_empty() && *s != "default") {
+            let m_enc = URL_SAFE_NO_PAD.encode(m.as_bytes());
+            format!("{}/t/{encoded}/m/{m_enc}", self.base_url())
+        } else {
+            format!("{}/t/{encoded}", self.base_url())
+        }
     }
 
     #[must_use]
@@ -460,20 +472,28 @@ fn json_response(status: StatusCode, body: &Value) -> Response<GatewayBody> {
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"{}")).boxed()))
 }
 
-fn strip_target_prefix(raw_path: &str) -> (Option<String>, String) {
+fn strip_target_prefix(raw_path: &str) -> (Option<String>, Option<String>, String) {
     if let Some(rest) = raw_path.strip_prefix("/t/")
         && let Some((seg, tail)) = rest.split_once('/')
         && !seg.is_empty()
     {
-        let decoded = seg.replace("%3A", ":").replace("%3a", ":");
-        return (Some(decoded), format!("/{tail}"));
+        let decoded_target = seg.replace("%3A", ":").replace("%3a", ":");
+        if let Some(after_m) = tail.strip_prefix("m/")
+            && let Some((m_seg, m_tail)) = after_m.split_once('/')
+            && !m_seg.is_empty()
+            && let Ok(bytes) = URL_SAFE_NO_PAD.decode(m_seg)
+            && let Ok(model) = String::from_utf8(bytes)
+        {
+            return (Some(decoded_target), Some(model), format!("/{m_tail}"));
+        }
+        return (Some(decoded_target), None, format!("/{tail}"));
     }
-    (None, raw_path.to_owned())
+    (None, None, raw_path.to_owned())
 }
 
 async fn handle_request(rt: Arc<GatewayRuntime>, req: Request<Incoming>) -> Response<GatewayBody> {
     let raw_path = req.uri().path().to_owned();
-    let (path_target, path) = strip_target_prefix(&raw_path);
+    let (path_target, path_model_override, path) = strip_target_prefix(&raw_path);
     let query = req.uri().query().map(ToOwned::to_owned);
     let method = req.method().clone();
 
@@ -567,7 +587,8 @@ async fn handle_request(rt: Arc<GatewayRuntime>, req: Request<Incoming>) -> Resp
         obj.insert("model".to_owned(), json!(pm));
     }
 
-    let requested_model = path_model
+    let requested_model = path_model_override
+        .or(path_model)
         .or_else(|| inbound_json["model"].as_str().map(ToOwned::to_owned))
         .unwrap_or_default();
     let is_stream =
@@ -610,11 +631,13 @@ async fn handle_request(rt: Arc<GatewayRuntime>, req: Request<Incoming>) -> Resp
         let same_protocol = inbound_proto == provider.protocol;
         let upstream_payload = if same_protocol {
             let mut cloned = inbound_json.clone();
-            if let Some(obj) = cloned.as_object_mut()
-                && !upstream_model.is_empty()
-                && inbound_proto != WireProtocol::Gemini
-            {
-                obj.insert("model".to_owned(), json!(upstream_model));
+            if let Some(obj) = cloned.as_object_mut() {
+                if inbound_proto == WireProtocol::Gemini {
+                    // Gemini REST API takes model in URL path, never in the JSON request body.
+                    obj.remove("model");
+                } else if !upstream_model.is_empty() {
+                    obj.insert("model".to_owned(), json!(upstream_model));
+                }
             }
             cloned
         } else {
