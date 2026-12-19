@@ -30,7 +30,7 @@ import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { TextView } from "nsh/base";
 import { type Client, type InteractionActivity, type Turn, type CodexStatus, nameOf, states, folderName } from "./client";
 import { QuietButton } from "./formControls";
-import { Button, Hint, Icon, IconButton, singleAction, column, row, center, theme as t, dark, muted, text } from "./common";
+import { Button, Hint, Icon, IconButton, motion, singleAction, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
 import Dark from "../docs/design/reference/Legato-Dark.svg";
 
@@ -56,11 +56,11 @@ function SendOptions(p:Props){
    return items;
  };
  return <View ref={menu.ref}>
-  <ActionButton variant="ghost" size="sm" testID="send-options" tooltip="发送选项" accessibilityLabel="发送选项" onPress={menu.toggle} expanded={menu.open()}
-      style={[actionLayout.square, {...center,height:28,width:22}]}>
-    <Icon name="chevron_down" size={12}/>
+  <ActionButton variant="ghost" size="sm" testID="send-options" tooltip="更多发送方式（计划模式、验收运行、安排消息）" accessibilityLabel="发送选项" onPress={menu.toggle} expanded={menu.open()}
+      style={[actionLayout.square, {...center,height:28,width:26,borderRadius:radii.button,backgroundColor:menu.open()?t().faint:"transparent"}]}>
+    <Icon name="chevron_down" size={13} color={menu.open()?t().primary:t().muted}/>
   </ActionButton>
-  <If when={menu.open()}><NavigationMenu trigger={menu} width={236} align="end" placement={c.sid()?"top":"bottom"} items={actions()}/></If>
+  <If when={menu.open()}><NavigationMenu trigger={menu} width={244} align="end" placement={c.sid()?"top":"bottom"} items={actions()}/></If>
  </View>;
 }
 
@@ -87,33 +87,47 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     return items;
   });
   const tip=computed(()=>c.steerable()?"引导会补充到当前任务。排队会等待结果，并行会从当前进度独立开始。":c.choice().plan?"计划模式会等当前任务结束后再发送。":"排队会等待结果，并行会从当前进度独立开始。");
-  const rowStyle={...row,gap:4,minWidth:0,minHeight:28,flexWrap:"wrap" as const};
+  const tone=computed(()=>c.queue()||c.intentChoice()?"accent":c.missing()||c.imageWarning()?"warning":"neutral");
+  const iconName=()=>c.queue()?"activity":c.missing()||c.imageWarning()?"circle_alert":c.planning()?"workflow":c.target()==="auto"?"git_branch":c.intentChoice()?"layers":"layers";
+  const barStyle=()=>({
+    ...row,gap:8,minWidth:0,minHeight:36,flexWrap:"wrap" as const,
+    paddingHorizontal:12,paddingVertical:6,borderRadius:design.radius.sheet,borderWidth:1,
+    backgroundColor:tone()==="warning"?t().warning+"12":tone()==="accent"?t().faint:t().fill,
+    borderColor:tone()==="warning"?t().warning+"38":tone()==="accent"?t().primary+"33":t().line
+  });
+  const toneColor=()=>tone()==="warning"?t().warning:tone()==="accent"?t().primary:t().muted;
   return <If when={c.queue()||parts().length}>
     <If when={c.queue()} else={
-      <View style={rowStyle}>
-        <Text style={{...muted(12),flex:1,minWidth:72,numberOfLines:1}} tooltip={parts().join("\n")}>{parts().join(" · ")}</Text>
-        <If when={c.lineDraft()}><Button label="返回草稿" action={c.restoreLine}/></If>
-        <If when={c.planning()}><IconButton icon="x" label="作为普通消息发送" action={()=>c.wf.intent.set(-2)}/></If>
-        <If when={c.multi()&&c.mode()==="talk"&&c.index()>0&&!c.inDiscussion()}><QuietButton compact label={"由 "+letter(c.index())+" 主持"} action={c.host}/></If>
-        <If when={c.target()==="auto"&&!!c.route()?.classifier}><QuietButton compact id="smart-route" disabled={c.classifying()} label={c.classifying()?"分类中":"请分类"} action={()=>void c.classify()}/></If>
-        <If when={c.target()==="auto"&&!!c.route()}><QuietButton compact label="固定本次选择" action={()=>c.select(c.route()!.id)}/></If>
-        <If when={c.missing()}><QuietButton compact label="重新检测" action={()=>void c.refresh(true)}/></If>
-        <If when={c.missing()}><QuietButton compact label="执行者设置" action={()=>c.go("hub")}/></If>
-        <If when={c.desk().projects.length>1}><QuietButton compact id="composer-projects" label="项目" action={()=>c.manage()}/></If>
-        <If when={c.excluded().length}><QuietButton compact label="查看排除" action={c.inspector}/></If>
-        <If when={c.intentChoice()}>
-          <QuietButton compact id="intent-talk" label="讨论" action={()=>c.send(false,false,false,"talk")}/>
-          <QuietButton compact id="intent-compare" label="各自做一版" action={()=>c.send(false,false,false,"compare")}/>
-        </If>
+      <View style={barStyle()}>
+        <Icon name={iconName()} size={14} color={toneColor()}/>
+        <Text style={{...text(12.5,tone()==="warning"?500:460,tone()==="warning"?t().ink:t().copy),flex:1,minWidth:72,numberOfLines:1}} tooltip={parts().join("\n")}>{parts().join(" · ")}</Text>
+        <View style={{...row,gap:6,flexWrap:"wrap"}}>
+          <If when={c.lineDraft()}><QuietButton compact accent label="返回草稿" action={c.restoreLine}/></If>
+          <If when={c.planning()}><IconButton icon="x" size={14} label="作为普通消息发送" action={()=>c.wf.intent.set(-2)}/></If>
+          <If when={c.multi()&&c.mode()==="talk"&&c.index()>0&&!c.inDiscussion()}><QuietButton compact accent label={"由 "+letter(c.index())+" 主持"} action={c.host}/></If>
+          <If when={c.target()==="auto"&&!!c.route()?.classifier}><QuietButton compact accent id="smart-route" disabled={c.classifying()} label={c.classifying()?"分类中":"请分类"} action={()=>void c.classify()}/></If>
+          <If when={c.target()==="auto"&&!!c.route()}><QuietButton compact label="固定本次选择" action={()=>c.select(c.route()!.id)}/></If>
+          <If when={c.missing()}><QuietButton compact label="重新检测" action={()=>void c.refresh(true)}/></If>
+          <If when={c.missing()}><QuietButton compact accent label="执行者设置" action={()=>c.openSettings("执行者")}/></If>
+          <If when={c.desk().projects.length>1}><QuietButton compact accent id="composer-projects" label="项目" action={()=>c.manage()}/></If>
+          <If when={c.excluded().length}><QuietButton compact accent label="查看排除" action={c.inspector}/></If>
+          <If when={c.intentChoice()}>
+            <QuietButton compact accent id="intent-talk" label="讨论" action={()=>c.send(false,false,false,"talk")}/>
+            <QuietButton compact primary id="intent-compare" label="各自做一版" action={()=>c.send(false,false,false,"compare")}/>
+          </If>
+        </View>
       </View>
     }>
-      <View style={rowStyle}>
-        <Text style={{...muted(12),flex:1,minWidth:72,numberOfLines:1}} tooltip={tip()}>上一条任务仍在执行</Text>
-        <If when={c.steerable()}><QuietButton compact id="steer" label="立即引导" action={c.steer}/></If>
-        <If when={!c.choice().plan}><QuietButton compact id="run-now" label="立即并行" action={()=>c.send(true,true)}/></If>
-        <QuietButton compact id="cancel-progress" label="取消" action={()=>{c.queue.set(false);focus()}}/>
-        <If when={!c.multi()}><QuietButton compact id="stage-in-flight" label="安排多条" action={()=>{c.queue.set(false);c.staging.set(true)}}/></If>
-        <QuietButton compact id="queue-progress" label="排队等结果" primary action={()=>c.send(true)}/>
+      <View style={barStyle()}>
+        <Icon name="activity" size={14} color={t().primary}/>
+        <Text style={{...text(12.5,500,t().ink),flex:1,minWidth:72,numberOfLines:1}} tooltip={tip()}>上一条任务仍在执行</Text>
+        <View style={{...row,gap:6,flexWrap:"wrap"}}>
+          <If when={c.steerable()}><QuietButton compact accent id="steer" label="立即引导" action={c.steer}/></If>
+          <If when={!c.choice().plan}><QuietButton compact accent id="run-now" label="立即并行" action={()=>c.send(true,true)}/></If>
+          <QuietButton compact id="cancel-progress" label="取消" action={()=>{c.queue.set(false);focus()}}/>
+          <If when={!c.multi()}><QuietButton compact id="stage-in-flight" label="安排多条" action={()=>{c.queue.set(false);c.staging.set(true)}}/></If>
+          <QuietButton compact id="queue-progress" label="排队等结果" primary action={()=>c.send(true)}/>
+        </View>
       </View>
     </If>
   </If>;
@@ -162,15 +176,21 @@ function Composer(p:Props) {
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
       style={{width:"100%"}}>
-      <InputGroup style={{width:"100%",borderRadius:design.radius.composer,borderColor:c.into()||focused()?t().ring:undefined}}>
+      <InputGroup style={{
+        width:"100%",borderRadius:design.radius.composer,
+        backgroundColor:t().raised,
+        borderColor:c.into()?t().primary:focused()?t().ring+"88":t().border,
+        boxShadow:c.into()||focused()?t().focusShadow:t().shadow,
+        ...motion(120,"borderColor")
+      }}>
         <If when={c.materials().length||c.importIssues().length||c.called().length}>
-          <InputGroupAddon align="blockStart" style={{height:"auto",flexDirection:"column",alignItems:"stretch"}}>
+          <InputGroupAddon align="blockStart" style={{height:"auto",flexDirection:"column",alignItems:"stretch",paddingHorizontal:10,paddingTop:8,paddingBottom:2}}>
         <If when={c.called().length}><SeatChips c={c}/></If>
         <If when={c.materials().length}><Attachments c={c} focus={focus}/></If>
         <If when={c.importIssues().length}>
           <Scroll style={{maxHeight:96}}>
             <Each of={c.importIssues()} key={v=>v.id}>{v=>
-              <View style={{...row,gap:6,minHeight:38,paddingLeft:8}}>
+              <View style={{...row,gap:6,minHeight:36,paddingLeft:8}}>
                 <Icon name="circle_alert" color={t().warning}/>
                 <Text style={{...text(12,480,t().warning),flex:1,numberOfLines:2}}>{v().name} · {v().message}</Text>
                 <If when={v().retry}><Button disabled={c.importing()} id={"retry-import-"+v().id} label="重试" action={()=>v().retry?.()}/></If>
@@ -184,19 +204,23 @@ function Composer(p:Props) {
         <ComposerField c={c} token={token} keys={keys} onReady={v=>{input=v}}
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onComposition={v=>suggest.composing.set(v)}/>
-        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:44,gap:c.chatWidth()<510?1:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
+        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,paddingHorizontal:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus}/>
           <Picker/>
           <View style={{flex:1}}/>
           <If when={!c.planning()&&c.cwd()&&(!c.multi()||c.mode()!=="talk")}><Permission c={c}/></If>
           <If when={c.sid()||c.draft()||c.materials().length||c.planning()}><ContextButton c={c}/></If>
-          <If when={!stopping()&&!c.planning()&&!c.lineDraft()&&!c.inDiscussion()}><SendOptions c={c}/></If>
-          <ActionButton iconOnly testID={stopping()?"stop":"send"} accessibilityLabel={stopping()?"停止任务":c.staging()?"加入队列":"发送"}
+          <If when={!stopping()&&!c.planning()&&!c.lineDraft()&&!c.inDiscussion()}>
+            <View style={{width:1,height:14,backgroundColor:t().line,marginHorizontal:2}}/>
+            <SendOptions c={c}/>
+          </If>
+          <ActionButton iconOnly size="sm" variant={stopping()||canSend()?"default":"secondary"}
+            testID={stopping()?"stop":"send"} accessibilityLabel={stopping()?"停止任务":c.staging()?"加入队列":"发送"}
             tooltip={c.importIssues().length&&!stopping()?"请重试或移除未导入的附件":stopping()?"停止任务":c.staging()?"加入队列，确认后执行":"回车发送，Shift + 回车换行"}
             disabled={stopping()?c.pending():!canSend()} onPress={submit.onPress}
-            style={{marginLeft:c.chatWidth()<520?1:6}}>
-            <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={20} color={t().contrast}/>}>
-              <View style={{width:11,height:11,backgroundColor:t().contrast,borderRadius:radii.mark}}/>
+            style={{width:30,height:30,borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:3}}>
+            <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={16} color={canSend()?t().contrast:t().muted}/>}>
+              <View style={{width:10,height:10,backgroundColor:t().contrast,borderRadius:radii.mark}}/>
             </If>
           </ActionButton>
         </InputGroupAddon>
@@ -616,7 +640,7 @@ export function Chat(p:Props) {
           style={{alignSelf:"center",width:168,height:61,objectFit:"contain"}}/></If>
         <Composer c={c}/>
       </View>
-      <If when={guide()}><HarnessCallout width={form().width} open={()=>c.go("hub")} dismiss={c.dismissHarnessCallout}/></If>
+      <If when={guide()}><HarnessCallout width={form().width} open={()=>c.openSettings("执行者")} dismiss={c.dismissHarnessCallout}/></If>
     </View>
   </View>;
 }

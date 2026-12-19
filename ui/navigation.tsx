@@ -24,7 +24,7 @@ export function navigation(c:Client) {
   if(platform.os==="macos") {
     const sep={type:"separator"} as const;
     const menus:MenuItem[]=[
-      {label:"Legato",submenu:[{role:"about"},sep,{label:"设置…",shortcut:"mod+,",onSelect:()=>c.go("personal")},sep,{role:"hide"},{role:"hideOthers"},{role:"showAll"},sep,{role:"quit"}]},
+      {label:"Legato",submenu:[{role:"about"},sep,{label:"设置…",shortcut:"mod+,",onSelect:()=>c.openSettings()},sep,{role:"hide"},{role:"hideOthers"},{role:"showAll"},sep,{role:"quit"}]},
       {label:"文件",submenu:[{label:"新会话",shortcut:"mod+n",onSelect:()=>newChat()},
         {label:"选择项目…",shortcut:"mod+o",onSelect:project},sep,{role:"close"}]},
       {label:"编辑",submenu:[{role:"undo"},{role:"redo"},sep,{role:"cut"},{role:"copy"},{role:"paste"},{role:"selectAll"},sep,
@@ -175,13 +175,13 @@ export function Sidebar(p:Props) {
           title={c.data().worker?(c.data().draining?"正在停止服务":"本地服务正在运行"):"首次发送时自动启动服务"}
           items={[
             ...c.agents().map(h=>({id:"local-agent-"+h,icon:h,label:nameOf(h),hint:c.unavailable(h)||"已安装",tooltip:c.unavailable(h)||nameOf(h)})),
-            {id:"manage-agents",label:"管理执行者",divider:true,icon:"settings_2",action:()=>c.go("hub")},
+            {id:"manage-agents",label:"管理执行者",divider:true,icon:"settings_2",action:()=>c.openSettings("执行者")},
             {id:"detect-agents",label:"重新检测",icon:"rotate_ccw",action:()=>void c.refresh(true)}
           ]}
           footer={{id:"local-service",icon:"laptop",label:c.data().worker?"完成当前任务后停止服务":"启动本地服务",
             disabled:c.data().draining,action:()=>void c.act(c.data().worker?"stop":"start")}}/>
       </If>
-      <IconButton id="settings" icon="settings" action={()=>c.go("personal")} label="设置与个人记忆  ⌘,"/>
+      <IconButton id="settings" icon="settings" action={()=>c.openSettings()} label="设置与个人记忆  ⌘,"/>
     </View>
   </View>;
 }
@@ -230,7 +230,7 @@ export function Header(p:Props) {
     <If when={!c.visibleSide()}><IconButton id="show-sidebar" icon="panel_left" action={nav.toggle} label="展开侧栏  ⌘B"/></If>
     <If when={c.page()!=="chat"}>
       <IconButton icon="chevron_left" id="back" label={c.pages().at(-1)&&c.pages().at(-1)!=="chat"?"返回上一页":"返回会话"} action={c.back}/>
-      <Text style={text(15,600)}>{c.page()==="desk"?(c.deskTab()==="空间"?"工作空间":c.deskTab()==="项目"?"关联项目":c.deskTab()==="搜索"?"搜索消息":c.deskTab()+" · "+(c.current()?.title||"当前会话")):c.page()==="automation"?"自动化":c.page()==="notifications"?"活动":c.page()==="personal"||c.page()==="hub"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"活动"}</Text>
+      <Text style={text(15,600)}>{c.page()==="desk"?(c.deskTab()==="空间"?"工作空间":c.deskTab()==="项目"?"关联项目":c.deskTab()==="搜索"?"搜索消息":c.deskTab()+" · "+(c.current()?.title||"当前会话")):c.page()==="automation"?"自动化":c.page()==="notifications"?"活动":c.page()==="personal"?"设置":c.page()==="project"?"项目主页":c.page()==="inbox"?"收件箱":"活动"}</Text>
       <If when={c.page()==="running"||c.page()==="notifications"}>
         <View style={{width:196,flexShrink:1}}>
           <Segments id="activity-type" label="活动分类" tabs compact selected={c.page()==="running"?0:1}

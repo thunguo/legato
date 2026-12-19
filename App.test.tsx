@@ -40,6 +40,51 @@ test("agent list keeps each connection status next to its navigation target",asy
   expect(app.shows("id:acp-path")).toBe(true);
 },15000);
 
+test("unified settings opens the requested section without duplicate tabs or pages",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790});
+  await app.waitFor("id:device");
+  await app.press("id:device");
+  await app.waitFor("id:manage-agents");
+  await app.press("id:manage-agents");
+  await app.waitFor("id:refresh-agents");
+  expect(app.shows("id:settings-search")).toBe(true);
+  expect(app.shows("id:open-hub")).toBe(true);
+  expect(app.shows("id:hub-执行者配置")).toBe(true);
+  expect(app.shows("本机连接")).toBe(false);
+  expect(app.shows("模型与权限")).toBe(false);
+  expect(app.shows("执行者与扩展")).toBe(false);
+  await app.press("id:hub-执行者配置");
+  await app.waitFor("id:new-profile");
+  await app.press("id:settings-general");
+  await app.waitFor("id:settings-theme");
+  await app.press("返回会话");
+  await app.waitFor("id:settings");
+  await app.press("id:settings");
+  await app.waitFor("id:settings-theme");
+  await app.press("id:open-hub");
+  await app.waitFor("id:refresh-agents");
+  await app.press("id:refresh-agents");
+  await app.wait(350);
+  expect(app.shows("id:refresh-agents")).toBe(true);
+  expect(app.shows("id:settings-theme")).toBe(false);
+},15000);
+
+test("model picker is hover-driven and expands harnesses from outer left sensor",async()=>{
+  const app=await open("./App.tsx",{width:1220,height:790,platform:"macos"});
+  await app.waitFor("id:models");
+  await app.press("id:models");
+  await app.wait(150);
+  expect(app.shows("id:model-picker")).toBe(false);
+  await app.hover("id:models");
+  await app.waitFor("id:model-picker");
+  await app.waitFor("id:reveal-harnesses");
+  await app.hover("id:reveal-harnesses");
+  await app.waitFor("id:toggle-multi");
+  expect(app.shows("id:toggle-multi")).toBe(true);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:model-picker")).toBe(false);
+},15000);
+
 test("the attachment menu stays separate from sending",async()=>{
   const app=await open("./App.tsx",{width:920,height:680});
   await app.waitFor("id:composer");

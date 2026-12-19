@@ -1,4 +1,4 @@
-import { actionLayout } from "./design";
+import { actionLayout, radii } from "./design";
 import { Button as ActionButton, DropdownMenu, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from "nsh-longbridge";
 import { View, Text, Scroll, signal } from "nsh";
 import { type Client, type Access, accessName, nameOf } from "./client";
@@ -32,9 +32,10 @@ export function Permission(props:Props){
   return <DropdownMenu open={open()} placement={c.sid()?"top":"bottom"} align="end" size="sm"
     onOpenChange={e=>e.open?open.set(true):close()} contentStyle={{width:328}}
     trigger={<ActionButton variant="ghost" size="sm" testID="access" accessibilityLabel="本轮权限"
-      style={[actionLayout.row, {...row,gap:5,paddingHorizontal:4,height:30}]}>
-      <If when={c.chatWidth()>530}><Icon name="shield_check" size={14} color={c.access()==="full"?t().warning:t().muted}/></If>
-      <Text style={c.access()==="full"?text(12,500,t().warning):muted(12,500)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessName[c.access()]}</Text>
+      style={[actionLayout.row, {...row,gap:5,paddingHorizontal:7,height:28,borderRadius:radii.button,
+        backgroundColor:c.access()==="full"?t().warning+"16":open()?t().faint:"transparent"}]}>
+      <If when={c.chatWidth()>530}><Icon name="shield_check" size={14} color={c.access()==="full"?t().warning:open()?t().primary:t().muted}/></If>
+      <Text style={c.access()==="full"?text(12,520,t().warning):open()?text(12,520,t().primary):muted(12,500)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessName[c.access()]}</Text>
     </ActionButton>}>
     <If when={saved()}>{list=>
       <View style={{gap:7,padding:7}}>

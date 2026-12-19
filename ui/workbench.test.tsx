@@ -11,7 +11,7 @@ test("native default has one short label and preserves a real effort",()=>{
  const models={claude:[{id:"default",title:"Default (recommended)",levels:["high"],isDefault:true}]};
  const local:Instance={harness:"claude",model:"",effort:"",access:"read"};
  expect(modelSummary([local],models)).toBe("本机默认");
- expect(modelSummary([{...local,effort:"high"}],models)).toBe("本机默认 · high");
+ expect(modelSummary([{...local,effort:"high"}],models)).toBe("本机默认 · High");
 });
 
 const team:Instance[]=[
@@ -22,15 +22,16 @@ const team:Instance[]=[
 
 test("the composer summarizes the whole team and resolves inherited defaults only for display",()=>{
   const source={codex:[{...catalog.codex[0],defaultEffort:"high"},catalog.codex[1]]};
-  expect(modelSummary([team[0]],source)).toBe("A · high");
-  expect(modelSummary([team[0],{...team[0],model:"a",effort:"high"}],source)).toBe("A · high");
+  expect(modelSummary([team[0]],source)).toBe("A · High");
+  expect(modelSummary([team[0],{...team[0],model:"a",effort:"high"}],source)).toBe("A · High");
   expect(modelSummary([team[0],{...team[0],effort:"low"}],source)).toBe("A · 强度不同");
   expect(modelSummary(team,catalog)).toBe("3 种模型");
   expect(modelSummary(team,{})).toBe("分别设置");
   expect(team[0].model).toBe("");
   const grok:Instance={harness:"codex",model:"grok/grok-4.7@500k",effort:"medium",access:"read"};
-  expect(modelSummary([grok],{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k · medium");
-  expect(modelLine(grok,{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k medium");
+  expect(modelSummary([grok],{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k · Medium");
+  expect(modelLine(grok,{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k Medium");
+  expect(modelSummary([{...grok,effort:"xhigh"}],{codex:[{id:grok.model,title:"Grok 4.7 @ 500k · Grok",levels:["low","medium","high","xhigh"],defaultEffort:"medium"}]})).toBe("Grok 4.7 @ 500k · xhigh");
   expect(handoffSentence("pending-compressed")).toBe("早期对话将压缩，最近原文和决定保留");
   expect(handoffSentence("compressed")).toBe("早期对话已压缩，最近原文和决定保留");
   expect(handoffSentence("verbatim",4)).toBe("原文转交 · 4 条");

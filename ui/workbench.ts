@@ -39,7 +39,7 @@ export function runningTotal(jobs:Pick<Job,"state"|"flow">[],worker:boolean){
 }
 export const activeAdvice=(state:string)=>["queued","running","waiting","blocked"].includes(state);
 export const effortOrder=["none","minimal","low","medium","high","xhigh","max","ultra"];
-export const levelName=(v:string)=>v||"默认";
+export const levelName=(v:string)=>!v?"默认":v==="xhigh"?"xhigh":v[0].toUpperCase()+v.slice(1);
 // Drop only the trailing provider tag. "@ 500k" is part of the model name.
 export function shortModel(title:string){
   const head=title.split(" · ")[0].trim();
@@ -51,7 +51,7 @@ export function modelLine(p:Pick<Instance,"harness"|"model"|"effort">,catalog:Ca
   const local=m?.id==="default"&&/^Default/i.test(m.title);
   const raw=m?.title||p.model;
   const name=local?(p.model?"执行者推荐":"本机默认"):raw?shortModel(raw):"";
-  const effort=!level||level==="default"?"":level;
+  const effort=!level||level==="default"?"":levelName(level);
   return [name,effort].filter(Boolean).join(separator);
 }
 export function handoffSentence(mode:string,items?:number){

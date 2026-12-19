@@ -9,31 +9,33 @@ const labels:Record<string,string>={
 };
 setTranslator(key=>labels[key]??null);
 
-// Longbridge neutral defaults for NSH drawing primitives. Keep opaque swatches
+// Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
 // in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
 export const design={
-  reading:692, control:32,
-  space:{inline:4,tight:4,row:8,block:12,panel:16,section:24},
-  radius:{mark:2,small:4,round:999,button:8,field:8,inner:6,sheet:10,composer:14,tag:6},
-  type:{caption:12,detail:12,body:14,message:16,input:16,heading:20},
-  motion:{press:75,hover:150,reveal:150,sheet:150,ease:"cubic-bezier(0,0,.2,1)"}
+  reading:692, control:30,
+  space:{inline:4,tight:6,row:8,block:12,panel:16,section:24},
+  radius:{mark:2,small:4,round:999,button:9,field:8,inner:6,sheet:10,composer:18,tag:6},
+  type:{caption:11,detail:12,body:13,message:15,input:16,heading:21},
+  motion:{press:75,hover:100,reveal:150,sheet:150,ease:"cubic-bezier(0,0,.2,1)"}
 } as const;
 export const radii=design.radius;
 export const dark=()=>colorScheme()==="dark";
 export const theme=computed(()=>{
   const color=(key:keyof Tokens)=>String(token(key)).replace(/^(#[0-9a-f]{6})ff$/i,"$1");
-  const ink=color("foreground"),primary=color("primary"),accent=color("accent");
+  const ink=color("foreground"),copy=color("secondary-foreground"),primary=color("primary"),accent=color("accent");
   const shadow=(alpha:string)=>color("overlay").slice(0,7)+alpha;
+  const faint=primary.slice(0,7)+(dark()?"26":"1a");
   return {
-    ink,copy:ink,paper:color("background"),raised:color("card"),line:color("border"),
-    primary,destructiveText:color("destructive-foreground"),overlay:color("overlay"),contrast:color("primary-foreground"),
+    ink,copy,paper:color("background"),raised:color("card"),line:color("border"),
+    primary,destructiveText:color("destructive-foreground"),overlay:color("overlay"),contrast:color("button-default-foreground"),
     muted:color("muted-foreground"),border:color("input"),ring:color("ring"),
-    fill:color("secondary"),hover:accent,pressed:color("border"),faint:accent,selected:color("sidebar-accent"),
+    fill:color("secondary"),hover:accent,pressed:color("border"),faint,selected:color("sidebar-accent"),
     side:color("sidebar"),danger:color("destructive"),
     success:color("success"),warning:color("warning"),
-    shadow:`0 1px 3px ${shadow("1a")}, 0 1px 2px ${shadow("0f")}`,
-    focusShadow:`0 0 0 3px ${color("ring").slice(0,7)}40`,
-    floatShadow:`0 4px 6px -1px ${shadow("1a")}, 0 2px 4px -2px ${shadow("1a")}`
+    shadow:dark()?`0 4px 18px ${shadow("24")}`:`0 1px 4px ${shadow("0a")}, 0 8px 21px ${shadow("09")}`,
+    focusShadow:dark()?`0 0 0 2px ${color("ring").slice(0,7)}24, 0 6px 22px ${shadow("28")}`:`0 0 0 2px ${color("ring").slice(0,7)}22, 0 8px 26px ${shadow("10")}`,
+    floatShadow:dark()?`0 9px 32px ${shadow("40")}, 0 2px 6px ${shadow("22")}`:`0 7px 30px ${shadow("1c")}, 0 2px 5px ${shadow("0c")}`,
+    popoverShadow:dark()?`0 18px 46px ${shadow("66")}, 0 4px 14px ${shadow("38")}`:`0 14px 40px ${shadow("20")}, 0 2px 10px ${shadow("0f")}`
   }
 });
 export const inputStyle=(height=32)=>({height});

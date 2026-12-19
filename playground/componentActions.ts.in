@@ -31,7 +31,7 @@ async function exercise(app:Awaited<ReturnType<typeof open>>,name:string){
     case "PendingMemory":await see("id:approve-memory-1");break;
     case "Entry":await tap("id:origin-1");await see("收起详情");await tap("id:remove-memory-1");await see("确认移除");break;
     case "Manage":await tap("id:route-settings");await tap("id:fallback-claude");await see("id:allow-fallback");break;
-    case "Hub":await tap("id:add-acp");await fill("acp-title","本机工具");await see("id:acp-path");break;
+    case "HubSection":await tap("id:add-acp");await fill("acp-title","本机工具");await see("id:acp-path");break;
     case "MissionCard":await fill("mission-question","依据是什么");expect(app.enabled("id:mission-clarify")).toBe(true);break;
     case "Mixed":await tap("候选 A");await see("确认合入所选变更");await tap("清空");await see("组合变更 · 已选 0 块");break;
     case "SentImages":await tap("图片 1");await see("图片已不可用");await tap("图片 1");expect(app.shows("图片已不可用")).toBe(false);break;

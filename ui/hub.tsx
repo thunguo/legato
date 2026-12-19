@@ -293,7 +293,6 @@ function Manage(p:Props&{tab:string;root:string}){
   }</If>
  </View>
 }
-const tabs=["执行者","执行者配置","Skills 与 MCP","自动路由"];
 export function HubSection(p:Props&{tab:string}){
  const {c}=p,tab=()=>p.tab,local=signal(false);
  const folder=computed(()=>local()&&c.cwd()||"");
@@ -303,16 +302,4 @@ export function HubSection(p:Props&{tab:string}){
        <Each of={[tab()+"@"+folder()]} key={x=>x}>{_key=><Manage c={c} tab={tab()} root={folder()}/>}</Each>
      </View>
    }><Agents c={c}/></If>;
-}
-export function Hub(p:Props){
- const {c}=p,tab=signal(tabs[0]);
- return <Scroll style={{flex:1}} contentStyle={{padding:28,paddingTop:14,paddingBottom:64}}>
-  <View style={{width:"100%",maxWidth:722,alignSelf:"center",gap:18}}>
-   <View style={wrap}><View style={{flex:1,minWidth:115}}><PageHeading title="执行者与扩展"/></View><Chip label="个人记忆" action={()=>c.go("personal")}/></View>
-   <View style={{...wrap,paddingBottom:9,borderBottomWidth:1,borderColor:t().line}}>
-    <Each of={tabs}>{v=><Chip id={"hub-"+v()} label={v()} on={tab()===v()} action={()=>tab.set(v())}/>}</Each>
-   </View>
-   <HubSection c={c} tab={tab()}/>
-  </View>
- </Scroll>
 }

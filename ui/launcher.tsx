@@ -54,7 +54,7 @@ export function Launcher(p:{c:Client}){
     add(c.consoleOpen()?"隐藏终端":"打开终端","终端",()=>{c.go("chat");c.consoleOpen.update(v=>!v)});
     add("工作面板移至"+(c.dockLeft()?"右侧":"左侧"),"布局",()=>{c.go("chat");c.show(c.tab());c.dockLeft.update(v=>!v)})
    }
-   add("自动化","规则",()=>c.go("automation"));add("执行者与工具","设置",()=>c.go("hub"));add("个人记忆","设置",()=>c.go("personal"));
+   add("自动化","规则",()=>c.go("automation"));add("执行者与工具","设置",()=>c.openSettings("执行者"));add("个人记忆","设置",()=>c.openSettings("记忆"));
    for(const f of c.wf.items())add(f.title,"工作流",()=>c.openFlow(f.id),"workflow:"+f.id);
   }
   if(!only()){

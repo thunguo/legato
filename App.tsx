@@ -9,7 +9,6 @@ import {OutlinePanel} from "./ui/outline";
 import {Launcher} from "./ui/launcher";
 import {Dock} from "./ui/terminal";
 import { Panel } from "./ui/panel";
-import { Hub } from "./ui/hub";
 import { Chat } from "./ui/chat";
 import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage } from "./ui/memory";
@@ -47,7 +46,6 @@ function App(){
 
       <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
       <If when={c.page()==="desk"}><Desk c={c}/></If>
-      <If when={c.page()==="hub"}><Hub c={c}/></If>
       <If when={c.page()==="inbox"}><Inbox c={c}/></If>
       <If when={c.page()==="automation"||c.keepAutomation()}>
         <View style={{flex:1,display:c.page()==="automation"?"flex":"none",flexDirection:"column"}}><Automation c={c}/></View>

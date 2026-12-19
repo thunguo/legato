@@ -1,16 +1,15 @@
-import {radii} from "./design";
-import {Progress} from "nsh-longbridge";
-import { actionLayout } from "./design";
-import { Button as ActionButton } from "nsh-longbridge";
-import { View, Text, signal, computed, effect, cleanup, openUrl, windowSize } from "nsh";
-import { request, type Agent, type Capabilities, type Client, type Model, type QuotaWindow } from "./client";
-import { center, Icon, muted, row, text, theme as t } from "./common";
-import { AgentMark } from "./agentMark";
-import { Score, StatusMark } from "./agentScore";
-import { money, quotaView, windowName } from "./quota";
+import {radii, actionLayout} from "./design";
+import {Button as ActionButton} from "nsh-longbridge";
+import {View, Text, Canvas, signal, computed, effect, cleanup, openUrl, windowSize} from "nsh";
+import {request, type Agent, type Capabilities, type Client, type Model, type QuotaWindow} from "./client";
+import {quotaTickColor} from "./brandPalette";
+import {center, dark, Icon, muted, row, text, theme as t} from "./common";
+import {AgentMark} from "./agentMark";
+import {Score, StatusMark} from "./agentScore";
+import {money, quotaView, windowName} from "./quota";
 
 type Props={c:Client;agent:Agent;back:()=>void};
-const accent=()=>t().ink;
+const accent=()=>t().warning;
 const plan=(a:Agent)=>a.id==="codex"?["path","service","initialize","account","models"]:
   a.id==="claude"?["path","environment","bridge","account","models"]:
   a.protocol==="rpc"?["path","service","state","available","models"]:["path","service","acp","session","models"];
@@ -66,7 +65,7 @@ const elapsed=(n:number)=>n<1000?n+" ms":(n/1000).toFixed(2)+" s";
 export function Quiet(p:{id?:string;label:string;icon?:string;action:()=>void;primary?:boolean;disabled?:boolean}){
   const color=()=>p.primary?t().paper:t().muted;
   return <ActionButton variant={p.primary?"default":"ghost"} size="sm" testID={p.id} accessibilityLabel={p.label} disabled={p.disabled} onPress={()=>p.action()}
-      style={[actionLayout.square, {...row,...center,gap:6,height:p.primary?35:32,paddingHorizontal:p.primary?16:8,
+      style={[actionLayout.square, {...row,...center,gap:6,height:p.primary?35:32,paddingHorizontal:p.primary?16:8,borderRadius:p.primary?radii.round:radii.button,
       backgroundColor:p.primary?t().ink:"transparent",opacity:p.disabled?0.5:1}]}>
     <If when={p.icon}><Icon name={p.icon!} size={14} color={color()}/></If>
     <Text style={text(13,p.primary?510:430,color())}>{p.label}</Text>
@@ -93,8 +92,17 @@ function Balance(p:{windows:QuotaWindow[];compact?:boolean;listWidth?:number}){
         return <View style={{...row,gap:large()?7:5}}>
           <Text style={muted(large()?13:12,450)}>{windowName(q().minutes)}</Text>
           <If when={bar()>0}>
-            <Progress value={q().remaining} accessibilityLabel={windowName(q().minutes)+"剩余 "+q().remaining+"%"}
-              style={{width:bar()}} indicatorStyle={{backgroundColor:low()?t().warning:t().primary}}/>
+            <Canvas accessibilityLabel={windowName(q().minutes)+"剩余 "+q().remaining+"%"} style={{width:bar(),height:large()?15:12}} draw={(g,{width,height})=>{
+              const ticks=large()?18:12, pitch=width/ticks, fill=ticks*q().remaining/100;
+              const shade=low()?t().warning:quotaTickColor(dark());
+              for(let j=0;j<ticks;j++){
+                const portion=Math.min(1,Math.max(0,fill-j));
+                const h=height-(j%3===0?0:2);
+                g.beginPath();g.roundRect(j*pitch+.45,(height-h)/2,pitch-.95,h,1.4);
+                g.fillStyle=t().border;g.fill();
+                if(portion>0){g.globalAlpha=portion;g.fillStyle=shade;g.fill();g.globalAlpha=1}
+              }
+            }}/>
           </If>
           <Text style={text(large()?15:p.listWidth?14:12,550,low()?t().warning:t().ink)}>{q().remaining+"%"}</Text>
         </View>
@@ -150,7 +158,7 @@ function ModelTags(p:{models:Model[]}){
   const models=computed(()=>displayModels(p.models)),all=signal(false);
   return <View testID="agent-models" style={{...row,flexWrap:"wrap",gap:7,paddingLeft:38,paddingBottom:10,paddingTop:1}}>
     <Each of={all()?models():models().slice(0,12)} key={m=>m.id}>{m=>
-      <View tooltip={m().id} style={{paddingHorizontal:11,paddingVertical:5,borderRadius:radii.sheet,backgroundColor:t().fill,maxWidth:"100%"}}>
+      <View tooltip={m().id} style={{paddingHorizontal:11,paddingVertical:5,borderRadius:radii.round,backgroundColor:t().fill,maxWidth:"100%"}}>
         <Text style={{...text(12,440,t().copy),lineHeight:16}}>{m().title||m().id}</Text>
       </View>
     }</Each>
@@ -289,13 +297,13 @@ export function AgentChecks(p:Props){
             <If when={ready()}><Quiet id={"probe-"+id} label="重新检查" icon="rotate_ccw" action={()=>void check()}/></If>
             <Quiet id="agent-logs-open" label="检查日志" icon="file_diff" disabled={busy()||!cap().steps?.length} action={()=>logs.set(true)}/>
           </View>
-          <View style={{...row,gap:16,marginVertical:20}}>
+          <View style={{...row,gap:15,marginVertical:7}}>
             <AgentMark id={id} size={width()<470?36:44}/>
             <View style={{gap:7,maxWidth:"54%"}}>
               <Text style={{...text(width()<470?23:29,560),letterSpacing:-.85,numberOfLines:1}}>{p.agent.title}</Text>
               <View style={{...row,gap:6}}><StatusMark kind={kind()}/><Text style={text(13,480,color())}>{kind()==="limited"?labels.limited:status(cap())}</Text></View>
             </View>
-            <Score done={stages.filter(k=>cap().steps?.some(step=>step.key===k)).length} total={stages.length} pending={busy()}/>
+            <Score id={id}/>
           </View>
           <Each of={stages}>{(k,i)=>{
             const entry=()=>cap().steps?.find(x=>x.key===k());

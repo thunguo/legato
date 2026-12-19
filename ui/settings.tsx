@@ -5,7 +5,7 @@ import { Button as ActionButton, Input, Switch, type InputRef } from "nsh-longbr
 import { searchText } from "./formControls";
 
 import {PageHeading} from "./surfaces";
-import { View, Text, Scroll, signal, computed, effect, keymap, windowSize, setColorScheme, appInfo, type JSX } from "nsh";
+import { View, Text, Scroll, signal, computed, effect, linkedSignal, keymap, windowSize, setColorScheme, appInfo, type JSX } from "nsh";
 
 import {type Client, nameOf,request} from "./client";
 import { Button, Icon, IconButton, text, muted, row, theme as t, dark } from "./common";
@@ -141,7 +141,12 @@ export function Settings(p:Props&{children:JSX.Element}){
  const {c}=p;
  const pending=()=>c.data().pendingMemory.filter(m=>m.scope==="user").length;
  const from=c.pages().at(-1);
- const selected=signal<Category>(from==="hub"||from==="desk"||pending()?"记忆":"通用");
+ const fallback:Category=from==="desk"||pending()?"记忆":"通用";
+ const isCategory=(name:string):name is Category=>sections.some(s=>s.name===name);
+ const selected=linkedSignal<Category>(()=>{
+  const {section}=c.settingsTarget();
+  return isCategory(section)?section:fallback;
+ });
  // Preserve unfinished memory and workspace edits while browsing preferences.
  const kept=signal<Category[]>([]);
  const panes=computed(()=>[...new Set([...kept(),selected()])]);
@@ -151,13 +156,12 @@ export function Settings(p:Props&{children:JSX.Element}){
  const matches=computed(()=>{
   const words=query().toLowerCase().trim().split(/\s+/);
   return sections.filter(s=>{
-   if(!query().trim()&&s.name==="执行者配置")return false;
    const extra=s.name==="执行者"?c.data().hub.map(a=>nameOf(a.id)).join(" "):s.name==="快捷键"?shortcuts.flat().join(" "):"";
    const index=[s.name,s.keywords,extra].join(" ").toLowerCase();
    return words.every(word=>index.includes(word));
   });
  });
- const active=(name:Category)=>selected()===name||(!query().trim()&&selected()==="执行者配置"&&name==="执行者");
+ const active=(name:Category)=>selected()===name;
  function choose(name:Category){
   const old=selected();
   if((old==="记忆"||old==="工作空间")&&!kept().includes(old))kept.set([...kept(),old]);
@@ -185,7 +189,7 @@ export function Settings(p:Props&{children:JSX.Element}){
     <If when={!matches().length}><Text style={{...muted(13),padding:9}}>没有匹配的设置</Text></If>
     <Each of={matches()} key={x=>x.id}>{s=>
      <ActionButton variant="ghost" size="sm" testID={s().id} accessibilityLabel={s().name} onPress={()=>choose(s().name)} selected={active(s().name)}
-      style={[actionLayout.row, {...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,
+      style={[actionLayout.row, {...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,borderRadius:design.radius.button,
        marginTop:!query()&&s().name==="快捷键"?15:0,backgroundColor:active(s().name)?t().faint:"transparent"}]}>
       <Icon name={s().icon} size={15} color={active(s().name)?t().primary:t().muted}/>
       <Text style={{...text(13,active(s().name)?580:460,active(s().name)?t().primary:t().copy),numberOfLines:1,flex:1}}>{s().name}</Text>
@@ -205,12 +209,6 @@ export function Settings(p:Props&{children:JSX.Element}){
      <If when={name()==="快捷键"}><Shortcuts/></If>
      <If when={name()==="关于 Legato"}><About/></If>
      <If when={["执行者","执行者配置","Skills 与 MCP","自动路由"].includes(name())}>
-      <If when={name()==="执行者"||name()==="执行者配置"}>
-       <View style={{...row,gap:5,marginBottom:12}}>
-        <Button label="本机连接" primary={name()==="执行者"} action={()=>choose("执行者")}/>
-        <Button id={query().trim()?"settings-config-tab":"hub-执行者配置"} label="模型与权限" primary={name()==="执行者配置"} action={()=>choose("执行者配置")}/>
-       </View>
-      </If>
       <HubSection c={c} tab={name()}/>
      </If>
     </Scroll>
