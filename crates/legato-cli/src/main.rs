@@ -53,6 +53,7 @@ async fn main() -> ExitCode {
         "ping" => handle_ping(&socket_path).await,
         "agents" => handle_agents(&socket_path).await,
         "threads" => handle_threads(&socket_path).await,
+        "mcp" => handle_mcp(&socket_path).await,
         "upgrade-stop" => handle_upgrade_stop(&socket_path).await,
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -72,6 +73,7 @@ fn print_help() {
            ping                             Verify protocol handshake with legatod\n\
            agents                           List discovered agent adapters\n\
            threads                          List active threads\n\
+           mcp                              Run legato_context MCP server over stdio\n\
            upgrade-stop                     Gracefully drain and stop daemon for upgrade\n\
            export-types [--check] [--out P] Generate or verify ui/generated/protocol.ts\n",
         env!("CARGO_PKG_VERSION")
@@ -274,6 +276,21 @@ async fn handle_threads(socket_path: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn handle_mcp(socket_path: &Path) -> ExitCode {
+    let client = match DaemonClient::connect(socket_path).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = legato_daemon::mcp::serve_mcp_stdio(client).await {
+        eprintln!("mcp server error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 async fn handle_upgrade_stop(socket_path: &Path) -> ExitCode {

@@ -5,6 +5,7 @@ import { ApprovalInbox } from "./ui/components/ApprovalInbox.tsx";
 import { Composer } from "./ui/components/Composer.tsx";
 import { Header } from "./ui/components/Header.tsx";
 import { RightWorkspace } from "./ui/components/RightWorkspace.tsx";
+import { RulesView } from "./ui/components/RulesView.tsx";
 import { SettingsView } from "./ui/components/SettingsView.tsx";
 import { Sidebar } from "./ui/components/Sidebar.tsx";
 import { Timeline } from "./ui/components/Timeline.tsx";
@@ -40,6 +41,10 @@ function AppShell() {
 
         <If when={ws.page() === "approvals"}>
           <ApprovalInbox />
+        </If>
+
+        <If when={ws.page() === "rules"}>
+          <RulesView />
         </If>
 
         <If when={ws.page() === "settings"}>

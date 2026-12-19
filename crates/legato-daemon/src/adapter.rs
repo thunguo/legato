@@ -1,12 +1,19 @@
 use std::env;
 use std::future::Future;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use legato_protocol::{AgentAvailability, AgentCapabilities, AgentInfo, ErrorCode, RpcError};
+use legato_protocol::{
+    AgentAvailability, AgentCapabilities, AgentInfo, ErrorCode, IsolationMode, RpcError,
+    SetupAction, SetupEvent, SetupStage,
+};
 use tokio::sync::mpsc;
+
+use crate::sandbox::home_dir;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -14,8 +21,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct AdapterRunRequest {
     pub agent_id: String,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub prompt: String,
     pub system_context: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub isolation_mode: IsolationMode,
     pub cwd: PathBuf,
     pub role_label: String,
 }
@@ -23,11 +33,13 @@ pub struct AdapterRunRequest {
 #[derive(Debug, Clone)]
 pub struct AdapterRunOutput {
     pub full_text: String,
+    pub native_session_id: Option<String>,
     pub tokens_in: i64,
     pub tokens_out: i64,
+    pub stderr_diagnostics: Option<String>,
 }
 
-/// Unified asynchronous adapter contract for external CLI agents and local mock adapters.
+/// Unified asynchronous adapter contract for external CLI agents and local demo adapters.
 pub trait AgentAdapter: Send + Sync + std::fmt::Debug {
     fn id(&self) -> &str;
     fn info(&self) -> AgentInfo;
@@ -38,13 +50,22 @@ pub trait AgentAdapter: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'_, Result<AdapterRunOutput, RpcError>>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliDialect {
+    ClaudeCode,
+    Codex,
+    GenericAcp,
+}
+
 #[derive(Debug, Clone)]
 struct CliAgentSpec {
     id: &'static str,
     display_name: &'static str,
     binary_name: &'static str,
+    dialect: CliDialect,
     default_model: &'static str,
     models: &'static [&'static str],
+    reasoning_efforts: &'static [&'static str],
     capabilities: AgentCapabilities,
     install_hint: &'static str,
     login_hint: &'static str,
@@ -55,8 +76,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "claude",
         display_name: "Claude Code",
         binary_name: "claude",
+        dialect: CliDialect::ClaudeCode,
         default_model: "claude-sonnet-4-6",
         models: &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+        reasoning_efforts: &["low", "medium", "high"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
@@ -72,8 +95,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "codex",
         display_name: "Codex CLI",
         binary_name: "codex",
+        dialect: CliDialect::Codex,
         default_model: "gpt-5.3-codex",
         models: &["gpt-5.3-codex", "gpt-5.2", "o4-mini"],
+        reasoning_efforts: &["low", "medium", "high"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
@@ -89,8 +114,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "agy",
         display_name: "Antigravity",
         binary_name: "agy",
+        dialect: CliDialect::GenericAcp,
         default_model: "gemini-2.5-pro",
         models: &["gemini-2.5-pro", "gemini-2.5-flash"],
+        reasoning_efforts: &["medium", "high"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
@@ -106,8 +133,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "opencode",
         display_name: "OpenCode",
         binary_name: "opencode",
+        dialect: CliDialect::GenericAcp,
         default_model: "default",
         models: &["default"],
+        reasoning_efforts: &["medium"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
@@ -123,8 +152,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "kimi",
         display_name: "Kimi CLI",
         binary_name: "kimi",
+        dialect: CliDialect::GenericAcp,
         default_model: "kimi-k2",
         models: &["kimi-k2"],
+        reasoning_efforts: &["medium"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
@@ -140,8 +171,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "dsh",
         display_name: "DeepSeek CLI",
         binary_name: "dsh",
+        dialect: CliDialect::GenericAcp,
         default_model: "deepseek-reasoner",
         models: &["deepseek-reasoner", "deepseek-chat"],
+        reasoning_efforts: &["medium", "high"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: false,
@@ -157,8 +190,10 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
         id: "pi",
         display_name: "Pi Agent",
         binary_name: "pi",
+        dialect: CliDialect::GenericAcp,
         default_model: "default",
         models: &["default"],
+        reasoning_efforts: &["medium"],
         capabilities: AgentCapabilities {
             streaming: true,
             native_session_resume: true,
@@ -172,8 +207,7 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
     },
 ];
 
-/// Deterministic local streaming adapter used for M0 end-to-end verification and
-/// zero-CLI-wall Studio onboarding before external CLIs are configured.
+/// Deterministic local streaming adapter used for offline tests and zero-CLI-wall Studio Demo.
 #[derive(Debug, Clone)]
 pub struct LocalStreamingAdapter {
     info: AgentInfo,
@@ -190,8 +224,10 @@ impl LocalStreamingAdapter {
                 binary_name: "built-in".to_owned(),
                 availability: AgentAvailability::Mock,
                 version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                auth_source: Some("built_in".to_owned()),
                 default_model: Some("studio-v2-preview".to_owned()),
                 models: vec!["studio-v2-preview".to_owned()],
+                reasoning_efforts: vec!["medium".to_owned()],
                 capabilities: AgentCapabilities {
                     streaming: true,
                     native_session_resume: true,
@@ -202,32 +238,15 @@ impl LocalStreamingAdapter {
                 },
                 install_hint: None,
                 login_hint: None,
+                diagnostics: None,
             },
             chunk_delay,
         }
     }
 
     #[must_use]
-    fn from_cli_spec(
-        spec: &CliAgentSpec,
-        availability: AgentAvailability,
-        chunk_delay: Duration,
-    ) -> Self {
-        Self {
-            info: AgentInfo {
-                id: spec.id.to_owned(),
-                display_name: spec.display_name.to_owned(),
-                binary_name: spec.binary_name.to_owned(),
-                availability,
-                version: None,
-                default_model: Some(spec.default_model.to_owned()),
-                models: spec.models.iter().map(|m| (*m).to_owned()).collect(),
-                capabilities: spec.capabilities,
-                install_hint: Some(spec.install_hint.to_owned()),
-                login_hint: Some(spec.login_hint.to_owned()),
-            },
-            chunk_delay,
-        }
+    fn from_info(info: AgentInfo, chunk_delay: Duration) -> Self {
+        Self { info, chunk_delay }
     }
 }
 
@@ -246,6 +265,7 @@ impl AgentAdapter for LocalStreamingAdapter {
         chunks: mpsc::UnboundedSender<String>,
     ) -> BoxFuture<'_, Result<AdapterRunOutput, RpcError>> {
         let display_name = self.info.display_name.clone();
+        let agent_id = self.info.id.clone();
         let model = req
             .model
             .clone()
@@ -255,9 +275,17 @@ impl AgentAdapter for LocalStreamingAdapter {
 
         Box::pin(async move {
             let prompt_preview: String = req.prompt.chars().take(120).collect();
+            let mode_note = if let Some(sid) = &req.resume_session_id {
+                format!("Hot-resumed native session `{sid}`.")
+            } else if req.system_context.is_some() {
+                "Received structured Live Context Spine handoff packet.".to_owned()
+            } else {
+                "Fresh session.".to_owned()
+            };
+
             let segments = vec![
                 format!("### {display_name} (`{model}`)\n\n"),
-                format!("**Role**: {}\n\n", req.role_label),
+                format!("**Role**: {} · {mode_note}\n\n", req.role_label),
                 format!(
                     "Analyzed request in `{}`: {}\n\n",
                     req.cwd.display(),
@@ -278,59 +306,367 @@ impl AgentAdapter for LocalStreamingAdapter {
 
             let tokens_in = i64::try_from(req.prompt.len() / 4 + 16).unwrap_or(16);
             let tokens_out = i64::try_from(full_text.len() / 4 + 8).unwrap_or(32);
+            let session_id = req
+                .resume_session_id
+                .unwrap_or_else(|| format!("demo_sess_{agent_id}"));
 
             Ok(AdapterRunOutput {
                 full_text,
+                native_session_id: Some(session_id),
                 tokens_in,
                 tokens_out,
+                stderr_diagnostics: None,
             })
         })
     }
 }
 
+/// Real subprocess streaming CLI adapter supporting Claude Code, Codex CLI, and ACP CLIs.
+#[derive(Debug, Clone)]
+pub struct CliStreamingAdapter {
+    info: AgentInfo,
+    dialect: CliDialect,
+    binary_path: PathBuf,
+}
+
+impl CliStreamingAdapter {
+    #[must_use]
+    pub fn new(info: AgentInfo, dialect: CliDialect, binary_path: PathBuf) -> Self {
+        Self {
+            info,
+            dialect,
+            binary_path,
+        }
+    }
+}
+
+impl AgentAdapter for CliStreamingAdapter {
+    fn id(&self) -> &str {
+        &self.info.id
+    }
+
+    fn info(&self) -> AgentInfo {
+        self.info.clone()
+    }
+
+    fn run_streaming(
+        &self,
+        req: AdapterRunRequest,
+        chunks: mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'_, Result<AdapterRunOutput, RpcError>> {
+        let dialect = self.dialect;
+        let binary_path = self.binary_path.clone();
+
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                execute_cli_subprocess(&binary_path, dialect, &req, &chunks)
+            })
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        })
+    }
+}
+
+fn execute_cli_subprocess(
+    binary_path: &Path,
+    dialect: CliDialect,
+    req: &AdapterRunRequest,
+    chunks: &mpsc::UnboundedSender<String>,
+) -> Result<AdapterRunOutput, RpcError> {
+    let mut cmd = Command::new(binary_path);
+    cmd.current_dir(if req.cwd.is_dir() {
+        req.cwd.as_path()
+    } else {
+        Path::new(".")
+    })
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let combined_prompt = match &req.system_context {
+        Some(ctx) if dialect != CliDialect::ClaudeCode => {
+            format!("{ctx}\n\n---\n\nUser request:\n{}", req.prompt)
+        }
+        _ => req.prompt.clone(),
+    };
+
+    match dialect {
+        CliDialect::ClaudeCode => {
+            cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
+            if let Some(model) = &req.model {
+                cmd.args(["--model", model]);
+            }
+            if let Some(sid) = &req.resume_session_id {
+                cmd.args(["--resume", sid]);
+            }
+            if let Some(ctx) = &req.system_context {
+                cmd.args(["--append-system-prompt", ctx]);
+            }
+            cmd.arg(&req.prompt);
+        }
+        CliDialect::Codex => {
+            if let Some(sid) = &req.resume_session_id {
+                cmd.args(["exec", "resume", sid, "--json"]);
+            } else {
+                cmd.args(["exec", "--json", "--skip-git-repo-check"]);
+                let sandbox = match req.isolation_mode {
+                    IsolationMode::ReadOnly => "read-only",
+                    IsolationMode::DirectSnapshot | IsolationMode::WorktreeCow => "workspace-write",
+                };
+                cmd.args(["-s", sandbox]);
+            }
+            cmd.arg("-C").arg(&req.cwd);
+            if let Some(model) = &req.model {
+                cmd.args(["-m", model]);
+            }
+            cmd.arg(&combined_prompt);
+        }
+        CliDialect::GenericAcp => {
+            // Isolate XDG state per run so custom ACP binaries never fail on read-only home dirs.
+            let xdg_tmp = std::env::temp_dir().join(format!("legato_xdg_{}", req.agent_id));
+            let _ = std::fs::create_dir_all(&xdg_tmp);
+            cmd.env("XDG_STATE_HOME", &xdg_tmp);
+            cmd.env("XDG_CACHE_HOME", &xdg_tmp);
+            cmd.arg(&combined_prompt);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| RpcError::new(ErrorCode::AgentUnavailable, err.to_string()))?;
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        })
+    });
+
+    let mut full_text = String::new();
+    let mut native_session_id: Option<String> = req.resume_session_id.clone();
+    let mut tokens_in = 0i64;
+    let mut tokens_out = 0i64;
+
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = match dialect {
+                CliDialect::ClaudeCode => parse_claude_stream_line(trimmed),
+                CliDialect::Codex => parse_codex_stream_line(trimmed),
+                CliDialect::GenericAcp => ParsedStreamLine {
+                    text: Some(format!("{line}\n")),
+                    session_id: None,
+                    tokens_in: None,
+                    tokens_out: None,
+                },
+            };
+            if let Some(sid) = parsed.session_id {
+                native_session_id = Some(sid);
+            }
+            if let Some(tin) = parsed.tokens_in {
+                tokens_in = tin;
+            }
+            if let Some(tout) = parsed.tokens_out {
+                tokens_out = tout;
+            }
+            if let Some(text) = parsed.text
+                && !text.is_empty()
+            {
+                full_text.push_str(&text);
+                let _ = chunks.send(text);
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| RpcError::new(ErrorCode::AgentExecutionFailed, err.to_string()))?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .filter(|s| !s.trim().is_empty());
+
+    if !status.success() {
+        let detail = stderr_text.unwrap_or_else(|| {
+            format!(
+                "{} exited with status {}",
+                binary_path.display(),
+                status.code().unwrap_or(-1)
+            )
+        });
+        return Err(RpcError::new(ErrorCode::AgentExecutionFailed, detail));
+    }
+
+    Ok(AdapterRunOutput {
+        full_text,
+        native_session_id,
+        tokens_in,
+        tokens_out,
+        stderr_diagnostics: stderr_text,
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ParsedStreamLine {
+    pub text: Option<String>,
+    pub session_id: Option<String>,
+    pub tokens_in: Option<i64>,
+    pub tokens_out: Option<i64>,
+}
+
+/// Parse one JSONL event emitted by `claude -p --output-format stream-json --verbose`.
+#[must_use]
+pub fn parse_claude_stream_line(line: &str) -> ParsedStreamLine {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return ParsedStreamLine {
+            text: Some(format!("{line}\n")),
+            ..Default::default()
+        };
+    };
+
+    let mut out = ParsedStreamLine {
+        session_id: val
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        ..Default::default()
+    };
+
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("content_block_delta") => {
+            out.text = val
+                .pointer("/delta/text")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+        }
+        Some("assistant") => {
+            if let Some(parts) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                let joined: String = parts
+                    .iter()
+                    .filter_map(|p| {
+                        (p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                            .then(|| p.get("text").and_then(|t| t.as_str()))
+                            .flatten()
+                    })
+                    .collect();
+                if !joined.is_empty() {
+                    out.text = Some(joined);
+                }
+            }
+        }
+        Some("result") => {
+            out.tokens_in = val.pointer("/usage/input_tokens").and_then(|v| v.as_i64());
+            out.tokens_out = val.pointer("/usage/output_tokens").and_then(|v| v.as_i64());
+        }
+        _ => {}
+    }
+
+    out
+}
+
+/// Parse one JSONL event emitted by `codex exec --json`.
+#[must_use]
+pub fn parse_codex_stream_line(line: &str) -> ParsedStreamLine {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return ParsedStreamLine {
+            text: Some(format!("{line}\n")),
+            ..Default::default()
+        };
+    };
+
+    let mut out = ParsedStreamLine {
+        session_id: val
+            .get("thread_id")
+            .or_else(|| val.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        ..Default::default()
+    };
+
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("item.completed") => {
+            if val.pointer("/item/type").and_then(|v| v.as_str()) == Some("agent_message") {
+                out.text = val
+                    .pointer("/item/text")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+            }
+        }
+        Some("agent_message_delta") | Some("item.delta") => {
+            out.text = val
+                .get("delta")
+                .or_else(|| val.pointer("/item/text"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+        }
+        Some("turn.completed") => {
+            out.tokens_in = val.pointer("/usage/input_tokens").and_then(|v| v.as_i64());
+            out.tokens_out = val.pointer("/usage/output_tokens").and_then(|v| v.as_i64());
+        }
+        _ => {}
+    }
+
+    out
+}
+
 /// Registry holding discovered CLI adapters plus the built-in Studio Demo adapter.
 #[derive(Debug)]
 pub struct AgentRegistry {
-    adapters: Vec<Arc<dyn AgentAdapter>>,
+    adapters: RwLock<Vec<Arc<dyn AgentAdapter>>>,
     allow_mock_fallback: bool,
+    live_cli_execution: bool,
+    chunk_delay: Duration,
 }
 
 impl AgentRegistry {
-    /// Discover installed agent CLIs via `PATH` without blocking on subprocesses.
+    /// Discover installed agent CLIs + local auth credentials without slow blocking.
     #[must_use]
-    pub fn discover(allow_mock_fallback: bool, chunk_delay: Duration) -> Self {
-        let mut adapters: Vec<Arc<dyn AgentAdapter>> = Vec::new();
-        for spec in KNOWN_CLI_AGENTS {
-            let availability = if binary_in_path(spec.binary_name).is_some() {
-                AgentAvailability::Ready
-            } else {
-                AgentAvailability::MissingCli
-            };
-            adapters.push(Arc::new(LocalStreamingAdapter::from_cli_spec(
-                spec,
-                availability,
-                chunk_delay,
-            )));
-        }
-        adapters.push(Arc::new(LocalStreamingAdapter::studio_demo(chunk_delay)));
+    pub fn discover(
+        allow_mock_fallback: bool,
+        live_cli_execution: bool,
+        chunk_delay: Duration,
+    ) -> Self {
+        let adapters = build_discovered_adapters(live_cli_execution, chunk_delay);
         Self {
-            adapters,
+            adapters: RwLock::new(adapters),
             allow_mock_fallback,
+            live_cli_execution,
+            chunk_delay,
         }
+    }
+
+    /// Re-probe local binaries and auth status on demand (e.g. after Magpie install/login).
+    pub fn refresh(&self) -> Vec<AgentInfo> {
+        let fresh = build_discovered_adapters(self.live_cli_execution, self.chunk_delay);
+        if let Ok(mut guard) = self.adapters.write() {
+            *guard = fresh;
+        }
+        self.list()
     }
 
     #[must_use]
     pub fn list(&self) -> Vec<AgentInfo> {
-        self.adapters.iter().map(|a| a.info()).collect()
+        self.adapters
+            .read()
+            .map(|g| g.iter().map(|a| a.info()).collect())
+            .unwrap_or_default()
     }
 
     #[must_use]
     pub fn count_ready(&self) -> usize {
-        self.adapters
+        self.list()
             .iter()
             .filter(|a| {
                 matches!(
-                    a.info().availability,
+                    a.availability,
                     AgentAvailability::Ready | AgentAvailability::Mock
                 )
             })
@@ -338,7 +674,11 @@ impl AgentRegistry {
     }
 
     pub fn resolve(&self, agent_id: &str) -> Result<Arc<dyn AgentAdapter>, RpcError> {
-        if let Some(adapter) = self.adapters.iter().find(|a| a.id() == agent_id) {
+        let guard = self
+            .adapters
+            .read()
+            .map_err(|_| RpcError::new(ErrorCode::InternalError, "agent registry lock poisoned"))?;
+        if let Some(adapter) = guard.iter().find(|a| a.id() == agent_id) {
             let avail = adapter.info().availability;
             if matches!(avail, AgentAvailability::Ready | AgentAvailability::Mock)
                 || self.allow_mock_fallback
@@ -351,7 +691,7 @@ impl AgentRegistry {
             ));
         }
         if self.allow_mock_fallback
-            && let Some(demo) = self.adapters.iter().find(|a| a.id() == "legato-demo")
+            && let Some(demo) = guard.iter().find(|a| a.id() == "legato-demo")
         {
             return Ok(Arc::clone(demo));
         }
@@ -360,19 +700,316 @@ impl AgentRegistry {
             format!("unknown agent '{agent_id}'"),
         ))
     }
+
+    /// Look up the official install or login command for Magpie in-app setup.
+    pub fn setup_command(&self, agent_id: &str, action: SetupAction) -> Result<String, RpcError> {
+        let spec = KNOWN_CLI_AGENTS
+            .iter()
+            .find(|s| s.id == agent_id)
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, format!("unknown agent '{agent_id}'"))
+            })?;
+        Ok(match action {
+            SetupAction::Install => spec.install_hint.to_owned(),
+            SetupAction::Login => spec.login_hint.to_owned(),
+        })
+    }
+}
+
+/// Stream a Magpie-style install or OAuth login command and emit structured `SetupEvent` frames.
+pub fn run_setup_command_streaming(
+    agent_id: String,
+    action: SetupAction,
+    command_str: String,
+    emit: impl Fn(SetupEvent) + Send + Sync + 'static,
+) {
+    let emit = Arc::new(emit);
+    emit(SetupEvent {
+        agent_id: agent_id.clone(),
+        action,
+        stage: SetupStage::Running,
+        line: format!("$ {command_str}"),
+        auth_url: None,
+        exit_code: None,
+    });
+
+    let child_res = Command::new("sh")
+        .arg("-c")
+        .arg(&command_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match child_res {
+        Ok(c) => c,
+        Err(err) => {
+            emit(SetupEvent {
+                agent_id,
+                action,
+                stage: SetupStage::Failed,
+                line: err.to_string(),
+                auth_url: None,
+                exit_code: Some(-1),
+            });
+            return;
+        }
+    };
+
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        let emit_err = Arc::clone(&emit);
+        let aid = agent_id.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let auth_url = extract_https_url(&line);
+                emit_err(SetupEvent {
+                    agent_id: aid.clone(),
+                    action,
+                    stage: SetupStage::Running,
+                    line,
+                    auth_url,
+                    exit_code: None,
+                });
+            }
+        })
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let auth_url = extract_https_url(&line);
+            emit(SetupEvent {
+                agent_id: agent_id.clone(),
+                action,
+                stage: SetupStage::Running,
+                line,
+                auth_url,
+                exit_code: None,
+            });
+        }
+    }
+
+    if let Some(t) = stderr_thread {
+        let _ = t.join();
+    }
+
+    match child.wait() {
+        Ok(status) => {
+            let code = status.code().unwrap_or(-1);
+            emit(SetupEvent {
+                agent_id,
+                action,
+                stage: if status.success() {
+                    SetupStage::Succeeded
+                } else {
+                    SetupStage::Failed
+                },
+                line: if status.success() {
+                    "Completed successfully.".to_owned()
+                } else {
+                    format!("Command exited with status {code}.")
+                },
+                auth_url: None,
+                exit_code: Some(code),
+            });
+        }
+        Err(err) => {
+            emit(SetupEvent {
+                agent_id,
+                action,
+                stage: SetupStage::Failed,
+                line: err.to_string(),
+                auth_url: None,
+                exit_code: Some(-1),
+            });
+        }
+    }
+}
+
+/// Extract an OAuth sign-in URL (`https://...`) from CLI output if present.
+#[must_use]
+pub fn extract_https_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']'))
+        .unwrap_or(rest.len());
+    let url = &rest[..end];
+    (url.len() > "https://".len()).then(|| url.to_owned())
+}
+
+fn build_discovered_adapters(
+    live_cli_execution: bool,
+    chunk_delay: Duration,
+) -> Vec<Arc<dyn AgentAdapter>> {
+    let mut adapters: Vec<Arc<dyn AgentAdapter>> = Vec::new();
+    for spec in KNOWN_CLI_AGENTS {
+        let binary_path = binary_in_path(spec.binary_name);
+        let (availability, auth_source, version, diagnostics) = match &binary_path {
+            Some(path) => {
+                let ver = probe_binary_version(path);
+                let auth = detect_local_auth(spec.id);
+                let avail = if auth.is_some() {
+                    AgentAvailability::Ready
+                } else {
+                    AgentAvailability::NeedsAuth
+                };
+                (avail, auth, ver, None)
+            }
+            None => (
+                AgentAvailability::MissingCli,
+                None,
+                None,
+                Some(format!("`{}` not found in PATH", spec.binary_name)),
+            ),
+        };
+
+        let info = AgentInfo {
+            id: spec.id.to_owned(),
+            display_name: spec.display_name.to_owned(),
+            binary_name: spec.binary_name.to_owned(),
+            availability,
+            version,
+            auth_source,
+            default_model: Some(spec.default_model.to_owned()),
+            models: spec.models.iter().map(|m| (*m).to_owned()).collect(),
+            reasoning_efforts: spec
+                .reasoning_efforts
+                .iter()
+                .map(|r| (*r).to_owned())
+                .collect(),
+            capabilities: spec.capabilities,
+            install_hint: Some(spec.install_hint.to_owned()),
+            login_hint: Some(spec.login_hint.to_owned()),
+            diagnostics,
+        };
+
+        if live_cli_execution && let Some(path) = binary_path {
+            adapters.push(Arc::new(CliStreamingAdapter::new(info, spec.dialect, path)));
+        } else {
+            adapters.push(Arc::new(LocalStreamingAdapter::from_info(
+                info,
+                chunk_delay,
+            )));
+        }
+    }
+
+    adapters.push(Arc::new(LocalStreamingAdapter::studio_demo(chunk_delay)));
+    adapters
+}
+
+fn detect_local_auth(agent_id: &str) -> Option<String> {
+    let home = home_dir();
+    match agent_id {
+        "claude" => {
+            if env::var_os("ANTHROPIC_API_KEY").is_some() {
+                return Some("env:ANTHROPIC_API_KEY".to_owned());
+            }
+            if let Some(h) = &home
+                && (h.join(".claude/.credentials.json").is_file()
+                    || h.join(".claude.json").is_file()
+                    || h.join(".claude/settings.json").is_file())
+            {
+                return Some("oauth_local".to_owned());
+            }
+            None
+        }
+        "codex" => {
+            if env::var_os("OPENAI_API_KEY").is_some() {
+                return Some("env:OPENAI_API_KEY".to_owned());
+            }
+            if let Some(h) = &home
+                && (h.join(".codex/auth.json").is_file() || h.join(".codex/config.toml").is_file())
+            {
+                return Some("oauth_local".to_owned());
+            }
+            None
+        }
+        "agy" => {
+            if env::var_os("GEMINI_API_KEY").is_some() {
+                return Some("env:GEMINI_API_KEY".to_owned());
+            }
+            if let Some(h) = &home
+                && (h.join(".gemini").is_dir() || h.join(".config/antigravity").is_dir())
+            {
+                return Some("oauth_local".to_owned());
+            }
+            None
+        }
+        "dsh" => env::var_os("DEEPSEEK_API_KEY").map(|_| "env:DEEPSEEK_API_KEY".to_owned()),
+        "kimi" => {
+            if env::var_os("MOONSHOT_API_KEY").is_some() {
+                return Some("env:MOONSHOT_API_KEY".to_owned());
+            }
+            home.filter(|h| h.join(".kimi").is_dir())
+                .map(|_| "oauth_local".to_owned())
+        }
+        _ => Some("local_cli".to_owned()),
+    }
+}
+
+fn probe_binary_version(path: &Path) -> Option<String> {
+    let out = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_owned();
+    (!first_line.is_empty()).then_some(first_line)
 }
 
 fn binary_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(binary);
-        if is_executable(&candidate) {
+        if candidate.is_file() {
             return Some(candidate);
         }
     }
     None
 }
 
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_and_codex_jsonl_stream_events() {
+        let claude_init = r#"{"type":"system","subtype":"init","session_id":"sess_claude_99"}"#;
+        assert_eq!(
+            parse_claude_stream_line(claude_init).session_id.as_deref(),
+            Some("sess_claude_99")
+        );
+
+        let claude_delta =
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}"#;
+        assert_eq!(
+            parse_claude_stream_line(claude_delta).text.as_deref(),
+            Some("Hello ")
+        );
+
+        let codex_start = r#"{"type":"thread.started","thread_id":"thr_codex_42"}"#;
+        assert_eq!(
+            parse_codex_stream_line(codex_start).session_id.as_deref(),
+            Some("thr_codex_42")
+        );
+
+        let codex_msg =
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Fixed issue #2."}}"#;
+        assert_eq!(
+            parse_codex_stream_line(codex_msg).text.as_deref(),
+            Some("Fixed issue #2.")
+        );
+
+        assert_eq!(
+            extract_https_url("Open https://auth.example.com/login?code=123 in your browser"),
+            Some("https://auth.example.com/login?code=123".to_owned())
+        );
+    }
 }

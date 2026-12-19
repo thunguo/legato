@@ -5,26 +5,34 @@ use std::time::{Duration, Instant};
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentListResult, ApprovalListParams, ApprovalListResult, ApprovalResolveParams,
-    ApprovalResolveResult, DaemonHelloParams, DaemonHelloResult, DaemonStatus, ErrorCode,
-    PROTOCOL_VERSION, PatchGetDiffParams, PatchGetDiffResult, ProjectCreateParams, PushEvent,
-    RpcError, RpcRequest, RpcResponse, RuleListParams, RuleListResult, RuleUpsertParams,
-    RunCancelParams, RunCancelResult, RunStartParams, ShutdownForUpgradeParams,
-    ShutdownForUpgradeResult, ThreadCreateParams, ThreadGetParams, ThreadListParams,
-    ThreadListResult, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot, WorkflowDef,
-    WorkflowListResult, WorkflowSaveParams, WorkflowValidateParams, WorkflowValidateResult,
-    WorkspaceCreateParams, WorkspaceListResult,
+    AgentListResult, AgentSetupParams, AgentSetupResult, ApprovalListParams, ApprovalListResult,
+    ApprovalResolveParams, ApprovalResolveResult, DaemonHelloParams, DaemonHelloResult,
+    DaemonStatus, EntityReference, ErrorCode, IsolationMode, PROTOCOL_VERSION, PatchApplyParams,
+    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult,
+    PatchRevertParams, PatchVerifyParams, ProjectCreateParams, PushEvent, ReferenceKind, RpcError,
+    RpcRequest, RpcResponse, RuleDeleteParams, RuleDeleteResult, RuleListParams, RuleListResult,
+    RuleUpsertParams, RunCancelParams, RunCancelResult, RunShape, RunStartParams,
+    ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams, SnapshotListResult,
+    SnapshotRestoreParams, ThreadCreateParams, ThreadGetParams, ThreadListParams, ThreadListResult,
+    ThreadSearchParams, ThreadSearchResult, ThreadSnapshot, WorkflowDef, WorkflowListResult,
+    WorkflowSaveParams, WorkflowValidateParams, WorkflowValidateResult, WorkspaceCreateParams,
+    WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-use crate::adapter::AgentRegistry;
+use crate::adapter::{AgentRegistry, run_setup_command_streaming};
+use crate::isolation::{
+    apply_patch_to_workspace, restore_snapshot, revert_patch_in_workspace, verify_patch_command,
+};
 use crate::run_engine::RunEngine;
+use crate::sandbox::list_safe_workspace_files;
 
 #[derive(Debug, Clone)]
 pub struct DaemonRuntimeInfo {
+    pub home_dir: PathBuf,
     pub socket_path: PathBuf,
     pub ws_url: Option<String>,
     pub db_path: PathBuf,
@@ -54,6 +62,7 @@ impl DaemonState {
         let run_engine = Arc::new(RunEngine::new(
             store.clone(),
             Arc::clone(&agents),
+            runtime_info.home_dir.clone(),
             events_tx.clone(),
             event_seq,
         ));
@@ -128,7 +137,6 @@ impl DaemonState {
                 let grace = Duration::from_millis(p.grace_period_ms.unwrap_or(2_000).min(15_000));
                 let drained_runs = self.run_engine.drain(grace).await;
                 let shutdown_tx = self.shutdown_tx.clone();
-                // Trigger server exit right after response is flushed.
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     let _ = shutdown_tx.send(true);
@@ -159,6 +167,22 @@ impl DaemonState {
                     .create_workspace(&p.name, &p.root_path, p.mode, p.default_isolation)
                     .map_err(RpcError::from)?;
                 encode_result(ws)
+            }
+            "workspace.list_files" => {
+                let p: WorkspaceListFilesParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let query = p.query;
+                let limit = usize::try_from(p.limit.unwrap_or(50)).unwrap_or(50);
+                let files = tokio::task::spawn_blocking(move || {
+                    list_safe_workspace_files(&root, query.as_deref(), limit)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+                encode_result(WorkspaceListFilesResult { files })
             }
             "project.create" => {
                 let p: ProjectCreateParams = decode_params(params)?;
@@ -310,6 +334,11 @@ impl DaemonState {
                     .map_err(RpcError::from)?;
                 encode_result(rule)
             }
+            "rule.delete" => {
+                let p: RuleDeleteParams = decode_params(params)?;
+                let deleted = self.store.delete_rule(&p.rule_id).map_err(RpcError::from)?;
+                encode_result(RuleDeleteResult { deleted })
+            }
             "workflow.validate" => {
                 let p: WorkflowValidateParams = decode_params(params)?;
                 match WorkflowDef::from_yaml(&p.yaml_source) {
@@ -368,6 +397,40 @@ impl DaemonState {
             "agent.list" => encode_result(AgentListResult {
                 agents: self.agents.list(),
             }),
+            "agent.probe" => {
+                let agents_ref = Arc::clone(&self.agents);
+                let refreshed = tokio::task::spawn_blocking(move || agents_ref.refresh())
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+                for agent in &refreshed {
+                    self.run_engine
+                        .emit(PushEvent::AgentStatusChanged(agent.clone()));
+                }
+                encode_result(AgentListResult { agents: refreshed })
+            }
+            "agent.setup" => {
+                let p: AgentSetupParams = decode_params(params)?;
+                let command = self.agents.setup_command(&p.agent_id, p.action)?;
+                let run_engine = Arc::clone(&self.run_engine);
+                let agents_ref = Arc::clone(&self.agents);
+                let cmd_clone = command.clone();
+                let agent_id = p.agent_id;
+                let action = p.action;
+                tokio::task::spawn_blocking(move || {
+                    run_setup_command_streaming(agent_id.clone(), action, cmd_clone, {
+                        let engine = Arc::clone(&run_engine);
+                        move |ev| engine.emit(PushEvent::AgentSetupProgress(ev))
+                    });
+                    let updated = agents_ref.refresh();
+                    if let Some(info) = updated.into_iter().find(|a| a.id == agent_id) {
+                        run_engine.emit(PushEvent::AgentStatusChanged(info));
+                    }
+                });
+                encode_result(AgentSetupResult {
+                    started: true,
+                    command,
+                })
+            }
             "patch.get_diff" => {
                 let p: PatchGetDiffParams = decode_params(params)?;
                 let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
@@ -386,11 +449,143 @@ impl DaemonState {
                     comments,
                 })
             }
+            "patch.verify" => {
+                let p: PatchVerifyParams = decode_params(params)?;
+                let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
+                let ws_root = self.workspace_root_for_thread(&patch.thread_id)?;
+                let store = self.store.clone();
+                let patch_id = p.patch_id;
+                let cmd = p.command;
+                let verified = tokio::task::spawn_blocking(move || {
+                    verify_patch_command(&store, &patch_id, &ws_root, &cmd)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                self.run_engine
+                    .emit(PushEvent::PatchUpdated(verified.clone()));
+                encode_result(verified)
+            }
+            "patch.apply" => {
+                let p: PatchApplyParams = decode_params(params)?;
+                let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
+                let ws_root = self.workspace_root_for_thread(&patch.thread_id)?;
+                let store = self.store.clone();
+                let patch_id = p.patch_id;
+                let applied = tokio::task::spawn_blocking(move || {
+                    apply_patch_to_workspace(&store, &patch_id, &ws_root)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                self.run_engine
+                    .emit(PushEvent::PatchUpdated(applied.clone()));
+                encode_result(applied)
+            }
+            "patch.revert" => {
+                let p: PatchRevertParams = decode_params(params)?;
+                let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
+                let ws_root = self.workspace_root_for_thread(&patch.thread_id)?;
+                let store = self.store.clone();
+                let patch_id = p.patch_id;
+                let reverted = tokio::task::spawn_blocking(move || {
+                    revert_patch_in_workspace(&store, &patch_id, &ws_root)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                self.run_engine
+                    .emit(PushEvent::PatchUpdated(reverted.clone()));
+                encode_result(reverted)
+            }
+            "patch.comment" => {
+                let p: PatchCommentParams = decode_params(params)?;
+                let author = p.author.as_deref().unwrap_or("user");
+                let comment = self
+                    .store
+                    .add_review_comment(&p.patch_id, &p.file_path, p.line_number, author, &p.body)
+                    .map_err(RpcError::from)?;
+                encode_result(comment)
+            }
+            "patch.dispatch_fix" => {
+                let p: PatchDispatchFixParams = decode_params(params)?;
+                let patch = self.store.get_patch(&p.patch_id).map_err(RpcError::from)?;
+                let comments = self
+                    .store
+                    .list_review_comments(&p.patch_id)
+                    .map_err(RpcError::from)?;
+                let focused_comment = p
+                    .comment_id
+                    .as_deref()
+                    .and_then(|cid| comments.iter().find(|c| c.id == cid))
+                    .map(|c| {
+                        format!(
+                            "Focused review comment at `{}:{}`: {}",
+                            c.file_path, c.line_number, c.body
+                        )
+                    })
+                    .unwrap_or_default();
+                let prompt = if focused_comment.is_empty() {
+                    format!(
+                        "Review and fix patch `{}` ({}): {}",
+                        patch.title, patch.id, p.instruction
+                    )
+                } else {
+                    format!(
+                        "Review and fix patch `{}` ({}):\n{}\n\nInstruction: {}",
+                        patch.title, patch.id, focused_comment, p.instruction
+                    )
+                };
+                let result = self
+                    .run_engine
+                    .start_run(RunStartParams {
+                        thread_id: patch.thread_id.clone(),
+                        prompt,
+                        shape: RunShape::Single,
+                        agents: vec![p.agent],
+                        isolation_mode: IsolationMode::DirectSnapshot,
+                        workflow_yaml: None,
+                        workflow_def_id: None,
+                        references: vec![EntityReference {
+                            kind: ReferenceKind::Patch,
+                            id: patch.id,
+                            label: patch.title,
+                        }],
+                    })
+                    .await?;
+                encode_result(result)
+            }
+            "snapshot.list" => {
+                let p: SnapshotListParams = decode_params(params)?;
+                let snapshots = self
+                    .store
+                    .list_snapshots(&p.thread_id)
+                    .map_err(RpcError::from)?;
+                encode_result(SnapshotListResult { snapshots })
+            }
+            "snapshot.restore" => {
+                let p: SnapshotRestoreParams = decode_params(params)?;
+                let store = self.store.clone();
+                let snap_id = p.snapshot_id;
+                let restored =
+                    tokio::task::spawn_blocking(move || restore_snapshot(&store, &snap_id))
+                        .await
+                        .map_err(|err| {
+                            RpcError::new(ErrorCode::InternalError, err.to_string())
+                        })??;
+                encode_result(restored)
+            }
             _ => Err(RpcError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown RPC method '{method}'"),
             )),
         }
+    }
+
+    fn workspace_root_for_thread(&self, thread_id: &str) -> Result<PathBuf, RpcError> {
+        let thread = self.store.get_thread(thread_id).map_err(RpcError::from)?;
+        let ws = self
+            .store
+            .get_workspace(&thread.workspace_id)
+            .map_err(RpcError::from)?;
+        Ok(PathBuf::from(ws.root_path))
     }
 }
 

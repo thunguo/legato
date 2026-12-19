@@ -37,10 +37,13 @@ async fn main() -> ExitCode {
             "--strict-agents" => {
                 config.allow_mock_fallback = false;
             }
+            "--demo-only" => {
+                config.live_cli_execution = false;
+            }
             "--help" | "-h" => {
                 println!(
                     "legatod {} — Legato v2 Daemon\n\n\
-                     USAGE:\n  legatod [--home DIR] [--socket PATH] [--ws-port PORT] [--strict-agents]\n",
+                     USAGE:\n  legatod [--home DIR] [--socket PATH] [--ws-port PORT] [--strict-agents] [--demo-only]\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 return ExitCode::SUCCESS;

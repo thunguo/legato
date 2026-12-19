@@ -6,18 +6,24 @@ use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentSelection, ApprovalKind, ErrorCode, MessageRole, NodeKind, NodeStatus, PushEvent,
-    RpcError, Run, RunDeltaEvent, RunNode, RunShape, RunStartParams, RunStartResult, RunStatus,
-    WorkflowDef, WorkflowNode,
+    AgentSelection, ApprovalKind, EntityReference, ErrorCode, IsolationMode, MessageRole, NodeKind,
+    NodeStatus, PushEvent, RpcError, Run, RunDeltaEvent, RunNode, RunShape, RunStartParams,
+    RunStartResult, RunStatus, WorkflowDef, WorkflowNode,
 };
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::adapter::{AdapterRunRequest, AgentRegistry};
+use crate::context_spine::prepare_agent_context;
+use crate::isolation::{
+    SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
+    prepare_worktree,
+};
 
 #[derive(Debug)]
 pub struct RunEngine {
     store: Store,
     agents: Arc<AgentRegistry>,
+    home_dir: PathBuf,
     events_tx: broadcast::Sender<(u64, PushEvent)>,
     event_seq: Arc<AtomicU64>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -29,12 +35,14 @@ impl RunEngine {
     pub fn new(
         store: Store,
         agents: Arc<AgentRegistry>,
+        home_dir: PathBuf,
         events_tx: broadcast::Sender<(u64, PushEvent)>,
         event_seq: Arc<AtomicU64>,
     ) -> Self {
         Self {
             store,
             agents,
+            home_dir,
             events_tx,
             event_seq,
             active_cancels: Mutex::new(HashMap::new()),
@@ -100,7 +108,6 @@ impl RunEngine {
             .map_err(RpcError::from)?;
         let cwd = PathBuf::from(&workspace.root_path);
 
-        // Validate DAG YAML up front before creating any DB records.
         let parsed_dag = if params.shape == RunShape::Dag {
             let yaml = params.workflow_yaml.as_deref().ok_or_else(|| {
                 RpcError::new(
@@ -131,7 +138,6 @@ impl RunEngine {
         let selections = normalize_agent_selections(&params.agents);
         let primary_agent = selections.first().map(|s| s.agent_id.as_str());
 
-        // Persist user prompt message and broadcast immediately.
         let user_msg = self
             .store
             .append_message(
@@ -145,7 +151,6 @@ impl RunEngine {
             .map_err(RpcError::from)?;
         self.emit(PushEvent::MessageCreated(user_msg));
 
-        // Create Run record.
         let run = self
             .store
             .create_run(
@@ -164,7 +169,6 @@ impl RunEngine {
             .map_err(RpcError::from)?;
         self.emit(PushEvent::ThreadUpdated(updated_thread));
 
-        // Materialize nodes according to polymorphic RunShape.
         let nodes = self.materialize_nodes(&run, &params, &selections, parsed_dag.as_ref())?;
         self.emit(PushEvent::RunUpdated(run.clone()));
         for node in &nodes {
@@ -177,12 +181,16 @@ impl RunEngine {
             .await
             .insert(run.id.clone(), cancel_tx);
 
-        // Spawn asynchronous execution so `run.start` returns immediately and streams push events.
         let engine = Arc::clone(self);
         let run_clone = run.clone();
         let nodes_clone = nodes.clone();
         let workspace_label = workspace.name.clone();
-        let dag_meta = parsed_dag;
+        let project_id = thread.project_id.clone();
+        let references = params.references;
+        let reasoning_map: HashMap<String, Option<String>> = selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.reasoning_effort.clone()))
+            .collect();
 
         tokio::spawn(async move {
             engine
@@ -191,7 +199,9 @@ impl RunEngine {
                     nodes_clone,
                     cwd,
                     workspace_label,
-                    dag_meta,
+                    project_id,
+                    references,
+                    reasoning_map,
                     cancel_rx,
                 )
                 .await;
@@ -315,13 +325,16 @@ impl RunEngine {
         Ok(nodes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_run_task(
         self: Arc<Self>,
         run: Run,
         nodes: Vec<RunNode>,
         cwd: PathBuf,
         workspace_label: String,
-        dag_meta: Option<(WorkflowDef, Vec<String>)>,
+        project_id: Option<String>,
+        references: Vec<EntityReference>,
+        reasoning_map: HashMap<String, Option<String>>,
         cancel_rx: watch::Receiver<bool>,
     ) {
         if let Ok(running) =
@@ -331,11 +344,27 @@ impl RunEngine {
             self.emit(PushEvent::RunUpdated(running));
         }
 
+        // Prepare isolation workspace (WorktreeCoW or DirectSnapshot) + pre-run atomic snapshot.
+        let (exec_cwd, worktree_lease, pre_snapshot): (
+            PathBuf,
+            Option<WorktreeLease>,
+            Option<SnapshotManifest>,
+        ) = self.prepare_execution_workspace(&run, &cwd).await;
+
         let outcome: Result<String, RpcError> = match run.shape {
             RunShape::Single => {
                 if let Some(node) = nodes.first() {
-                    self.execute_agent_node(&run, node, &cwd, "Primary Answer", cancel_rx.clone())
-                        .await
+                    self.execute_agent_node(
+                        &run,
+                        node,
+                        &exec_cwd,
+                        project_id.as_deref(),
+                        &references,
+                        &reasoning_map,
+                        "Primary Answer",
+                        cancel_rx.clone(),
+                    )
+                    .await
                 } else {
                     Err(RpcError::new(
                         ErrorCode::InternalError,
@@ -344,19 +373,70 @@ impl RunEngine {
                 }
             }
             RunShape::Compare => {
-                self.execute_parallel_nodes(&run, &nodes, &cwd, cancel_rx.clone())
-                    .await
+                self.execute_parallel_nodes(
+                    &run,
+                    &nodes,
+                    &exec_cwd,
+                    project_id.as_deref(),
+                    &references,
+                    &reasoning_map,
+                    cancel_rx.clone(),
+                )
+                .await
             }
             RunShape::Discuss => {
-                self.execute_discuss_run(&run, &nodes, &cwd, cancel_rx.clone())
-                    .await
+                self.execute_discuss_run(
+                    &run,
+                    &nodes,
+                    &exec_cwd,
+                    project_id.as_deref(),
+                    &references,
+                    &reasoning_map,
+                    cancel_rx.clone(),
+                )
+                .await
             }
             RunShape::Dag => {
-                let _ = dag_meta;
-                self.execute_dag_nodes(&run, &nodes, &cwd, &workspace_label, cancel_rx.clone())
-                    .await
+                self.execute_dag_nodes(
+                    &run,
+                    &nodes,
+                    &exec_cwd,
+                    &workspace_label,
+                    project_id.as_deref(),
+                    &references,
+                    &reasoning_map,
+                    cancel_rx.clone(),
+                )
+                .await
             }
         };
+
+        // Capture post-run Patch if workspace files changed relative to pre-run snapshot.
+        if let Some(before) = pre_snapshot
+            && let Ok(computed) = diff_workspace_against_manifest(&self.store, &exec_cwd, &before)
+            && !computed.files_changed.is_empty()
+        {
+            let title: String = run.prompt.chars().take(60).collect();
+            let summary = format!("{} file(s) changed", computed.files_changed.len());
+            let base_ref = worktree_lease.as_ref().and_then(|l| l.base_ref.as_deref());
+            let wt_str = worktree_lease
+                .as_ref()
+                .map(|l| l.worktree_path.display().to_string());
+            if let Ok(patch) = self.store.create_patch(
+                &run.id,
+                nodes.last().map(|n| n.id.as_str()),
+                &run.thread_id,
+                &title,
+                &summary,
+                base_ref,
+                None,
+                wt_str.as_deref(),
+                &computed.diff_text,
+                &computed.files_changed,
+            ) {
+                self.emit(PushEvent::PatchUpdated(patch));
+            }
+        }
 
         let final_run = match outcome {
             Ok(summary) => {
@@ -403,11 +483,60 @@ impl RunEngine {
         self.active_cancels.lock().await.remove(&run.id);
     }
 
+    async fn prepare_execution_workspace(
+        &self,
+        run: &Run,
+        cwd: &Path,
+    ) -> (PathBuf, Option<WorktreeLease>, Option<SnapshotManifest>) {
+        if !cwd.is_dir() || run.isolation_mode == IsolationMode::ReadOnly {
+            return (cwd.to_path_buf(), None, None);
+        }
+
+        let store = self.store.clone();
+        let home = self.home_dir.clone();
+        let root = cwd.to_path_buf();
+        let run_id = run.id.clone();
+        let thread_id = run.thread_id.clone();
+        let isolation = run.isolation_mode;
+
+        tokio::task::spawn_blocking(move || {
+            let mut lease = None;
+            let exec_dir = if isolation == IsolationMode::WorktreeCow {
+                match prepare_worktree(&home, &root, &run_id) {
+                    Ok(wt) => {
+                        let p = wt.worktree_path.clone();
+                        lease = Some(wt);
+                        p
+                    }
+                    Err(_) => root.clone(),
+                }
+            } else {
+                root.clone()
+            };
+
+            let manifest =
+                match capture_snapshot(&store, &exec_dir, &thread_id, Some(&run_id), "pre_run") {
+                    Ok((snap_id, manifest)) => {
+                        let _ = store.update_run_base_snapshot(&run_id, &snap_id);
+                        Some(manifest)
+                    }
+                    Err(_) => None,
+                };
+            (exec_dir, lease, manifest)
+        })
+        .await
+        .unwrap_or_else(|_| (cwd.to_path_buf(), None, None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_parallel_nodes(
         self: &Arc<Self>,
         run: &Run,
         nodes: &[RunNode],
         cwd: &Path,
+        project_id: Option<&str>,
+        references: &[EntityReference],
+        reasoning_map: &HashMap<String, Option<String>>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let mut handles = Vec::with_capacity(nodes.len());
@@ -416,10 +545,22 @@ impl RunEngine {
             let run_c = run.clone();
             let node_c = node.clone();
             let cwd_c = cwd.to_path_buf();
+            let proj_c = project_id.map(str::to_owned);
+            let refs_c = references.to_vec();
+            let reason_c = reasoning_map.clone();
             let cancel_c = cancel_rx.clone();
             handles.push(tokio::spawn(async move {
                 engine
-                    .execute_agent_node(&run_c, &node_c, &cwd_c, &node_c.label, cancel_c)
+                    .execute_agent_node(
+                        &run_c,
+                        &node_c,
+                        &cwd_c,
+                        proj_c.as_deref(),
+                        &refs_c,
+                        &reason_c,
+                        &node_c.label,
+                        cancel_c,
+                    )
                     .await
             }));
         }
@@ -434,11 +575,15 @@ impl RunEngine {
         Ok(sections.join("\n---\n\n"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_discuss_run(
         self: &Arc<Self>,
         run: &Run,
         nodes: &[RunNode],
         cwd: &Path,
+        project_id: Option<&str>,
+        references: &[EntityReference],
+        reasoning_map: &HashMap<String, Option<String>>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let (perspectives, synth_opt) = match nodes.split_last() {
@@ -447,7 +592,15 @@ impl RunEngine {
         };
 
         let round_one = self
-            .execute_parallel_nodes(run, perspectives, cwd, cancel_rx.clone())
+            .execute_parallel_nodes(
+                run,
+                perspectives,
+                cwd,
+                project_id,
+                references,
+                reasoning_map,
+                cancel_rx.clone(),
+            )
             .await?;
 
         if let Some(synth) = synth_opt {
@@ -459,6 +612,9 @@ impl RunEngine {
                 run,
                 &synth_node,
                 cwd,
+                project_id,
+                references,
+                reasoning_map,
                 "Cross-Discussion Synthesis",
                 cancel_rx,
             )
@@ -468,12 +624,16 @@ impl RunEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_dag_nodes(
         self: &Arc<Self>,
         run: &Run,
         nodes: &[RunNode],
         cwd: &Path,
         workspace_label: &str,
+        project_id: Option<&str>,
+        references: &[EntityReference],
+        reasoning_map: &HashMap<String, Option<String>>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let mut outputs: Vec<String> = Vec::new();
@@ -498,7 +658,16 @@ impl RunEngine {
             match node.kind {
                 NodeKind::Agent => {
                     let out = self
-                        .execute_agent_node(run, node, cwd, &node.label, cancel_rx.clone())
+                        .execute_agent_node(
+                            run,
+                            node,
+                            cwd,
+                            project_id,
+                            references,
+                            reasoning_map,
+                            &node.label,
+                            cancel_rx.clone(),
+                        )
                         .await?;
                     outputs.push(format!("## {}\n\n{out}", node.label));
                 }
@@ -523,16 +692,41 @@ impl RunEngine {
         Ok(outputs.join("\n\n"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_agent_node(
         &self,
         run: &Run,
         node: &RunNode,
         cwd: &Path,
+        project_id: Option<&str>,
+        references: &[EntityReference],
+        reasoning_map: &HashMap<String, Option<String>>,
         role_label: &str,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let agent_id = node.agent_id.as_deref().unwrap_or("legato-demo");
         let adapter = self.agents.resolve(agent_id)?;
+
+        // Live Context Spine: decide HotResume vs CrossAgentPacket vs Fresh and push receipt.
+        let prepared = prepare_agent_context(
+            &self.store,
+            &run.id,
+            &run.thread_id,
+            project_id,
+            agent_id,
+            cwd,
+            references,
+        )?;
+        if let Ok(payload) = serde_json::to_string(&prepared.receipt) {
+            let _ = self.store.append_event(
+                &run.id,
+                Some(&node.id),
+                &run.thread_id,
+                "handoff_prepared",
+                &payload,
+            );
+        }
+        self.emit(PushEvent::HandoffPrepared(prepared.receipt));
 
         if let Ok(running) =
             self.store
@@ -569,11 +763,14 @@ impl RunEngine {
         let req = AdapterRunRequest {
             agent_id: agent_id.to_owned(),
             model: node.model.clone(),
+            reasoning_effort: reasoning_map.get(agent_id).cloned().flatten(),
             prompt: node
                 .input_text
                 .clone()
                 .unwrap_or_else(|| run.prompt.clone()),
-            system_context: None,
+            system_context: prepared.system_context,
+            resume_session_id: prepared.resume_session_id,
+            isolation_mode: run.isolation_mode,
             cwd: cwd.to_path_buf(),
             role_label: role_label.to_owned(),
         };
@@ -607,6 +804,16 @@ impl RunEngine {
 
         match result {
             Ok(out) => {
+                // Persist native CLI session binding for future hot-thread reuse.
+                if let Some(native_sid) = &out.native_session_id {
+                    let _ = self.store.upsert_native_binding(
+                        &run.thread_id,
+                        agent_id,
+                        native_sid,
+                        &cwd.display().to_string(),
+                        "{}",
+                    );
+                }
                 if let Ok(done_node) = self.store.update_run_node(
                     &node.id,
                     NodeStatus::Succeeded,
@@ -820,6 +1027,7 @@ fn normalize_agent_selections(input: &[AgentSelection]) -> Vec<AgentSelection> {
         return vec![AgentSelection {
             agent_id: "legato-demo".to_owned(),
             model: Some("studio-v2-preview".to_owned()),
+            reasoning_effort: None,
         }];
     }
     input.iter().take(4).cloned().collect()

@@ -18,6 +18,7 @@ export function Header() {
 
   const title = () => {
     if (ws.page() === "approvals") return t("approvals.title");
+    if (ws.page() === "rules") return t("rules.title");
     if (ws.page() === "settings") return t("settings.title");
     return threads.activeThread()?.title ?? t("app.name");
   };

@@ -261,6 +261,14 @@ export function Sidebar() {
 
         <Button
           size="sm"
+          variant={ws.page() === "rules" ? "secondary" : "ghost"}
+          onPress={() => ws.setPage("rules")}
+        >
+          <Text>{t("nav.rules")}</Text>
+        </Button>
+
+        <Button
+          size="sm"
           variant={ws.page() === "settings" ? "secondary" : "ghost"}
           onPress={() => ws.setPage("settings")}
         >

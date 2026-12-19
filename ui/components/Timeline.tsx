@@ -14,7 +14,7 @@ import {
   Spinner,
 } from "nsh-longbridge";
 import { fontSize, fontWeight, MARKDOWN_OPTIONS, palette, radius, space } from "../design.ts";
-import type { Run, RunNode } from "../generated/protocol.ts";
+import type { HandoffReceipt, Patch, Run, RunNode } from "../generated/protocol.ts";
 import { type MessageKey, t } from "../i18n/index.ts";
 import {
   useComposer,
@@ -31,13 +31,35 @@ function shapeKey(shape: Run["shape"]): MessageKey {
   return `composer.shape.${shape}` as MessageKey;
 }
 
+function handoffBannerText(receipt: HandoffReceipt): string {
+  if (receipt.mode === "hot_resume") {
+    return `${receipt.to_agent_id} · ${t("handoff.hot_resume")}`;
+  }
+  if (receipt.mode === "cross_agent_packet") {
+    const route = receipt.from_agent_id
+      ? `${receipt.from_agent_id} → ${receipt.to_agent_id}`
+      : receipt.to_agent_id;
+    return `${route} · ${t("handoff.cross_agent_packet", {
+      rules: receipt.rules_count,
+      files: receipt.diff_files_count,
+    })}`;
+  }
+  return `${receipt.to_agent_id} · ${t("handoff.fresh", { rules: receipt.rules_count })}`;
+}
+
 function RunCard(props: { run: Run }) {
   const threads = useThreads();
   const rightPane = useRightPane();
   const composer = useComposer();
 
   const runNodes = (): RunNode[] =>
-    threads.nodes().filter((n) => n.run_id === props.run.id);
+    threads.nodes().filter((n: RunNode) => n.run_id === props.run.id);
+
+  const runPatches = (): Patch[] =>
+    threads.patches().filter((p: Patch) => p.run_id === props.run.id);
+
+  const handoff = (): HandoffReceipt | undefined =>
+    threads.handoffsByRun()[props.run.id];
 
   const liveTextForNode = (node: RunNode): string =>
     threads.streamingBuffers()[node.id] || node.output_md;
@@ -65,7 +87,7 @@ function RunCard(props: { run: Run }) {
             gap: space.sm,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1 }}>
             <Badge variant="outline">
               <Text>{t(shapeKey(props.run.shape))}</Text>
             </Badge>
@@ -95,11 +117,32 @@ function RunCard(props: { run: Run }) {
 
       <CardContent>
         <View style={{ gap: space.md }}>
+          {/* Live Context Spine transparent handoff badge */}
+          <If when={Boolean(handoff())}>
+            <View
+              style={{
+                paddingHorizontal: space.sm,
+                paddingVertical: space.xs,
+                borderRadius: radius.sm,
+                backgroundColor: palette().accent,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: fontSize.xs,
+                  color: palette()["accent-foreground"],
+                }}
+              >
+                {handoff() ? handoffBannerText(handoff() as HandoffReceipt) : ""}
+              </Text>
+            </View>
+          </If>
+
           {/* Compact DAG / multi-agent node status strip */}
           <If when={runNodes().length > 1}>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
-              <Each of={runNodes()} key={(n) => n.id}>
-                {(node) => (
+              <Each of={runNodes()} key={(n: RunNode) => n.id}>
+                {(node: RunNode) => (
                   <Badge
                     variant={
                       node.status === "failed"
@@ -118,8 +161,8 @@ function RunCard(props: { run: Run }) {
 
           {/* Live streaming or final Markdown outcome per node */}
           <View style={{ gap: space.md }}>
-            <Each of={runNodes()} key={(n) => n.id}>
-              {(node) => {
+            <Each of={runNodes()} key={(n: RunNode) => n.id}>
+              {(node: RunNode) => {
                 const body = () => liveTextForNode(node);
                 return (
                   <If when={body().length > 0}>
@@ -153,11 +196,49 @@ function RunCard(props: { run: Run }) {
               }}
             </Each>
           </View>
+
+          {/* Inline Patch & Verify summary strip */}
+          <If when={runPatches().length > 0}>
+            <View style={{ gap: space.xs }}>
+              <Each of={runPatches()} key={(p: Patch) => p.id}>
+                {(patch: Patch) => (
+                  <View
+                    style={{
+                      padding: space.sm,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: palette().border,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: space.sm,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSize.sm,
+                        color: palette().foreground,
+                      }}
+                    >
+                      {`${patch.title} · ${patch.summary}`}
+                    </Text>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onPress={() => void rightPane.openPatchDiff(patch.id)}
+                    >
+                      <Text>{t("rightPane.tab.patch")}</Text>
+                    </Button>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
         </View>
       </CardContent>
 
       <CardFooter>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexWrap: "wrap" }}>
           <Button
             size="xs"
             variant="outline"
@@ -165,6 +246,20 @@ function RunCard(props: { run: Run }) {
           >
             <Text>{t("timeline.openWorkspace")}</Text>
           </Button>
+
+          <If when={Boolean(props.run.base_snapshot_id) && !isRunning()}>
+            <Button
+              size="xs"
+              variant="ghost"
+              onPress={() => {
+                if (props.run.base_snapshot_id) {
+                  void threads.restoreSnapshot(props.run.base_snapshot_id);
+                }
+              }}
+            >
+              <Text>{t("patch.rollback")}</Text>
+            </Button>
+          </If>
 
           <If when={props.run.shape === "compare" && props.run.status === "succeeded"}>
             <Button
@@ -232,8 +327,8 @@ export function Timeline() {
             </View>
           }
         >
-          <Each of={orderedRuns()} key={(r) => r.id}>
-            {(run) => <RunCard run={run} />}
+          <Each of={orderedRuns()} key={(r: Run) => r.id}>
+            {(run: Run) => <RunCard run={run} />}
           </Each>
         </If>
       </View>

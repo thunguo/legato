@@ -6,7 +6,8 @@ use legato_protocol::{
     Approval, ApprovalKind, ApprovalStatus, ErrorCode, IsolationMode, Message, MessageRole,
     MessageSearchHit, NodeKind, NodeStatus, Patch, PatchApplyStatus, PatchFileSummary, Project,
     ReviewComment, RpcError, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape,
-    RunStatus, Thread, VerificationStatus, WorkflowRecord, Workspace, WorkspaceMode,
+    RunStatus, SnapshotSummary, Thread, VerificationStatus, WorkflowRecord, Workspace,
+    WorkspaceMode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -398,6 +399,20 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn last_assistant_agent(&self, thread_id: &str) -> DbResult<Option<String>> {
+        let conn = self.lock()?;
+        let agent = conn
+            .query_row(
+                "SELECT agent_id FROM messages
+                 WHERE thread_id = ?1 AND role = 'assistant' AND agent_id IS NOT NULL
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![thread_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(agent)
+    }
+
     /// Full-text search across thread messages using SQLite FTS5 with CJK substring fallback.
     pub fn search_messages(&self, query: &str, limit: u32) -> DbResult<Vec<MessageSearchHit>> {
         let trimmed = query.trim();
@@ -771,6 +786,15 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn update_run_base_snapshot(&self, run_id: &str, snapshot_id: &str) -> DbResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE runs SET base_snapshot_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![snapshot_id, now_ms(), run_id],
+        )?;
+        Ok(())
+    }
+
     pub fn create_snapshot(
         &self,
         thread_id: &str,
@@ -795,6 +819,71 @@ impl Store {
             ],
         )?;
         Ok(id)
+    }
+
+    pub fn get_snapshot_manifest(&self, snapshot_id: &str) -> DbResult<(SnapshotSummary, String)> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, thread_id, run_id, kind, git_head, tree_manifest_json, created_at
+             FROM snapshots WHERE id = ?1",
+            params![snapshot_id],
+            |row| {
+                let manifest: String = row.get(5)?;
+                let file_count = serde_json::from_str::<serde_json::Value>(&manifest)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("files")
+                            .and_then(|f| f.as_object())
+                            .map(serde_json::Map::len)
+                    })
+                    .unwrap_or(0);
+                Ok((
+                    SnapshotSummary {
+                        id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        run_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        git_head: row.get(4)?,
+                        file_count,
+                        created_at: row.get(6)?,
+                    },
+                    manifest,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("snapshot {snapshot_id}")))
+    }
+
+    pub fn list_snapshots(&self, thread_id: &str) -> DbResult<Vec<SnapshotSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, run_id, kind, git_head, tree_manifest_json, created_at
+             FROM snapshots WHERE thread_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], |row| {
+                let manifest: String = row.get(5)?;
+                let file_count = serde_json::from_str::<serde_json::Value>(&manifest)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("files")
+                            .and_then(|f| f.as_object())
+                            .map(serde_json::Map::len)
+                    })
+                    .unwrap_or(0);
+                Ok(SnapshotSummary {
+                    id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    run_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    git_head: row.get(4)?,
+                    file_count,
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // -----------------------------------------------------------------------
@@ -916,6 +1005,45 @@ impl Store {
             .query_map(params![thread_id], map_patch)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn update_patch_verification(
+        &self,
+        patch_id: &str,
+        status: VerificationStatus,
+        log: Option<&str>,
+    ) -> DbResult<Patch> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE patches
+             SET verification_status = ?1,
+                 verification_log = COALESCE(?2, verification_log),
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![enum_to_str(&status)?, log, now_ms(), patch_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("patch {patch_id}")));
+        }
+        drop(conn);
+        self.get_patch(patch_id)
+    }
+
+    pub fn update_patch_apply_status(
+        &self,
+        patch_id: &str,
+        status: PatchApplyStatus,
+    ) -> DbResult<Patch> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE patches SET apply_status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![enum_to_str(&status)?, now_ms(), patch_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("patch {patch_id}")));
+        }
+        drop(conn);
+        self.get_patch(patch_id)
     }
 
     pub fn add_review_comment(
@@ -1193,6 +1321,12 @@ impl Store {
             .query_map(params![scope_str, scope_id], map_rule)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn delete_rule(&self, rule_id: &str) -> DbResult<bool> {
+        let conn = self.lock()?;
+        let deleted = conn.execute("DELETE FROM rules_memory WHERE id = ?1", params![rule_id])?;
+        Ok(deleted > 0)
     }
 
     // -----------------------------------------------------------------------

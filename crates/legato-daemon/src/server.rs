@@ -24,6 +24,8 @@ pub struct DaemonConfig {
     pub ws_port: Option<u16>,
     /// Allow falling back to deterministic local streaming when external CLIs are absent.
     pub allow_mock_fallback: bool,
+    /// Execute real local CLI binaries (`claude`, `codex`, `agy`, ...) when ready.
+    pub live_cli_execution: bool,
     /// Per-chunk streaming pacing for demo/mock adapter (zero in fast tests).
     pub mock_chunk_delay: Duration,
 }
@@ -44,6 +46,7 @@ impl DaemonConfig {
             db_path,
             ws_port: None,
             allow_mock_fallback: true,
+            live_cli_execution: true,
             mock_chunk_delay: Duration::from_millis(20),
         }
     }
@@ -99,6 +102,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
     let store = Store::open(&config.db_path)?;
     let agents = Arc::new(AgentRegistry::discover(
         config.allow_mock_fallback,
+        config.live_cli_execution,
         config.mock_chunk_delay,
     ));
 
@@ -119,6 +123,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
         store,
         agents,
         DaemonRuntimeInfo {
+            home_dir: config.home_dir.clone(),
             socket_path: config.socket_path.clone(),
             ws_url: ws_url.clone(),
             db_path: config.db_path.clone(),

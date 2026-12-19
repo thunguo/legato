@@ -1,4 +1,8 @@
-import type { AgentSelection, RunShape } from "../generated/protocol.ts";
+import type {
+  AgentSelection,
+  EntityReference,
+  RunShape,
+} from "../generated/protocol.ts";
 
 export type MultiAgentMode = "compare" | "discuss";
 
@@ -90,6 +94,38 @@ export function updateAgentModel(
   return current.map((item) =>
     item.agent_id === agentId ? { ...item, model } : item,
   );
+}
+
+export function updateAgentReasoningEffort(
+  current: AgentSelection[],
+  agentId: string,
+  reasoningEffort: string,
+): AgentSelection[] {
+  return current.map((item) =>
+    item.agent_id === agentId
+      ? { ...item, reasoning_effort: reasoningEffort }
+      : item,
+  );
+}
+
+/** Add an explicitly selected entity chip without duplicates. */
+export function addEntityReference(
+  current: EntityReference[],
+  ref: EntityReference,
+): EntityReference[] {
+  if (current.some((item) => item.kind === ref.kind && item.id === ref.id)) {
+    return current;
+  }
+  return [...current, ref];
+}
+
+/** Remove an explicitly selected entity chip. */
+export function removeEntityReference(
+  current: EntityReference[],
+  kind: EntityReference["kind"],
+  id: string,
+): EntityReference[] {
+  return current.filter((item) => !(item.kind === kind && item.id === id));
 }
 
 export interface MentionTrigger {

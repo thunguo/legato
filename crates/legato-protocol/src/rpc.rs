@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, IsolationMode, Message,
-    MessageSearchHit, NodeStatus, Patch, Project, ReviewComment, RuleCategory, RuleMemory,
-    RuleScope, Run, RunNode, RunShape, RunStatus, Thread, WorkflowRecord, Workspace, WorkspaceMode,
+    AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, EntityReference,
+    HandoffReceipt, IsolationMode, Message, MessageSearchHit, NodeStatus, Patch, Project,
+    ReviewComment, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus,
+    SetupAction, SetupEvent, SnapshotSummary, Thread, WorkflowRecord, Workspace, WorkspaceMode,
 };
 use crate::error::RpcError;
 use crate::workflow::{WorkflowDef, WorkflowValidation};
@@ -77,9 +78,11 @@ pub enum PushEvent {
     RunUpdated(Run),
     RunNodeUpdated(RunNode),
     RunDelta(RunDeltaEvent),
+    HandoffPrepared(HandoffReceipt),
     PatchUpdated(Patch),
     ApprovalChanged(Approval),
     AgentStatusChanged(AgentInfo),
+    AgentSetupProgress(SetupEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +226,8 @@ pub struct RunStartParams {
     pub workflow_yaml: Option<String>,
     #[serde(default)]
     pub workflow_def_id: Option<String>,
+    #[serde(default)]
+    pub references: Vec<EntityReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -341,6 +346,99 @@ pub struct PatchGetDiffResult {
     pub patch: Patch,
     pub diff_text: String,
     pub comments: Vec<ReviewComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchVerifyParams {
+    pub patch_id: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchApplyParams {
+    pub patch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchRevertParams {
+    pub patch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchCommentParams {
+    pub patch_id: String,
+    pub file_path: String,
+    pub line_number: u32,
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchDispatchFixParams {
+    pub patch_id: String,
+    #[serde(default)]
+    pub comment_id: Option<String>,
+    pub instruction: String,
+    pub agent: AgentSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSetupParams {
+    pub agent_id: String,
+    pub action: SetupAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSetupResult {
+    pub started: bool,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListFilesParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListFilesResult {
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotListParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotListResult {
+    pub snapshots: Vec<SnapshotSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRestoreParams {
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRestoreResult {
+    pub snapshot_id: String,
+    pub restored_files: usize,
+    pub removed_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleDeleteParams {
+    pub rule_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleDeleteResult {
+    pub deleted: bool,
 }
 
 /// Summary of a node status change (used in tests and lightweight clients).

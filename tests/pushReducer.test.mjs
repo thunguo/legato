@@ -109,3 +109,40 @@ test("pushReducer updates approvals and filters foreign thread messages", () => 
   assert.equal(state.approvals.length, 1);
   assert.equal(state.approvals[0].workspace_label, "Legato · v2");
 });
+
+test("pushReducer tracks Live Context Spine handoff receipts and Magpie setup progress", () => {
+  let state = createEmptyRuntimeView();
+  state = applyPushEvent(state, {
+    event: "handoff_prepared",
+    data: {
+      run_id: "run_handoff",
+      thread_id: "thr_1",
+      from_agent_id: "claude",
+      to_agent_id: "codex",
+      mode: "cross_agent_packet",
+      rules_count: 3,
+      diff_files_count: 2,
+      summary_preview: "Synced context claude -> codex",
+      created_at: 100,
+    },
+  });
+  assert.equal(state.handoffsByRun.run_handoff?.mode, "cross_agent_packet");
+  assert.equal(state.handoffsByRun.run_handoff?.to_agent_id, "codex");
+
+  state = applyPushEvent(state, {
+    event: "agent_setup_progress",
+    data: {
+      agent_id: "codex",
+      action: "login",
+      stage: "running",
+      line: "Visit https://auth.openai.com/device",
+      auth_url: "https://auth.openai.com/device",
+      exit_code: null,
+    },
+  });
+  assert.equal(state.setupLogsByAgent.codex?.length, 1);
+  assert.equal(
+    state.setupLogsByAgent.codex?.[0]?.auth_url,
+    "https://auth.openai.com/device",
+  );
+});

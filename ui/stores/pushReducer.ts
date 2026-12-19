@@ -2,11 +2,13 @@ import type {
   AgentInfo,
   Approval,
   DaemonStatus,
+  HandoffReceipt,
   Message,
   Patch,
   PushEvent,
   Run,
   RunNode,
+  SetupEvent,
   Thread,
 } from "../generated/protocol.ts";
 
@@ -22,6 +24,10 @@ export interface ThreadRuntimeView {
   daemonStatus: DaemonStatus | null;
   /** Live streaming chunk accumulator keyed by `node_id`. */
   streamingBuffers: Record<string, string>;
+  /** Latest Live Context Spine receipt keyed by `run_id`. */
+  handoffsByRun: Record<string, HandoffReceipt>;
+  /** Streaming Magpie setup logs keyed by `agent_id`. */
+  setupLogsByAgent: Record<string, SetupEvent[]>;
 }
 
 export function createEmptyRuntimeView(): ThreadRuntimeView {
@@ -36,6 +42,8 @@ export function createEmptyRuntimeView(): ThreadRuntimeView {
     agents: [],
     daemonStatus: null,
     streamingBuffers: {},
+    handoffsByRun: {},
+    setupLogsByAgent: {},
   };
 }
 
@@ -129,10 +137,31 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
         approvals: upsertById(state.approvals, push.data, true),
       };
 
+    case "handoff_prepared":
+      return {
+        ...state,
+        handoffsByRun: {
+          ...state.handoffsByRun,
+          [push.data.run_id]: push.data,
+        },
+      };
+
     case "agent_status_changed":
       return {
         ...state,
         agents: upsertById(state.agents, push.data),
       };
+
+    case "agent_setup_progress": {
+      const prev = state.setupLogsByAgent[push.data.agent_id] ?? [];
+      const next = [...prev.slice(-49), push.data];
+      return {
+        ...state,
+        setupLogsByAgent: {
+          ...state.setupLogsByAgent,
+          [push.data.agent_id]: next,
+        },
+      };
+    }
   }
 }

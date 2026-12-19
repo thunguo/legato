@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  addEntityReference,
   createInitialComposerState,
   deriveRunShape,
   detectComposerTrigger,
   MAX_COMPOSER_AGENTS,
+  removeEntityReference,
   shouldSubmitOnEnter,
   toggleAgentSelection,
   updateAgentModel,
+  updateAgentReasoningEffort,
 } from "../ui/stores/composerLogic.ts";
 
 test("polymorphic RunShape derives cleanly from explicit UI state", () => {
@@ -45,10 +48,29 @@ test("click-first agent picker enforces 1..4 selection bounds and model updates"
   assert.equal(fifth.hitLimit, true);
   assert.equal(fifth.next.length, MAX_COMPOSER_AGENTS);
 
-  // Model update affects only the targeted agent
+  // Model & reasoning effort updates affect only the targeted agent
   const updated = updateAgentModel(list, "claude", "claude-opus-4-6");
   assert.equal(updated.find((a) => a.agent_id === "claude")?.model, "claude-opus-4-6");
   assert.equal(updated.find((a) => a.agent_id === "codex")?.model, "default");
+
+  const withEffort = updateAgentReasoningEffort(updated, "claude", "high");
+  assert.equal(withEffort.find((a) => a.agent_id === "claude")?.reasoning_effort, "high");
+  assert.equal(withEffort.find((a) => a.agent_id === "codex")?.reasoning_effort, undefined);
+
+  // Explicit @ entity chips deduplicate & remove cleanly
+  let refs = addEntityReference([], {
+    kind: "file",
+    id: ".github/workflows/ci.yml",
+    label: ".github/workflows/ci.yml",
+  });
+  refs = addEntityReference(refs, {
+    kind: "file",
+    id: ".github/workflows/ci.yml",
+    label: ".github/workflows/ci.yml",
+  });
+  assert.equal(refs.length, 1);
+  refs = removeEntityReference(refs, "file", ".github/workflows/ci.yml");
+  assert.equal(refs.length, 0);
 });
 
 test("safe composer trigger never chipifies code tokens (#include, $PATH, @types/node, emails)", () => {

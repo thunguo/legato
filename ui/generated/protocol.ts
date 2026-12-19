@@ -58,6 +58,47 @@ export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 export type RuleScope = "global" | "project" | "thread";
 export type RuleCategory = "instruction" | "preference" | "decision" | "fact";
 export type AgentAvailability = "ready" | "missing_cli" | "needs_auth" | "unknown" | "mock";
+export type HandoffMode = "hot_resume" | "cross_agent_packet" | "fresh";
+export type SetupAction = "install" | "login";
+export type SetupStage = "running" | "succeeded" | "failed";
+export type ReferenceKind = "file" | "thread" | "patch" | "rule";
+
+export interface EntityReference {
+  kind: ReferenceKind;
+  id: string;
+  label: string;
+}
+
+export interface HandoffReceipt {
+  run_id: string;
+  thread_id: string;
+  from_agent_id: string | null;
+  to_agent_id: string;
+  mode: HandoffMode;
+  rules_count: number;
+  diff_files_count: number;
+  summary_preview: string;
+  created_at: number;
+}
+
+export interface SetupEvent {
+  agent_id: string;
+  action: SetupAction;
+  stage: SetupStage;
+  line: string;
+  auth_url: string | null;
+  exit_code: number | null;
+}
+
+export interface SnapshotSummary {
+  id: string;
+  thread_id: string;
+  run_id: string | null;
+  kind: string;
+  git_head: string | null;
+  file_count: number;
+  created_at: number;
+}
 
 export interface Workspace {
   id: string;
@@ -279,16 +320,20 @@ export interface AgentInfo {
   binary_name: string;
   availability: AgentAvailability;
   version: string | null;
+  auth_source: string | null;
   default_model: string | null;
   models: string[];
+  reasoning_efforts: string[];
   capabilities: AgentCapabilities;
   install_hint: string | null;
   login_hint: string | null;
+  diagnostics: string | null;
 }
 
 export interface AgentSelection {
   agent_id: string;
   model?: string;
+  reasoning_effort?: string;
 }
 
 export interface DaemonStatus {
@@ -320,9 +365,11 @@ export type PushEvent =
   | { event: "run_updated"; data: Run }
   | { event: "run_node_updated"; data: RunNode }
   | { event: "run_delta"; data: RunDeltaEvent }
+  | { event: "handoff_prepared"; data: HandoffReceipt }
   | { event: "patch_updated"; data: Patch }
   | { event: "approval_changed"; data: Approval }
-  | { event: "agent_status_changed"; data: AgentInfo };
+  | { event: "agent_status_changed"; data: AgentInfo }
+  | { event: "agent_setup_progress"; data: SetupEvent };
 
 export interface RpcRequest<TParams = unknown> {
   jsonrpc: "2.0";
@@ -431,6 +478,7 @@ export interface RunStartParams {
   isolation_mode?: IsolationMode;
   workflow_yaml?: string;
   workflow_def_id?: string;
+  references?: EntityReference[];
 }
 
 export interface RunStartResult {
@@ -521,6 +569,80 @@ export interface PatchGetDiffResult {
   comments: ReviewComment[];
 }
 
+export interface PatchVerifyParams {
+  patch_id: string;
+  command: string;
+}
+
+export interface PatchApplyParams {
+  patch_id: string;
+}
+
+export interface PatchRevertParams {
+  patch_id: string;
+}
+
+export interface PatchCommentParams {
+  patch_id: string;
+  file_path: string;
+  line_number: number;
+  body: string;
+  author?: string;
+}
+
+export interface PatchDispatchFixParams {
+  patch_id: string;
+  comment_id?: string;
+  instruction: string;
+  agent: AgentSelection;
+}
+
+export interface AgentSetupParams {
+  agent_id: string;
+  action: SetupAction;
+}
+
+export interface AgentSetupResult {
+  started: boolean;
+  command: string;
+}
+
+export interface WorkspaceListFilesParams {
+  workspace_id: string;
+  query?: string;
+  limit?: number;
+}
+
+export interface WorkspaceListFilesResult {
+  files: string[];
+}
+
+export interface SnapshotListParams {
+  thread_id: string;
+}
+
+export interface SnapshotListResult {
+  snapshots: SnapshotSummary[];
+}
+
+export interface SnapshotRestoreParams {
+  snapshot_id: string;
+}
+
+export interface SnapshotRestoreResult {
+  snapshot_id: string;
+  restored_files: number;
+  removed_files: number;
+}
+
+export interface RuleDeleteParams {
+  rule_id: string;
+}
+
+export interface RuleDeleteResult {
+  deleted: boolean;
+}
+
 /** Strictly typed RPC method -> params & result map for Legato v2. */
 export interface RpcMethodMap {
   "daemon.hello": { params: DaemonHelloParams; result: DaemonHelloResult };
@@ -528,6 +650,7 @@ export interface RpcMethodMap {
   "daemon.shutdown_for_upgrade": { params: ShutdownForUpgradeParams; result: ShutdownForUpgradeResult };
   "workspace.list": { params: Record<string, never>; result: WorkspaceListResult };
   "workspace.create": { params: WorkspaceCreateParams; result: Workspace };
+  "workspace.list_files": { params: WorkspaceListFilesParams; result: WorkspaceListFilesResult };
   "project.create": { params: ProjectCreateParams; result: Project };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };
   "thread.create": { params: ThreadCreateParams; result: Thread };
@@ -539,11 +662,21 @@ export interface RpcMethodMap {
   "approval.resolve": { params: ApprovalResolveParams; result: ApprovalResolveResult };
   "rule.list": { params: RuleListParams; result: RuleListResult };
   "rule.upsert": { params: RuleUpsertParams; result: RuleMemory };
+  "rule.delete": { params: RuleDeleteParams; result: RuleDeleteResult };
   "workflow.validate": { params: WorkflowValidateParams; result: WorkflowValidateResult };
   "workflow.save": { params: WorkflowSaveParams; result: WorkflowRecord };
   "workflow.list": { params: Record<string, never>; result: WorkflowListResult };
   "agent.list": { params: Record<string, never>; result: AgentListResult };
+  "agent.probe": { params: Record<string, never>; result: AgentListResult };
+  "agent.setup": { params: AgentSetupParams; result: AgentSetupResult };
   "patch.get_diff": { params: PatchGetDiffParams; result: PatchGetDiffResult };
+  "patch.verify": { params: PatchVerifyParams; result: Patch };
+  "patch.apply": { params: PatchApplyParams; result: Patch };
+  "patch.revert": { params: PatchRevertParams; result: Patch };
+  "patch.comment": { params: PatchCommentParams; result: ReviewComment };
+  "patch.dispatch_fix": { params: PatchDispatchFixParams; result: RunStartResult };
+  "snapshot.list": { params: SnapshotListParams; result: SnapshotListResult };
+  "snapshot.restore": { params: SnapshotRestoreParams; result: SnapshotRestoreResult };
 }
 
 export type RpcMethod = keyof RpcMethodMap;

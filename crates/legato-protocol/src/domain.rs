@@ -350,6 +350,83 @@ pub struct AgentCapabilities {
     pub cost_reporting: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffMode {
+    HotResume,
+    CrossAgentPacket,
+    Fresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupAction {
+    Install,
+    Login,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStage {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceKind {
+    File,
+    Thread,
+    Patch,
+    Rule,
+}
+
+/// Explicitly selected `@` entity chip attached by the user in the Composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityReference {
+    pub kind: ReferenceKind,
+    pub id: String,
+    pub label: String,
+}
+
+/// Live Context Spine receipt emitted when preparing hot resume or cross-agent handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffReceipt {
+    pub run_id: String,
+    pub thread_id: String,
+    pub from_agent_id: Option<String>,
+    pub to_agent_id: String,
+    pub mode: HandoffMode,
+    pub rules_count: usize,
+    pub diff_files_count: usize,
+    pub summary_preview: String,
+    pub created_at: i64,
+}
+
+/// Streaming setup progress for Magpie-style in-app CLI install and OAuth login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupEvent {
+    pub agent_id: String,
+    pub action: SetupAction,
+    pub stage: SetupStage,
+    pub line: String,
+    pub auth_url: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+/// Summary of an atomic workspace rollback checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSummary {
+    pub id: String,
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub git_head: Option<String>,
+    pub file_count: usize,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub id: String,
@@ -357,19 +434,24 @@ pub struct AgentInfo {
     pub binary_name: String,
     pub availability: AgentAvailability,
     pub version: Option<String>,
+    pub auth_source: Option<String>,
     pub default_model: Option<String>,
     pub models: Vec<String>,
+    pub reasoning_efforts: Vec<String>,
     pub capabilities: AgentCapabilities,
     pub install_hint: Option<String>,
     pub login_hint: Option<String>,
+    pub diagnostics: Option<String>,
 }
 
-/// Agent + optional model choice passed by the Composer.
+/// Agent + optional model & reasoning effort choice passed by the Composer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSelection {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

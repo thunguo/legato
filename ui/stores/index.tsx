@@ -1,5 +1,5 @@
 // Six focused domain stores provided via NSH built-in `context()`.
-// Replaces v0.21's 1,400-line monolithic client store with explicit boundaries.
+// Replaces v0.21's monolithic client store with explicit boundaries.
 
 import { cleanup, context, type JSX, setColorScheme, signal } from "nsh";
 import { toast } from "nsh-longbridge";
@@ -8,16 +8,25 @@ import {
   type AgentSelection,
   type Approval,
   type DaemonStatus,
+  type EntityReference,
+  type HandoffReceipt,
   type IsolationMode,
   type Message,
   type MessageSearchHit,
   type Patch,
+  type PatchGetDiffResult,
   PROTOCOL_VERSION,
   type Project,
   type PushEvent,
+  type RuleCategory,
+  type RuleMemory,
+  type RuleScope,
   type Run,
   type RunNode,
   type RunShape,
+  type SetupAction,
+  type SetupEvent,
+  type SnapshotSummary,
   type Thread,
   type WorkflowValidation,
   type Workspace,
@@ -30,36 +39,42 @@ import {
   type DaemonTransport,
 } from "../transport/daemon.ts";
 import {
+  addEntityReference,
   createInitialComposerState,
   deriveRunShape,
   type MultiAgentMode,
+  removeEntityReference,
   toggleAgentSelection,
   updateAgentModel,
+  updateAgentReasoningEffort,
 } from "./composerLogic.ts";
 import { applyPushEvent, createEmptyRuntimeView } from "./pushReducer.ts";
 
-export type AppPage = "threads" | "approvals" | "settings";
+export type AppPage = "threads" | "approvals" | "rules" | "settings";
 export type RightPaneTab = "patch" | "dag" | "compare" | "discuss";
 export type AppearanceSetting = "system" | "light" | "dark";
 
 // ---------------------------------------------------------------------------
-// 1. ConnectionStore — legatod health, handshake, agents, hot-upgrade
+// 1. ConnectionStore — legatod health, handshake, Magpie setup & agents
 // ---------------------------------------------------------------------------
 
 export interface ConnectionStore {
   state: () => "connecting" | "connected" | "disconnected";
   status: () => DaemonStatus | null;
   agents: () => AgentInfo[];
+  setupEventsFor: (agentId: string) => SetupEvent[];
   appearance: () => AppearanceSetting;
   defaultIsolation: () => IsolationMode;
   setAppearance: (next: AppearanceSetting) => void;
   setDefaultIsolation: (next: IsolationMode) => void;
   reconnect: () => Promise<void>;
+  probeAgents: () => Promise<void>;
+  startAgentSetup: (agentId: string, action: SetupAction) => Promise<void>;
   shutdownForUpgrade: () => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
-// 2. WorkspaceStore — workspaces, projects, Calm <-> Engineering mode
+// 2. WorkspaceStore — workspaces, projects, files, Rules & Memory, mode
 // ---------------------------------------------------------------------------
 
 export interface WorkspaceStore {
@@ -69,14 +84,26 @@ export interface WorkspaceStore {
   activeWorkspace: () => Workspace | null;
   mode: () => WorkspaceMode;
   page: () => AppPage;
+  rules: () => RuleMemory[];
   setPage: (page: AppPage) => void;
   setMode: (mode: WorkspaceMode) => void;
   selectWorkspace: (workspaceId: string) => Promise<void>;
   createWorkspaceFromPicker: () => Promise<void>;
+  listFiles: (query?: string) => Promise<string[]>;
+  refreshRules: () => Promise<void>;
+  upsertRule: (params: {
+    scope: RuleScope;
+    scopeId?: string;
+    category: RuleCategory;
+    title: string;
+    contentMd: string;
+    pinned?: boolean;
+  }) => Promise<void>;
+  deleteRule: (ruleId: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
-// 3. ThreadStore — threads, messages, runs, nodes, patches, live deltas, FTS5
+// 3. ThreadStore — threads, messages, runs, nodes, patches, handoffs, snapshots
 // ---------------------------------------------------------------------------
 
 export interface ThreadStore {
@@ -87,6 +114,8 @@ export interface ThreadStore {
   runs: () => Run[];
   nodes: () => RunNode[];
   patches: () => Patch[];
+  snapshots: () => SnapshotSummary[];
+  handoffsByRun: () => Record<string, HandoffReceipt>;
   streamingBuffers: () => Record<string, string>;
   searchQuery: () => string;
   searchHits: () => MessageSearchHit[];
@@ -94,16 +123,18 @@ export interface ThreadStore {
   selectThread: (threadId: string) => Promise<void>;
   createThread: (title?: string) => Promise<Thread | null>;
   cancelRun: (runId: string) => Promise<void>;
+  restoreSnapshot: (snapshotId: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
-// 4. ComposerStore — click-first agent/model picker, 4 polymorphic shapes
+// 4. ComposerStore — click-first agent/model/effort, 4 shapes, safe @ chips
 // ---------------------------------------------------------------------------
 
 export interface ComposerStore {
   text: () => string;
   setText: (value: string) => void;
   selectedAgents: () => AgentSelection[];
+  references: () => EntityReference[];
   multiMode: () => MultiAgentMode;
   setMultiMode: (mode: MultiAgentMode) => void;
   dagEnabled: () => boolean;
@@ -115,6 +146,9 @@ export interface ComposerStore {
   toggleAgent: (agent: AgentInfo) => void;
   selectSingleAgent: (agent: AgentInfo) => void;
   setAgentModel: (agentId: string, model: string) => void;
+  setAgentReasoningEffort: (agentId: string, effort: string) => void;
+  addReference: (ref: EntityReference) => void;
+  removeReference: (kind: EntityReference["kind"], id: string) => void;
   submit: () => Promise<void>;
   startCrossDiscuss: (sourcePrompt: string) => Promise<void>;
 }
@@ -130,6 +164,23 @@ export interface RightPaneStore {
   tab: () => RightPaneTab;
   setTab: (tab: RightPaneTab) => void;
   openWithTab: (tab: RightPaneTab) => void;
+  activePatchDetail: () => PatchGetDiffResult | null;
+  openPatchDiff: (patchId: string) => Promise<void>;
+  verifyPatch: (patchId: string, command: string) => Promise<void>;
+  applyPatch: (patchId: string) => Promise<void>;
+  revertPatch: (patchId: string) => Promise<void>;
+  addPatchComment: (
+    patchId: string,
+    filePath: string,
+    lineNumber: number,
+    body: string,
+  ) => Promise<void>;
+  dispatchPatchFix: (
+    patchId: string,
+    instruction: string,
+    agent: AgentSelection,
+    commentId?: string,
+  ) => Promise<void>;
   validation: () => WorkflowValidation | null;
   validateYaml: (yaml: string) => Promise<void>;
 }
@@ -159,12 +210,18 @@ export const ComposerCtx = context<ComposerStore | null>(null);
 export const RightPaneCtx = context<RightPaneStore | null>(null);
 export const ApprovalCtx = context<ApprovalStore | null>(null);
 
-export const useConnection = (): ConnectionStore => ConnectionCtx() ?? missingProvider("ConnectionStore");
-export const useWorkspace = (): WorkspaceStore => WorkspaceCtx() ?? missingProvider("WorkspaceStore");
-export const useThreads = (): ThreadStore => ThreadCtx() ?? missingProvider("ThreadStore");
-export const useComposer = (): ComposerStore => ComposerCtx() ?? missingProvider("ComposerStore");
-export const useRightPane = (): RightPaneStore => RightPaneCtx() ?? missingProvider("RightPaneStore");
-export const useApprovals = (): ApprovalStore => ApprovalCtx() ?? missingProvider("ApprovalStore");
+export const useConnection = (): ConnectionStore =>
+  ConnectionCtx() ?? missingProvider("ConnectionStore");
+export const useWorkspace = (): WorkspaceStore =>
+  WorkspaceCtx() ?? missingProvider("WorkspaceStore");
+export const useThreads = (): ThreadStore =>
+  ThreadCtx() ?? missingProvider("ThreadStore");
+export const useComposer = (): ComposerStore =>
+  ComposerCtx() ?? missingProvider("ComposerStore");
+export const useRightPane = (): RightPaneStore =>
+  RightPaneCtx() ?? missingProvider("RightPaneStore");
+export const useApprovals = (): ApprovalStore =>
+  ApprovalCtx() ?? missingProvider("ApprovalStore");
 
 function notifyError(err: unknown): void {
   if (err instanceof DaemonRpcError) {
@@ -180,17 +237,12 @@ function notifyError(err: unknown): void {
   });
 }
 
-/**
- * Root provider composing all 6 domain stores and owning the single zero-polling
- * `PushEvent` subscription to `legatod`.
- */
 export function AppProviders(props: {
   transport?: DaemonTransport;
   children?: JSX.Element;
 }) {
   const transport = props.transport ?? createDefaultTransport();
 
-  // Shared reactive runtime state updated cleanly by `applyPushEvent`.
   const view = signal(createEmptyRuntimeView());
   const connState = signal<"connecting" | "connected" | "disconnected">("connecting");
   const appearance = signal<AppearanceSetting>("system");
@@ -201,13 +253,16 @@ export function AppProviders(props: {
   const activeWorkspaceId = signal<string | null>(null);
   const mode = signal<WorkspaceMode>("calm");
   const page = signal<AppPage>("threads");
+  const rules = signal<RuleMemory[]>([]);
 
+  const snapshots = signal<SnapshotSummary[]>([]);
   const searchQuery = signal("");
   const searchHits = signal<MessageSearchHit[]>([]);
 
   const initialComposer = createInitialComposerState();
   const composerText = signal(initialComposer.text);
   const selectedAgents = signal<AgentSelection[]>(initialComposer.selectedAgents);
+  const references = signal<EntityReference[]>([]);
   const multiMode = signal<MultiAgentMode>(initialComposer.multiMode);
   const dagEnabled = signal(initialComposer.dagEnabled);
   const workflowYaml = signal(initialComposer.workflowYaml);
@@ -215,6 +270,7 @@ export function AppProviders(props: {
 
   const rightOpen = signal(false);
   const rightTab = signal<RightPaneTab>("patch");
+  const activePatchDetail = signal<PatchGetDiffResult | null>(null);
   const yamlValidation = signal<WorkflowValidation | null>(null);
 
   const handlePush = (_seq: number, push: PushEvent) => {
@@ -222,7 +278,11 @@ export function AppProviders(props: {
   };
 
   async function loadThreadSnapshot(threadId: string): Promise<void> {
-    const snap = await transport.call("thread.get", { thread_id: threadId });
+    const [snap, snapList] = await Promise.all([
+      transport.call("thread.get", { thread_id: threadId }),
+      transport.call("snapshot.list", { thread_id: threadId }),
+    ]);
+    snapshots.set(snapList.snapshots);
     view.set({
       ...view(),
       activeThreadId: snap.thread.id,
@@ -232,6 +292,19 @@ export function AppProviders(props: {
       patches: snap.patches,
       streamingBuffers: {},
     });
+    if (snap.patches.length > 0) {
+      const detail = await transport.call("patch.get_diff", {
+        patch_id: snap.patches[0].id,
+      });
+      activePatchDetail.set(detail);
+    } else {
+      activePatchDetail.set(null);
+    }
+  }
+
+  async function refreshRules(): Promise<void> {
+    const res = await transport.call("rule.list", {});
+    rules.set(res.rules);
   }
 
   async function bootstrap(): Promise<void> {
@@ -242,10 +315,11 @@ export function AppProviders(props: {
         client_version: "2.0.0-alpha.1",
         protocol_version: PROTOCOL_VERSION,
       });
-      const [wsRes, agentRes, apprRes] = await Promise.all([
+      const [wsRes, agentRes, apprRes, ruleRes] = await Promise.all([
         transport.call("workspace.list", {}),
         transport.call("agent.list", {}),
         transport.call("approval.list", {}),
+        transport.call("rule.list", {}),
       ]);
 
       let wsList = wsRes.workspaces;
@@ -261,6 +335,7 @@ export function AppProviders(props: {
 
       workspaces.set(wsList);
       projects.set(wsRes.projects);
+      rules.set(ruleRes.rules);
       const firstWs = wsList[0];
       activeWorkspaceId.set(firstWs.id);
       mode.set(firstWs.mode);
@@ -278,10 +353,9 @@ export function AppProviders(props: {
         threads: threadRes.threads,
       });
 
-      // Pick the first ready agent (falling back to built-in Studio Demo).
       const preferred =
-        agentRes.agents.find((a) => a.availability === "ready") ??
-        agentRes.agents.find((a) => a.availability === "mock");
+        agentRes.agents.find((a: AgentInfo) => a.availability === "ready") ??
+        agentRes.agents.find((a: AgentInfo) => a.availability === "mock");
       if (preferred) {
         selectedAgents.set([
           { agent_id: preferred.id, model: preferred.default_model ?? undefined },
@@ -306,6 +380,7 @@ export function AppProviders(props: {
     state: connState,
     status: () => view().daemonStatus,
     agents: () => view().agents,
+    setupEventsFor: (agentId) => view().setupLogsByAgent[agentId] ?? [],
     appearance,
     defaultIsolation,
     setAppearance: (next) => {
@@ -316,6 +391,21 @@ export function AppProviders(props: {
     },
     setDefaultIsolation: (next) => defaultIsolation.set(next),
     reconnect: bootstrap,
+    probeAgents: async () => {
+      try {
+        const res = await transport.call("agent.probe", {});
+        view.set({ ...view(), agents: res.agents });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    startAgentSetup: async (agentId, action) => {
+      try {
+        await transport.call("agent.setup", { agent_id: agentId, action });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
     shutdownForUpgrade: async () => {
       try {
         await transport.call("daemon.shutdown_for_upgrade", {
@@ -338,6 +428,7 @@ export function AppProviders(props: {
       workspaces().find((w: Workspace) => w.id === activeWorkspaceId()) ?? null,
     mode,
     page,
+    rules,
     setPage: (next) => page.set(next),
     setMode: (next) => {
       mode.set(next);
@@ -388,6 +479,45 @@ export function AppProviders(props: {
         notifyError(err);
       }
     },
+    listFiles: async (query) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return [];
+      try {
+        const res = await transport.call("workspace.list_files", {
+          workspace_id: wsId,
+          query,
+          limit: 30,
+        });
+        return res.files;
+      } catch {
+        return [];
+      }
+    },
+    refreshRules,
+    upsertRule: async (params) => {
+      try {
+        await transport.call("rule.upsert", {
+          scope: params.scope,
+          scope_id: params.scopeId,
+          category: params.category,
+          title: params.title,
+          content_md: params.contentMd,
+          pinned: params.pinned ?? true,
+        });
+        await refreshRules();
+        toast(t("rules.savedToast"), { kind: "success" });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    deleteRule: async (ruleId) => {
+      try {
+        await transport.call("rule.delete", { rule_id: ruleId });
+        await refreshRules();
+      } catch (err) {
+        notifyError(err);
+      }
+    },
   };
 
   const threadStore: ThreadStore = {
@@ -399,6 +529,8 @@ export function AppProviders(props: {
     runs: () => view().runs,
     nodes: () => view().nodes,
     patches: () => view().patches,
+    snapshots,
+    handoffsByRun: () => view().handoffsByRun,
     streamingBuffers: () => view().streamingBuffers,
     searchQuery,
     searchHits,
@@ -447,6 +579,18 @@ export function AppProviders(props: {
         notifyError(err);
       }
     },
+    restoreSnapshot: async (snapshotId) => {
+      try {
+        const res = await transport.call("snapshot.restore", {
+          snapshot_id: snapshotId,
+        });
+        toast(t("patch.restoredToast", { restored: res.restored_files }), {
+          kind: "success",
+        });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
   };
 
   const rightPaneStore: RightPaneStore = {
@@ -458,6 +602,69 @@ export function AppProviders(props: {
     openWithTab: (next) => {
       rightTab.set(next);
       rightOpen.set(true);
+    },
+    activePatchDetail,
+    openPatchDiff: async (patchId) => {
+      try {
+        const detail = await transport.call("patch.get_diff", { patch_id: patchId });
+        activePatchDetail.set(detail);
+        rightTab.set("patch");
+        rightOpen.set(true);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    verifyPatch: async (patchId, command) => {
+      try {
+        await transport.call("patch.verify", { patch_id: patchId, command });
+        await rightPaneStore.openPatchDiff(patchId);
+        toast(t("patch.verifiedToast"), { kind: "info" });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    applyPatch: async (patchId) => {
+      try {
+        await transport.call("patch.apply", { patch_id: patchId });
+        await rightPaneStore.openPatchDiff(patchId);
+        toast(t("patch.appliedToast"), { kind: "success" });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    revertPatch: async (patchId) => {
+      try {
+        await transport.call("patch.revert", { patch_id: patchId });
+        await rightPaneStore.openPatchDiff(patchId);
+        toast(t("patch.revertedToast"), { kind: "info" });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    addPatchComment: async (patchId, filePath, lineNumber, body) => {
+      try {
+        await transport.call("patch.comment", {
+          patch_id: patchId,
+          file_path: filePath,
+          line_number: lineNumber,
+          body,
+        });
+        await rightPaneStore.openPatchDiff(patchId);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    dispatchPatchFix: async (patchId, instruction, agent, commentId) => {
+      try {
+        await transport.call("patch.dispatch_fix", {
+          patch_id: patchId,
+          comment_id: commentId,
+          instruction,
+          agent,
+        });
+      } catch (err) {
+        notifyError(err);
+      }
     },
     validation: yamlValidation,
     validateYaml: async (yaml) => {
@@ -474,6 +681,7 @@ export function AppProviders(props: {
     text: composerText,
     setText: (value) => composerText.set(value),
     selectedAgents,
+    references,
     multiMode,
     setMultiMode: (next) => multiMode.set(next),
     dagEnabled,
@@ -513,6 +721,17 @@ export function AppProviders(props: {
     setAgentModel: (agentId, model) => {
       selectedAgents.set(updateAgentModel(selectedAgents(), agentId, model));
     },
+    setAgentReasoningEffort: (agentId, effort) => {
+      selectedAgents.set(
+        updateAgentReasoningEffort(selectedAgents(), agentId, effort),
+      );
+    },
+    addReference: (ref) => {
+      references.set(addEntityReference(references(), ref));
+    },
+    removeReference: (kind, id) => {
+      references.set(removeEntityReference(references(), kind, id));
+    },
     submit: async () => {
       const prompt = composerText().trim();
       const shape = composerStore.shape();
@@ -537,8 +756,10 @@ export function AppProviders(props: {
           agents: selectedAgents(),
           isolation_mode: defaultIsolation(),
           workflow_yaml: shape === "dag" ? workflowYaml() : undefined,
+          references: references(),
         });
         composerText.set("");
+        references.set([]);
         if (shape === "compare") {
           rightPaneStore.openWithTab("compare");
         } else if (shape === "discuss") {

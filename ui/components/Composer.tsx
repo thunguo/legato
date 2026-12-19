@@ -3,6 +3,7 @@ import {
   Badge,
   Button,
   Checkbox,
+  Input,
   Popover,
   PopoverDescription,
   PopoverHeader,
@@ -14,27 +15,34 @@ import {
   ToggleGroupItem,
 } from "nsh-longbridge";
 import { fontSize, fontWeight, palette, radius, space } from "../design.ts";
+import type { AgentInfo, EntityReference } from "../generated/protocol.ts";
 import { t } from "../i18n/index.ts";
-import { useComposer, useConnection } from "../stores/index.tsx";
+import { useComposer, useConnection, useWorkspace } from "../stores/index.tsx";
 
 /**
  * Unified Legato v2 Composer:
- * - Click-first Agent & Model picker inside a native Popover (zero hover-only traps)
+ * - Click-first Agent, Model & Reasoning Effort picker inside a native Popover
+ * - Safe `@` file picker Popover inserting explicit removable Entity Chips
+ *   (NEVER converts raw `#include`, `$PATH`, `@types/node`, or emails)
  * - 1 agent -> Single; 2–4 agents -> automatic [Compare | Discuss] switch
- * - Optional [Workflow] toggle for declarative 3-node-kind DAG runs
- * - Plain Enter submits cleanly via `Textarea submitBehavior="submit"` without regex hijacking
+ * - Plain Enter submits cleanly via `Textarea submitBehavior="submit"`
  */
 export function Composer() {
   const conn = useConnection();
+  const ws = useWorkspace();
   const composer = useComposer();
+
   const pickerOpen = signal(false);
+  const attachOpen = signal(false);
+  const fileQuery = signal("");
+  const fileCandidates = signal<string[]>([]);
 
   const selectedIds = () => new Set(composer.selectedAgents().map((s) => s.agent_id));
 
   const pickerButtonLabel = () => {
     const selected = composer.selectedAgents();
     if (selected.length === 1) {
-      const info = conn.agents().find((a) => a.id === selected[0].agent_id);
+      const info = conn.agents().find((a: AgentInfo) => a.id === selected[0].agent_id);
       return info?.display_name ?? selected[0].agent_id;
     }
     return t("composer.agentsSelected", { count: selected.length });
@@ -48,6 +56,12 @@ export function Composer() {
     return t("composer.shape.dag");
   };
 
+  async function refreshFileCandidates(query: string): Promise<void> {
+    fileQuery.set(query);
+    const items = await ws.listFiles(query);
+    fileCandidates.set(items);
+  }
+
   return (
     <View
       style={{
@@ -60,7 +74,28 @@ export function Composer() {
         gap: space.sm,
       }}
     >
-      {/* Top control bar: Click-first Agent/Model Picker + Auto Multi-Agent Shape + Workflow */}
+      {/* Explicit removable @ entity chips (never auto-chipified from raw code) */}
+      <If when={composer.references().length > 0}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+          <Each
+            of={composer.references()}
+            key={(ref: EntityReference) => `${ref.kind}:${ref.id}`}
+          >
+            {(ref: EntityReference) => (
+              <Button
+                size="xs"
+                variant="secondary"
+                onPress={() => composer.removeReference(ref.kind, ref.id)}
+                accessibilityLabel={`${t("composer.removeRef")} ${ref.label}`}
+              >
+                <Text>{`@${ref.label} ×`}</Text>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
+
+      {/* Top control bar */}
       <View
         style={{
           flexDirection: "row",
@@ -71,6 +106,7 @@ export function Composer() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexWrap: "wrap" }}>
+          {/* Click-first Agent + Model + Reasoning Effort Popover */}
           <Popover
             placement="top"
             align="start"
@@ -82,7 +118,7 @@ export function Composer() {
               </Button>
             }
           >
-            <View style={{ width: 320, gap: space.sm }}>
+            <View style={{ width: 340, gap: space.sm }}>
               <PopoverHeader>
                 <PopoverTitle>
                   <Text>{t("composer.pickerTitle")}</Text>
@@ -95,8 +131,8 @@ export function Composer() {
               <Separator />
 
               <View style={{ gap: space.xs }}>
-                <Each of={conn.agents()} key={(a) => a.id}>
-                  {(agent) => {
+                <Each of={conn.agents()} key={(a: AgentInfo) => a.id}>
+                  {(agent: AgentInfo) => {
                     const checked = () => selectedIds().has(agent.id);
                     const currentSelection = () =>
                       composer.selectedAgents().find((s) => s.agent_id === agent.id);
@@ -136,27 +172,98 @@ export function Composer() {
                             <Text>
                               {agent.availability === "ready"
                                 ? t("composer.readyBadge")
-                                : agent.availability === "mock"
-                                  ? t("composer.demoBadge")
-                                  : t("composer.missingBadge")}
+                                : agent.availability === "needs_auth"
+                                  ? t("composer.needsAuthBadge")
+                                  : agent.availability === "mock"
+                                    ? t("composer.demoBadge")
+                                    : t("composer.missingBadge")}
                             </Text>
                           </Badge>
                         </View>
 
-                        <If when={checked() && agent.models.length > 1}>
-                          <Select
-                            size="xs"
-                            items={agent.models.map((m) => ({ value: m, title: m }))}
-                            value={currentSelection()?.model ?? agent.default_model ?? ""}
-                            onChange={({ value }) => {
-                              if (value) composer.setAgentModel(agent.id, value);
-                            }}
-                            accessibilityLabel={`${agent.display_name} ${t("composer.model")}`}
-                          />
+                        <If when={checked() && (agent.models.length > 1 || agent.reasoning_efforts.length > 1)}>
+                          <View style={{ flexDirection: "row", gap: space.xs }}>
+                            <If when={agent.models.length > 1}>
+                              <View style={{ flex: 1 }}>
+                                <Select
+                                  size="xs"
+                                  items={agent.models.map((m: string) => ({ value: m, title: m }))}
+                                  value={currentSelection()?.model ?? agent.default_model ?? ""}
+                                  onChange={({ value }) => {
+                                    if (value) composer.setAgentModel(agent.id, value);
+                                  }}
+                                  accessibilityLabel={`${agent.display_name} ${t("composer.model")}`}
+                                />
+                              </View>
+                            </If>
+
+                            <If when={agent.reasoning_efforts.length > 1}>
+                              <View style={{ width: 96 }}>
+                                <Select
+                                  size="xs"
+                                  items={agent.reasoning_efforts.map((r: string) => ({
+                                    value: r,
+                                    title: r,
+                                  }))}
+                                  value={currentSelection()?.reasoning_effort ?? "medium"}
+                                  onChange={({ value }) => {
+                                    if (value) composer.setAgentReasoningEffort(agent.id, value);
+                                  }}
+                                  accessibilityLabel={`${agent.display_name} ${t("composer.reasoning")}`}
+                                />
+                              </View>
+                            </If>
+                          </View>
                         </If>
                       </View>
                     );
                   }}
+                </Each>
+              </View>
+            </View>
+          </Popover>
+
+          {/* Safe @ File Reference Picker (respects .gitignore & allows .github/**) */}
+          <Popover
+            placement="top"
+            align="start"
+            open={attachOpen()}
+            onOpenChange={({ open }) => {
+              attachOpen.set(open);
+              if (open) void refreshFileCandidates(fileQuery());
+            }}
+            trigger={
+              <Button size="xs" variant="ghost">
+                <Text>{`+ ${t("composer.attachFile")}`}</Text>
+              </Button>
+            }
+          >
+            <View style={{ width: 320, gap: space.sm }}>
+              <Input
+                size="sm"
+                value={fileQuery()}
+                onChange={({ value }) => void refreshFileCandidates(value)}
+                placeholder="@ .github/workflows/ci.yml"
+                accessibilityLabel={t("composer.attachFile")}
+              />
+              <View style={{ gap: space.xs, maxHeight: 220 }}>
+                <Each of={fileCandidates().slice(0, 10)} key={(p: string) => p}>
+                  {(filePath: string) => (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onPress={() => {
+                        composer.addReference({
+                          kind: "file",
+                          id: filePath,
+                          label: filePath,
+                        });
+                        attachOpen.set(false);
+                      }}
+                    >
+                      <Text>{filePath}</Text>
+                    </Button>
+                  )}
                 </Each>
               </View>
             </View>
