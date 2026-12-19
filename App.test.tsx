@@ -85,15 +85,14 @@ test("model picker is hover-driven and expands harnesses from outer left sensor"
   expect(app.shows("id:model-picker")).toBe(false);
 },15000);
 
-test("the attachment menu stays separate from sending",async()=>{
+test("the plus menu consolidates insertion and execution strategies",async()=>{
   const app=await open("./App.tsx",{width:920,height:680});
   await app.waitFor("id:composer");
   await app.type("id:composer","比较 #123 和 #456");
   await app.press("id:references");
   await app.waitFor("引用会话或结果");
-  expect(app.shows("id:mission-settings")).toBe(false);
-  await app.keyboard.press("escape");await app.wait(300);
-  await app.press("id:send-options");await app.waitFor("id:send-rule");
+  await app.waitFor("id:send-rule");
+  expect(app.shows("id:plan")).toBe(true);
   expect(app.shows("id:intent-suggestion")).toBe(false);
   await app.keyboard.press("escape");
   expect(app.value("id:composer")).toBe("比较 #123 和 #456");
@@ -144,7 +143,7 @@ test("draft survives switching harness and checking the inbox",async()=>{
   if(app.shows("id:recipient-0"))await id("toggle-multi");
   await id("pick-auto");
   await app.waitFor("跟随路由");
-  await id("send-options");
+  await id("references");
   await id("plan");
   await app.waitFor("id:exit-plan");
   await app.waitFor("id:models");

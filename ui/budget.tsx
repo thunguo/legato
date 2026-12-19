@@ -1,6 +1,6 @@
 import { actionLayout, radii, codeMetrics } from "./design";
 import { Button as ActionButton, Progress, Card } from "nsh-longbridge";
-import {CapacityRing} from "./surfaces";
+import {CapacityRing,WhisperTip} from "./surfaces";
 import { Text, View, computed } from "nsh";
 import {type Client,nameOf,letter} from "./client";
 import {modelFor} from "./workbench";
@@ -18,6 +18,7 @@ function readings(c:Client){
       const last=c.current()?.capacities?.find(a=>a.harness===p.harness&&a.model===p.model)?.usage;
       const model=modelFor(p,c.catalog());
       const limit=c.capacity(p)||0;
+      const fallbackLimit=limit||(c.catalog()[p.harness]?.find(m=>m.isDefault&&m.window)?.window||c.catalog()[p.harness]?.find(m=>m.window)?.window||200000);
       const previous=c.current()?.turns.findLast(t=>t.state==="done"&&!t.round);
       const different=previous&&(previous.harness!==p.harness||(previous.options.model||"")!==p.model);
       const old=different&&previous?c.current()?.capacities?.find(a=>a.harness===previous.harness&&a.model===(previous.options.model||""))?.usage.window:0;
@@ -29,31 +30,38 @@ function readings(c:Client){
       const files=e?.inputTokens==null?local:Math.max(0,e.inputTokens-draft);
       const total=used+counts.reduce((s,n)=>s+n,0)+draft+files;
       const percent=limit?Math.round(total/limit*100):0;
+      const displayPercent=Math.round(total/fallbackLimit*100);
       const title=(list.length>1?letter(i)+" · ":"")+nameOf(p.harness);
       const images=(e?.images||0)+c.images().length;
-      const label=title+" · 约 "+number(total)+(limit?" / "+number(limit)+" tokens · "+percent+"%":" tokens · 容量未知");
-      return {title,label,change,limit,total,percent,counts,used,files,images,e,model:model?.title||p.model||last?.model||"默认模型"};
+      const label=title+" · 约 "+number(total)+(limit?" / "+number(limit)+" tokens · "+percent+"%":" / "+compactTokens(fallbackLimit)+" tokens（估算）");
+      return {title,label,change,limit,fallbackLimit,total,percent,displayPercent,counts,used,files,images,e,model:model?.title||p.model||last?.model||"默认模型"};
     });
   });
 }
 export function ContextButton(p:{c:Client}){
  const {c}=p,rows=readings(c);
- const high=computed(()=>rows().reduce((a,b)=>b.limit&&(!a.limit||b.total/b.limit>a.total/a.limit)?b:a,rows()[0]));
- const label=()=>"本轮上下文　⌘⇧I\n"+rows().map(r=>r.label).join("\n");
- const pct=()=>high()?.limit?high()!.percent:0;
+ const high=computed(()=>rows().reduce((a,b)=>b.total/b.fallbackLimit>a.total/a.fallbackLimit?b:a,rows()[0]));
+ const pct=()=>high()?high()!.displayPercent:0;
  const over=()=>!!high()?.limit&&high()!.total>high()!.limit;
- const warn=()=>!!high()?.limit&&pct()>=85;
+ const warn=()=>!!high()?.limit&&high()!.percent>=85;
  const showText=()=>c.chatWidth()>=480;
- const badge=()=>high()?.limit?pct()+"%":high()?.total?compactTokens(high()!.total)+" tok":"上下文";
+ const badge=()=>pct()+"%";
+ const tipTitle=()=>"本轮上下文 · "+pct()+"%";
+ const tipDetail=()=>high()
+   ?("约 "+compactTokens(high()!.total)+" / "+compactTokens(high()!.fallbackLimit)+" tokens"+(high()!.limit?"":"（估算）")+" · ⌘⇧I")
+   :"⌘⇧I";
  const fg=()=>over()?t().danger:warn()?t().warning:c.inspectVisible()?t().primary:t().muted;
  const bg=()=>over()?t().danger+"16":warn()?t().warning+"16":c.inspectVisible()?t().faint:"transparent";
- return <ActionButton variant="ghost" size="sm" testID="context" tooltip={label()} accessibilityLabel={label()} onPress={c.inspector}
-      style={[actionLayout.row, {...center,...row,gap:5,height:28,paddingHorizontal:showText()?7:6,borderRadius:radii.button,backgroundColor:bg()}]}>
-   <CapacityRing total={high()?.total||0} limit={high()?.limit||0} unknown={rows().some(r=>!r.limit)||!!c.excluded().length} highlight={c.inspectVisible()}/>
-   <If when={showText()}>
-     <Text style={{...text(11.5,over()||warn()||c.inspectVisible()?560:480,fg())}}>{badge()}</Text>
-   </If>
- </ActionButton>;
+ return <WhisperTip title={tipTitle()} detail={tipDetail()} align="end" offset={10}>
+   <ActionButton variant="ghost" size="sm" testID="context" accessibilityLabel={tipTitle()} onPress={c.inspector}
+        style={[actionLayout.square, {...row,...center,minHeight:0,gap:6,height:28,paddingHorizontal:showText()?7:6,paddingVertical:0,borderRadius:radii.button,backgroundColor:bg()}]}
+        hoverStyle={{backgroundColor:over()?t().danger+"22":warn()?t().warning+"22":t().hover}}>
+     <CapacityRing total={high()?.total||0} limit={high()?.fallbackLimit||200000} unknown={false} highlight={c.inspectVisible()}/>
+     <If when={showText()}>
+       <Text style={{...text(11.5,over()||warn()||c.inspectVisible()?540:450,fg()),lineHeight:14,fontVariant:["tabular-nums"]}}>{badge()}</Text>
+     </If>
+   </ActionButton>
+ </WhisperTip>;
 }
 export function Budget(p:{c:Client}){
  const {c}=p,rows=readings(c);

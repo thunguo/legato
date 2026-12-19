@@ -47,7 +47,13 @@
       "button-default": "#3158cd",
       "button-default-foreground": "#ffffff",
       "switch-checked": "#3158cd",
-      "input-background": "#f3f4f7"
+      "input-background": "#f3f4f7",
+      "dock": "#f2f3f6",
+      "queue": "#7c52cc",
+      "dirty": "#b86824",
+      "git-open": "#1a7f37",
+      "git-merged": "#8250df",
+      "git-closed": "#cf222e"
     },
     "dark": {
       "background": "#1b1c20",
@@ -88,7 +94,13 @@
       "button-default": "#365ed4",
       "button-default-foreground": "#ffffff",
       "switch-checked": "#365ed4",
-      "input-background": "#2b2c32"
+      "input-background": "#2b2c32",
+      "dock": "#1e2026",
+      "queue": "#b794ff",
+      "dirty": "#e39a55",
+      "git-open": "#3fb950",
+      "git-merged": "#a371f7",
+      "git-closed": "#f85149"
     }
   }
 }

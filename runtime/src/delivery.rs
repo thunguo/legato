@@ -486,9 +486,150 @@ fn execute(db: &Store, root: &Path, sid: i64, v: &Value, stamp: &str) -> Result<
         json!({"message":if result.trim().is_empty(){s(&check["title"])}else{result.trim()},"head":h}),
     )
 }
+fn brief(root: &Path) -> Result<Value> {
+    if git(root, &["rev-parse", "--show-toplevel"]).is_err() {
+        return Ok(json!({"isRepo": false}));
+    }
+    let cur = branch(root);
+    let hd = head(root);
+    let dirty = !git(root, &["status", "--porcelain=v1", "-unormal"])
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    let branches: Vec<String> = git(
+        root,
+        &["branch", "--sort=-committerdate", "--format=%(refname:short)"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(str::to_owned)
+    .collect();
+    let git_dir = git(root, &["rev-parse", "--git-dir"])
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let common_dir = git(root, &["rev-parse", "--git-common-dir"])
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let is_worktree = !git_dir.is_empty()
+        && !common_dir.is_empty()
+        && root.join(&git_dir).canonicalize().ok() != root.join(&common_dir).canonicalize().ok();
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let wt_raw = git(root, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let mut worktrees = Vec::new();
+    let mut other_wt_branches = Vec::new();
+    let mut wt_path = String::new();
+    let mut wt_branch = String::new();
+    let push_wt = |path: &str,
+                   br: &str,
+                   worktrees: &mut Vec<Value>,
+                   other: &mut Vec<String>| {
+        if path.is_empty() {
+            return;
+        }
+        let canon = Path::new(path)
+            .canonicalize()
+            .unwrap_or_else(|_| Path::new(path).to_path_buf());
+        let is_cur = canon == root_canon;
+        if !is_cur && !br.is_empty() {
+            other.push(br.to_owned());
+        }
+        worktrees.push(json!({"path": canon.display().to_string(), "branch": br, "current": is_cur}));
+    };
+    for line in wt_raw.lines() {
+        if line.trim().is_empty() {
+            push_wt(&wt_path, &wt_branch, &mut worktrees, &mut other_wt_branches);
+            wt_path.clear();
+            wt_branch.clear();
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            wt_path = p.trim().to_owned();
+        } else if let Some(r) = line.strip_prefix("branch ") {
+            wt_branch = r.trim().strip_prefix("refs/heads/").unwrap_or(r.trim()).to_owned();
+        }
+    }
+    push_wt(&wt_path, &wt_branch, &mut worktrees, &mut other_wt_branches);
+    Ok(json!({
+        "isRepo": true,
+        "branch": cur,
+        "head": hd,
+        "dirty": dirty,
+        "isWorktree": is_worktree,
+        "branches": branches,
+        "worktreeBranches": other_wt_branches,
+        "worktrees": worktrees
+    }))
+}
 pub fn handle(db: &Store, root: &Path, sid: i64, v: &Value) -> Result<Value> {
     let op = s(&v["action"]);
     match op {
+        "brief" => brief(root),
+        "quickSwitch" => {
+            let b = s(&v["branch"]).trim();
+            check_ref(root, b)?;
+            let create = v["create"] == true;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(db.home.join("delivery.lock"))?;
+            lock.try_lock().context("其他 Git 操作正在执行")?;
+            if create {
+                git(root, &["switch", "-c", b])?;
+            } else {
+                git(root, &["switch", b])?;
+            }
+            let h = head(root);
+            let op_name = if create { "branch" } else { "switch" };
+            let note = if create {
+                format!("创建并切换分支 {b}")
+            } else {
+                format!("切换分支 {b}")
+            };
+            db.db.execute(
+                "INSERT INTO deliveries(root,owner,op,summary,head) VALUES(?,?,?,?,?)",
+                params![root.to_str(), sid, op_name, note, h],
+            )?;
+            brief(root)
+        }
+        "newWorktree" => {
+            let raw = s(&v["branch"]).trim();
+            let b = if raw.is_empty() {
+                format!("wt/{}", &uuid::Uuid::new_v4().to_string()[..8])
+            } else {
+                raw.to_owned()
+            };
+            check_ref(root, &b)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(db.home.join("delivery.lock"))?;
+            lock.try_lock().context("其他 Git 操作正在执行")?;
+            let trees = db.home.join("worktrees");
+            crate::db::private_dir(&trees)?;
+            let dest = trees.join(uuid::Uuid::new_v4().to_string());
+            git(
+                root,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &b,
+                    dest.to_str().context("目录无效")?,
+                    "HEAD",
+                ],
+            )?;
+            let canon = dest.canonicalize().unwrap_or(dest);
+            let h = head(&canon);
+            db.db.execute(
+                "INSERT INTO deliveries(root,owner,op,summary,head) VALUES(?,?,?,?,?)",
+                params![root.to_str(), sid, "worktree", format!("新建工作树 {b}"), h],
+            )?;
+            Ok(json!({"path": canon.display().to_string(), "branch": b}))
+        }
         "grants" => {
             let p = &v["policy"];
             let flags = json!({"commit":p["commit"]==true,"stage":p["stage"]==true,"branch":p["branch"]==true,"worktree":p["worktree"]==true});
@@ -789,6 +930,40 @@ mod tests {
         assert!(execute(&db, r, 1, &push, s(&approval["stamp"])).is_err());
         apply(push)?;
         assert!(git(&remote, &["show-ref"])?.contains("refs/heads/main"));
+        let br = handle(&db, r, 1, &json!({"action":"brief"}))?;
+        assert_eq!(br["isRepo"], true);
+        assert_eq!(br["branch"], "demo");
+        assert_eq!(br["isWorktree"], false);
+        assert!(br["branches"].as_array().unwrap().iter().any(|x| x == "main"));
+        let created = handle(
+            &db,
+            r,
+            1,
+            &json!({"action":"quickSwitch","branch":"feat/dock","create":true}),
+        )?;
+        assert_eq!(created["branch"], "feat/dock");
+        let switched = handle(
+            &db,
+            r,
+            1,
+            &json!({"action":"quickSwitch","branch":"main"}),
+        )?;
+        assert_eq!(switched["branch"], "main");
+        let wt = handle(
+            &db,
+            r,
+            1,
+            &json!({"action":"newWorktree","branch":"wt/test-dock"}),
+        )?;
+        let wt_path = std::path::PathBuf::from(s(&wt["path"]));
+        assert!(wt_path.is_dir());
+        let wt_br = handle(&db, &wt_path, 1, &json!({"action":"brief"}))?;
+        assert_eq!(wt_br["isWorktree"], true);
+        assert_eq!(wt_br["branch"], "wt/test-dock");
+        let non_repo = tmp.path().join("plain");
+        fs::create_dir_all(&non_repo)?;
+        let non_br = handle(&db, &non_repo, 1, &json!({"action":"brief"}))?;
+        assert_eq!(non_br["isRepo"], false);
         Ok(())
     }
 }

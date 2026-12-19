@@ -46,11 +46,15 @@ import archive from "./icons/archive.svg";
 import terminal from "./icons/terminal.svg";
 import external_link from "./icons/external-link.svg";
 import git_branch from "./icons/git-branch.svg";
+import octicon_git_branch from "./icons/octicon-git-branch.svg";
+import octicon_git_pr from "./icons/octicon-git-pull-request.svg";
+import octicon_git_merge from "./icons/octicon-git-merge.svg";
+import octicon_git_pr_closed from "./icons/octicon-git-pull-request-closed.svg";
 import shield_check from "./icons/shield-check.svg";
 import paperclip from "./icons/paperclip.svg";
 import rotate_ccw from "./icons/rotate-ccw.svg";
 export const icons = { deepseek, opencode, antigravity, kimi, clock_3, settings, sliders_horizontal, shrink, expand, files, workflow,
-  panel_right,file_diff,archive,terminal,external_link,git_branch,shield_check,paperclip,rotate_ccw,
+  panel_right,file_diff,archive,terminal,external_link,git_branch,octicon_git_branch,octicon_git_pr,octicon_git_merge,octicon_git_pr_closed,shield_check,paperclip,rotate_ccw,
   bell,timer,layers, square_pen, search, panel_left, inbox, activity, folder, folder_open, plus, laptop, settings_2, sun, moon, ellipsis, check, chevron_down, chevron_right, chevron_left, x, arrow_up, arrow_down, copy, circle_alert, arrow_right, corner_down_right, circle_help, codex, claude
 };
 export type IconName = keyof typeof icons;
