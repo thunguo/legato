@@ -146,3 +146,34 @@ test("pushReducer tracks Live Context Spine handoff receipts and Magpie setup pr
     "https://auth.openai.com/device",
   );
 });
+
+test("pushReducer streams OSC-133 terminal chunks and finalizes completed TerminalBlock", () => {
+  let state = createEmptyRuntimeView();
+  state = applyPushEvent(state, {
+    event: "terminal_output",
+    data: {
+      block_id: "term_1",
+      workspace_id: "ws_1",
+      chunk: "Compiling...\n",
+      done: false,
+    },
+  });
+  assert.equal(state.terminalBuffers.term_1, "Compiling...\n");
+
+  state = applyPushEvent(state, {
+    event: "terminal_block_updated",
+    data: {
+      id: "term_1",
+      workspace_id: "ws_1",
+      command: "cargo test",
+      output: "Compiling...\nAll passed\n",
+      exit_code: 0,
+      running: false,
+      started_at: 1,
+      finished_at: 2,
+    },
+  });
+  assert.equal(state.terminalBlocks.length, 1);
+  assert.equal(state.terminalBlocks[0].exit_code, 0);
+  assert.equal(state.terminalBuffers.term_1, undefined);
+});

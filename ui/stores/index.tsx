@@ -11,7 +11,9 @@ import {
   type EntityReference,
   type ExternalEditor,
   type FilePatchPick,
+  type ForgeKind,
   type FuseStrategy,
+  type GitStatusSummary,
   type HandoffReceipt,
   type IsolationMode,
   type Message,
@@ -30,7 +32,10 @@ import {
   type SetupAction,
   type SetupEvent,
   type SnapshotSummary,
+  type TerminalBlock,
   type Thread,
+  type WorkflowDef,
+  type WorkflowTemplate,
   type WorkflowValidation,
   type Workspace,
   type WorkspaceMode,
@@ -54,7 +59,7 @@ import {
 import { applyPushEvent, createEmptyRuntimeView } from "./pushReducer.ts";
 
 export type AppPage = "threads" | "approvals" | "rules" | "settings";
-export type RightPaneTab = "patch" | "dag" | "compare" | "discuss";
+export type RightPaneTab = "patch" | "dag" | "compare" | "discuss" | "git";
 export type AppearanceSetting = "system" | "light" | "dark";
 
 // ---------------------------------------------------------------------------
@@ -103,6 +108,12 @@ export interface WorkspaceStore {
     pinned?: boolean;
   }) => Promise<void>;
   deleteRule: (ruleId: string) => Promise<void>;
+  terminalOpen: () => boolean;
+  toggleTerminal: () => void;
+  terminalBlocks: () => TerminalBlock[];
+  terminalBuffers: () => Record<string, string>;
+  runTerminalCommand: (command: string) => Promise<void>;
+  troubleshootTerminalBlock: (blockId: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +221,19 @@ export interface RightPaneStore {
     line?: number,
   ) => Promise<void>;
   validation: () => WorkflowValidation | null;
+  parsedWorkflow: () => WorkflowDef | null;
+  workflowTemplates: () => WorkflowTemplate[];
   validateYaml: (yaml: string) => Promise<void>;
+  renderWorkflowYaml: (workflow: WorkflowDef) => Promise<void>;
+  refreshWorkflowTemplates: () => Promise<void>;
+  saveRepoWorkflow: (slug: string, yaml: string) => Promise<void>;
+  gitStatus: () => GitStatusSummary | null;
+  refreshGitStatus: () => Promise<void>;
+  toggleGitStage: (path: string, stage: boolean) => Promise<void>;
+  generateCommitMessage: () => Promise<string | null>;
+  commitGit: (message: string) => Promise<boolean>;
+  pushGit: () => Promise<void>;
+  importForgeContext: (kind: ForgeKind, number: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +327,10 @@ export function AppProviders(props: {
   const rightTab = signal<RightPaneTab>("patch");
   const activePatchDetail = signal<PatchGetDiffResult | null>(null);
   const yamlValidation = signal<WorkflowValidation | null>(null);
+  const parsedWorkflow = signal<WorkflowDef | null>(null);
+  const workflowTemplates = signal<WorkflowTemplate[]>([]);
+  const gitStatus = signal<GitStatusSummary | null>(null);
+  const terminalOpen = signal(false);
 
   const handlePush = (_seq: number, push: PushEvent) => {
     view.set(applyPushEvent(view(), push));
@@ -550,6 +577,41 @@ export function AppProviders(props: {
         notifyError(err);
       }
     },
+    terminalOpen,
+    toggleTerminal: () => terminalOpen.set(!terminalOpen()),
+    terminalBlocks: () => {
+      const wsId = activeWorkspaceId();
+      return view().terminalBlocks.filter((b: TerminalBlock) => !wsId || b.workspace_id === wsId);
+    },
+    terminalBuffers: () => view().terminalBuffers,
+    runTerminalCommand: async (command) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId || !command.trim()) return;
+      try {
+        await transport.call("terminal.run", { workspace_id: wsId, command });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    troubleshootTerminalBlock: async (blockId) => {
+      try {
+        let threadId = threadStore.activeThreadId();
+        if (!threadId) {
+          const created = await threadStore.createThread(t("terminal.troubleshoot"));
+          if (!created) return;
+          threadId = created.id;
+        }
+        const primary = selectedAgents()[0] ?? { agent_id: "legato-demo" };
+        await transport.call("terminal.troubleshoot", {
+          block_id: blockId,
+          thread_id: threadId,
+          agent: primary,
+        });
+        page.set("threads");
+      } catch (err) {
+        notifyError(err);
+      }
+    },
   };
 
   const threadStore: ThreadStore = {
@@ -758,10 +820,126 @@ export function AppProviders(props: {
       }
     },
     validation: yamlValidation,
+    parsedWorkflow,
+    workflowTemplates,
     validateYaml: async (yaml) => {
       try {
         const res = await transport.call("workflow.validate", { yaml_source: yaml });
         yamlValidation.set(res.validation);
+        parsedWorkflow.set(res.parsed);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    renderWorkflowYaml: async (workflow) => {
+      try {
+        const res = await transport.call("workflow.render_yaml", { workflow });
+        workflowYaml.set(res.yaml_source);
+        yamlValidation.set(res.validation);
+        parsedWorkflow.set(workflow);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    refreshWorkflowTemplates: async () => {
+      try {
+        const res = await transport.call("workflow.templates", {
+          workspace_id: activeWorkspaceId() ?? undefined,
+        });
+        workflowTemplates.set(res.templates);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    saveRepoWorkflow: async (slug, yaml) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return;
+      try {
+        const res = await transport.call("workflow.save_repo", {
+          workspace_id: wsId,
+          slug,
+          yaml_source: yaml,
+        });
+        toast(t("dag.savedRepoToast", { path: res.rel_path }), { kind: "success" });
+        await rightPaneStore.refreshWorkflowTemplates();
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    gitStatus,
+    refreshGitStatus: async () => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return;
+      try {
+        const st = await transport.call("git.status", { workspace_id: wsId });
+        gitStatus.set(st);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    toggleGitStage: async (path, stage) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return;
+      try {
+        const st = await transport.call("git.stage", {
+          workspace_id: wsId,
+          paths: [path],
+          stage,
+        });
+        gitStatus.set(st);
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    generateCommitMessage: async () => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return null;
+      try {
+        const res = await transport.call("git.generate_commit", { workspace_id: wsId });
+        return res.message;
+      } catch (err) {
+        notifyError(err);
+        return null;
+      }
+    },
+    commitGit: async (message) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return false;
+      try {
+        const res = await transport.call("git.commit", {
+          workspace_id: wsId,
+          message,
+        });
+        toast(t("git.committedToast", { sha: res.commit_sha }), { kind: "success" });
+        await rightPaneStore.refreshGitStatus();
+        return true;
+      } catch (err) {
+        notifyError(err);
+        return false;
+      }
+    },
+    pushGit: async () => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return;
+      try {
+        await transport.call("git.push", { workspace_id: wsId });
+        toast(t("git.pushedToast"), { kind: "success" });
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    importForgeContext: async (kind, number) => {
+      const wsId = activeWorkspaceId();
+      if (!wsId) return;
+      try {
+        const item = await transport.call("git.fetch_forge", {
+          workspace_id: wsId,
+          kind,
+          number,
+        });
+        const prefix = `Context from ${item.provider} ${item.kind} #${item.number}: ${item.title}\n${item.body_md.slice(0, 1200)}\n\n`;
+        composerText.set(prefix + composerText());
+        toast(t("git.forgeImportedToast", { number: item.number }), { kind: "success" });
       } catch (err) {
         notifyError(err);
       }

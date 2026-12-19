@@ -8,20 +8,23 @@ use legato_protocol::{
     AgentListResult, AgentSelection, AgentSetupParams, AgentSetupResult, ApprovalListParams,
     ApprovalListResult, ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus,
     DaemonHelloParams, DaemonHelloResult, DaemonStatus, EntityReference, ErrorCode, FuseStrategy,
-    IsolationMode, PROTOCOL_VERSION, PatchApplyHunksParams, PatchApplyParams, PatchCommentParams,
-    PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult, PatchRevertParams,
-    PatchVerifyParams, ProjectCreateParams, PushEvent, ReferenceKind, RpcError, RpcRequest,
-    RpcResponse, RuleCategory, RuleDeleteParams, RuleDeleteResult, RuleListParams, RuleListResult,
-    RulePromoteFromRunParams, RuleUpsertParams, RunCancelParams, RunCancelResult,
+    GitCommitParams, GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams,
+    GitStatusParams, IsolationMode, PROTOCOL_VERSION, PatchApplyHunksParams, PatchApplyParams,
+    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult,
+    PatchRevertParams, PatchVerifyParams, ProjectCreateParams, PushEvent, ReferenceKind, RpcError,
+    RpcRequest, RpcResponse, RuleCategory, RuleDeleteParams, RuleDeleteResult, RuleListParams,
+    RuleListResult, RulePromoteFromRunParams, RuleUpsertParams, RunCancelParams, RunCancelResult,
     RunCrossDiscussParams, RunFuseParams, RunFuseResult, RunInviteAgentParams, RunShape,
     RunStartParams, ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams,
-    SnapshotListResult, SnapshotRestoreParams, ThreadCreateParams, ThreadGetParams,
+    SnapshotListResult, SnapshotRestoreParams, TerminalListParams, TerminalListResult,
+    TerminalRunParams, TerminalTroubleshootParams, ThreadCreateParams, ThreadGetParams,
     ThreadListParams, ThreadListResult, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot,
-    WorkflowDef, WorkflowListResult, WorkflowSaveParams, WorkflowValidateParams,
-    WorkflowValidateResult, WorkspaceCreateParams, WorkspaceListFilesParams,
-    WorkspaceListFilesResult, WorkspaceListResult, WorkspaceOpenExternalParams,
-    WorkspaceOpenExternalResult, WorkspaceReadFileParams, WorkspaceReadFileResult,
-    WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+    WorkflowDef, WorkflowListResult, WorkflowRenderYamlParams, WorkflowRenderYamlResult,
+    WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowSaveRepoResult, WorkflowTemplatesParams,
+    WorkflowTemplatesResult, WorkflowValidateParams, WorkflowValidateResult, WorkspaceCreateParams,
+    WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
+    WorkspaceOpenExternalParams, WorkspaceOpenExternalResult, WorkspaceReadFileParams,
+    WorkspaceReadFileResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,6 +33,10 @@ use tokio::sync::{broadcast, watch};
 
 use crate::adapter::{AgentRegistry, run_setup_command_streaming};
 use crate::diff_hunks::{extract_file_diff_section, parse_unified_diff};
+use crate::git_ops::{
+    git_commit, git_fetch_forge_context, git_generate_commit_message, git_push, git_stage_paths,
+    git_status,
+};
 use crate::isolation::{
     apply_patch_hunks_to_workspace, apply_patch_to_workspace, open_in_external_editor,
     read_safe_workspace_file, restore_snapshot, revert_patch_in_workspace, verify_patch_command,
@@ -37,6 +44,8 @@ use crate::isolation::{
 };
 use crate::run_engine::RunEngine;
 use crate::sandbox::list_safe_workspace_files;
+use crate::terminal::{TerminalManager, redact_secrets};
+use crate::workflows::{list_workflow_templates, next_cron_run_ms, save_repo_workflow};
 
 #[derive(Debug, Clone)]
 pub struct DaemonRuntimeInfo {
@@ -51,6 +60,7 @@ pub struct DaemonState {
     pub store: Store,
     pub agents: Arc<AgentRegistry>,
     pub run_engine: Arc<RunEngine>,
+    pub terminals: Arc<TerminalManager>,
     pub events_tx: broadcast::Sender<(u64, PushEvent)>,
     pub shutdown_tx: watch::Sender<bool>,
     pub runtime_info: DaemonRuntimeInfo,
@@ -72,12 +82,14 @@ impl DaemonState {
             Arc::clone(&agents),
             runtime_info.home_dir.clone(),
             events_tx.clone(),
-            event_seq,
+            Arc::clone(&event_seq),
         ));
+        let terminals = Arc::new(TerminalManager::new(events_tx.clone(), event_seq));
         Arc::new(Self {
             store,
             agents,
             run_engine,
+            terminals,
             events_tx,
             shutdown_tx,
             runtime_info,
@@ -595,6 +607,11 @@ impl DaemonState {
                         .join("; ");
                     return Err(RpcError::new(ErrorCode::WorkflowInvalid, detail));
                 }
+                if let Some(cron) = &p.schedule_cron
+                    && !cron.trim().is_empty()
+                {
+                    let _ = next_cron_run_ms(cron, chrono::Utc::now().timestamp_millis())?;
+                }
                 let record = self
                     .store
                     .save_workflow(
@@ -609,9 +626,196 @@ impl DaemonState {
                     .map_err(RpcError::from)?;
                 encode_result(record)
             }
+            "workflow.render_yaml" => {
+                let p: WorkflowRenderYamlParams = decode_params(params)?;
+                let validation = p.workflow.validate();
+                let yaml_source = p.workflow.to_yaml()?;
+                encode_result(WorkflowRenderYamlResult {
+                    yaml_source,
+                    validation,
+                })
+            }
+            "workflow.templates" => {
+                let p: WorkflowTemplatesParams = if params.is_null() {
+                    WorkflowTemplatesParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                let ws_root = match &p.workspace_id {
+                    Some(id) => self
+                        .store
+                        .get_workspace(id)
+                        .ok()
+                        .map(|ws| PathBuf::from(ws.root_path)),
+                    None => None,
+                };
+                let templates = list_workflow_templates(ws_root.as_deref());
+                encode_result(WorkflowTemplatesResult { templates })
+            }
+            "workflow.save_repo" => {
+                let p: WorkflowSaveRepoParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let slug = p.slug;
+                let yaml = p.yaml_source;
+                let (rel_path, workflow) =
+                    tokio::task::spawn_blocking(move || save_repo_workflow(&root, &slug, &yaml))
+                        .await
+                        .map_err(|err| {
+                            RpcError::new(ErrorCode::InternalError, err.to_string())
+                        })??;
+                encode_result(WorkflowSaveRepoResult { rel_path, workflow })
+            }
             "workflow.list" => {
                 let workflows = self.store.list_workflows().map_err(RpcError::from)?;
                 encode_result(WorkflowListResult { workflows })
+            }
+            "terminal.run" => {
+                let p: TerminalRunParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let block = self
+                    .terminals
+                    .run_command(p.workspace_id, PathBuf::from(ws.root_path), p.command)
+                    .await?;
+                encode_result(block)
+            }
+            "terminal.list" => {
+                let p: TerminalListParams = decode_params(params)?;
+                let blocks = self.terminals.list_blocks(&p.workspace_id).await;
+                encode_result(TerminalListResult { blocks })
+            }
+            "terminal.troubleshoot" => {
+                let p: TerminalTroubleshootParams = decode_params(params)?;
+                let block = self.terminals.get_block(&p.block_id).await?;
+                let redacted_cmd = redact_secrets(&block.command);
+                let redacted_output = redact_secrets(&block.output);
+                let tail: String = redacted_output
+                    .chars()
+                    .rev()
+                    .take(4_000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let note = p
+                    .extra_note
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("\nAdditional context: {s}\n"))
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "Troubleshoot the following failed terminal command and suggest a concrete fix.\n\n\
+                     Command: `{redacted_cmd}`\nExit code: {}\n{note}\nOutput (secrets redacted):\n```\n{tail}\n```",
+                    block.exit_code.unwrap_or(-1)
+                );
+                let started = self
+                    .run_engine
+                    .start_run(RunStartParams {
+                        thread_id: p.thread_id,
+                        prompt,
+                        shape: RunShape::Single,
+                        agents: vec![p.agent],
+                        isolation_mode: IsolationMode::DirectSnapshot,
+                        workflow_yaml: None,
+                        workflow_def_id: None,
+                        references: vec![],
+                    })
+                    .await?;
+                encode_result(started)
+            }
+            "git.status" => {
+                let p: GitStatusParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let summary = tokio::task::spawn_blocking(move || git_status(&root))
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                encode_result(summary)
+            }
+            "git.stage" => {
+                let p: GitStageParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let paths = p.paths;
+                let stage = p.stage;
+                let summary =
+                    tokio::task::spawn_blocking(move || git_stage_paths(&root, &paths, stage))
+                        .await
+                        .map_err(|err| {
+                            RpcError::new(ErrorCode::InternalError, err.to_string())
+                        })??;
+                encode_result(summary)
+            }
+            "git.generate_commit" => {
+                let p: GitGenerateCommitParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let generated =
+                    tokio::task::spawn_blocking(move || git_generate_commit_message(&root))
+                        .await
+                        .map_err(|err| {
+                            RpcError::new(ErrorCode::InternalError, err.to_string())
+                        })??;
+                encode_result(generated)
+            }
+            "git.commit" => {
+                let p: GitCommitParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let msg = p.message;
+                let committed = tokio::task::spawn_blocking(move || git_commit(&root, &msg))
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                encode_result(committed)
+            }
+            "git.push" => {
+                let p: GitPushParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let remote = p.remote;
+                let branch = p.branch;
+                let pushed = tokio::task::spawn_blocking(move || {
+                    git_push(&root, remote.as_deref(), branch.as_deref())
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                encode_result(pushed)
+            }
+            "git.fetch_forge" => {
+                let p: GitFetchForgeParams = decode_params(params)?;
+                let ws = self
+                    .store
+                    .get_workspace(&p.workspace_id)
+                    .map_err(RpcError::from)?;
+                let root = PathBuf::from(ws.root_path);
+                let kind = p.kind;
+                let number = p.number;
+                let item = tokio::task::spawn_blocking(move || {
+                    git_fetch_forge_context(&root, kind, &number)
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                encode_result(item)
             }
             "agent.list" => encode_result(AgentListResult {
                 agents: self.agents.list(),

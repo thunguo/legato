@@ -64,6 +64,64 @@ export type SetupStage = "running" | "succeeded" | "failed";
 export type ReferenceKind = "file" | "thread" | "patch" | "rule";
 export type ExternalEditor = "cursor" | "vscode" | "zed" | "finder";
 export type FuseStrategy = "adopt_candidate" | "mix_by_file" | "agent_synthesize";
+export type ForgeKind = "issue" | "pr";
+
+export interface TerminalBlock {
+  id: string;
+  workspace_id: string;
+  command: string;
+  output: string;
+  exit_code: number | null;
+  running: boolean;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export interface TerminalOutputEvent {
+  block_id: string;
+  workspace_id: string;
+  chunk: string;
+  done: boolean;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  rel_path: string | null;
+  yaml_source: string;
+}
+
+export interface GitFileEntry {
+  path: string;
+  staged: boolean;
+  status: string;
+}
+
+export interface GitWorktreeEntry {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  is_main: boolean;
+}
+
+export interface GitStatusSummary {
+  is_repo: boolean;
+  branch: string | null;
+  head_sha: string | null;
+  files: GitFileEntry[];
+  worktrees: GitWorktreeEntry[];
+}
+
+export interface ForgeContextItem {
+  provider: string;
+  kind: ForgeKind;
+  number: string;
+  title: string;
+  body_md: string;
+  url: string | null;
+}
 
 export interface DiffHunk {
   hunk_id: string;
@@ -398,7 +456,9 @@ export type PushEvent =
   | { event: "patch_updated"; data: Patch }
   | { event: "approval_changed"; data: Approval }
   | { event: "agent_status_changed"; data: AgentInfo }
-  | { event: "agent_setup_progress"; data: SetupEvent };
+  | { event: "agent_setup_progress"; data: SetupEvent }
+  | { event: "terminal_output"; data: TerminalOutputEvent }
+  | { event: "terminal_block_updated"; data: TerminalBlock };
 
 export interface RpcRequest<TParams = unknown> {
   jsonrpc: "2.0";
@@ -584,6 +644,100 @@ export interface WorkflowSaveParams {
 
 export interface WorkflowListResult {
   workflows: WorkflowRecord[];
+}
+
+export interface WorkflowTemplatesParams {
+  workspace_id?: string;
+}
+
+export interface WorkflowTemplatesResult {
+  templates: WorkflowTemplate[];
+}
+
+export interface WorkflowRenderYamlParams {
+  workflow: WorkflowDef;
+}
+
+export interface WorkflowRenderYamlResult {
+  yaml_source: string;
+  validation: WorkflowValidation;
+}
+
+export interface WorkflowSaveRepoParams {
+  workspace_id: string;
+  slug: string;
+  yaml_source: string;
+}
+
+export interface WorkflowSaveRepoResult {
+  rel_path: string;
+  workflow: WorkflowDef;
+}
+
+export interface TerminalRunParams {
+  workspace_id: string;
+  command: string;
+}
+
+export interface TerminalListParams {
+  workspace_id: string;
+}
+
+export interface TerminalListResult {
+  blocks: TerminalBlock[];
+}
+
+export interface TerminalTroubleshootParams {
+  block_id: string;
+  thread_id: string;
+  agent: AgentSelection;
+  extra_note?: string;
+}
+
+export interface GitStatusParams {
+  workspace_id: string;
+}
+
+export interface GitStageParams {
+  workspace_id: string;
+  paths: string[];
+  stage: boolean;
+}
+
+export interface GitGenerateCommitParams {
+  workspace_id: string;
+}
+
+export interface GitGenerateCommitResult {
+  message: string;
+  staged_files: number;
+}
+
+export interface GitCommitParams {
+  workspace_id: string;
+  message: string;
+}
+
+export interface GitCommitResult {
+  commit_sha: string;
+  summary: string;
+}
+
+export interface GitPushParams {
+  workspace_id: string;
+  remote?: string;
+  branch?: string;
+}
+
+export interface GitPushResult {
+  pushed: boolean;
+  output: string;
+}
+
+export interface GitFetchForgeParams {
+  workspace_id: string;
+  kind: ForgeKind;
+  number: string;
 }
 
 export interface AgentListResult {
@@ -780,8 +934,20 @@ export interface RpcMethodMap {
   "rule.promote_from_run": { params: RulePromoteFromRunParams; result: RuleMemory };
   "rule.delete": { params: RuleDeleteParams; result: RuleDeleteResult };
   "workflow.validate": { params: WorkflowValidateParams; result: WorkflowValidateResult };
+  "workflow.render_yaml": { params: WorkflowRenderYamlParams; result: WorkflowRenderYamlResult };
+  "workflow.templates": { params: WorkflowTemplatesParams; result: WorkflowTemplatesResult };
+  "workflow.save_repo": { params: WorkflowSaveRepoParams; result: WorkflowSaveRepoResult };
   "workflow.save": { params: WorkflowSaveParams; result: WorkflowRecord };
   "workflow.list": { params: Record<string, never>; result: WorkflowListResult };
+  "terminal.run": { params: TerminalRunParams; result: TerminalBlock };
+  "terminal.list": { params: TerminalListParams; result: TerminalListResult };
+  "terminal.troubleshoot": { params: TerminalTroubleshootParams; result: RunStartResult };
+  "git.status": { params: GitStatusParams; result: GitStatusSummary };
+  "git.stage": { params: GitStageParams; result: GitStatusSummary };
+  "git.generate_commit": { params: GitGenerateCommitParams; result: GitGenerateCommitResult };
+  "git.commit": { params: GitCommitParams; result: GitCommitResult };
+  "git.push": { params: GitPushParams; result: GitPushResult };
+  "git.fetch_forge": { params: GitFetchForgeParams; result: ForgeContextItem };
   "agent.list": { params: Record<string, never>; result: AgentListResult };
   "agent.probe": { params: Record<string, never>; result: AgentListResult };
   "agent.setup": { params: AgentSetupParams; result: AgentSetupResult };

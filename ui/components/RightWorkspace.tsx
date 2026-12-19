@@ -27,12 +27,23 @@ import type {
   DiffHunk,
   ExternalEditor,
   FilePatchPick,
+  ForgeKind,
+  GitFileEntry,
+  GitWorktreeEntry,
+  NodeKind,
   Patch,
   ReviewComment,
   RunNode,
   WorkflowIssue,
+  WorkflowNode,
+  WorkflowTemplate,
 } from "../generated/protocol.ts";
 import { t } from "../i18n/index.ts";
+import {
+  appendDagNode,
+  computeDagLayers,
+  removeDagNode,
+} from "../stores/dagLogic.ts";
 import {
   collectAllHunkIds,
   setFilePatchPick,
@@ -65,6 +76,15 @@ export function RightWorkspace() {
 
   // Per-file MixByFile candidate picks
   const filePicks = signal<FilePatchPick[]>([]);
+
+  // Bidirectional DAG Canvas <-> YAML + Repo workflow save state
+  const dagMode = signal<"canvas" | "yaml">("canvas");
+  const repoSlug = signal("ci-review");
+
+  // Minimal Git + gh/glab forge import state
+  const commitDraft = signal("");
+  const forgeKind = signal<ForgeKind>("pr");
+  const forgeNumber = signal("");
 
   const latestCompareRun = () => threads.runs().find((r) => r.shape === "compare") ?? null;
   const latestDiscussRun = () => threads.runs().find((r) => r.shape === "discuss") ?? null;
@@ -152,9 +172,16 @@ export function RightWorkspace() {
                 value === "patch" ||
                 value === "dag" ||
                 value === "compare" ||
-                value === "discuss"
+                value === "discuss" ||
+                value === "git"
               ) {
                 rightPane.setTab(value as RightPaneTab);
+                if (value === "dag") {
+                  void rightPane.refreshWorkflowTemplates();
+                  void rightPane.validateYaml(composer.workflowYaml());
+                } else if (value === "git") {
+                  void rightPane.refreshGitStatus();
+                }
               }
             }}
           >
@@ -170,6 +197,9 @@ export function RightWorkspace() {
               </TabsTrigger>
               <TabsTrigger value="discuss">
                 <Text>{t("rightPane.tab.discuss")}</Text>
+              </TabsTrigger>
+              <TabsTrigger value="git">
+                <Text>{t("rightPane.tab.git")}</Text>
               </TabsTrigger>
             </TabsList>
 
@@ -572,40 +602,69 @@ export function RightWorkspace() {
                 </If>
               </TabsContent>
 
-              {/* Tab 2: Declarative DAG Canvas <-> YAML */}
+              {/* Tab 2: Declarative Bidirectional DAG Canvas <-> YAML + Repo Workflows */}
               <TabsContent value="dag">
                 <View style={{ gap: space.md }}>
-                  <Text
-                    style={{
-                      fontSize: fontSize.sm,
-                      fontWeight: fontWeight.medium,
-                      color: palette().foreground,
-                    }}
-                  >
-                    {t("rightPane.yamlLabel")}
-                  </Text>
+                  {/* Template & Repo Workflow selector */}
+                  <View style={{ gap: space.xs }}>
+                    <Text
+                      style={{
+                        fontSize: fontSize.xs,
+                        fontWeight: fontWeight.semibold,
+                        color: palette()["muted-foreground"],
+                      }}
+                    >
+                      {t("dag.templates")}
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                      <Each
+                        of={rightPane.workflowTemplates()}
+                        key={(tpl: WorkflowTemplate) => tpl.id}
+                      >
+                        {(tpl: WorkflowTemplate) => (
+                          <Button
+                            size="xs"
+                            variant={tpl.source === "repo" ? "secondary" : "outline"}
+                            onPress={() => {
+                              composer.setWorkflowYaml(tpl.yaml_source);
+                              void rightPane.validateYaml(tpl.yaml_source);
+                            }}
+                          >
+                            <Text>{tpl.name}</Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
 
-                  <Textarea
-                    value={composer.workflowYaml()}
-                    onChange={({ value }) => composer.setWorkflowYaml(value)}
-                    accessibilityLabel={t("rightPane.yamlLabel")}
-                  />
-
+                  {/* Bidirectional View Toggle: Canvas <-> YAML */}
                   <View
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: space.sm,
+                      gap: space.xs,
                     }}
                   >
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onPress={() => void rightPane.validateYaml(composer.workflowYaml())}
-                    >
-                      <Text>{t("rightPane.yamlValidate")}</Text>
-                    </Button>
+                    <View style={{ flexDirection: "row", gap: space.xs }}>
+                      <Button
+                        size="xs"
+                        variant={dagMode() === "canvas" ? "default" : "outline"}
+                        onPress={() => {
+                          dagMode.set("canvas");
+                          void rightPane.validateYaml(composer.workflowYaml());
+                        }}
+                      >
+                        <Text>{t("dag.canvasView")}</Text>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant={dagMode() === "yaml" ? "default" : "outline"}
+                        onPress={() => dagMode.set("yaml")}
+                      >
+                        <Text>{t("dag.yamlView")}</Text>
+                      </Button>
+                    </View>
 
                     <If when={Boolean(rightPane.validation())}>
                       <Badge
@@ -624,6 +683,177 @@ export function RightWorkspace() {
                         </Text>
                       </Badge>
                     </If>
+                  </View>
+
+                  {/* Visual Canvas Layer Editor */}
+                  <If when={dagMode() === "canvas"}>
+                    <View style={{ gap: space.sm }}>
+                      <View style={{ flexDirection: "row", gap: space.xs }}>
+                        {(["agent", "command", "gate"] as NodeKind[]).map((kind) => (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onPress={() => {
+                              const current = rightPane.parsedWorkflow();
+                              if (!current) {
+                                void rightPane.validateYaml(composer.workflowYaml());
+                                return;
+                              }
+                              const nextDef = appendDagNode(current, kind);
+                              void rightPane.renderWorkflowYaml(nextDef);
+                            }}
+                          >
+                            <Text>
+                              {kind === "agent"
+                                ? t("dag.addAgent")
+                                : kind === "command"
+                                  ? t("dag.addCommand")
+                                  : t("dag.addGate")}
+                            </Text>
+                          </Button>
+                        ))}
+                      </View>
+
+                      <If when={Boolean(rightPane.parsedWorkflow())}>
+                        {() => {
+                          const wf = rightPane.parsedWorkflow();
+                          if (!wf) return null;
+                          const layers = computeDagLayers(wf.nodes);
+                          return (
+                            <View style={{ gap: space.sm }}>
+                              {layers.map((layer, idx) => (
+                                <View
+                                  style={{
+                                    padding: space.sm,
+                                    borderRadius: radius.sm,
+                                    borderWidth: 1,
+                                    borderColor: palette().border,
+                                    gap: space.xs,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: fontSize.xs,
+                                      fontWeight: fontWeight.semibold,
+                                      color: palette()["muted-foreground"],
+                                    }}
+                                  >
+                                    {t("dag.layer", { index: idx + 1 })}
+                                  </Text>
+                                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                                    {layer.map((node: WorkflowNode) => (
+                                      <View
+                                        style={{
+                                          flex: 1,
+                                          minWidth: 160,
+                                          padding: space.sm,
+                                          borderRadius: radius.sm,
+                                          backgroundColor: palette().muted,
+                                          gap: space.xs,
+                                        }}
+                                      >
+                                        <View
+                                          style={{
+                                            flexDirection: "row",
+                                            alignItems: "center",
+                                            justifyContent: "space-between",
+                                            gap: space.xs,
+                                          }}
+                                        >
+                                          <Badge variant="outline">
+                                            <Text>{node.kind}</Text>
+                                          </Badge>
+                                          <Button
+                                            size="xs"
+                                            variant="ghost"
+                                            onPress={() => {
+                                              const nextDef = removeDagNode(wf, node.id);
+                                              void rightPane.renderWorkflowYaml(nextDef);
+                                            }}
+                                          >
+                                            <Text>{t("dag.removeNode")}</Text>
+                                          </Button>
+                                        </View>
+                                        <Text
+                                          style={{
+                                            fontSize: fontSize.sm,
+                                            fontWeight: fontWeight.medium,
+                                            color: palette().foreground,
+                                          }}
+                                        >
+                                          {node.label ?? node.id}
+                                        </Text>
+                                        <If when={(node.deps?.length ?? 0) > 0}>
+                                          <Text
+                                            style={{
+                                              fontSize: fontSize.xs,
+                                              color: palette()["muted-foreground"],
+                                            }}
+                                          >
+                                            {`deps: ${(node.deps ?? []).join(", ")}`}
+                                          </Text>
+                                        </If>
+                                      </View>
+                                    ))}
+                                  </View>
+                                </View>
+                              ))}
+                            </View>
+                          );
+                        }}
+                      </If>
+                    </View>
+                  </If>
+
+                  {/* YAML Source Editor */}
+                  <If when={dagMode() === "yaml"}>
+                    <View style={{ gap: space.sm }}>
+                      <Text
+                        style={{
+                          fontSize: fontSize.sm,
+                          fontWeight: fontWeight.medium,
+                          color: palette().foreground,
+                        }}
+                      >
+                        {t("rightPane.yamlLabel")}
+                      </Text>
+
+                      <Textarea
+                        value={composer.workflowYaml()}
+                        onChange={({ value }) => composer.setWorkflowYaml(value)}
+                        accessibilityLabel={t("rightPane.yamlLabel")}
+                      />
+
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onPress={() => void rightPane.validateYaml(composer.workflowYaml())}
+                      >
+                        <Text>{t("rightPane.yamlValidate")}</Text>
+                      </Button>
+                    </View>
+                  </If>
+
+                  {/* Save directly into `.legato/workflows/<slug>.yaml` */}
+                  <View style={{ flexDirection: "row", gap: space.xs }}>
+                    <View style={{ flex: 1 }}>
+                      <Input
+                        size="xs"
+                        value={repoSlug()}
+                        onChange={({ value }) => repoSlug.set(value)}
+                        placeholder="ci-review"
+                        accessibilityLabel={t("dag.saveRepo")}
+                      />
+                    </View>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onPress={() =>
+                        void rightPane.saveRepoWorkflow(repoSlug(), composer.workflowYaml())
+                      }
+                    >
+                      <Text>{t("dag.saveRepo")}</Text>
+                    </Button>
                   </View>
 
                   <If
@@ -914,6 +1144,203 @@ export function RightWorkspace() {
                       )}
                     </Each>
                   </View>
+                </If>
+              </TabsContent>
+
+              {/* Tab 5: Minimal Git & gh/glab Issue/PR Context */}
+              <TabsContent value="git">
+                <If
+                  when={Boolean(rightPane.gitStatus()?.is_repo)}
+                  else={
+                    <Text
+                      style={{
+                        fontSize: fontSize.body,
+                        color: palette()["muted-foreground"],
+                      }}
+                    >
+                      {t("git.notRepo")}
+                    </Text>
+                  }
+                >
+                  {() => {
+                    const st = rightPane.gitStatus();
+                    if (!st) return null;
+                    return (
+                      <View style={{ gap: space.md }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                            <Badge variant="secondary">
+                              <Text>{st.branch ?? "HEAD"}</Text>
+                            </Badge>
+                            <If when={Boolean(st.head_sha)}>
+                              <Badge variant="outline">
+                                <Text>{st.head_sha ?? ""}</Text>
+                              </Badge>
+                            </If>
+                          </View>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onPress={() => void rightPane.refreshGitStatus()}
+                          >
+                            <Text>↻</Text>
+                          </Button>
+                        </View>
+
+                        {/* Changed files with stage / unstage checkboxes */}
+                        <View style={{ gap: space.xs }}>
+                          <Text
+                            style={{
+                              fontSize: fontSize.xs,
+                              fontWeight: fontWeight.semibold,
+                              color: palette()["muted-foreground"],
+                            }}
+                          >
+                            {t("git.changes")}
+                          </Text>
+                          <Each of={st.files} key={(f: GitFileEntry) => f.path}>
+                            {(file: GitFileEntry) => (
+                              <Checkbox
+                                checked={file.staged}
+                                onChange={({ checked }) =>
+                                  void rightPane.toggleGitStage(file.path, checked)
+                                }
+                              >
+                                <Text>{`${file.path} (${file.status})`}</Text>
+                              </Checkbox>
+                            )}
+                          </Each>
+                        </View>
+
+                        {/* Silent Commit Message Generation (never pollutes chat) + Commit & Push */}
+                        <View style={{ gap: space.xs }}>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onPress={async () => {
+                              const msg = await rightPane.generateCommitMessage();
+                              if (msg) commitDraft.set(msg);
+                            }}
+                          >
+                            <Text>{t("git.generateCommit")}</Text>
+                          </Button>
+
+                          <Input
+                            size="xs"
+                            value={commitDraft()}
+                            onChange={({ value }) => commitDraft.set(value)}
+                            placeholder={t("git.commitPlaceholder")}
+                            accessibilityLabel={t("git.commit")}
+                          />
+
+                          <View style={{ flexDirection: "row", gap: space.xs }}>
+                            <Button
+                              size="xs"
+                              disabled={commitDraft().trim() === ""}
+                              onPress={async () => {
+                                const ok = await rightPane.commitGit(commitDraft());
+                                if (ok) commitDraft.set("");
+                              }}
+                            >
+                              <Text>{t("git.commit")}</Text>
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onPress={() => void rightPane.pushGit()}
+                            >
+                              <Text>{t("git.push")}</Text>
+                            </Button>
+                          </View>
+                        </View>
+
+                        <Separator />
+
+                        {/* Active Worktrees */}
+                        <If when={st.worktrees.length > 0}>
+                          <View style={{ gap: space.xs }}>
+                            <Text
+                              style={{
+                                fontSize: fontSize.xs,
+                                fontWeight: fontWeight.semibold,
+                                color: palette()["muted-foreground"],
+                              }}
+                            >
+                              {t("git.worktrees")}
+                            </Text>
+                            <Each of={st.worktrees} key={(w: GitWorktreeEntry) => w.path}>
+                              {(wt: GitWorktreeEntry) => (
+                                <Badge variant={wt.is_main ? "secondary" : "outline"}>
+                                  <Text>{`${wt.branch ?? "detached"} · ${wt.head ?? ""}`}</Text>
+                                </Badge>
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+
+                        <Separator />
+
+                        {/* Lightweight gh / glab Issue & PR Context Import */}
+                        <View style={{ gap: space.xs }}>
+                          <Text
+                            style={{
+                              fontSize: fontSize.xs,
+                              fontWeight: fontWeight.semibold,
+                              color: palette()["muted-foreground"],
+                            }}
+                          >
+                            {t("git.fetchForge")}
+                          </Text>
+                          <View style={{ flexDirection: "row", gap: space.xs }}>
+                            <View style={{ width: 96 }}>
+                              <Select
+                                size="xs"
+                                items={[
+                                  { value: "pr", title: "PR" },
+                                  { value: "issue", title: "Issue" },
+                                ]}
+                                value={forgeKind()}
+                                onChange={({ value }) => {
+                                  if (value === "pr" || value === "issue") {
+                                    forgeKind.set(value);
+                                  }
+                                }}
+                                accessibilityLabel={t("git.fetchForge")}
+                              />
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Input
+                                size="xs"
+                                value={forgeNumber()}
+                                onChange={({ value }) => forgeNumber.set(value)}
+                                placeholder={t("git.forgePlaceholder")}
+                                accessibilityLabel={t("git.forgePlaceholder")}
+                              />
+                            </View>
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              disabled={forgeNumber().trim() === ""}
+                              onPress={() => {
+                                const num = forgeNumber().trim();
+                                if (!num) return;
+                                forgeNumber.set("");
+                                void rightPane.importForgeContext(forgeKind(), num);
+                              }}
+                            >
+                              <Text>{t("git.fetchForge")}</Text>
+                            </Button>
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  }}
                 </If>
               </TabsContent>
             </Scroll>

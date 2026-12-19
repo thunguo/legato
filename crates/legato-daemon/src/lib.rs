@@ -2,13 +2,16 @@ pub mod adapter;
 pub mod client;
 pub mod context_spine;
 pub mod diff_hunks;
+pub mod git_ops;
 pub mod isolation;
 pub mod mcp;
 pub mod router;
 pub mod run_engine;
 pub mod sandbox;
 pub mod server;
+pub mod terminal;
 pub mod transport;
+pub mod workflows;
 
 pub use client::DaemonClient;
 pub use server::{DaemonConfig, DaemonHandle, ServerError, start_server};
@@ -20,16 +23,20 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use legato_protocol::{
         AgentSelection, ApprovalKind, ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus,
-        DaemonStatus, EntityReference, ErrorCode, FilePatchPick, FuseStrategy, HandoffMode,
-        IsolationMode, PatchApplyHunksParams, PatchApplyStatus, PatchCommentParams,
-        PatchDispatchFixParams, PatchGetDiffParams, PatchGetDiffResult, PushEvent, ReferenceKind,
-        ReviewComment, RpcRequest, RuleCategory, RuleMemory, RulePromoteFromRunParams, RuleScope,
-        RuleUpsertParams, RunCrossDiscussParams, RunFuseParams, RunFuseResult,
-        RunInviteAgentParams, RunShape, RunStartParams, RunStartResult, RunStatus, Thread,
-        ThreadCreateParams, ThreadGetParams, ThreadSearchParams, ThreadSearchResult,
-        ThreadSnapshot, WireFrame, Workspace, WorkspaceCreateParams, WorkspaceListFilesParams,
-        WorkspaceListFilesResult, WorkspaceMode, WorkspaceReadFileParams, WorkspaceReadFileResult,
-        WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+        DaemonStatus, EntityReference, ErrorCode, FilePatchPick, FuseStrategy, GitCommitParams,
+        GitCommitResult, GitGenerateCommitParams, GitGenerateCommitResult, GitStageParams,
+        GitStatusParams, GitStatusSummary, HandoffMode, IsolationMode, PatchApplyHunksParams,
+        PatchApplyStatus, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
+        PatchGetDiffResult, PushEvent, ReferenceKind, ReviewComment, RpcRequest, RuleCategory,
+        RuleMemory, RulePromoteFromRunParams, RuleScope, RuleUpsertParams, RunCrossDiscussParams,
+        RunFuseParams, RunFuseResult, RunInviteAgentParams, RunShape, RunStartParams,
+        RunStartResult, RunStatus, TerminalBlock, TerminalRunParams, TerminalTroubleshootParams,
+        Thread, ThreadCreateParams, ThreadGetParams, ThreadSearchParams, ThreadSearchResult,
+        ThreadSnapshot, WireFrame, WorkflowDef, WorkflowNode, WorkflowRenderYamlParams,
+        WorkflowRenderYamlResult, WorkflowSaveRepoParams, WorkflowSaveRepoResult,
+        WorkflowTemplatesParams, WorkflowTemplatesResult, Workspace, WorkspaceCreateParams,
+        WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceMode, WorkspaceReadFileParams,
+        WorkspaceReadFileResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
     };
     use tempfile::tempdir;
     use tokio_tungstenite::connect_async;
@@ -1002,6 +1009,277 @@ diff --git a/tests.rs b/tests.rs
             .await?;
         assert_eq!(batch_res.auto_resolved_ids, vec![a2.id]);
         assert_eq!(handle.state.store.count_pending_approvals()?, 0);
+
+        handle.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_git()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        std::fs::write(repo.join("README.md"), "# Legato Test Repo\n")?;
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@legato.local"],
+            vec!["config", "user.name", "Legato Test"],
+            vec!["add", "README.md"],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()?;
+            assert!(st.success());
+        }
+
+        let handle = start_server(test_config(tmp.path(), None)).await?;
+        let client = DaemonClient::connect(&handle.socket_path).await?;
+        let mut events = client.subscribe();
+
+        let ws: Workspace = client
+            .call(
+                "workspace.create",
+                &WorkspaceCreateParams {
+                    name: "M3Repo".to_owned(),
+                    root_path: repo.display().to_string(),
+                    mode: WorkspaceMode::Engineering,
+                    default_isolation: IsolationMode::DirectSnapshot,
+                },
+            )
+            .await?;
+        let thread: Thread = client
+            .call(
+                "thread.create",
+                &ThreadCreateParams {
+                    workspace_id: ws.id.clone(),
+                    project_id: None,
+                    title: "M3 Verification".to_owned(),
+                    mode: WorkspaceMode::Engineering,
+                },
+            )
+            .await?;
+
+        // 1. Bidirectional Canvas -> YAML render + Save to `.legato/workflows/parallel-ci.yaml`
+        let rendered: WorkflowRenderYamlResult = client
+            .call(
+                "workflow.render_yaml",
+                &WorkflowRenderYamlParams {
+                    workflow: WorkflowDef {
+                        name: "Parallel CI".to_owned(),
+                        description: "Run two sibling commands in parallel then summarize"
+                            .to_owned(),
+                        isolation: IsolationMode::ReadOnly,
+                        nodes: vec![
+                            WorkflowNode {
+                                id: "check_a".to_owned(),
+                                kind: legato_protocol::NodeKind::Command,
+                                label: Some("Check A".to_owned()),
+                                deps: vec![],
+                                agent: None,
+                                model: None,
+                                prompt: None,
+                                command: Some("echo ok-a".to_owned()),
+                                gate_prompt: None,
+                            },
+                            WorkflowNode {
+                                id: "check_b".to_owned(),
+                                kind: legato_protocol::NodeKind::Command,
+                                label: Some("Check B".to_owned()),
+                                deps: vec![],
+                                agent: None,
+                                model: None,
+                                prompt: None,
+                                command: Some("echo ok-b".to_owned()),
+                                gate_prompt: None,
+                            },
+                            WorkflowNode {
+                                id: "summary".to_owned(),
+                                kind: legato_protocol::NodeKind::Agent,
+                                label: Some("Triage".to_owned()),
+                                deps: vec!["check_a".to_owned(), "check_b".to_owned()],
+                                agent: Some("claude".to_owned()),
+                                model: None,
+                                prompt: Some("Summarize parallel checks".to_owned()),
+                                command: None,
+                                gate_prompt: None,
+                            },
+                        ],
+                    },
+                },
+            )
+            .await?;
+        assert!(rendered.validation.valid);
+
+        let saved_repo: WorkflowSaveRepoResult = client
+            .call(
+                "workflow.save_repo",
+                &WorkflowSaveRepoParams {
+                    workspace_id: ws.id.clone(),
+                    slug: "parallel-ci".to_owned(),
+                    yaml_source: rendered.yaml_source.clone(),
+                },
+            )
+            .await?;
+        assert_eq!(saved_repo.rel_path, ".legato/workflows/parallel-ci.yaml");
+        assert!(repo.join(&saved_repo.rel_path).is_file());
+
+        let templates: WorkflowTemplatesResult = client
+            .call(
+                "workflow.templates",
+                &WorkflowTemplatesParams {
+                    workspace_id: Some(ws.id.clone()),
+                },
+            )
+            .await?;
+        assert!(templates.templates.len() >= 4);
+        assert!(
+            templates
+                .templates
+                .iter()
+                .any(|t| t.source == "repo" && t.name == "Parallel CI")
+        );
+
+        // Execute parallel layer DAG
+        let dag_run: RunStartResult = client
+            .call(
+                "run.start",
+                &RunStartParams {
+                    thread_id: thread.id.clone(),
+                    prompt: "Run Parallel CI".to_owned(),
+                    shape: RunShape::Dag,
+                    agents: vec![],
+                    isolation_mode: IsolationMode::ReadOnly,
+                    workflow_yaml: Some(rendered.yaml_source),
+                    workflow_def_id: None,
+                    references: vec![],
+                },
+            )
+            .await?;
+        let dag_events = wait_run_succeeded(&mut events, &dag_run.run.id).await;
+        assert!(dag_events.iter().any(|e| matches!(
+            e,
+            PushEvent::RunUpdated(r) if r.id == dag_run.run.id && r.status == RunStatus::Succeeded
+        )));
+
+        // 2. OSC-133 Terminal run with secret leak -> Troubleshoot auto-redacts API keys!
+        let block: TerminalBlock = client
+            .call(
+                "terminal.run",
+                &TerminalRunParams {
+                    workspace_id: ws.id.clone(),
+                    command: "echo 'OPENAI_API_KEY=sk-proj-supersecret1234567890' && echo 'compile failed at main.rs:9' && exit 2".to_owned(),
+                },
+            )
+            .await?;
+
+        let mut completed_block = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while completed_block.is_none() && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok((_seq, PushEvent::TerminalBlockUpdated(b)))) =
+                tokio::time::timeout(Duration::from_secs(2), events.recv()).await
+                && b.id == block.id
+                && !b.running
+            {
+                completed_block = Some(b);
+            }
+        }
+        let finished = completed_block.ok_or("terminal block did not complete")?;
+        assert_eq!(finished.exit_code, Some(2));
+
+        let trouble: RunStartResult = client
+            .call(
+                "terminal.troubleshoot",
+                &TerminalTroubleshootParams {
+                    block_id: block.id,
+                    thread_id: thread.id.clone(),
+                    agent: AgentSelection {
+                        agent_id: "codex".to_owned(),
+                        model: None,
+                        reasoning_effort: None,
+                        role_tag: None,
+                    },
+                    extra_note: None,
+                },
+            )
+            .await?;
+        assert!(!trouble.run.prompt.contains("sk-proj-supersecret"));
+        assert!(trouble.run.prompt.contains("[REDACTED]"));
+        assert!(trouble.run.prompt.contains("compile failed at main.rs:9"));
+        let _ = wait_run_succeeded(&mut events, &trouble.run.id).await;
+
+        // 3. Minimal Git: status -> stage `.legato/workflows/parallel-ci.yaml` -> silent generate commit -> commit!
+        let msg_count_before = handle.state.store.list_messages(&thread.id)?.len();
+        let st1: GitStatusSummary = client
+            .call(
+                "git.status",
+                &GitStatusParams {
+                    workspace_id: ws.id.clone(),
+                },
+            )
+            .await?;
+        assert!(st1.is_repo);
+        assert!(
+            st1.files
+                .iter()
+                .any(|f| f.path == ".legato/workflows/parallel-ci.yaml")
+        );
+
+        let st2: GitStatusSummary = client
+            .call(
+                "git.stage",
+                &GitStageParams {
+                    workspace_id: ws.id.clone(),
+                    paths: vec![".legato/workflows/parallel-ci.yaml".to_owned()],
+                    stage: true,
+                },
+            )
+            .await?;
+        assert!(
+            st2.files
+                .iter()
+                .any(|f| f.path == ".legato/workflows/parallel-ci.yaml" && f.staged)
+        );
+
+        let generated: GitGenerateCommitResult = client
+            .call(
+                "git.generate_commit",
+                &GitGenerateCommitParams {
+                    workspace_id: ws.id.clone(),
+                },
+            )
+            .await?;
+        assert_eq!(generated.staged_files, 1);
+        assert!(generated.message.contains("parallel-ci.yaml"));
+        // Verify silent commit generation NEVER polluted the chat thread!
+        assert_eq!(
+            handle.state.store.list_messages(&thread.id)?.len(),
+            msg_count_before
+        );
+
+        let committed: GitCommitResult = client
+            .call(
+                "git.commit",
+                &GitCommitParams {
+                    workspace_id: ws.id.clone(),
+                    message: generated.message,
+                },
+            )
+            .await?;
+        assert!(!committed.commit_sha.is_empty());
+
+        let st3: GitStatusSummary = client
+            .call(
+                "git.status",
+                &GitStatusParams {
+                    workspace_id: ws.id,
+                },
+            )
+            .await?;
+        assert!(st3.files.is_empty());
 
         handle.shutdown().await;
         Ok(())

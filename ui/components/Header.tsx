@@ -74,6 +74,16 @@ export function Header() {
           <Text>{locale() === "zh-CN" ? "EN" : "中文"}</Text>
         </Button>
 
+        <If when={ws.page() === "threads" && ws.mode() === "engineering"}>
+          <Button
+            size="sm"
+            variant={ws.terminalOpen() ? "secondary" : "ghost"}
+            onPress={ws.toggleTerminal}
+          >
+            <Text>{t("terminal.toggle")}</Text>
+          </Button>
+        </If>
+
         <If when={ws.page() === "threads"}>
           <Button
             size="sm"

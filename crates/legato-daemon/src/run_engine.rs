@@ -724,54 +724,104 @@ impl RunEngine {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, RpcError> {
         let mut outputs: Vec<String> = Vec::new();
+        let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut remaining: Vec<RunNode> = nodes.to_vec();
         let mut rejected_gate = false;
 
-        for node in nodes {
+        while !remaining.is_empty() {
             if *cancel_rx.borrow() || rejected_gate {
-                if let Ok(skipped) = self.store.update_run_node(
-                    &node.id,
-                    NodeStatus::Skipped,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ) {
-                    self.emit(PushEvent::RunNodeUpdated(skipped));
+                for node in remaining.drain(..) {
+                    if let Ok(skipped) = self.store.update_run_node(
+                        &node.id,
+                        NodeStatus::Skipped,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ) {
+                        self.emit(PushEvent::RunNodeUpdated(skipped));
+                    }
                 }
-                continue;
+                break;
             }
 
-            match node.kind {
-                NodeKind::Agent => {
-                    let out = self
-                        .execute_agent_node(
-                            run,
-                            node,
-                            cwd,
-                            project_id,
-                            references,
-                            reasoning_map,
-                            &node.label,
-                            cancel_rx.clone(),
-                        )
-                        .await?;
-                    outputs.push(format!("## {}\n\n{out}", node.label));
-                }
-                NodeKind::Command => {
-                    let out = self.execute_command_node(run, node, cwd).await?;
-                    outputs.push(format!("## {} (Command)\n\n```\n{out}\n```", node.label));
-                }
-                NodeKind::Gate => {
-                    let approved = self
-                        .execute_gate_node(run, node, workspace_label, cancel_rx.clone())
-                        .await?;
-                    if approved {
-                        outputs.push(format!("## {} (Gate)\n\nApproved.", node.label));
-                    } else {
-                        outputs.push(format!("## {} (Gate)\n\nRejected by reviewer.", node.label));
-                        rejected_gate = true;
+            // Select all nodes whose dependencies are satisfied — execute this layer in parallel!
+            let (ready, pending): (Vec<RunNode>, Vec<RunNode>) = remaining
+                .into_iter()
+                .partition(|n| n.deps.iter().all(|d| completed.contains(d)));
+            remaining = pending;
+
+            if ready.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::WorkflowCycleDetected,
+                    "DAG execution stalled on unresolved dependencies",
+                ));
+            }
+
+            let mut handles = Vec::with_capacity(ready.len());
+            for node in ready {
+                let engine = Arc::clone(self);
+                let run_c = run.clone();
+                let cwd_c = cwd.to_path_buf();
+                let ws_label = workspace_label.to_owned();
+                let proj_c = project_id.map(str::to_owned);
+                let refs_c = references.to_vec();
+                let reason_c = reasoning_map.clone();
+                let cancel_c = cancel_rx.clone();
+
+                handles.push(tokio::spawn(async move {
+                    let key = node.node_key.clone();
+                    match node.kind {
+                        NodeKind::Agent => {
+                            let out = engine
+                                .execute_agent_node(
+                                    &run_c,
+                                    &node,
+                                    &cwd_c,
+                                    proj_c.as_deref(),
+                                    &refs_c,
+                                    &reason_c,
+                                    &node.label,
+                                    cancel_c,
+                                )
+                                .await?;
+                            Ok::<_, RpcError>((key, format!("## {}\n\n{out}", node.label), false))
+                        }
+                        NodeKind::Command => {
+                            let out = engine.execute_command_node(&run_c, &node, &cwd_c).await?;
+                            Ok((
+                                key,
+                                format!("## {} (Command)\n\n```\n{out}\n```", node.label),
+                                false,
+                            ))
+                        }
+                        NodeKind::Gate => {
+                            let approved = engine
+                                .execute_gate_node(&run_c, &node, &ws_label, cancel_c)
+                                .await?;
+                            if approved {
+                                Ok((key, format!("## {} (Gate)\n\nApproved.", node.label), false))
+                            } else {
+                                Ok((
+                                    key,
+                                    format!("## {} (Gate)\n\nRejected by reviewer.", node.label),
+                                    true,
+                                ))
+                            }
+                        }
                     }
+                }));
+            }
+
+            for handle in handles {
+                let (key, section, gate_rejected) = handle
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                completed.insert(key);
+                outputs.push(section);
+                if gate_rejected {
+                    rejected_gate = true;
                 }
             }
         }

@@ -8,6 +8,7 @@ import { RightWorkspace } from "./ui/components/RightWorkspace.tsx";
 import { RulesView } from "./ui/components/RulesView.tsx";
 import { SettingsView } from "./ui/components/SettingsView.tsx";
 import { Sidebar } from "./ui/components/Sidebar.tsx";
+import { TerminalDock } from "./ui/components/TerminalDock.tsx";
 import { Timeline } from "./ui/components/Timeline.tsx";
 import { palette } from "./ui/design.ts";
 import { AppProviders, useWorkspace } from "./ui/stores/index.tsx";
@@ -34,6 +35,7 @@ function AppShell() {
             <View style={{ flex: 1, minWidth: 0, flexDirection: "column" }}>
               <Timeline />
               <Composer />
+              <TerminalDock />
             </View>
             <RightWorkspace />
           </View>

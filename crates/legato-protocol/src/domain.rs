@@ -444,6 +444,80 @@ pub struct AgentInfo {
     pub diagnostics: Option<String>,
 }
 
+/// One OSC-133 structured terminal command block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalBlock {
+    pub id: String,
+    pub workspace_id: String,
+    pub command: String,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub running: bool,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// Real-time streaming terminal chunk pushed from `legatod`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOutputEvent {
+    pub block_id: String,
+    pub workspace_id: String,
+    pub chunk: String,
+    pub done: bool,
+}
+
+/// Built-in or repository-stored declarative workflow template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTemplate {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub rel_path: Option<String>,
+    pub yaml_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFileEntry {
+    pub path: String,
+    pub staged: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorktreeEntry {
+    pub path: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub is_main: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusSummary {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub files: Vec<GitFileEntry>,
+    pub worktrees: Vec<GitWorktreeEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeKind {
+    Issue,
+    Pr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeContextItem {
+    pub provider: String,
+    pub kind: ForgeKind,
+    pub number: String,
+    pub title: String,
+    pub body_md: String,
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalEditor {

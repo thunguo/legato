@@ -663,7 +663,7 @@ pub fn git_head_sha(dir: &Path) -> Option<String> {
 #[must_use]
 pub fn git_dirty_paths(dir: &Path) -> Vec<String> {
     let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "-uall"])
         .current_dir(dir)
         .output()
     else {

@@ -3,10 +3,11 @@ use serde_json::Value;
 
 use crate::domain::{
     AgentInfo, AgentSelection, Approval, ApprovalStatus, DaemonStatus, DiffFile, EntityReference,
-    ExternalEditor, FilePatchPick, FuseStrategy, HandoffReceipt, IsolationMode, Message,
+    ExternalEditor, FilePatchPick, ForgeKind, FuseStrategy, HandoffReceipt, IsolationMode, Message,
     MessageSearchHit, NodeStatus, Patch, Project, ReviewComment, RuleCategory, RuleMemory,
-    RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction, SetupEvent, SnapshotSummary, Thread,
-    WorkflowRecord, Workspace, WorkspaceMode,
+    RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction, SetupEvent, SnapshotSummary,
+    TerminalBlock, TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate, Workspace,
+    WorkspaceMode,
 };
 use crate::error::RpcError;
 use crate::workflow::{WorkflowDef, WorkflowValidation};
@@ -84,6 +85,8 @@ pub enum PushEvent {
     ApprovalChanged(Approval),
     AgentStatusChanged(AgentInfo),
     AgentSetupProgress(SetupEvent),
+    TerminalOutput(TerminalOutputEvent),
+    TerminalBlockUpdated(TerminalBlock),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +337,123 @@ pub struct WorkflowSaveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowListResult {
     pub workflows: Vec<WorkflowRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkflowTemplatesParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTemplatesResult {
+    pub templates: Vec<WorkflowTemplate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRenderYamlParams {
+    pub workflow: WorkflowDef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRenderYamlResult {
+    pub yaml_source: String,
+    pub validation: WorkflowValidation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSaveRepoParams {
+    pub workspace_id: String,
+    pub slug: String,
+    pub yaml_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSaveRepoResult {
+    pub rel_path: String,
+    pub workflow: WorkflowDef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRunParams {
+    pub workspace_id: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalListParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalListResult {
+    pub blocks: Vec<TerminalBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalTroubleshootParams {
+    pub block_id: String,
+    pub thread_id: String,
+    pub agent: AgentSelection,
+    #[serde(default)]
+    pub extra_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStageParams {
+    pub workspace_id: String,
+    pub paths: Vec<String>,
+    pub stage: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitGenerateCommitParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitGenerateCommitResult {
+    pub message: String,
+    pub staged_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitParams {
+    pub workspace_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitResult {
+    pub commit_sha: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub remote: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushResult {
+    pub pushed: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFetchForgeParams {
+    pub workspace_id: String,
+    pub kind: ForgeKind,
+    pub number: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

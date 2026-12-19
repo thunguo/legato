@@ -9,6 +9,7 @@ import type {
   Run,
   RunNode,
   SetupEvent,
+  TerminalBlock,
   Thread,
 } from "../generated/protocol.ts";
 
@@ -28,6 +29,10 @@ export interface ThreadRuntimeView {
   handoffsByRun: Record<string, HandoffReceipt>;
   /** Streaming Magpie setup logs keyed by `agent_id`. */
   setupLogsByAgent: Record<string, SetupEvent[]>;
+  /** OSC-133 terminal blocks ordered oldest -> newest. */
+  terminalBlocks: TerminalBlock[];
+  /** Live streaming terminal chunks keyed by `block_id`. */
+  terminalBuffers: Record<string, string>;
 }
 
 export function createEmptyRuntimeView(): ThreadRuntimeView {
@@ -44,6 +49,8 @@ export function createEmptyRuntimeView(): ThreadRuntimeView {
     streamingBuffers: {},
     handoffsByRun: {},
     setupLogsByAgent: {},
+    terminalBlocks: [],
+    terminalBuffers: {},
   };
 }
 
@@ -161,6 +168,29 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
           ...state.setupLogsByAgent,
           [push.data.agent_id]: next,
         },
+      };
+    }
+
+    case "terminal_output": {
+      const prev = state.terminalBuffers[push.data.block_id] ?? "";
+      return {
+        ...state,
+        terminalBuffers: {
+          ...state.terminalBuffers,
+          [push.data.block_id]: prev + push.data.chunk,
+        },
+      };
+    }
+
+    case "terminal_block_updated": {
+      const nextBuffers = { ...state.terminalBuffers };
+      if (!push.data.running) {
+        delete nextBuffers[push.data.id];
+      }
+      return {
+        ...state,
+        terminalBlocks: upsertById(state.terminalBlocks, push.data),
+        terminalBuffers: nextBuffers,
       };
     }
   }
