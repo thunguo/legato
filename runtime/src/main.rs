@@ -37,6 +37,8 @@ const USAGE: &str = r#"Legato Runtime · 本机会话
   serve | status | stop                  独立工作进程、查询、停止接收并等待完成
   once                                   处理一项任务后退出，与 serve 互斥
   events <任务ID> [上次事件ID]            读取增量事件
+  live <会话ID> text [游标] | live <会话ID> tool
+                                     当前文字增量，或最近一次工具调用
   inbox | answer <请求ID> <答案|->        待答问题，多项用 JSON 对象
   cancel <任务ID> | release <会话ID>     请求停止或恢复非预排队列
   reset <会话ID> codex|claude            解除本地绑定，保留会话原文
@@ -192,6 +194,11 @@ fn run() -> Result<Option<Value>> {
         }
         ["events", id] => store.events(id.parse()?, 0)?,
         ["events", id, after] => store.events(id.parse()?, after.parse()?)?,
+        ["live", sid, "text"] => legato_runtime::live::text(&store.db, sid.parse()?, 0)?,
+        ["live", sid, "text", after] => {
+            legato_runtime::live::text(&store.db, sid.parse()?, after.parse()?)?
+        }
+        ["live", sid, "tool"] => legato_runtime::live::tool(&store.db, sid.parse()?)?,
         ["inbox"] => store.inbox()?,
         ["answer", id, value] => store.answer(id.parse()?, &payload(value)?)?,
         ["cancel", id] => store.cancel(id.parse()?)?,
