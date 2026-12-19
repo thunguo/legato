@@ -16,7 +16,7 @@ test("native default has one short label and preserves a real effort",()=>{
 
 const team:Instance[]=[
   {harness:"codex",model:"",effort:"",access:"ask"},
-  {harness:"claude",model:"s",effort:"",access:"read",profile:"review"},
+  {harness:"claude",model:"s",effort:"",access:"read"},
   {harness:"codex",model:"b",effort:"low",access:"read"}
 ];
 
@@ -43,7 +43,6 @@ test("bulk effort respects each model, including two instances of the same harne
   expect(group.members.map(m=>m.effort).join()).toBe("high,high,low");
   expect(group.members[0].model).toBe("");
   expect(group.members[0].access).toBe("ask");
-  expect(group.members[1].profile).toBe("review");
   expect(tuneLevel(group.members[1],"max",catalog).effort).toBe("max");
   expect(group.members[0].effort).toBe("high");
   expect(team[0].effort).toBe("");
@@ -94,10 +93,9 @@ test("suggestion boundaries preserve suffixes and favor exact words",()=>{
 });
 
 import {mergeMaterials,revisionPrefs,draftAccess} from "./workbench";
-test("revisions keep read-only, plan and profile, without repeating write grants",()=>{
-  const opts={profile:"review",model:"a",effort:"high",access:"read" as const};
+test("revisions keep read-only and plan, without repeating write grants",()=>{
+  const opts={model:"a",effort:"high",access:"read" as const};
   const prefs=revisionPrefs("codex",false,true,opts);
-  expect(prefs.profile).toBe("review");
   expect(prefs.access).toBe("read");
   expect(prefs.model).toBe("a");
   expect(prefs.effort).toBe("high");

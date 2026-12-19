@@ -9,7 +9,7 @@ function openWithPicker(pick:()=>string|null|Error,session=0){
       }
       const {op,action}=JSON.parse(input);
       if(action==="loadUI"&&session)return JSON.stringify({data:{session,project:null,side:true,texts:{[session]:"原会话草稿"}}});
-      if(action==="choices")return JSON.stringify({data:{profiles:[],skills:[]}});
+      if(action==="choices")return JSON.stringify({data:{skills:[]}});
       return JSON.stringify({data:op==="defaults"?"read":null});
     }}
   }});

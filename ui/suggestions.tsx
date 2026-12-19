@@ -3,7 +3,7 @@ import { Button as ActionButton } from "nsh-longbridge";
 
 import { linkedSignal, View, Text, signal, computed, effect, keymap } from "nsh";
 import {type Client,request,nameOf} from "./client";
-import {matchScore,seatAlias,seatChoices,triggerWord} from "./workbench";
+import {matchScore,seatChoices,triggerWord} from "./workbench";
 import type {ComposerWord} from "./composerText";
 import {References} from "./references";
 import { muted, text, theme as t, row, singleLine } from "./common";
@@ -106,14 +106,6 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
           replace(seat.token);
           if(seat.model)c.tuneSeat(seat.harness,seat.n,{model:seat.model,once:false});
         },seat.key);
-      }
-      for(const profile of c.profiles()){
-        const alias=seatAlias(profile.target,nameOf(profile.target));
-        add(nameOf(profile.target)+" · "+profile.name,"执行者配置",()=>{
-          replace("@"+alias+" ");
-          c.tuneSeat(profile.target,1,{model:profile.model,effort:profile.effort,once:false});
-          if(c.target()===profile.target)c.useProfile(profile);
-        },profile.name+" "+alias);
       }
     }
     return rows.sort((a,b)=>a.score-b.score).slice(0,24);

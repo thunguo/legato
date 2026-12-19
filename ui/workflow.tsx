@@ -101,16 +101,11 @@ function Actor(p:{c:Client;m:Partial<Instance>&{harness:string};apply:(x:Partial
  return <View style={{gap:6}}>
    <View style={{...row,gap:4,flexWrap:"wrap"}}>
      <Each of={p.c.choices()}>{h=>
-       <Tool compact label={nameOf(h())} on={p.m.harness===h()} action={()=>p.apply({harness:h(),profile:"",model:"",effort:""})}/>
+       <Tool compact label={nameOf(h())} on={p.m.harness===h()} action={()=>p.apply({harness:h(),model:"",effort:""})}/>
      }</Each>
      <If when={p.access}><Tool compact label={p.m.access==="ask"?"写前询问":"只读"} on={p.m.access==="ask"} action={()=>p.apply({access:p.m.access==="ask"?"read":"ask"})}/></If>
      <Selector choice id="node-effort" label={p.m.effort||"推理强度"} options={()=>["","low","medium","high","xhigh","max"].map(effort=>({label:effort||"默认",checked:effort===(p.m.effort||""),onSelect:()=>p.apply({effort})}))}/>
    </View>
-   <If when={p.c.profiles().length}>
-    <View style={{...row,gap:4,flexWrap:"wrap"}}>
-     <Each of={p.c.profiles()}>{v=><Tool compact label={v().name} on={p.m.profile===v().name} action={()=>p.apply(p.m.profile===v().name?{profile:"",model:"",effort:""}:{harness:v().target,profile:v().name,model:v().model,effort:v().effort})}/>}</Each>
-    </View>
-   </If>
    <FormEntry blur value={p.m.model||""} placeholder="默认模型 · 可填写本机模型 ID" change={model=>p.apply({model})}/>
  </View>;
 }

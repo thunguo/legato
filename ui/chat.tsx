@@ -647,7 +647,7 @@ function Conversation(p:Props) {
               </TurnActions>
               <If when={c.expanded()[turn().turn]}>
                 <View style={{gap:8,padding:12,borderRadius:radii.sheet,backgroundColor:t().fill}}>
-                  <Text style={{...muted(12),lineHeight:20}}>{[turn().options.profile,turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
+                  <Text style={{...muted(12),lineHeight:20}}>{[turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
                   <If when={turn().codex}>{info=><CodexTime info={info()}/>}</If>
               <If when={c.cwd()&&turn().state==="done"&&!turn().written&&!turn().checks&&!turn().assessment}>
                   <Button label="设定验收标准" id={"criteria-"+turn().turn} action={()=>c.openResult(turn().turn,"验收")}/>

@@ -16,7 +16,7 @@ for(const prompt of ["每天跑测试为什么这么慢？","请审查 #123 和 
         calls.push([op,harness,text].join("|"));
         return JSON.stringify({error:"synthetic stop"});
       }
-      const data=op==="snapshot"?snapshot:action==="choices"?{profiles:[],skills:[]}:op==="defaults"?"read":null;
+      const data=op==="snapshot"?snapshot:action==="choices"?{skills:[]}:op==="defaults"?"read":null;
       return JSON.stringify({data});
     }}
   }});
@@ -43,7 +43,7 @@ test("editing the composer drops a delayed proposal without saving it",async()=>
         return JSON.stringify({data:finished?{state:"done",draft:{kind:"memory",scope:"user",body:"stale"}}:{state:"running"}});
       }
       if(op==="send"||action==="save"||action==="add")writes.push(op);
-      const data=op==="snapshot"?snapshot:action==="choices"?{profiles:[],skills:[]}:op==="defaults"?"read":null;
+      const data=op==="snapshot"?snapshot:action==="choices"?{skills:[]}:op==="defaults"?"read":null;
       return JSON.stringify({data});
     }}
  }});

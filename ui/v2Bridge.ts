@@ -1518,7 +1518,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     await ensureBootstrapped();
     const action = String(args.action ?? "");
     if (action === "choices") {
-      return { profiles: [], skills: [], mentions: [] } as unknown as T;
+      return { skills: [], mentions: [] } as unknown as T;
     }
     if (action === "settings") {
       const readyId = uiHarnessId(
@@ -1526,7 +1526,6 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       );
       const doc = {
         extensions: [],
-        profiles: [],
         rules: [],
         preferred: readyId,
         classifier: "",

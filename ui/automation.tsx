@@ -12,7 +12,7 @@ import {type Graph,kinds} from "./flow";
 import { Button, Icon, row, theme as t, text, muted, Empty } from "./common";
 
 type Trigger="manual"|"daily"|"weekly"|"interval"|"git"|"files";
-export type Spec={profile?:string;includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
+export type Spec={includePatch?:boolean;name:string;prompt:string;harness:Harness;cwd:string;trigger:Trigger;day:number;minutes:number;time:string;watch:string;
   policy:"merge"|"each"|"skip";memory:string;carry:boolean;parallel:boolean;syncMemory:boolean;
   team:Harness[];mode:"compare"|"talk";graph?:Graph|null;commands:string[];dirs:string[];access:"read"|"ask"|"scope"};
 type Rule={id:number;undoMemory?:number;rev:number;spec:Spec;enabled:number;active:number;count:number;last?:State;waiting:number;next?:number;problem?:string};
@@ -34,7 +34,7 @@ const format=(ts?:number)=>{
  return (d.getMonth()+1)+" 月 "+d.getDate()+" 日  "+z(d.getHours())+":"+z(d.getMinutes());
 };
 const timeline=(d:Spec)=>d.trigger==="daily"?"每天 "+d.time:d.trigger==="weekly"?"每周"+day[d.day]+" "+d.time:d.trigger==="interval"?"每 "+d.minutes+" 分钟":when[d.trigger];
-const target=(d:Spec)=>d.graph?"工作流 · "+d.graph.nodes.length+" 个节点":d.team?.length?d.team.map(nameOf).join(" / "):d.profile||nameOf(d.harness);
+const target=(d:Spec)=>d.graph?"工作流 · "+d.graph.nodes.length+" 个节点":d.team?.length?d.team.map(nameOf).join(" / "):nameOf(d.harness);
 const status=(r:Rule)=>r.problem?"监听异常":r.active?(r.last==="waiting"?"等待处理":r.active+" 次运行中"):!r.enabled?"已暂停":r.last?states[r.last]:"等待触发";
 const triggerText=(e:Cause)=>e.kind==="git"?"提交 "+e.commit?.slice(0,9):e.kind==="files"?"文件变化 · "+e.paths?.join("、"):e.kind==="manual"?"手动运行":(e.count||1)>1?"合并 "+e.count+" 个时点":"定时运行";
 const width=()=>({width:"100%",maxWidth:802,alignSelf:"center",gap:16} as const);
@@ -275,15 +275,10 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
      <View style={{gap:9}}>
       <FormEntry label="任务描述" id="auto-prompt" height={90} value={d().prompt} placeholder="每天九点用 Codex 审查代码变更，跟进昨天的问题…" change={v=>patch({prompt:v})}/>
       <If when={!d().team.length&&!d().graph}><View style={wrap}>
-       <Each of={c.choices()}>{h=><Chip label={nameOf(h())} id={"auto-"+h()} on={h()===d().harness} action={()=>patch({harness:h(),profile:""})}/>}</Each>
+       <Each of={c.choices()}>{h=><Chip label={nameOf(h())} id={"auto-"+h()} on={h()===d().harness} action={()=>patch({harness:h()})}/>}</Each>
        <View style={flex}/>
        <Button id="rule-plan" label={busy()?"正在拟定…":"用 "+nameOf(d().harness)+" 拟定规则"} disabled={busy()||c.pending()||!d().prompt.trim()} action={plan}/>
       </View></If>
-      <If when={!d().team?.length&&!d().graph&&d().cwd===(c.cwd()||"")&&c.profiles().length}>
-       <View style={wrap}>
-        <Each of={c.profiles()}>{v=><Chip label={v().name} on={d().profile===v().name} action={()=>patch({profile:d().profile===v().name?"":v().name,harness:v().target})}/>}</Each>
-       </View>
-      </If>
       <If when={!d().team.length&&!d().graph}><Help value="拟定会调用所选执行者，可能消耗额度。"/></If>
       <FormEntry label="名称" id="auto-name" value={d().name} placeholder="每日代码审查" change={v=>patch({name:v})}/>
       <View style={wrap}><Label title="项目"/><Text style={{...muted(13),flex:1,numberOfLines:1}}>{d().cwd||"独立会话"}</Text>
@@ -302,7 +297,7 @@ function Editor(p:Props&{r?:Rule;back:()=>void;done:(id:number)=>void}){
       </View>
       <If when={!d().graph&&d().team.length}>
        <View style={wrap}>
-        <Each of={d().team} key="index">{(member,i)=><Chip on label={nameOf(member())+" ×"} action={()=>patch(d().team.length<=2?{harness:d().team[1-i()],team:[],profile:""}:{team:d().team.filter((_,k)=>k!==i())})}/>}</Each>
+        <Each of={d().team} key="index">{(member,i)=><Chip on label={nameOf(member())+" ×"} action={()=>patch(d().team.length<=2?{harness:d().team[1-i()],team:[]}:{team:d().team.filter((_,k)=>k!==i())})}/>}</Each>
         <If when={d().team.length<4}><Each of={c.agents()}>{h=><Button label={"+ "+nameOf(h())} action={()=>patch({team:[...d().team,h()]})}/>}</Each></If>
        </View>
       </If>

@@ -36,7 +36,7 @@ export function Versions(p:{c:Client;turn:Turn}){
  }
  const prefs=computed(()=>c.multi()
    ?revisionPrefs(p.turn.harness,!!p.turn.plan_mode,!!c.cwd(),p.turn.options)
-   :revisionPrefs(c.target(),c.choice().plan,!!c.cwd(),{...c.config(),profile:c.profile(),access:c.access()}));
+   :revisionPrefs(c.target(),c.choice().plan,!!c.cwd(),{...c.config(),access:c.access()}));
  function submit(){
    const text=current()?.text||"",harness=prefs().harness;
    if(!text.trim()||c.pending())return;
@@ -82,7 +82,7 @@ export function Versions(p:{c:Client;turn:Turn}){
         <Button label={attachments()?"附带原始快照与图片":"不附带原始快照与图片"} action={()=>attachments.set(!attachments())}/>
        </If>
        <View style={{...row,gap:6}}>
-         <Text style={{...muted(),flex:1}}>发给 {prefs().profile||nameOf(prefs().harness)} · {prefs().plan?"计划 · ":""}{accessName[prefs().access]}</Text>
+         <Text style={{...muted(),flex:1}}>发给 {nameOf(prefs().harness)} · {prefs().plan?"计划 · ":""}{accessName[prefs().access]}</Text>
          <Button id="edit-cancel" label="取消" action={()=>c.editing.set(null)}/>
          <Button id="edit-submit" primary disabled={!e().text.trim()||c.pending()} label="发送新版本" action={submit}/>
        </View>

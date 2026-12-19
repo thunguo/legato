@@ -5,7 +5,7 @@ import {PageHeading} from "./surfaces";
 import {AgentChecks,AgentRow,Quiet} from "./agentChecks";
 import { View, Text, Scroll, signal, computed, effect, cleanup } from "nsh";
 
-import {type Client,type Profile,request,folderName,nameOf} from "./client";
+import {type Client,request,folderName,nameOf} from "./client";
 import {tr} from "./i18n/index.ts";
 import {v2ProbeAgents} from "./v2Bridge";
 import { Button, Icon, row, text, muted, theme as t } from "./common";
@@ -14,13 +14,13 @@ type Props={c:Client};
 type Extension={name:string;kind:"skill"|"mcp";targets:string[];on:boolean;path:string;args:string[]};
 type Source={enabled?:boolean;program?:string;name:string;kind:string;origin:string;path:string;scope?:string};
 type Rule={name:string;keyword:string;target:string};
-type Config={extensions:Extension[];profiles:Profile[];rules:Rule[];preferred:string;classifier:string;fallback:string};
+type Config={extensions:Extension[];rules:Rule[];preferred:string;classifier:string;fallback:string};
 type Settings={native:Source[];config:{doc:Config;rev:number;undo:number};effective:{doc:Config}};
 type Change={op:string;name?:string;targets?:string[];target?:string;path?:string;args?:string[];model?:string;effort?:string;access?:string;prompt?:string;toggle?:boolean;remove?:boolean;preferred?:string;classifier?:string;fallback?:string;allowFallback?:boolean;only?:string[];place?:string;origin?:string;replace?:boolean};
 type Preview={op:string;change:Change;rev:number;scope:string;skill?:string;on?:boolean;conflicts:string[];before?:Extension;restore?:Config;dest?:string};
 const wrap={...row,gap:7,flexWrap:"wrap"} as const;
 const line=()=>({gap:8,paddingVertical:13,borderBottomWidth:1,borderColor:t().line});
-const names:Record<string,string>={rule:"路由规则",skill:"Skill",mcp:"MCP",profile:"执行者配置",routing:"自动路由",undo:"撤销上次修改","install-native":"安装到技能目录","remove-native":"卸载技能"};
+const names:Record<string,string>={rule:"路由规则",skill:"Skill",mcp:"MCP",routing:"自动路由",undo:"撤销上次修改","install-native":"安装到技能目录","remove-native":"卸载技能"};
 const skillOrder=["codex","claude","opencode","antigravity","kimi","pi","dsh","共享"];
 const originName=(id:string)=>id==="共享"?"共享":nameOf(id);
 function SkillCatalog(p:{c:Client;root:string;settings:Settings;origin:string;setOrigin:(id:string)=>void;open:(op:string,v?:Partial<Change>)=>void;check:(v:Change)=>void;reset:()=>void}){
@@ -156,7 +156,7 @@ function AgentList(p:Props&{open:(id:string)=>void}){
 }
 function summary(v:Change){
  if(v.op==="routing")return "首选 "+(nameOf(v.preferred||"")||"无")+"　分类 "+(nameOf(v.classifier||"")||"关闭")+"　备用 "+(nameOf(v.fallback||"")||"关闭");
- return [v.name,v.op==="profile"||v.op==="rule"?nameOf(v.target||""):"",v.args?.join(" "),v.prompt,v.model,v.access==="ask"?"询问":"",v.only?.join("、")].filter(Boolean).join(" · ");
+ return [v.name,v.op==="rule"?nameOf(v.target||""):"",v.args?.join(" "),v.prompt,v.model,v.access==="ask"?"询问":"",v.only?.join("、")].filter(Boolean).join(" · ");
 }
 function Manage(p:Props&{tab:string;root:string}){
  const {c}=p,info=signal<Settings|null>(null),form=signal(""),change=signal<Change>({op:""}),preview=signal<Preview|null>(null);
@@ -171,7 +171,7 @@ function Manage(p:Props&{tab:string;root:string}){
  function open(op:string,v:Partial<Change>={}){
   const doc=info()?.effective.doc;
   const current=c.target()==="auto"||op==="mcp"&&c.target()==="pi"?"codex":c.target();
-  change.set({op,targets:op==="skill"||op==="mcp"?[current]:undefined,target:op==="profile"||op==="rule"?current:undefined,access:"read",args:[],preferred:doc?.preferred,classifier:doc?.classifier,fallback:doc?.fallback,...v});
+  change.set({op,targets:op==="skill"||op==="mcp"?[current]:undefined,target:op==="rule"?current:undefined,access:"read",args:[],preferred:doc?.preferred,classifier:doc?.classifier,fallback:doc?.fallback,...v});
   form.set(op);preview.set(null);
  }
  const origin=signal("");
@@ -186,15 +186,15 @@ function Manage(p:Props&{tab:string;root:string}){
   const v=preview();if(!v)return;
   void c.act("hub",{action:"apply",change:v.change,preview:v,cwd:p.root,confirm:true},reset)
  }
- const newOp=()=>p.tab==="执行者配置"?"profile":p.tab==="自动路由"?"rule":"skill";
- const rows=()=>newOp()==="rule"?data().rules:newOp()==="profile"?data().profiles:data().extensions;
+ const newOp=()=>p.tab==="自动路由"?"rule":"skill";
+ const rows=()=>newOp()==="rule"?data().rules:data().extensions;
  return <View style={{gap:14}}>
   <View style={wrap}>
    <Text style={{...text(16,600),flex:1}}>{p.tab}</Text>
    <If when={info()?.config.undo}><Chip id="hub-undo" label="撤销上次修改" action={()=>check({op:"undo"})}/></If>
    <If when={newOp()==="skill"}><Button id="new-mcp" label="添加 MCP" action={()=>open("mcp")}/></If>
    <If when={newOp()==="rule"}><Button id="route-settings" label="路由偏好" action={()=>open("routing")}/></If>
-   <Button id={"new-"+newOp()} icon="plus" label={newOp()==="skill"?"安装技能":newOp()==="rule"?"添加规则":"新建配置"} action={()=>open(newOp(),newOp()==="skill"?{place:"native",origin:origin()||"codex"}:{})}/>
+   <Button id={"new-"+newOp()} icon="plus" label={newOp()==="skill"?"安装技能":"添加规则"} action={()=>open(newOp(),newOp()==="skill"?{place:"native",origin:origin()||"codex"}:{})}/>
   </View>
   <If when={preview()}>{v=>
     <View style={{...line(),gap:10}}>
@@ -209,7 +209,7 @@ function Manage(p:Props&{tab:string;root:string}){
      }</Each>
      <If when={v().before}><Help value={"原配置 · "+(v().before?.targets?.map(nameOf).join("、")||"仅替换本条")}/></If>
      <If when={v().skill}><Scroll style={{maxHeight:184,borderRadius:radii.field,backgroundColor:t().fill}} contentStyle={{padding:12}}><Text style={{...text(13,400,t().copy),lineHeight:20}}>{v().skill}</Text></Scroll></If>
-     <If when={v().restore}><Help value={"恢复到上次修改之前 · "+[...v().restore!.profiles,...(v().restore!.rules||[]),...v().restore!.extensions].map(x=>x.name).join("、")}/></If>
+     <If when={v().restore}><Help value={"恢复到上次修改之前 · "+[...(v().restore!.rules||[]),...v().restore!.extensions].map(x=>x.name).join("、")}/></If>
      <Each of={v().conflicts}>{x=><Text style={text(13,500,t().warning)}>{x()}</Text>}</Each>
      <Help value={v().op==="remove-native"?"将删除上面的技能目录，不能撤销。":v().op==="install-native"?"写入该执行者自己的技能目录。":"仅更新 Legato 内的分配。不会覆盖或删除原生配置文件。"}/>
      <If when={v().dest}><Help value={v().dest||""}/></If>
@@ -257,15 +257,6 @@ function Manage(p:Props&{tab:string;root:string}){
         }</Each></View>
        </If>
       </If>
-      <If when={form()==="profile"}>
-       <FormEntry id="profile-prompt" height={78} placeholder="此配置的工作要求" value={change().prompt||""} change={prompt=>patch({prompt})}/>
-       <FormEntry id="profile-model" placeholder="可选模型 ID，留空使用原生默认值" value={change().model||""} change={model=>patch({model})}/>
-       <If when={["codex","claude"].includes(change().target||"")}><View style={wrap}><Each of={["","low","medium","high","xhigh","max"]}>{e=><Chip label={e()||"默认强度"} on={(change().effort||"")===e()} action={()=>patch({effort:e()})}/>}</Each></View></If>
-       <View style={wrap}><Each of={change().target==="pi"?["read"]:["read","ask"]}>{k=><Chip label={k()==="read"?"只读":"写入前询问"} on={change().access===k()} action={()=>patch({access:k()})}/>}</Each></View>
-       <View style={wrap}><Chip label="全部已分配扩展" on={!change().only} action={()=>patch({only:undefined})}/>
-        <Each of={info()?.effective.doc.extensions.filter(x=>x.targets.includes(change().target||""))||[]}>{e=><Chip label={e().name} on={change().only?.includes(e().name)} action={()=>patch({only:toggle(change().only||[],e().name)})}/>}</Each>
-       </View>
-      </If>
     </If>
     <View style={wrap}><Button id="hub-preview" label="预览变更" primary disabled={working()} action={()=>check(change())}/><Chip label="取消" action={reset}/></View>
    </View>
@@ -278,15 +269,16 @@ function Manage(p:Props&{tab:string;root:string}){
     </If>
     <If when={newOp()!=="skill"&&!rows().length}><Help value={"当前范围没有"+p.tab+"。"+(p.root?"未配置的选项沿用全局设置。":"")}/></If>
     <If when={newOp()!=="skill"}>
-    <Each of={rows() as (Profile|Extension|Rule)[]}>{x=>{
-     const entry=()=>x() as Extension&Profile;
+    <Each of={rows() as (Extension|Rule)[]}>{x=>{
+     const entry=()=>x() as Partial<Extension>&Partial<Rule>&{name:string};
      const op=()=>entry().kind||newOp();
+     const targetLabel=()=>entry().targets?.map(nameOf).join("、")||(entry().target?nameOf(entry().target||""):"");
      return <View style={line()}>
       <View style={wrap}>
        <Text style={{...text(14,560),flex:1}}>{x().name}</Text>
        <Chip label="编辑" action={()=>open(op(),{...entry()})}/><Chip label="移除" action={()=>check({op:op(),name:x().name,remove:true})}/>
       </View>
-      <Help value={[names[op()],entry().targets?.map(nameOf).join("、")||nameOf(entry().target),entry().model,entry().path].filter(Boolean).join(" · ")}/>
+      <Help value={[names[op()],targetLabel(),entry().path].filter(Boolean).join(" · ")}/>
      </View>;
     }}</Each>
     </If>

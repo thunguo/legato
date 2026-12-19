@@ -5,14 +5,14 @@ import { Button, quiet as reduceMotion, fadeOut, Icon, row, center, text, muted,
 import { searchText } from "./formControls";
 import { linkedSignal, View, Text, Scroll, Overlay, signal, computed, effect, cleanup, untracked, batch, windowSize, keymap, type MouseEvent, type ViewRef, type LayoutAnimationAnimation } from "nsh";
 
-import { type Client, type Instance, type Profile, letter, nameOf, accessName } from "./client";
+import { type Client, type Instance, letter, nameOf, accessName } from "./client";
 import { tr } from "./i18n/index.ts";
 
 import { SheetShield } from "./surfaces";
 import { AgentMark } from "./agentMark";
 import { effortOrder, groupTune, levelName, modelFor, modelSummary } from "./workbench";
 
-type Pane="models"|"profiles"|"bulk"|"mode";
+type Pane="models"|"bulk"|"mode";
 type Trigger="target"|"models";
 
 const cell={...row,height:26,paddingHorizontal:7,borderRadius:radii.inner,gap:6};
@@ -80,13 +80,12 @@ export function composerPicker(c:Client,focus:()=>void){
   });
   const levels=computed(()=>bulk()?keys():selected()?.levels||[]);
   const hasLevel=()=>bulk()||!!rows().length&&levels().length>0;
-  const isProfile=()=>pane()==="profiles";
   const recipients=computed(()=>c.recipients());
   const memberName=(x:Instance,i:number)=>{
     const same=picked().filter(v=>v.harness===x.harness);
     return nameOf(x.harness)+(same.length>1?" "+picked().slice(0,i+1).filter(v=>v.harness===x.harness).length:"");
   };
-  const description=(x:Instance,i:number)=>[memberName(x,i),x.profile,modelSummary([x],c.catalog()),c.cwd()?accessName[x.access]:""].filter(Boolean).join(" · ");
+  const description=(x:Instance,i:number)=>[memberName(x,i),modelSummary([x],c.catalog()),c.cwd()?accessName[x.access]:""].filter(Boolean).join(" · ");
   const allNames=()=>recipients().map(description).join("\n");
   const teamTitle=computed(()=>{
     if(c.inDiscussion())return "插话";
@@ -135,7 +134,7 @@ export function composerPicker(c:Client,focus:()=>void){
       if(!wide())switchTrigger("target");
     }else{
       if(hovered()!=="models")hovered.set("models");
-      if(wide()&&!multiple()&&!isProfile()&&!choosingMode())switchTrigger("models");
+      if(wide()&&!multiple()&&!choosingMode())switchTrigger("models");
     }
   }
 
@@ -265,7 +264,7 @@ export function composerPicker(c:Client,focus:()=>void){
     if(c.pending()||session!==c.importScope())return;
     c.explicit.set(true);
     if(c.multi()&&picked().some(x=>x.harness===id))c.applyRecipients([picked().find(x=>x.harness===id)!]);
-    else if(c.target()!==id||c.multi()||c.profile())c.select(id);
+    else if(c.target()!==id||c.multi())c.select(id);
     dismiss();
   }
   const conflict=signal(false);
@@ -301,11 +300,6 @@ export function composerPicker(c:Client,focus:()=>void){
       if(modeChanged()&&!c.inDiscussion())c.mode.set(mode());
     });
     dismiss(restore);
-  }
-  function chooseProfile(v:Profile){
-    if(c.pending()||session!==c.importScope())return;
-    if(adding())add({...c.newRecipient(v.target),profile:v.name,model:v.model||"",effort:v.effort||"",access:v.access==="full"?"ask":v.access});
-    else{c.useProfile(v);dismiss()}
   }
   function commit(id:string,level:string){
     if(c.pending()||session!==c.importScope())return;
@@ -347,7 +341,7 @@ export function composerPicker(c:Client,focus:()=>void){
   }
   function cancel(){
     if(searching()){clearSearch();return}
-    if(adding()||isProfile()||bulk()){adding.set(false);resetPreview();return}
+    if(adding()||bulk()){adding.set(false);resetPreview();return}
     dismiss();
   }
 
@@ -376,7 +370,7 @@ export function composerPicker(c:Client,focus:()=>void){
           <View style={{...row,flexShrink:1,gap:6}}>
             <Mark id={c.target()}/>
             <If when={c.chatWidth()>395||c.target()==="auto"}>
-              <Text style={{...text(12.5,500,t().ink),flexShrink:1,numberOfLines:1}}>{nameOf(c.target())}{c.profile()?" "+c.profile():""}</Text>
+              <Text style={{...text(12.5,500,t().ink),flexShrink:1,numberOfLines:1}}>{nameOf(c.target())}</Text>
             </If>
           </View>
         }>
@@ -433,7 +427,7 @@ export function composerPicker(c:Client,focus:()=>void){
               <If when={wide()||collapsing()}><HarnessList/></If>
             </View>
             <View style={{width:rightWidth(),flexShrink:0,flexDirection:"row"}}>
-              <If when={isProfile()||choosingMode()} else={
+              <If when={choosingMode()} else={
                 <If when={(adding()?!h():multiple()&&!active())||h()==="auto"} else={
                   <View style={{flex:1,flexDirection:"row"}}>
                     <If when={bulk()} else={<ModelList/>}><TeamSummary/></If>
@@ -445,7 +439,7 @@ export function composerPicker(c:Client,focus:()=>void){
                   </View>
                 </If>
               }>
-                <If when={choosingMode()} else={<Profiles/>}><ModeList/></If>
+                <ModeList/>
               </If>
             </View>
           </View>
@@ -456,7 +450,6 @@ export function composerPicker(c:Client,focus:()=>void){
 
   function HarnessList(){
     const full=()=>picked().length>=4;
-    const showProfiles=()=>{if(!isProfile())resetPreview("profiles")};
     const showBulk=()=>resetPreview("bulk");
     const showMode=()=>resetPreview("mode");
     const back=()=>{adding.set(false);resetPreview()};
@@ -519,7 +512,7 @@ export function composerPicker(c:Client,focus:()=>void){
       }>
         <Scroll style={{flex:1}} contentStyle={{gap:1}}>
           <Each of={c.agents()} key={id=>id}>{id=>{
-            const activeAgent=()=>!isProfile()&&h()===id();
+            const activeAgent=()=>h()===id();
             return <ActionButton variant="ghost" size="sm" ref={v=>refs.set("pick-"+id(),v)} testID={(adding()?"add-":"pick-")+id()} accessibilityLabel={nameOf(id())} tooltip={c.unavailable(id())||undefined} disabled={adding()&&!!c.unavailable(id())} onMouseEnter={()=>afterMove(()=>inspect(id()))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="pick-"+id();inspect(id())}}
               onPress={e=>{if(adding())add(c.newRecipient(id()));else if(e.pointerType!=="mouse")selectTarget(id())}}
               style={[actionLayout.row, {...cell,opacity:c.unavailable(id())?0.5:1,backgroundColor:activeAgent()?t().raised:undefined}]}
@@ -530,41 +523,35 @@ export function composerPicker(c:Client,focus:()=>void){
           }}</Each>
         </Scroll>
       </If>
-      <View style={{borderTopWidth:1,borderColor:t().line,paddingTop:3,marginTop:3,gap:1}}>
-        <If when={!multiple()||adding()} else={
-          <View style={{gap:1}}>
-            <If when={!c.inDiscussion()}>
-              <ActionButton variant="ghost" size="sm" testID="team-mode" onMouseEnter={()=>afterMove(showMode)} onMouseLeave={()=>clearTimeout(move)} onFocus={showMode}
-                onPress={e=>{if(e.pointerType!=="mouse")showMode()}} expanded={choosingMode()}
-                style={[actionLayout.row, {...cell,backgroundColor:choosingMode()?t().raised:undefined}]}
-                hoverStyle={{backgroundColor:choosingMode()?t().raised:t().hover}}>
-                <Text style={{...text(12,460,t().ink),...oneLine}}>模式</Text>
-                <Text style={muted(11.5)}>{mode()==="talk"?"讨论":"并行"}</Text><Icon name="chevron_right" size={11} color={t().muted}/>
+      <If when={!adding()}>
+        <View style={{borderTopWidth:1,borderColor:t().line,paddingTop:3,marginTop:3,gap:1}}>
+          <If when={!multiple()} else={
+            <View style={{gap:1}}>
+              <If when={!c.inDiscussion()}>
+                <ActionButton variant="ghost" size="sm" testID="team-mode" onMouseEnter={()=>afterMove(showMode)} onMouseLeave={()=>clearTimeout(move)} onFocus={showMode}
+                  onPress={e=>{if(e.pointerType!=="mouse")showMode()}} expanded={choosingMode()}
+                  style={[actionLayout.row, {...cell,backgroundColor:choosingMode()?t().raised:undefined}]}
+                  hoverStyle={{backgroundColor:choosingMode()?t().raised:t().hover}}>
+                  <Text style={{...text(12,460,t().ink),...oneLine}}>模式</Text>
+                  <Text style={muted(11.5)}>{mode()==="talk"?"讨论":"并行"}</Text><Icon name="chevron_right" size={11} color={t().muted}/>
+                </ActionButton>
+              </If>
+              <ActionButton variant="ghost" size="sm" testID="uniform" disabled={!keys().length} onMouseEnter={()=>{if(keys().length)afterMove(showBulk)}} onMouseLeave={()=>clearTimeout(move)} onFocus={showBulk}
+                onPress={e=>{if(e.pointerType!=="mouse")showBulk()}}
+                style={[actionLayout.row, {...cell,opacity:keys().length?1:.5,backgroundColor:bulk()?t().raised:undefined}]}
+                hoverStyle={{backgroundColor:bulk()?t().raised:t().hover}}>
+                <Text style={{...text(12,460,t().ink),...oneLine}}>统一强度</Text><Icon name="chevron_right" size={11} color={t().muted}/>
               </ActionButton>
-            </If>
-            <ActionButton variant="ghost" size="sm" testID="uniform" disabled={!keys().length} onMouseEnter={()=>{if(keys().length)afterMove(showBulk)}} onMouseLeave={()=>clearTimeout(move)} onFocus={showBulk}
-              onPress={e=>{if(e.pointerType!=="mouse")showBulk()}}
-              style={[actionLayout.row, {...cell,opacity:keys().length?1:.5,backgroundColor:bulk()?t().raised:undefined}]}
-              hoverStyle={{backgroundColor:bulk()?t().raised:t().hover}}>
-              <Text style={{...text(12,460,t().ink),...oneLine}}>统一强度</Text><Icon name="chevron_right" size={11} color={t().muted}/>
-            </ActionButton>
-          </View>
-        }>
-          <ActionButton variant="ghost" size="sm" testID="profiles" onMouseEnter={()=>afterMove(showProfiles)} onMouseLeave={()=>clearTimeout(move)} onFocus={showProfiles}
-            onPress={e=>{if(e.pointerType!=="mouse")showProfiles()}}
-            style={[actionLayout.row, {...cell,backgroundColor:isProfile()?t().raised:undefined}]}
-            hoverStyle={{backgroundColor:isProfile()?t().raised:t().hover}}>
-            <Icon name="sliders_horizontal" size={13} color={t().muted}/><Text style={{...text(12,460,t().ink),...oneLine}}>{tr("执行者配置","Agent Profiles")}</Text><Icon name="chevron_right" size={11} color={t().muted}/>
-          </ActionButton>
-          <If when={!adding()}>
+            </View>
+          }>
             <ActionButton variant="ghost" size="sm" ref={v=>refs.set("pick-auto",v)} testID="pick-auto" onFocus={()=>{cursor="pick-auto";inspect("auto")}} onMouseEnter={()=>afterMove(()=>inspect("auto"))} onMouseLeave={()=>clearTimeout(move)} onPress={()=>selectTarget("auto")}
-              style={[actionLayout.row, {...cell,backgroundColor:!isProfile()&&h()==="auto"?t().raised:undefined}]}
-              hoverStyle={{backgroundColor:!isProfile()&&h()==="auto"?t().raised:t().hover}}>
+              style={[actionLayout.row, {...cell,backgroundColor:h()==="auto"?t().raised:undefined}]}
+              hoverStyle={{backgroundColor:h()==="auto"?t().raised:t().hover}}>
               <Mark id="auto"/><Text style={text(12,460,t().ink)}>{tr("自动","Auto")}</Text>
             </ActionButton>
           </If>
-        </If>
-      </View>
+        </View>
+      </If>
     </View>
   }
 
@@ -671,37 +658,6 @@ export function composerPicker(c:Client,focus:()=>void){
           </Text>
         </View>
       }</Each>
-    </View>
-  }
-
-  function Profiles(){
-    const summary=(v:Profile)=>modelSummary([{...v,harness:v.target}],c.catalog());
-    const rows=computed(()=>c.profiles().filter(v=>[v.name,v.target,nameOf(v.target),v.model,summary(v)].join(" ").toLowerCase().includes(needle())));
-    const submit=()=>{const first=rows()[0];if(first)chooseProfile(first)};
-    return <View style={{flex:1,padding:4}}>
-      <SearchHeader label="执行者配置" submit={submit}/>
-      <Scroll style={{flex:1}} contentStyle={{gap:1}}>
-        <Each of={rows()} key={v=>v.name}>{v=>{
-          const selectedProfile=()=>!adding()&&v().name===c.profile();
-          return <ActionButton variant="ghost" size="sm" testID={"profile-"+v().name} disabled={adding()&&!!c.unavailable(v().target)} onPress={()=>chooseProfile(v())}
-            style={[actionLayout.row, {...cell,height:30,backgroundColor:selectedProfile()?t().hover:undefined}]}
-            hoverStyle={{backgroundColor:t().hover}}>
-            <Mark id={v().target}/>
-            <Text style={{...text(12,480,t().ink),...oneLine}}>{v().name}</Text>
-            <Text style={{...muted(11),maxWidth:136,numberOfLines:1}}>{summary(v())}</Text>
-            <If when={selectedProfile()}><Icon name="check" color={t().primary} size={13}/></If>
-          </ActionButton>;
-        }}</Each>
-        <If when={!rows().length}>
-          <Text style={{...muted(11.5),padding:7}}>{needle()?"没有匹配的配置":"暂无执行者配置"}</Text>
-        </If>
-      </Scroll>
-      <View style={{borderTopWidth:1,borderColor:t().line,paddingTop:3,marginTop:3}}>
-        <ActionButton variant="ghost" size="sm" testID="manage-profiles" onPress={()=>{dismiss(false);c.openSettings("执行者配置")}}
-      style={[actionLayout.row, cell]}>
-          <Icon name="settings" size={13}/><Text style={muted(12)}>管理执行者配置</Text>
-        </ActionButton>
-      </View>
     </View>
   }
   return Picker;

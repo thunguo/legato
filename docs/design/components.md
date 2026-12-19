@@ -258,7 +258,7 @@
 
 ## [ui/hub.tsx](../../ui/hub.tsx)
 
-执行者发现、配置、路由、技能及 MCP
+执行者发现、路由、技能及 MCP
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
@@ -266,7 +266,7 @@
 | [Help](../../ui/hub.tsx#L119) | — | 主题排版与布局 | 主界面 |
 | [Agents](../../ui/hub.tsx#L120) | — | AgentList、AgentChecks | 主界面 |
 | [AgentList](../../ui/hub.tsx#L127) | — | PageHeading、Quiet、FormEntry、Help、Button、QuietButton、AgentRow | 主界面 |
-| [Manage](../../ui/hub.tsx#L159) | Checkbox | QuietButton、Button、Help、Icon、FormEntry、SkillCatalog | 独立 · 备用派发同意框、模型及参数输入 |
+| [Manage](../../ui/hub.tsx#L159) | Checkbox | QuietButton、Button、Help、Icon、FormEntry、SkillCatalog | 独立 · 备用派发同意框、技能及 MCP 参数输入 |
 | [HubSection](../../ui/hub.tsx#L296) | — | QuietButton、Manage、Agents | 独立 · 设置页执行者与扩展区 |
 
 ## [ui/imageViewer.tsx](../../ui/imageViewer.tsx)
@@ -427,14 +427,13 @@
 | [Mark](../../ui/recipients.tsx#L28) | — | AgentMark、Icon | 路径、主界面 |
 | [composerPicker.Picker](../../ui/recipients.tsx#L312) | Button | Triggers、Icon | 路径、主界面 |
 | [composerPicker.Triggers](../../ui/recipients.tsx#L323) | Button | Mark、Icon、Models | 路径、主界面 |
-| [composerPicker.Models](../../ui/recipients.tsx#L352) | Button | Icon、SheetShield、HarnessList、ModelList、TeamSummary、Levels、Profiles、ModeList、Overlay | 路径、主界面 |
+| [composerPicker.Models](../../ui/recipients.tsx#L352) | Button | Icon、SheetShield、HarnessList、ModelList、TeamSummary、Levels、ModeList、Overlay | 路径、主界面 |
 | [composerPicker.HarnessList](../../ui/recipients.tsx#L391) | Button | Button、Icon、Mark | 路径、主界面 |
 | [composerPicker.ModeList](../../ui/recipients.tsx#L495) | Button | Icon | 路径、主界面 |
 | [composerPicker.SearchHeader](../../ui/recipients.tsx#L511) | Button、Input | Icon | 路径、主界面 |
 | [composerPicker.ModelList](../../ui/recipients.tsx#L532) | Button | SearchHeader、Icon | 路径、主界面 |
 | [composerPicker.Levels](../../ui/recipients.tsx#L558) | Button | Icon | 路径、主界面 |
 | [composerPicker.TeamSummary](../../ui/recipients.tsx#L578) | — | Mark | 路径 |
-| [composerPicker.Profiles](../../ui/recipients.tsx#L594) | Button | SearchHeader、Mark、Icon | 独立 · 配置搜索、选中和管理入口 |
 
 ## [ui/references.tsx](../../ui/references.tsx)
 

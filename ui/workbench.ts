@@ -208,7 +208,7 @@ export function draftAccess(a:Instance["access"]){
 // A retry or edited version is a new operation. Never carry over a write grant.
 export function revisionPrefs(harness:string,plan:boolean,project:boolean,options:Partial<Instance>){
   const readOnly=!project||plan||harness==="pi"||!options.access||options.access==="read";
-  return {harness,plan,model:options.model||"",effort:options.effort||"",profile:options.profile||"",
+  return {harness,plan,model:options.model||"",effort:options.effort||"",
     access:readOnly?"read" as const:"ask" as const};
 }
 
