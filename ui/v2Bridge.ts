@@ -1438,9 +1438,11 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     }
 
     const access = String(args.access ?? "ask");
+    // Plan mode is labelled read-only in the composer, so it must never reach a writable sandbox.
+    const planMode = args.plan === true;
     const defaultIso = v2DefaultIsolation();
     const isolation: IsolationMode =
-      access === "read"
+      access === "read" || planMode
         ? "read_only"
         : shape === "compare"
           ? "worktree_cow"
