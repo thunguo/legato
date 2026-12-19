@@ -56,6 +56,7 @@ import {
   updateAgentModel,
   updateAgentReasoningEffort,
 } from "./composerLogic.ts";
+import { PushEventBatcher } from "./deltaBatcher.ts";
 import { applyPushEvent, createEmptyRuntimeView } from "./pushReducer.ts";
 
 export type AppPage = "threads" | "approvals" | "rules" | "settings";
@@ -332,8 +333,16 @@ export function AppProviders(props: {
   const gitStatus = signal<GitStatusSummary | null>(null);
   const terminalOpen = signal(false);
 
+  const batcher = new PushEventBatcher((events) => {
+    let next = view();
+    for (const push of events) {
+      next = applyPushEvent(next, push);
+    }
+    view.set(next);
+  }, 32);
+
   const handlePush = (_seq: number, push: PushEvent) => {
-    view.set(applyPushEvent(view(), push));
+    batcher.enqueue(push);
   };
 
   async function loadThreadSnapshot(threadId: string): Promise<void> {
@@ -432,7 +441,10 @@ export function AppProviders(props: {
   }
 
   const unsubscribe = transport.subscribe(handlePush);
-  cleanup(unsubscribe);
+  cleanup(() => {
+    unsubscribe();
+    batcher.dispose();
+  });
   void bootstrap();
 
   const connectionStore: ConnectionStore = {

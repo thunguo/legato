@@ -37,6 +37,7 @@ mod desktop {
     use std::sync::{Arc, OnceLock};
 
     use futures_channel::oneshot;
+    use legato_daemon::client::UpgradeNegotiation;
     use legato_daemon::{DaemonClient, DaemonConfig, DaemonHandle, start_server};
     use legato_protocol::{ErrorCode, PushEvent, RpcError};
     use serde_json::{Value, json};
@@ -88,8 +89,29 @@ mod desktop {
         }
 
         let config = DaemonConfig::default_home();
+        let expected_version = env!("CARGO_PKG_VERSION");
+
         let client = match DaemonClient::connect(&config.socket_path).await {
-            Ok(c) => c,
+            Ok(existing) => match existing
+                .negotiate_or_drain_for_upgrade(
+                    &config.socket_path,
+                    "legato-desktop",
+                    expected_version,
+                )
+                .await?
+            {
+                UpgradeNegotiation::Ready(_) => existing,
+                UpgradeNegotiation::DrainedForRestart { .. } => {
+                    let mut emb_guard = st.embedded.lock().await;
+                    let handle = start_server(config.clone()).await.map_err(|err| {
+                        RpcError::new(ErrorCode::DaemonUnavailable, err.to_string())
+                    })?;
+                    *emb_guard = Some(handle);
+                    let fresh = DaemonClient::connect(&config.socket_path).await?;
+                    let _ = fresh.hello("legato-desktop", expected_version).await?;
+                    fresh
+                }
+            },
             Err(_) => {
                 // Start an in-process legatod server listening on the standard UDS socket
                 // so desktop UI always boots cleanly without manual daemon setup.
@@ -100,14 +122,12 @@ mod desktop {
                     })?;
                     *emb_guard = Some(handle);
                 }
-                DaemonClient::connect(&config.socket_path).await?
+                let fresh = DaemonClient::connect(&config.socket_path).await?;
+                let _ = fresh.hello("legato-desktop", expected_version).await?;
+                fresh
             }
         };
 
-        // Negotiate protocol version handshake immediately on connect.
-        let _ = client
-            .hello("legato-desktop", env!("CARGO_PKG_VERSION"))
-            .await?;
         let mut guard = st.client.lock().await;
         *guard = Some(client.clone());
         Ok(client)

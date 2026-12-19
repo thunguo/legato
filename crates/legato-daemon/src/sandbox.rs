@@ -108,6 +108,7 @@ pub fn list_safe_workspace_files(
     let mut builder = WalkBuilder::new(workspace_root);
     builder
         .hidden(false) // Let `.github/`, `.gitignore`, `.cargo/`, `.legato/` pass through
+        .require_git(false) // Respect `.gitignore` even in non-git folders & sandboxes
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)

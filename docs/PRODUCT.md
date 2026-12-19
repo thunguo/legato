@@ -2,23 +2,24 @@
 
 ## Six Core Concepts
 
-Legato v2 eliminates overlapping legacy concepts (`team`, `arena`, `forge`, `desk`, `pipeline`) in favor of six clear, composable concepts:
+Legato v2 distills multi-agent collaboration and software engineering into six clear concepts:
 
-1. **Workspace / Project**: Top-level directory or Git repository with explicit default isolation (`direct_snapshot`, `worktree_cow`, `read_only`).
-2. **Thread**: The single container for conversation history, runs, patches, and approvals.
-3. **Run (Polymorphic)**: One execution record whose shape adapts cleanly to the task:
-   - `single`: 1 agent focused answer
-   - `compare`: 2–4 agents running in parallel side-by-side
-   - `discuss`: 2–4 agents sharing perspectives followed by synthesis
-   - `dag`: Declarative YAML workflow composed strictly of 3 node kinds (`agent`, `command`, `gate`)
-4. **Patch & Verify**: Diff summary, inline review comments, verification logs, and apply/revert status in one focused workspace tab.
-5. **Approval Queue**: Unified 1-click inbox for permissions, questions, human DAG gates, and candidate picks — always tagged with human-readable `workspace_label` badges (never raw temporary folder paths).
-6. **Rules & Memory**: Scoped context (`global`, `project`, `thread`) categorized as `instruction`, `preference`, `decision`, or `fact`.
+1. **Workspace & Project**: Directory or Git repository with explicit default isolation (`direct_snapshot`, `worktree_cow`, `read_only`).
+2. **Thread**: The single linear timeline holding conversation messages, runs, handoff receipts, patches, and approvals.
+3. **Run (Polymorphic)**: One unified execution primitive covering all 4 modes:
+   - `single` — focused single-agent execution
+   - `compare` — 2–4 agents in isolated Worktrees/APFS CoW sandboxes preventing anchoring bias, seamlessly flowing into `run.cross_discuss`, `run.invite_agent`, and `run.fuse` (`adopt_candidate` / `mix_by_file` / `agent_synthesize`)
+   - `discuss` — multi-perspective collaboration with optional role tags, synthesis, and 1-click `rule.promote_from_run`
+   - `dag` — declarative 3-node-kind (`agent` / `command` / `gate`) parallel-layer workflows with bidirectional Canvas ↔ YAML editing and `.legato/workflows/*.yaml` Git sync
+4. **Patch & Verify**: Unified PR-grade diff review desk with Hunk-level keep/revert checkboxes, verification command runner, inline review comments + 1-click `Dispatch Fix`, sandbox-protected inline file editing, and 1-click jump to Cursor / VS Code / Zed / Finder.
+5. **Approval Queue**: Linear-grade keyboard-first unified inbox (`j/k`, `⌘↵`, `⇧⌘↵` approve similar in thread, `r`, `Esc`) showing clean `workspace_label` badges (never raw temp paths).
+6. **Rules & Memory**: 3-layer (`global | project | thread`) instructions, preferences, confirmed decisions, and facts coexisting automatically with repo `AGENTS.md` / `CLAUDE.md` and exposed via `legato_context` MCP.
 
-## Non-Negotiable UX Guarantees
+## Non-Negotiable UX & Engineering Guarantees
 
-- **Progressive Complexity**: `Calm Studio` keeps the canvas serene for everyday tasks; `Engineering ADE` reveals workspace badges, right-hand `Patch & Verify`, and `DAG / YAML` editing.
-- **Zero CLI Wall**: First launch auto-probes local CLIs (`claude`, `codex`, `agy`, `opencode`, `kimi`, `dsh`, `pi`) and offers an instant built-in streaming demo alongside copyable install/login commands.
-- **Click-First Composer**: Agent and model selection lives in a click/keyboard-accessible `Popover` (never hover-only). Plain Enter submits prose naturally without Chinese/English keyword regex hijacking, and code tokens (`#include`, `$PATH`, `@types/node`, emails) are never destructively chipified.
-- **Design Discipline**: Strict 4px spacing grid, 5 font sizes (`11/12/13/15/20`), 3 font weights (`400/500/600`), semantic `ui/theme.json` tokens, and Markdown rendering with clickable links and inline images enabled.
-- **Bilingual by Default**: Full `zh-CN` and `en-US` UI copy synchronized with `nsh-longbridge`'s translator and structured backend `ErrorCode` definitions.
+- **Progressive Disclosure**: `Calm Studio` stays serene for everyday users (hiding Git, Worktree, and Terminal chrome); `Engineering ADE` unlocks full developer workflows in the same kernel.
+- **Zero CLI Wall (Magpie Style)**: Auto-probes local CLIs and existing auth; hides onboarding automatically when a ready CLI is present; offers 1-click in-app install/OAuth sign-in with streaming logs & clickable auth URLs plus built-in Studio Demo when no CLI is ready.
+- **Click-First & Safe Input**: Agent/model/effort selection lives inside click-first Popovers (zero hover-only traps). Plain Enter submits prose cleanly in any language; only explicitly picked `@` items become removable entity chips (`#include`, `$PATH`, `@types/node`, and emails are never chipified).
+- **Safe Path & Secret Discipline**: Explicitly allows `.github/**`, `.gitignore`, `.eslintrc*`, `.prettierrc*`, `.cargo/**`, `.legato/**`, and `.env.example`, while strictly blocking `.git/**`, `.env*`, and private keys. Terminal troubleshooting automatically redacts API keys, Bearer tokens, and secret env vars in both commands and output.
+- **Automated Design & A11y Guardrails**: Enforced in CI via `tests/design_audit.test.mjs` — zero `setInterval` polling, zero raw hex colors in UI screens, locked 4px spacing grid / 5 font sizes / 3 font weights, zero hover-only traps, and mandatory `accessibilityLabel` on form controls.
+- **Native Bilingual i18n**: 100% key parity between `zh-CN` and `en-US` plus full backend `ErrorCode` translation coverage verified in CI.

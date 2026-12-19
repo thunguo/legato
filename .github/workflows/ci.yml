@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-and-contracts:
-    name: Rust Workspace, Clippy & Protocol Contracts
+  rust-contracts-and-audit:
+    name: Rust Workspace, Clippy, Perf, Contracts & Design Audit
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,11 +28,11 @@ jobs:
       - name: Run strict Clippy across workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Rust unit & UDS/WS integration tests
+      - name: Run Rust unit, integration, MCP, hot-upgrade & performance tests
         run: cargo test --workspace
 
       - name: Verify TypeScript protocol contract is synchronized
         run: cargo run -p legato-cli -- export-types --check
 
-      - name: Run frontend logic & i18n unit tests
+      - name: Run frontend logic, bilingual i18n, DeltaBatcher & design/a11y audit tests
         run: node --test tests/*.test.mjs

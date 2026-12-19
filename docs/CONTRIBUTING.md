@@ -3,33 +3,32 @@
 ## Toolchain Requirements
 
 - **Rust** (stable, edition 2024) with `rustfmt` and `clippy`
-- **Node.js** (>= 22, used for fast native `node --test` frontend unit tests)
-- **Native Shell (`nsh` >= 0.10.0)** for running and packaging the desktop UI (`nsh dev`)
+- **Node.js** (>= 22, native `node --test` runner — zero npm install required for unit & audit tests)
+- **Native Shell (`nsh` >= 0.10.0)** for desktop dev (`nsh dev`) and macOS `.app` builds
 - **Python 3** for `scripts/setup-nsh.py`
-- Optional: `just` task runner (see `justfile`)
+- Optional: `just` task runner (see [justfile](../justfile))
 
-## Local Development Loop
+## Standard Verification Loop
 
 ```bash
-# Format & lint Rust (zero warnings, zero unwrap_used, forbid unsafe)
+# 1. Rust formatting & strict Clippy (0 warnings, forbid unsafe, deny unwrap_used)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all Rust unit + real UDS/WebSocket integration tests
+# 2. Rust unit, integration, MCP, hot-upgrade & performance stress tests
 cargo test --workspace
 
-# Regenerate & verify TypeScript protocol contracts after editing crates/legato-protocol
-cargo run -p legato-cli -- export-types
+# 3. Protocol contract sync (re-run without --check after editing crates/legato-protocol)
 cargo run -p legato-cli -- export-types --check
 
-# Run frontend logic, push reducer, and bilingual i18n unit tests
+# 4. Frontend logic, bilingual i18n parity, DeltaBatcher & automated design/a11y audit
 node --test tests/*.test.mjs
 ```
 
-## Coding Standards
+## Architecture & Review Rules
 
-1. **Rust Safety**: `unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::dbg_macro = "deny"`. Return structured `RpcError` with an `ErrorCode` — never localized prose from backend crates.
-2. **Protocol Single Source of Truth**: All wire types live in `crates/legato-protocol`. Run `legato export-types` whenever changing RPC structs or `ErrorCode` variants.
-3. **NSH & Longbridge Idioms**: Use semantic tokens from `ui/theme.json` and `ui/design.ts`. Never introduce polling timers (`setInterval`) to talk to `legatod`; consume the push stream via `ui/stores/`.
-4. **Bilingual Parity**: Every user-visible string must exist in both `zhCN` and `enUS` inside `ui/i18n/dictionary.ts` (enforced automatically by `tests/i18n.test.mjs`).
-5. **Clean Tests**: Place tests inside `crates/*/src` or `tests/`. Never create temporary test files in the repository root or regex-mutate TSX files during tests.
+1. **Structured Errors Only**: Backend crates return `RpcError` with an `ErrorCode` — never localized prose. Add matching `zh-CN` and `en-US` translations in `ui/i18n/dictionary.ts` (enforced by `tests/i18n.test.mjs`).
+2. **Single Protocol Source of Truth**: Edit types in `crates/legato-protocol` and run `cargo run -p legato-cli -- export-types` so `ui/generated/protocol.ts` stays in sync.
+3. **Zero Polling & Semantic Design Tokens**: Never introduce `setInterval` polling, raw hex colors, hardcoded numeric typography/spacing literals, or hover-only selection traps in UI components (enforced automatically by `tests/design_audit.test.mjs`).
+4. **Accessibility First**: Every `<Input>`, `<Textarea>`, `<Select>`, and `<ToggleGroup>` must declare a localized `accessibilityLabel`.
+5. **Release Packaging (macOS)**: Use `bash scripts/release-macos.sh` (set `CODESIGN_IDENTITY` and `NOTARY_PROFILE` for signed & notarized distribution builds).

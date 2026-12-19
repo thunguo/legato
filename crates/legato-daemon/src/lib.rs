@@ -5,6 +5,7 @@ pub mod diff_hunks;
 pub mod git_ops;
 pub mod isolation;
 pub mod mcp;
+mod perf_tests;
 pub mod router;
 pub mod run_engine;
 pub mod sandbox;
