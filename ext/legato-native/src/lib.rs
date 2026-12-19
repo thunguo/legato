@@ -89,7 +89,7 @@ mod desktop {
         }
 
         let config = DaemonConfig::default_home();
-        let expected_version = env!("CARGO_PKG_VERSION");
+        let expected_version = legato_daemon::DAEMON_VERSION;
 
         let client = match DaemonClient::connect(&config.socket_path).await {
             Ok(existing) => match existing

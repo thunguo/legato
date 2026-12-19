@@ -8,11 +8,12 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use legato_protocol::{
-    AgentAvailability, AgentCapabilities, AgentInfo, ErrorCode, IsolationMode, RpcError,
+    AgentAvailability, AgentCapabilities, AgentInfo, ErrorCode, IsolationMode, ModelInfo, RpcError,
     SetupAction, SetupEvent, SetupStage,
 };
 use tokio::sync::mpsc;
 
+use crate::catalog_probe::probe_cli_live;
 use crate::sandbox::home_dir;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -127,7 +128,7 @@ const KNOWN_CLI_AGENTS: &[CliAgentSpec] = &[
             cost_reporting: false,
         },
         install_hint: "Install Antigravity CLI and ensure `agy` is in PATH",
-        login_hint: "agy auth login",
+        login_hint: "agy",
     },
     CliAgentSpec {
         id: "opencode",
@@ -227,6 +228,14 @@ impl LocalStreamingAdapter {
                 auth_source: Some("built_in".to_owned()),
                 default_model: Some("studio-v2-preview".to_owned()),
                 models: vec!["studio-v2-preview".to_owned()],
+                model_catalog: vec![ModelInfo {
+                    id: "studio-v2-preview".to_owned(),
+                    display_name: "Studio v2 Preview".to_owned(),
+                    is_default: true,
+                    reasoning_efforts: vec!["medium".to_owned()],
+                    default_effort: Some("medium".to_owned()),
+                    release_date: None,
+                }],
                 reasoning_efforts: vec!["medium".to_owned()],
                 capabilities: AgentCapabilities {
                     streaming: true,
@@ -393,8 +402,16 @@ fn execute_cli_subprocess(
     match dialect {
         CliDialect::ClaudeCode => {
             cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
-            if let Some(model) = &req.model {
+            if let Some(model) = &req.model
+                && !model.is_empty()
+                && model != "default"
+            {
                 cmd.args(["--model", model]);
+            }
+            if let Some(effort) = &req.reasoning_effort
+                && !effort.is_empty()
+            {
+                cmd.args(["--effort", effort]);
             }
             if let Some(sid) = &req.resume_session_id {
                 cmd.args(["--resume", sid]);
@@ -416,8 +433,15 @@ fn execute_cli_subprocess(
                 cmd.args(["-s", sandbox]);
             }
             cmd.arg("-C").arg(&req.cwd);
-            if let Some(model) = &req.model {
+            if let Some(model) = &req.model
+                && !model.is_empty()
+            {
                 cmd.args(["-m", model]);
+            }
+            if let Some(effort) = &req.reasoning_effort
+                && !effort.is_empty()
+            {
+                cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
             }
             cmd.arg(&combined_prompt);
         }
@@ -427,6 +451,19 @@ fn execute_cli_subprocess(
             let _ = std::fs::create_dir_all(&xdg_tmp);
             cmd.env("XDG_STATE_HOME", &xdg_tmp);
             cmd.env("XDG_CACHE_HOME", &xdg_tmp);
+            if req.agent_id == "agy" {
+                cmd.args(["-p", "--output-format", "text"]);
+                if let Some(model) = &req.model
+                    && !model.is_empty()
+                {
+                    cmd.args(["--model", model]);
+                }
+                if let Some(effort) = &req.reasoning_effort
+                    && !effort.is_empty()
+                {
+                    cmd.args(["--effort", effort]);
+                }
+            }
             cmd.arg(&combined_prompt);
         }
     }
@@ -634,7 +671,7 @@ impl AgentRegistry {
         live_cli_execution: bool,
         chunk_delay: Duration,
     ) -> Self {
-        let adapters = build_discovered_adapters(live_cli_execution, chunk_delay);
+        let adapters = build_discovered_adapters(live_cli_execution, chunk_delay, false);
         Self {
             adapters: RwLock::new(adapters),
             allow_mock_fallback,
@@ -643,9 +680,13 @@ impl AgentRegistry {
         }
     }
 
-    /// Re-probe local binaries and auth status on demand (e.g. after Magpie install/login).
+    /// Re-probe local binaries, auth status, and live dynamic model catalogs in parallel.
     pub fn refresh(&self) -> Vec<AgentInfo> {
-        let fresh = build_discovered_adapters(self.live_cli_execution, self.chunk_delay);
+        let fresh = build_discovered_adapters(
+            self.live_cli_execution,
+            self.chunk_delay,
+            self.live_cli_execution,
+        );
         if let Ok(mut guard) = self.adapters.write() {
             *guard = fresh;
         }
@@ -837,15 +878,54 @@ pub fn extract_https_url(line: &str) -> Option<String> {
     (url.len() > "https://".len()).then(|| url.to_owned())
 }
 
-fn build_discovered_adapters(
+fn static_catalog(spec: &CliAgentSpec) -> Vec<ModelInfo> {
+    spec.models
+        .iter()
+        .map(|m| ModelInfo {
+            id: (*m).to_owned(),
+            display_name: (*m).to_owned(),
+            is_default: *m == spec.default_model,
+            reasoning_efforts: spec
+                .reasoning_efforts
+                .iter()
+                .map(|r| (*r).to_owned())
+                .collect(),
+            default_effort: spec.reasoning_efforts.first().map(|r| (*r).to_owned()),
+            release_date: None,
+        })
+        .collect()
+}
+
+fn build_one_discovered_adapter(
+    spec: &CliAgentSpec,
     live_cli_execution: bool,
     chunk_delay: Duration,
-) -> Vec<Arc<dyn AgentAdapter>> {
-    let mut adapters: Vec<Arc<dyn AgentAdapter>> = Vec::new();
-    for spec in KNOWN_CLI_AGENTS {
-        let binary_path = binary_in_path(spec.binary_name);
-        let (availability, auth_source, version, diagnostics) = match &binary_path {
-            Some(path) => {
+    probe_live_catalogs: bool,
+) -> Arc<dyn AgentAdapter> {
+    let binary_path = binary_in_path(spec.binary_name);
+    let (availability, auth_source, version, diagnostics, model_catalog) = match &binary_path {
+        Some(path) => {
+            if probe_live_catalogs && live_cli_execution {
+                if let Some(outcome) = probe_cli_live(spec.id, path) {
+                    let ver = outcome.version.or_else(|| probe_binary_version(path));
+                    (
+                        outcome.availability,
+                        outcome.auth_source,
+                        ver,
+                        outcome.diagnostics,
+                        outcome.models,
+                    )
+                } else {
+                    let ver = probe_binary_version(path);
+                    let auth = detect_local_auth(spec.id);
+                    let avail = if auth.is_some() {
+                        AgentAvailability::Ready
+                    } else {
+                        AgentAvailability::NeedsAuth
+                    };
+                    (avail, auth, ver, None, Vec::new())
+                }
+            } else {
                 let ver = probe_binary_version(path);
                 let auth = detect_local_auth(spec.id);
                 let avail = if auth.is_some() {
@@ -853,45 +933,114 @@ fn build_discovered_adapters(
                 } else {
                     AgentAvailability::NeedsAuth
                 };
-                (avail, auth, ver, None)
+                let catalog = if live_cli_execution {
+                    Vec::new()
+                } else {
+                    static_catalog(spec)
+                };
+                (avail, auth, ver, None, catalog)
             }
-            None => (
-                AgentAvailability::MissingCli,
-                None,
-                None,
-                Some(format!("`{}` not found in PATH", spec.binary_name)),
-            ),
-        };
+        }
+        None => (
+            AgentAvailability::MissingCli,
+            None,
+            None,
+            Some(format!("`{}` not found in PATH", spec.binary_name)),
+            Vec::new(),
+        ),
+    };
 
-        let info = AgentInfo {
-            id: spec.id.to_owned(),
-            display_name: spec.display_name.to_owned(),
-            binary_name: spec.binary_name.to_owned(),
-            availability,
-            version,
-            auth_source,
-            default_model: Some(spec.default_model.to_owned()),
-            models: spec.models.iter().map(|m| (*m).to_owned()).collect(),
-            reasoning_efforts: spec
-                .reasoning_efforts
+    let (default_model, models, reasoning_efforts) = if !model_catalog.is_empty() {
+        let def = model_catalog
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| model_catalog.first())
+            .map(|m| m.id.clone());
+        let ids = model_catalog
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>();
+        let mut efforts = Vec::new();
+        for m in &model_catalog {
+            for e in &m.reasoning_efforts {
+                if !efforts.iter().any(|x| x == e) {
+                    efforts.push(e.clone());
+                }
+            }
+        }
+        (def, ids, efforts)
+    } else if !live_cli_execution {
+        (
+            Some(spec.default_model.to_owned()),
+            spec.models.iter().map(|m| (*m).to_owned()).collect(),
+            spec.reasoning_efforts
                 .iter()
                 .map(|r| (*r).to_owned())
                 .collect(),
-            capabilities: spec.capabilities,
-            install_hint: Some(spec.install_hint.to_owned()),
-            login_hint: Some(spec.login_hint.to_owned()),
-            diagnostics,
-        };
+        )
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
 
-        if live_cli_execution && let Some(path) = binary_path {
-            adapters.push(Arc::new(CliStreamingAdapter::new(info, spec.dialect, path)));
-        } else {
-            adapters.push(Arc::new(LocalStreamingAdapter::from_info(
-                info,
-                chunk_delay,
-            )));
-        }
+    let info = AgentInfo {
+        id: spec.id.to_owned(),
+        display_name: spec.display_name.to_owned(),
+        binary_name: spec.binary_name.to_owned(),
+        availability,
+        version,
+        auth_source,
+        default_model,
+        models,
+        model_catalog,
+        reasoning_efforts,
+        capabilities: spec.capabilities,
+        install_hint: Some(spec.install_hint.to_owned()),
+        login_hint: Some(spec.login_hint.to_owned()),
+        diagnostics,
+    };
+
+    if live_cli_execution && let Some(path) = binary_path {
+        Arc::new(CliStreamingAdapter::new(info, spec.dialect, path))
+    } else {
+        Arc::new(LocalStreamingAdapter::from_info(info, chunk_delay))
     }
+}
+
+fn build_discovered_adapters(
+    live_cli_execution: bool,
+    chunk_delay: Duration,
+    probe_live_catalogs: bool,
+) -> Vec<Arc<dyn AgentAdapter>> {
+    let mut adapters: Vec<Arc<dyn AgentAdapter>> = if probe_live_catalogs && live_cli_execution {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = KNOWN_CLI_AGENTS
+                .iter()
+                .map(|spec| {
+                    s.spawn(move || {
+                        build_one_discovered_adapter(
+                            spec,
+                            live_cli_execution,
+                            chunk_delay,
+                            probe_live_catalogs,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        })
+    } else {
+        KNOWN_CLI_AGENTS
+            .iter()
+            .map(|spec| {
+                build_one_discovered_adapter(
+                    spec,
+                    live_cli_execution,
+                    chunk_delay,
+                    probe_live_catalogs,
+                )
+            })
+            .collect()
+    };
 
     adapters.push(Arc::new(LocalStreamingAdapter::studio_demo(chunk_delay)));
     adapters

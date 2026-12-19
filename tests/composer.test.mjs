@@ -12,6 +12,7 @@ import {
   updateAgentModel,
   updateAgentReasoningEffort,
 } from "../ui/stores/composerLogic.ts";
+import { chipSpans, isFalsePositiveChipToken } from "../ui/composerText.ts";
 
 test("polymorphic RunShape derives cleanly from explicit UI state", () => {
   const base = createInitialComposerState();
@@ -111,4 +112,28 @@ test("plain Enter submits prose cleanly in any language unless Shift or IME comp
   assert.equal(shouldSubmitOnEnter("Line 1", true, false), false);
   assert.equal(shouldSubmitOnEnter("中文输入法组合中", false, true), false);
   assert.equal(shouldSubmitOnEnter("   ", false, false), false);
+});
+
+test("RichEditor chipSpans ignores code/shell/npm/hex tokens while preserving real mentions", () => {
+  for (const tok of ["#include", "#define", "#pragma", "#123", "#ff00aa", "$PATH", "$HOME", "$1", "$100", "@types/node"]) {
+    assert.equal(isFalsePositiveChipToken(tok), true, `expected false positive: ${tok}`);
+  }
+  const doc = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "Fix #include and $PATH with @types/node for #123 using @Codex #src/a.ts $plan",
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(
+    chipSpans(doc, 1000).map((s) => s.token),
+    ["@Codex", "#src/a.ts", "$plan"],
+  );
 });

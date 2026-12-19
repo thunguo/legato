@@ -1,4 +1,4 @@
-import { signal } from "nsh";
+import { signal, Storage } from "nsh";
 import { setTranslator } from "nsh-longbridge";
 import { type ErrorCode } from "../generated/protocol.ts";
 import {
@@ -10,26 +10,47 @@ import {
 
 export type { Locale, MessageKey };
 
+const LOCALE_STORAGE_KEY = "legato.v2.locale";
 const currentLocale = signal<Locale>("zh-CN");
 
 const longbridgeZh: Record<string, string> = {
-  Cancel: "取消",
-  Close: "关闭",
-  Clear: "清除",
-  Search: "搜索",
-  Loading: "加载中",
-  "No results": "无匹配结果",
+  loading: "加载中",
+  close: "关闭",
+  back: "返回",
+  search: "搜索",
+  clear: "清除",
+  remove: "移除",
+  "no-items": "没有符合条件的选项",
+  cancel: "取消",
+  apply: "应用",
+  done: "完成",
+  create: "创建",
+  "select-all": "全选",
+  "clear-selection": "清除选择",
+  "command-palette": "命令面板",
+  "more-tabs": "更多标签页",
+  previous: "上一项",
+  next: "下一项",
 };
 
 function syncLongbridgeTranslator(next: Locale): void {
   if (next === "zh-CN") {
-    setTranslator((text: string) => longbridgeZh[text] ?? text);
+    setTranslator((key: string) => longbridgeZh[key] ?? null);
   } else {
-    setTranslator((text: string) => text);
+    setTranslator(() => null);
   }
 }
 
 syncLongbridgeTranslator("zh-CN");
+
+void Storage.getItem(LOCALE_STORAGE_KEY)
+  .then((saved) => {
+    if (saved === "zh-CN" || saved === "en-US") {
+      currentLocale.set(saved);
+      syncLongbridgeTranslator(saved);
+    }
+  })
+  .catch(() => {});
 
 export function locale(): Locale {
   return currentLocale();
@@ -38,10 +59,19 @@ export function locale(): Locale {
 export function setLocale(next: Locale): void {
   currentLocale.set(next);
   syncLongbridgeTranslator(next);
+  void Storage.setItem(LOCALE_STORAGE_KEY, next).catch(() => {});
+}
+
+export function toggleLocale(): void {
+  setLocale(currentLocale() === "zh-CN" ? "en-US" : "zh-CN");
 }
 
 export function t(key: MessageKey, params?: Record<string, string | number>): string {
   return translate(currentLocale(), key, params);
+}
+
+export function tr(zh: string, en: string): string {
+  return currentLocale() === "en-US" ? en : zh;
 }
 
 export function errorMessage(code: ErrorCode): string {

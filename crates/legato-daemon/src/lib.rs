@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod catalog_probe;
 pub mod client;
 pub mod context_spine;
 pub mod diff_hunks;
@@ -16,6 +17,9 @@ pub mod workflows;
 
 pub use client::DaemonClient;
 pub use server::{DaemonConfig, DaemonHandle, ServerError, start_server};
+
+/// Semantic version string reported by `legatod` during `daemon.hello`.
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod tests {

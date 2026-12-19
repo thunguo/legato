@@ -1,7 +1,7 @@
 // Six focused domain stores provided via NSH built-in `context()`.
 // Replaces v0.21's monolithic client store with explicit boundaries.
 
-import { cleanup, context, type JSX, setColorScheme, signal } from "nsh";
+import { cleanup, colorScheme, context, type JSX, setColorScheme, signal } from "nsh";
 import { toast } from "nsh-longbridge";
 import {
   type AgentInfo,
@@ -75,6 +75,7 @@ export interface ConnectionStore {
   appearance: () => AppearanceSetting;
   defaultIsolation: () => IsolationMode;
   setAppearance: (next: AppearanceSetting) => void;
+  toggleAppearance: () => void;
   setDefaultIsolation: (next: IsolationMode) => void;
   reconnect: () => Promise<void>;
   probeAgents: () => Promise<void>;
@@ -93,6 +94,11 @@ export interface WorkspaceStore {
   activeWorkspace: () => Workspace | null;
   mode: () => WorkspaceMode;
   page: () => AppPage;
+  sidebarOpen: () => boolean;
+  toggleSidebar: () => void;
+  searchOpen: () => boolean;
+  setSearchOpen: (open: boolean) => void;
+  toggleSearch: () => void;
   rules: () => RuleMemory[];
   setPage: (page: AppPage) => void;
   setMode: (mode: WorkspaceMode) => void;
@@ -136,6 +142,7 @@ export interface ThreadStore {
   searchHits: () => MessageSearchHit[];
   setSearchQuery: (query: string) => Promise<void>;
   selectThread: (threadId: string) => Promise<void>;
+  startFreshThread: () => void;
   createThread: (title?: string) => Promise<Thread | null>;
   cancelRun: (runId: string) => Promise<void>;
   restoreSnapshot: (snapshotId: string) => Promise<void>;
@@ -309,6 +316,8 @@ export function AppProviders(props: {
   const activeWorkspaceId = signal<string | null>(null);
   const mode = signal<WorkspaceMode>("calm");
   const page = signal<AppPage>("threads");
+  const sidebarOpen = signal(true);
+  const searchOpen = signal(false);
   const rules = signal<RuleMemory[]>([]);
 
   const snapshots = signal<SnapshotSummary[]>([]);
@@ -430,8 +439,15 @@ export function AppProviders(props: {
         ]);
       }
 
+      // Only open an existing thread automatically if it already has runs/messages;
+      // otherwise greet the user with the iconic Legato Studio blank canvas.
       if (threadRes.threads.length > 0) {
-        await loadThreadSnapshot(threadRes.threads[0].id);
+        const snap = await transport.call("thread.get", {
+          thread_id: threadRes.threads[0].id,
+        });
+        if (snap.runs.length > 0 || snap.messages.length > 0) {
+          await loadThreadSnapshot(threadRes.threads[0].id);
+        }
       }
       connState.set("connected");
     } catch (err) {
@@ -445,7 +461,9 @@ export function AppProviders(props: {
     unsubscribe();
     batcher.dispose();
   });
-  void bootstrap();
+  // Defer initial daemon bootstrap out of component render so signal writes
+  // never trigger NSH's reactive write-during-render warning.
+  void Promise.resolve().then(() => bootstrap());
 
   const connectionStore: ConnectionStore = {
     state: connState,
@@ -456,9 +474,12 @@ export function AppProviders(props: {
     defaultIsolation,
     setAppearance: (next) => {
       appearance.set(next);
-      if (next === "light" || next === "dark") {
-        setColorScheme(next);
-      }
+      setColorScheme(next);
+    },
+    toggleAppearance: () => {
+      const next: AppearanceSetting = colorScheme() === "dark" ? "light" : "dark";
+      appearance.set(next);
+      setColorScheme(next);
     },
     setDefaultIsolation: (next) => defaultIsolation.set(next),
     reconnect: bootstrap,
@@ -499,6 +520,24 @@ export function AppProviders(props: {
       workspaces().find((w: Workspace) => w.id === activeWorkspaceId()) ?? null,
     mode,
     page,
+    sidebarOpen,
+    toggleSidebar: () => sidebarOpen.set(!sidebarOpen()),
+    searchOpen,
+    setSearchOpen: (open) => {
+      searchOpen.set(open);
+      if (!open) {
+        searchQuery.set("");
+        searchHits.set([]);
+      }
+    },
+    toggleSearch: () => {
+      const next = !searchOpen();
+      searchOpen.set(next);
+      if (!next) {
+        searchQuery.set("");
+        searchHits.set([]);
+      }
+    },
     rules,
     setPage: (next) => page.set(next),
     setMode: (next) => {
@@ -660,6 +699,20 @@ export function AppProviders(props: {
       } catch (err) {
         notifyError(err);
       }
+    },
+    startFreshThread: () => {
+      page.set("threads");
+      activePatchDetail.set(null);
+      snapshots.set([]);
+      view.set({
+        ...view(),
+        activeThreadId: null,
+        messages: [],
+        runs: [],
+        nodes: [],
+        patches: [],
+        streamingBuffers: {},
+      });
     },
     createThread: async (title) => {
       const wsId = activeWorkspaceId();

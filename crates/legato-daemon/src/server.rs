@@ -5,6 +5,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use legato_db::Store;
+use legato_protocol::PushEvent;
 use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -121,7 +122,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = DaemonState::new(
         store,
-        agents,
+        Arc::clone(&agents),
         DaemonRuntimeInfo {
             home_dir: config.home_dir.clone(),
             socket_path: config.socket_path.clone(),
@@ -130,6 +131,20 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
         },
         shutdown_tx.clone(),
     );
+
+    if config.live_cli_execution {
+        let bg_agents = Arc::clone(&agents);
+        let bg_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Ok(refreshed) = tokio::task::spawn_blocking(move || bg_agents.refresh()).await {
+                for agent in refreshed {
+                    bg_state
+                        .run_engine
+                        .emit(PushEvent::AgentStatusChanged(agent));
+                }
+            }
+        });
+    }
 
     let mut tasks = Vec::new();
     {

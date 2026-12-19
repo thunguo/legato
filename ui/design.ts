@@ -1,56 +1,85 @@
-// Legato Studio v2 design tokens.
-// Strictly enforces the 4px spacing grid, 5 font sizes, and 3 font weights,
-// resolving all surfaces from semantic variables in `ui/theme.json`.
+import {setTranslator} from "nsh-longbridge";
+import {colorScheme, computed, token, type Tokens} from "nsh";
 
-import { colorScheme } from "nsh";
-import themeFile from "./theme.json";
-
-/** Strict 4px spacing grid. */
-export const space = {
-  xs: 4,
-  sm: 8,
-  md: 12,
-  lg: 16,
-  xl: 24,
-  xxl: 32,
-} as const;
-
-/** Strictly 5 typographic sizes across the entire application. */
-export const fontSize = {
-  xs: 11,
-  sm: 12,
-  body: 13,
-  title: 15,
-  display: 20,
-} as const;
-
-/** Strictly 3 font weights across the entire application. */
-export const fontWeight = {
-  regular: "400" as const,
-  medium: "500" as const,
-  semibold: "600" as const,
+const labels:Record<string,string>={
+  loading:"加载中",close:"关闭",back:"返回",search:"搜索",clear:"清除",remove:"移除",
+  "no-items":"没有符合条件的选项",cancel:"取消",apply:"应用",done:"完成",create:"创建",
+  "select-all":"全选","clear-selection":"清除选择","command-palette":"命令面板",
+  "more-tabs":"更多标签页",previous:"上一项",next:"下一项"
 };
+setTranslator(key=>labels[key]??null);
 
-export const radius = {
-  sm: 6,
-  md: 10,
-  lg: 14,
-  pill: 999,
+// Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
+// in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
+export const design={
+  reading:692, control:30,
+  space:{inline:4,tight:6,row:8,block:12,panel:16,section:24},
+  radius:{mark:2,small:4,round:999,button:9,field:8,inner:6,sheet:10,composer:18,tag:6},
+  type:{caption:11,detail:12,body:13,message:15,input:16,heading:21},
+  motion:{press:75,hover:100,reveal:150,sheet:150,ease:"cubic-bezier(0,0,.2,1)"}
+} as const;
+export const radii=design.radius;
+export const dark=()=>colorScheme()==="dark";
+export const theme=computed(()=>{
+  const color=(key:keyof Tokens)=>String(token(key)).replace(/^(#[0-9a-f]{6})ff$/i,"$1");
+  const ink=color("foreground"),copy=color("secondary-foreground"),primary=color("primary"),accent=color("accent");
+  const shadow=(alpha:string)=>color("overlay").slice(0,7)+alpha;
+  const faint=primary.slice(0,7)+(dark()?"26":"1a");
+  return {
+    ink,copy,paper:color("background"),raised:color("card"),line:color("border"),
+    primary,destructiveText:color("destructive-foreground"),overlay:color("overlay"),contrast:color("button-default-foreground"),
+    muted:color("muted-foreground"),border:color("input"),ring:color("ring"),
+    fill:color("secondary"),hover:accent,pressed:color("border"),faint,selected:color("sidebar-accent"),
+    side:color("sidebar"),danger:color("destructive"),
+    success:color("success"),warning:color("warning"),
+    shadow:dark()?`0 4px 18px ${shadow("24")}`:`0 1px 4px ${shadow("0a")}, 0 8px 21px ${shadow("09")}`,
+    focusShadow:dark()?`0 0 0 2px ${color("ring").slice(0,7)}24, 0 6px 22px ${shadow("28")}`:`0 0 0 2px ${color("ring").slice(0,7)}22, 0 8px 26px ${shadow("10")}`,
+    floatShadow:dark()?`0 9px 32px ${shadow("40")}, 0 2px 6px ${shadow("22")}`:`0 7px 30px ${shadow("1c")}, 0 2px 5px ${shadow("0c")}`,
+    popoverShadow:dark()?`0 18px 46px ${shadow("66")}, 0 4px 14px ${shadow("38")}`:`0 14px 40px ${shadow("20")}, 0 2px 10px ${shadow("0f")}`
+  }
+});
+export const inputStyle=(height=32)=>({height});
+export const panelStyle=()=>({
+  borderRadius:design.radius.sheet,padding:design.space.block,gap:design.space.row,
+  backgroundColor:theme().raised,borderWidth:1,borderColor:theme().line
+});
+export const menuRow={height:design.control,paddingHorizontal:8,borderRadius:design.radius.tag,gap:7};
+
+
+export const codeMetrics={fontFamily:"Menlo",fontSize:12,lineHeight:21} as const;
+
+// Content-sized ghost buttons in lists and toolbars. Longbridge owns
+// focus, keyboard activation, pointer feedback and disabled appearance.
+const fit={height:"auto",minHeight:24,paddingHorizontal:0,paddingVertical:0} as const;
+export const actionLayout={
+  square:{...fit,justifyContent:"center"},
+  row:{...fit,justifyContent:"flex-start"},
+  stack:{...fit,flexDirection:"column",alignItems:"stretch"}
 } as const;
 
-/** Markdown renderer options — always allow clickable links & inline images. */
-export const MARKDOWN_OPTIONS = {
-  links: true,
-  images: true,
-} as const;
-
-export type SemanticColors = typeof themeFile.cssVars.light;
-
-/** Current semantic palette resolved from `ui/theme.json` for the active NSH color scheme. */
-export function palette(): SemanticColors {
-  return colorScheme() === "dark" ? themeFile.cssVars.dark : themeFile.cssVars.light;
+// The three Markdown hosts share one scale. Dense panes use the smaller
+// body step, while a conversation uses the article step.
+export function markdownOptions(streaming=false){
+  return {math:true,html:false,images:false,links:false,preserveLineBreaks:true,streaming};
 }
-
-export function isDarkScheme(): boolean {
-  return colorScheme() === "dark";
+export function markdownStyles(dense=false){
+  const palette=theme();
+  const body={fontSize:dense?design.type.body:design.type.message,lineHeight:dense?22:26,color:palette.copy};
+  return {
+    root:body,paragraph:body,
+    heading:{fontSize:body.fontSize+2,fontWeight:600,lineHeight:body.lineHeight+2,color:palette.ink},
+    code:{...codeMetrics,color:palette.primary},
+    codeBlock:{backgroundColor:palette.fill,padding:design.space.block,borderRadius:design.radius.field},
+    codeBlockCode:{...codeMetrics,color:palette.ink}
+  };
+}
+export function diffStyles(){
+  const palette=theme();
+  return {
+    side:{color:palette.copy},lineNumber:{color:palette.muted},
+    lineNumberAdded:{color:palette.success},lineNumberDeleted:{color:palette.danger},
+    lineAdded:{backgroundColor:palette.success+"16"},lineDeleted:{backgroundColor:palette.danger+"16"},
+    wordAdded:{backgroundColor:palette.success+"32"},wordDeleted:{backgroundColor:palette.danger+"32"},
+    filler:{backgroundColor:palette.fill}
+  };
 }

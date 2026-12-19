@@ -400,6 +400,15 @@ export interface AgentCapabilities {
   cost_reporting: boolean;
 }
 
+export interface ModelInfo {
+  id: string;
+  display_name: string;
+  is_default: boolean;
+  reasoning_efforts: string[];
+  default_effort: string | null;
+  release_date: string | null;
+}
+
 export interface AgentInfo {
   id: string;
   display_name: string;
@@ -409,6 +418,7 @@ export interface AgentInfo {
   auth_source: string | null;
   default_model: string | null;
   models: string[];
+  model_catalog: ModelInfo[];
   reasoning_efforts: string[];
   capabilities: AgentCapabilities;
   install_hint: string | null;

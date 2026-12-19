@@ -427,6 +427,21 @@ pub struct SnapshotSummary {
     pub created_at: i64,
 }
 
+/// One dynamically discovered model offered by a local CLI agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub id: String,
@@ -437,6 +452,8 @@ pub struct AgentInfo {
     pub auth_source: Option<String>,
     pub default_model: Option<String>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_catalog: Vec<ModelInfo>,
     pub reasoning_efforts: Vec<String>,
     pub capabilities: AgentCapabilities,
     pub install_hint: Option<String>,

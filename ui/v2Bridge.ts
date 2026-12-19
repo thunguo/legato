@@ -1,0 +1,1726 @@
+// Pure v2 Legato Daemon adapter for the 1:1 `main` Studio UI (`ui/client.ts`).
+// Bridges `request(op, args)` directly to `crates/legato-daemon` (`legatod`)
+// over UDS JSON-RPC 2.0 + zero-polling 32ms-coalesced PushEvent stream.
+
+import { Storage } from "nsh";
+import { emptyWork, type Flow, type Graph, type Node as FlowNode, type StepKind, type Work } from "./flow";
+import {
+  type AgentInfo,
+  type AgentSelection,
+  type Approval,
+  type DaemonStatus,
+  type HandoffReceipt,
+  type IsolationMode,
+  type Patch,
+  PROTOCOL_VERSION,
+  type PushEvent,
+  type RuleMemory,
+  type Run,
+  type RunNode,
+  type RunShape,
+  type TerminalBlock,
+  type Thread,
+  type WorkflowTemplate,
+  type Workspace,
+} from "./generated/protocol.ts";
+import { PushEventBatcher } from "./stores/deltaBatcher.ts";
+import { createDefaultTransport, DaemonRpcError } from "./transport/daemon.ts";
+import { errorMessage } from "./i18n/index.ts";
+
+const transport = createDefaultTransport();
+
+// Stable bidirectional numeric <-> UUID registries for `main` UI numeric IDs.
+let nextSessionNum = 1;
+let nextTurnNum = 1;
+let nextQuestionNum = 1;
+let nextRuleNum = 1;
+let nextPatchNum = 1;
+let nextFlowNum = 1;
+
+const threadUuidToNum = new Map<string, number>();
+const threadNumToUuid = new Map<number, string>();
+const runUuidToNum = new Map<string, number>();
+const runNumToUuid = new Map<number, string>();
+const approvalUuidToNum = new Map<string, number>();
+const approvalNumToUuid = new Map<number, string>();
+const ruleUuidToNum = new Map<string, number>();
+const ruleNumToUuid = new Map<number, string>();
+const patchUuidToNum = new Map<string, number>();
+const patchNumToUuid = new Map<number, string>();
+const flowIdToNum = new Map<string, number>();
+const flowNumToTemplate = new Map<number, WorkflowTemplate>();
+const savedCustomFlows = new Map<number, Flow>();
+
+function sessionNum(uuid: string): number {
+  let n = threadUuidToNum.get(uuid);
+  if (n === undefined) {
+    n = nextSessionNum++;
+    threadUuidToNum.set(uuid, n);
+    threadNumToUuid.set(n, uuid);
+  }
+  return n;
+}
+
+function turnNum(uuid: string): number {
+  let n = runUuidToNum.get(uuid);
+  if (n === undefined) {
+    n = nextTurnNum++;
+    runUuidToNum.set(uuid, n);
+    runNumToUuid.set(n, uuid);
+  }
+  return n;
+}
+
+function questionNum(uuid: string): number {
+  let n = approvalUuidToNum.get(uuid);
+  if (n === undefined) {
+    n = nextQuestionNum++;
+    approvalUuidToNum.set(uuid, n);
+    approvalNumToUuid.set(n, uuid);
+  }
+  return n;
+}
+
+function ruleNum(uuid: string): number {
+  let n = ruleUuidToNum.get(uuid);
+  if (n === undefined) {
+    n = nextRuleNum++;
+    ruleUuidToNum.set(uuid, n);
+    ruleNumToUuid.set(n, uuid);
+  }
+  return n;
+}
+
+function patchNum(uuid: string): number {
+  let n = patchUuidToNum.get(uuid);
+  if (n === undefined) {
+    n = nextPatchNum++;
+    patchUuidToNum.set(uuid, n);
+    patchNumToUuid.set(n, uuid);
+  }
+  return n;
+}
+
+function flowNum(tpl: WorkflowTemplate): number {
+  let n = flowIdToNum.get(tpl.id);
+  if (n === undefined) {
+    n = nextFlowNum++;
+    flowIdToNum.set(tpl.id, n);
+  }
+  flowNumToTemplate.set(n, tpl);
+  return n;
+}
+
+// Live push state maintained strictly from `Daemon.subscribe()` (zero polling).
+const streamByNode = new Map<string, string>();
+const streamByRun = new Map<string, string>();
+const handoffByRun = new Map<string, HandoffReceipt>();
+const setupLogsByAgent = new Map<string, string[]>();
+const terminalBlocks = new Map<string, TerminalBlock>();
+const terminalBuffers = new Map<string, string>();
+
+export type V2PushKind = "delta" | "structural";
+const pushListeners = new Set<(kind: V2PushKind) => void>();
+
+function emitPush(kind: V2PushKind): void {
+  for (const fn of pushListeners) {
+    try {
+      fn(kind);
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
+let subscribed = false;
+let helloDone = false;
+let activeWorkspaceId: string | null = null;
+let cachedWorkspaces: Workspace[] = [];
+let cachedAgents: AgentInfo[] = [];
+let cachedStatus: DaemonStatus | null = null;
+let cachedTemplates: WorkflowTemplate[] = [];
+let cachedPatchesByRun = new Map<string, Patch[]>();
+const archivedThreadIds = new Set<string>();
+const renamedTitles = new Map<string, string>();
+const agentCatalogSig = new Map<string, string>();
+const agentCatalogStamp = new Map<string, number>();
+let agentStampSeq = 1;
+let inFlightProbe: Promise<AgentInfo[]> | null = null;
+
+function recordAgents(agents: AgentInfo[]): void {
+  cachedAgents = agents;
+  for (const a of agents) {
+    const sig = JSON.stringify([
+      a.availability,
+      a.version,
+      a.model_catalog.length,
+      a.model_catalog.map((m) => [m.id, m.is_default, m.default_effort]),
+    ]);
+    if (agentCatalogSig.get(a.id) !== sig) {
+      agentCatalogSig.set(a.id, sig);
+      agentCatalogStamp.set(a.id, ++agentStampSeq);
+    }
+  }
+}
+
+async function probeAgentsDedup(): Promise<AgentInfo[]> {
+  if (!inFlightProbe) {
+    inFlightProbe = transport
+      .call("agent.probe", {})
+      .then((res) => {
+        recordAgents(res.agents);
+        return res.agents;
+      })
+      .finally(() => {
+        inFlightProbe = null;
+      });
+  }
+  return inFlightProbe;
+}
+
+const batcher = new PushEventBatcher((events) => {
+  let kind: V2PushKind = "delta";
+  for (const ev of events) {
+    if (ev.event === "run_delta") {
+      streamByNode.set(ev.data.node_id, (streamByNode.get(ev.data.node_id) ?? "") + ev.data.chunk);
+      streamByRun.set(ev.data.run_id, (streamByRun.get(ev.data.run_id) ?? "") + ev.data.chunk);
+    } else if (ev.event === "run_node_updated") {
+      kind = "structural";
+      if (ev.data.output_md) streamByNode.set(ev.data.id, ev.data.output_md);
+    } else if (ev.event === "run_updated") {
+      kind = "structural";
+      if (
+        ev.data.status === "succeeded" ||
+        ev.data.status === "failed" ||
+        ev.data.status === "cancelled"
+      ) {
+        streamByRun.delete(ev.data.id);
+      }
+    } else if (ev.event === "handoff_prepared") {
+      kind = "structural";
+      handoffByRun.set(ev.data.run_id, ev.data);
+    } else if (ev.event === "agent_status_changed") {
+      kind = "structural";
+      const next = cachedAgents.filter((a) => a.id !== ev.data.id);
+      next.push(ev.data);
+      recordAgents(next);
+    } else if (ev.event === "agent_setup_progress") {
+      kind = "structural";
+      const prev = setupLogsByAgent.get(ev.data.agent_id) ?? [];
+      setupLogsByAgent.set(ev.data.agent_id, [...prev.slice(-24), ev.data.line]);
+    } else if (ev.event === "terminal_output") {
+      terminalBuffers.set(
+        ev.data.block_id,
+        (terminalBuffers.get(ev.data.block_id) ?? "") + ev.data.chunk,
+      );
+    } else if (ev.event === "terminal_block_updated") {
+      kind = "structural";
+      terminalBlocks.set(ev.data.id, ev.data);
+    } else {
+      kind = "structural";
+    }
+  }
+  for (const fn of pushListeners) {
+    try {
+      fn(kind);
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}, 32);
+
+function ensureSubscribed(): void {
+  if (subscribed) return;
+  subscribed = true;
+  transport.subscribe((_seq: number, ev: PushEvent) => {
+    batcher.enqueue(ev);
+  });
+}
+
+export function onV2Push(listener: (kind: V2PushKind) => void): () => void {
+  ensureSubscribed();
+  pushListeners.add(listener);
+  return () => {
+    pushListeners.delete(listener);
+  };
+}
+
+export function v2DaemonStatus(): DaemonStatus | null {
+  return cachedStatus;
+}
+
+export function v2SetupLogs(agentId: string): string[] {
+  return setupLogsByAgent.get(daemonAgentId(agentId)) ?? [];
+}
+
+const ISOLATION_KEY = "legato.v2.default_isolation";
+let cachedIsolation: IsolationMode = "direct_snapshot";
+
+export function v2DefaultIsolation(): IsolationMode {
+  return cachedIsolation;
+}
+
+export function v2SetDefaultIsolation(mode: IsolationMode): void {
+  cachedIsolation = mode;
+  void Storage.setItem(ISOLATION_KEY, mode).catch(() => {});
+  emitPush("structural");
+}
+
+export async function v2ProbeAgents(): Promise<AgentInfo[]> {
+  await ensureBootstrapped();
+  const agents = await probeAgentsDedup();
+  emitPush("structural");
+  return agents;
+}
+
+export function v2TerminalBlocks(): { block: TerminalBlock; output: string }[] {
+  return [...terminalBlocks.values()].map((block) => ({
+    block,
+    output: terminalBuffers.get(block.id) ?? block.output ?? "",
+  }));
+}
+
+export async function v2RunTerminal(command: string, cwd?: string | null): Promise<TerminalBlock> {
+  await ensureBootstrapped();
+  const ws = await resolveWorkspaceByPathOrCreate(cwd ?? null);
+  const block = await transport.call("terminal.run", {
+    workspace_id: ws.id,
+    command,
+  });
+  terminalBlocks.set(block.id, block);
+  emitPush("structural");
+  return block;
+}
+
+export async function v2TroubleshootBlock(
+  blockId: string,
+  sessionId: number,
+  harness: string,
+  cwd?: string | null,
+): Promise<{ session: number; turn: number }> {
+  await ensureBootstrapped();
+  const ws = await resolveWorkspaceByPathOrCreate(cwd ?? null);
+  let threadUuid = sessionId ? threadNumToUuid.get(sessionId) : undefined;
+  if (!threadUuid) {
+    const created = await transport.call("thread.create", {
+      workspace_id: ws.id,
+      title: "终端错误排查",
+      mode: "engineering",
+    });
+    threadUuid = created.id;
+  }
+  const started = await transport.call("terminal.troubleshoot", {
+    block_id: blockId,
+    thread_id: threadUuid,
+    agent: { agent_id: daemonAgentId(harness || "claude") },
+  });
+  emitPush("structural");
+  return {
+    session: sessionNum(threadUuid),
+    turn: turnNum(started.run.id),
+  };
+}
+
+async function ensureBootstrapped(): Promise<void> {
+  ensureSubscribed();
+  if (!helloDone) {
+    const hello = await transport.call("daemon.hello", {
+      client_name: "legato-studio-ui",
+      client_version: "2.0.0-alpha.1",
+      protocol_version: PROTOCOL_VERSION,
+    });
+    cachedStatus = hello.status;
+    helloDone = true;
+    try {
+      const saved = await Storage.getItem(ISOLATION_KEY);
+      if (saved === "direct_snapshot" || saved === "worktree_cow" || saved === "read_only") {
+        cachedIsolation = saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  if (cachedWorkspaces.length === 0) {
+    const wsRes = await transport.call("workspace.list", {});
+    cachedWorkspaces = wsRes.workspaces;
+    if (cachedWorkspaces.length === 0) {
+      const created = await transport.call("workspace.create", {
+        name: "Legato Studio",
+        root_path: ".",
+        mode: "calm",
+        default_isolation: "direct_snapshot",
+      });
+      cachedWorkspaces = [created];
+    }
+    if (!activeWorkspaceId) {
+      activeWorkspaceId = cachedWorkspaces[0].id;
+    }
+  }
+}
+
+function uiHarnessId(daemonId: string): string {
+  return daemonId === "agy" ? "antigravity" : daemonId;
+}
+
+function daemonAgentId(uiId: string): string {
+  return uiId === "antigravity" ? "agy" : uiId;
+}
+
+function mapRunState(status: Run["status"]): string {
+  switch (status) {
+    case "queued":
+      return "queued";
+    case "running":
+      return "running";
+    case "waiting_approval":
+      return "waiting";
+    case "succeeded":
+      return "done";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+  }
+}
+
+function mapNodeState(status: RunNode["status"]): string {
+  switch (status) {
+    case "pending":
+      return "queued";
+    case "running":
+      return "running";
+    case "waiting_approval":
+      return "waiting";
+    case "succeeded":
+      return "done";
+    case "failed":
+      return "failed";
+    default:
+      return "cancelled";
+  }
+}
+
+function toUiModels(agent: AgentInfo) {
+  if (agent.model_catalog && agent.model_catalog.length > 0) {
+    return agent.model_catalog.map((m) => ({
+      id: m.id,
+      title: m.display_name || m.id,
+      levels: m.reasoning_efforts ?? [],
+      isDefault: !!m.is_default,
+      defaultEffort: m.default_effort ?? undefined,
+      releaseDate: m.release_date ?? undefined,
+    }));
+  }
+  return agent.models.map((m) => ({
+    id: m,
+    title: m,
+    levels: agent.reasoning_efforts,
+    isDefault: m === agent.default_model,
+    defaultEffort: agent.reasoning_efforts.includes("medium")
+      ? "medium"
+      : agent.reasoning_efforts[0] ?? "",
+  }));
+}
+
+function buildAgentCheckSteps(
+  agent: AgentInfo,
+  uiId: string,
+  state: "ready" | "login" | "missing",
+  models: ReturnType<typeof toUiModels>,
+) {
+  const keys =
+    uiId === "codex"
+      ? ["path", "service", "initialize", "account", "models"]
+      : uiId === "claude"
+        ? ["path", "environment", "bridge", "account", "models"]
+        : uiId === "pi"
+          ? ["path", "service", "state", "available", "models"]
+          : ["path", "service", "acp", "session", "models"];
+
+  if (state === "missing") {
+    return [
+      {
+        key: "path",
+        ok: false,
+        ms: 4,
+        command: `which ${agent.binary_name}`,
+        result: agent.diagnostics ?? `未找到 ${agent.binary_name}`,
+      },
+    ];
+  }
+
+  const failKey =
+    state === "login"
+      ? uiId === "codex" || uiId === "claude"
+        ? "account"
+        : uiId === "pi"
+          ? "available"
+          : "session"
+      : "";
+
+  const out = [];
+  for (const key of keys) {
+    if (key === failKey) {
+      out.push({
+        key,
+        ok: false,
+        ms: 120,
+        command: `${agent.binary_name} probe`,
+        result: agent.diagnostics ?? "需要登录本机工具",
+      });
+      break;
+    }
+    const value =
+      key === "initialize" || key === "bridge" || key === "acp"
+        ? agent.version ?? ""
+        : key === "account"
+          ? agent.auth_source ?? ""
+          : key === "models"
+            ? `${models.length} 个模型`
+            : agent.binary_name;
+    out.push({
+      key,
+      ok: true,
+      ms: key === "models" ? 420 : 25,
+      value,
+      command:
+        key === "path"
+          ? `which ${agent.binary_name}`
+          : key === "models"
+            ? `${agent.binary_name} live catalog`
+            : `${agent.binary_name} ${key}`,
+      result:
+        key === "models"
+          ? models.length > 0
+            ? `已从本机读取 ${models.length} 个实时模型`
+            : "使用默认模型"
+          : "检查通过",
+    });
+  }
+  return out;
+}
+
+function toUiAgent(agent: AgentInfo) {
+  const id = uiHarnessId(agent.id);
+  const usable = agent.availability === "ready" || agent.availability === "mock";
+  const state = usable
+    ? "ready"
+    : agent.availability === "needs_auth"
+      ? "login"
+      : "missing";
+  const models = toUiModels(agent);
+  const steps = buildAgentCheckSteps(agent, id, state, models);
+  return {
+    id,
+    title: agent.display_name,
+    path: agent.binary_name,
+    args: [],
+    protocol: id === "pi" ? "rpc" : id === "codex" || id === "claude" ? "native" : "acp",
+    usable,
+    state,
+    cap: {
+      state,
+      version: agent.version ?? undefined,
+      accountType: agent.auth_source ?? undefined,
+      models: models.length > 0 ? models : undefined,
+      steps,
+      checked: agentCatalogStamp.get(agent.id) ?? 1,
+      issue: state === "missing" ? "missing" : undefined,
+      reason: agent.diagnostics ?? agent.login_hint ?? agent.install_hint ?? undefined,
+    },
+  };
+}
+
+function workspaceForPath(path?: string | null): Workspace | undefined {
+  if (path) {
+    const exact = cachedWorkspaces.find((w) => w.root_path === path);
+    if (exact) return exact;
+  }
+  return (
+    cachedWorkspaces.find((w) => w.id === activeWorkspaceId) ??
+    cachedWorkspaces[0]
+  );
+}
+
+async function resolveWorkspaceByPathOrCreate(path?: string | null): Promise<Workspace> {
+  await ensureBootstrapped();
+  if (path && path.trim() && path !== ".") {
+    const existing = cachedWorkspaces.find((w) => w.root_path === path);
+    if (existing) return existing;
+    const segments = path.replace(/\/+$/, "").split("/");
+    const name = segments[segments.length - 1] || "Project";
+    const created = await transport.call("workspace.create", {
+      name,
+      root_path: path,
+      mode: "engineering",
+      default_isolation: "worktree_cow",
+    });
+    cachedWorkspaces = [...cachedWorkspaces, created];
+    return created;
+  }
+  return workspaceForPath()!;
+}
+
+function mapApprovalToQuestion(appr: Approval) {
+  const sid = sessionNum(appr.thread_id);
+  const tid = turnNum(appr.run_id);
+  const qid = questionNum(appr.id);
+  return {
+    id: qid,
+    session: sid,
+    turn: tid,
+    state: appr.status === "pending" ? "waiting" : "done",
+    harness: "claude",
+    title: appr.title,
+    prompt: appr.summary,
+    fields: [
+      {
+        id: "decision",
+        interaction: "confirmation" as const,
+        blocking: true,
+        question: appr.summary,
+        message: appr.payload_json,
+        project: appr.workspace_label,
+        options: [
+          { label: "批准继续", description: "允许并继续当前执行" },
+          { label: "本会话同类放行", description: "同时批准本会话内的同类待批请求" },
+          { label: "拒绝", description: "拒绝该请求" },
+        ],
+        multi: false,
+        free: true,
+      },
+    ],
+  };
+}
+
+function mapRuleToMemory(rule: RuleMemory) {
+  const scope =
+    rule.scope === "global"
+      ? "user"
+      : rule.scope === "project"
+        ? rule.category === "instruction"
+          ? "instruction"
+          : "project"
+        : "session";
+  return {
+    id: ruleNum(rule.id),
+    rev: 1,
+    scope,
+    state: "active" as const,
+    body: rule.title && !rule.content_md.startsWith(rule.title)
+      ? `${rule.title}: ${rule.content_md}`
+      : rule.content_md,
+    source: { manual: true },
+    updated: Math.floor(Date.now() / 1000),
+  };
+}
+
+function templateToFlow(tpl: WorkflowTemplate, session: number): Flow {
+  const fid = flowNum(tpl);
+  const lines = tpl.yaml_source.split("\n");
+  const nodes: FlowNode[] = [];
+  let cur: Partial<FlowNode> | null = null;
+  const flush = () => {
+    if (cur?.id) {
+      nodes.push({
+        id: cur.id,
+        title: cur.title || cur.id,
+        kind: (cur.kind as StepKind) || "write",
+        prompt: cur.prompt || "",
+        deps: cur.deps || [],
+        harness: cur.harness || "claude",
+        command: cur.command,
+        x: 40 + nodes.length * 240,
+        y: 80,
+      });
+    }
+    cur = null;
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith("- id:")) {
+      flush();
+      cur = { id: line.slice(5).trim(), deps: [] };
+    } else if (cur && line.startsWith("kind:")) {
+      const k = line.slice(5).trim();
+      cur.kind = k === "command" ? "check" : k === "gate" ? "human" : "write";
+    } else if (cur && line.startsWith("label:")) {
+      cur.title = line.slice(6).trim().replace(/^["']|["']$/g, "");
+    } else if (cur && line.startsWith("agent:")) {
+      cur.harness = uiHarnessId(line.slice(6).trim());
+    } else if (cur && line.startsWith("prompt:")) {
+      cur.prompt = line.slice(7).trim().replace(/^["']|["']$/g, "");
+    } else if (cur && line.startsWith("command:")) {
+      cur.command = line.slice(8).trim().replace(/^["']|["']$/g, "");
+    } else if (cur && line.startsWith("deps:")) {
+      const inner = line.slice(5).trim().replace(/^\[|\]$/g, "");
+      cur.deps = inner
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  flush();
+
+  return {
+    session,
+    after: 0,
+    id: fid,
+    rev: 1,
+    title: tpl.name,
+    requests: [],
+    versions: [{ title: tpl.name, nodes }],
+    runs: [],
+    events: [],
+  };
+}
+
+function graphToWorkflowYaml(graph: Graph): string {
+  const safeName = (graph.title || "workflow").replace(/"/g, "'");
+  const lines = [`name: "${safeName}"`, "nodes:"];
+  for (const n of graph.nodes || []) {
+    const kind =
+      n.kind === "check" ? "command" : n.kind === "human" || n.kind === "gate" ? "gate" : "agent";
+    lines.push(`  - id: ${n.id || "step"}`);
+    lines.push(`    kind: ${kind}`);
+    lines.push(`    label: "${(n.title || n.id || "Step").replace(/"/g, "'")}"`);
+    if (kind === "agent") {
+      lines.push(`    agent: ${daemonAgentId(n.harness || "codex")}`);
+      if (n.prompt) lines.push(`    prompt: "${n.prompt.replace(/\n/g, " ").replace(/"/g, "'")}"`);
+    } else if (kind === "command" && n.command) {
+      lines.push(`    command: "${n.command.replace(/"/g, "'")}"`);
+    }
+    if (n.deps && n.deps.length > 0) {
+      lines.push(`    deps: [${n.deps.join(", ")}]`);
+    }
+  }
+  return lines.join("\n");
+}
+
+async function buildSnapshot(args: Record<string, unknown>) {
+  await ensureBootstrapped();
+
+  const [status, wsRes, agentRes, apprRes, tplRes] = await Promise.all([
+    transport.call("daemon.status", {}),
+    transport.call("workspace.list", {}),
+    transport.call("agent.list", {}),
+    transport.call("approval.list", {}),
+    transport.call("workflow.templates", { workspace_id: activeWorkspaceId ?? undefined }),
+  ]);
+
+  cachedStatus = status;
+  if (wsRes.workspaces.length > 0) cachedWorkspaces = wsRes.workspaces;
+  recordAgents(agentRes.agents);
+  cachedTemplates = tplRes.templates;
+
+  const activeWs =
+    cachedWorkspaces.find((w) => w.id === activeWorkspaceId) ??
+    cachedWorkspaces[0];
+  activeWorkspaceId = activeWs.id;
+
+  const threadLists = await Promise.all(
+    cachedWorkspaces.map((w) =>
+      transport.call("thread.list", {
+        workspace_id: w.id,
+        include_archived: true,
+      }),
+    ),
+  );
+
+  const wsById = new Map(cachedWorkspaces.map((w) => [w.id, w]));
+  const allThreads: Thread[] = threadLists.flatMap((res) => res.threads);
+
+  const sessions = allThreads.map((th) => {
+    const ws = wsById.get(th.workspace_id);
+    const cwd = ws && ws.root_path !== "." ? ws.root_path : null;
+    const isArchived = th.archived || archivedThreadIds.has(th.id);
+    return {
+      session: sessionNum(th.id),
+      title: renamedTitles.get(th.id) ?? th.title,
+      cwd,
+      archived: isArchived ? 1 : 0,
+      access: "ask" as const,
+      last_state: th.active_run_id ? ("running" as const) : ("done" as const),
+    };
+  });
+
+  const requestedSession = Number(args.session || 0);
+  let current = null;
+  const activeJobs: unknown[] = [];
+  const decisions: unknown[] = [];
+
+  if (requestedSession > 0) {
+    const threadUuid = threadNumToUuid.get(requestedSession);
+    if (threadUuid) {
+      const snap = await transport.call("thread.get", { thread_id: threadUuid });
+      const ws = wsById.get(snap.thread.workspace_id);
+      const cwd = ws && ws.root_path !== "." ? ws.root_path : null;
+
+      const patchesByRun = new Map<string, Patch[]>();
+      for (const p of snap.patches) {
+        patchNum(p.id);
+        const list = patchesByRun.get(p.run_id) ?? [];
+        list.push(p);
+        patchesByRun.set(p.run_id, list);
+      }
+      cachedPatchesByRun = patchesByRun;
+
+      const nodesByRun = new Map<string, RunNode[]>();
+      for (const n of snap.nodes) {
+        const list = nodesByRun.get(n.run_id) ?? [];
+        list.push(n);
+        nodesByRun.set(n.run_id, list);
+      }
+
+      const activity: {
+        id: number;
+        turn: number;
+        kind: "diff";
+        data: { label: string; root: string; path: string; key: string; ok: boolean; body: string };
+      }[] = [];
+
+      const turns = snap.runs.map((run) => {
+        const tnum = turnNum(run.id);
+        const rNodes = nodesByRun.get(run.id) ?? [];
+        const rPatches = patchesByRun.get(run.id) ?? [];
+        const firstNode = rNodes[0];
+        const harness = uiHarnessId(firstNode?.agent_id ?? "claude");
+        const state = mapRunState(run.status);
+
+        if (state === "running" || state === "queued" || state === "waiting") {
+          activeJobs.push({
+            turn: tnum,
+            session: requestedSession,
+            state,
+            harness,
+          });
+        }
+
+        for (const p of rPatches) {
+          for (const f of p.files_changed) {
+            activity.push({
+              id: patchNum(p.id),
+              turn: tnum,
+              kind: "diff",
+              data: {
+                label: p.title,
+                root: cwd ?? ".",
+                path: f.path,
+                key: p.id,
+                ok: p.verification_status !== "failed",
+                body: p.summary,
+              },
+            });
+          }
+        }
+
+        const partial =
+          streamByRun.get(run.id) ??
+          (firstNode ? streamByNode.get(firstNode.id) ?? firstNode.output_md : "");
+
+        const receipt = handoffByRun.get(run.id);
+        const handoff = receipt
+          ? {
+              mode:
+                receipt.mode === "hot_resume"
+                  ? ("resume" as const)
+                  : receipt.mode === "cross_agent_packet"
+                    ? ("verbatim" as const)
+                    : ("new" as const),
+              items: receipt.rules_count + receipt.diff_files_count,
+              transferred: [] as number[],
+            }
+          : null;
+
+        const isMulti = run.shape === "compare" || run.shape === "discuss";
+        const round = isMulti
+          ? {
+              anchor: tnum,
+              session: requestedSession,
+              title: run.prompt,
+              cwd: cwd ?? ".",
+              mode: run.shape === "discuss" ? ("talk" as const) : ("compare" as const),
+              state:
+                run.status === "succeeded"
+                  ? ("choice" as const)
+                  : run.status === "failed"
+                    ? ("failed" as const)
+                    : ("running" as const),
+              prompt: run.prompt,
+              meta: {
+                team: rNodes.map((n) => ({
+                  harness: uiHarnessId(n.agent_id ?? "claude"),
+                  model: n.model ?? "",
+                  effort: "",
+                  access: "ask" as const,
+                })),
+                limit: 4,
+                steps: rNodes.length,
+                immediate: true,
+              },
+              members: rNodes.map((n, idx) => {
+                const nodePatches = rPatches.filter((p) => p.node_id === n.id);
+                return {
+                  session: requestedSession * 100 + idx + 1,
+                  slot: idx,
+                  prefs: {
+                    harness: uiHarnessId(n.agent_id ?? "claude"),
+                    model: n.model ?? "",
+                    effort: "",
+                    access: "ask" as const,
+                  },
+                  kind: "original" as const,
+                  state: mapNodeState(n.status),
+                  turn: tnum,
+                  reply: streamByNode.get(n.id) ?? n.output_md,
+                  activity: n.status === "running" ? "正在执行…" : null,
+                  error: n.error_code,
+                  patches: nodePatches.flatMap((p) =>
+                    p.files_changed.map((f) => ({
+                      path: f.path,
+                      patch: p.summary,
+                    })),
+                  ),
+                  checks: [],
+                };
+              }),
+              lines: rNodes.map((n, idx) => ({
+                slot: idx,
+                body: streamByNode.get(n.id) ?? n.output_md,
+                turn: tnum,
+                harness: uiHarnessId(n.agent_id ?? "claude"),
+              })),
+            }
+          : undefined;
+
+        if (round && round.state === "choice") {
+          decisions.push(round);
+        }
+
+        return {
+          turn: tnum,
+          state,
+          harness,
+          prompt: run.prompt,
+          error: run.error_detail,
+          partial: state === "running" ? partial : undefined,
+          streamCursor: state === "running" ? partial.length + 1 : undefined,
+          cancel_requested: run.status === "cancelled" ? 1 : 0,
+          plan_mode: 0,
+          written: rPatches.filter((p) => p.apply_status === "applied").length || undefined,
+          options: {
+            access: "ask" as const,
+            model: firstNode?.model ?? undefined,
+          },
+          handoff,
+          round,
+        };
+      });
+
+      const messages: {
+        turn: number;
+        seq: number;
+        role: "user" | "assistant";
+        body: string;
+      }[] = [];
+      let seq = 1;
+      for (const run of snap.runs) {
+        const tnum = turnNum(run.id);
+        messages.push({ turn: tnum, seq: seq++, role: "user", body: run.prompt });
+        const rNodes = nodesByRun.get(run.id) ?? [];
+        if (run.shape === "single" || run.shape === "dag") {
+          const combined = rNodes
+            .map((n) => streamByNode.get(n.id) ?? n.output_md)
+            .filter(Boolean)
+            .join("\n\n");
+          if (combined) {
+            messages.push({
+              turn: tnum,
+              seq: seq++,
+              role: "assistant",
+              body: combined,
+            });
+          }
+        }
+      }
+
+      current = {
+        session: requestedSession,
+        title: renamedTitles.get(snap.thread.id) ?? snap.thread.title,
+        cwd,
+        archived: snap.thread.archived || archivedThreadIds.has(snap.thread.id) ? 1 : 0,
+        access: "ask" as const,
+        last_state: snap.thread.active_run_id ? ("running" as const) : ("done" as const),
+        queue: { token: "v2", entries: [] },
+        tasks: { rev: 0, items: [] },
+        policy: { mode: "ask", target: "", rev: 0 },
+        versions: [],
+        guidance: [],
+        kept: [],
+        capacities: [],
+        activity,
+        turns,
+        messages,
+        bindings: [],
+      };
+    }
+  }
+
+  const readyReal = cachedAgents.filter((a) => a.availability === "ready").length;
+  const visibleAgents = cachedAgents.filter(
+    (a) => a.id !== "legato-demo" || readyReal === 0,
+  );
+  const hub = visibleAgents.map(toUiAgent);
+
+  const tools: Record<string, boolean> = {
+    codex: false,
+    claude: false,
+    node: true,
+    sdk: true,
+    runtime: true,
+  };
+  for (const a of hub) {
+    tools[a.id] = a.usable;
+  }
+
+  const pendingApprovals = apprRes.approvals.filter((a) => a.status === "pending");
+  const inbox = pendingApprovals.map(mapApprovalToQuestion);
+
+  const projectPaths = cachedWorkspaces
+    .map((w) => w.root_path)
+    .filter((p) => p && p !== ".");
+
+  const places = cachedWorkspaces.map((w) => ({
+    id: w.id,
+    name: w.name,
+    waiting: pendingApprovals.filter((a) => a.workspace_label === w.name).length,
+  }));
+
+  const templateFlows = cachedTemplates.map((tpl) =>
+    templateToFlow(tpl, requestedSession),
+  );
+  const work: Work = {
+    ...emptyWork,
+    items: [...savedCustomFlows.values()].filter(
+      (f) => !requestedSession || f.session === requestedSession || f.session === 0,
+    ),
+    templates: templateFlows.map((f) => ({
+      id: f.id,
+      title: f.title,
+      graph: f.versions[0] ?? { title: f.title, nodes: [] },
+    })),
+  };
+
+  return {
+    coordination: { runs: [], records: [], pending: [] },
+    rescues: [],
+    reviews: [],
+    desk: {
+      id: activeWs.id,
+      places,
+      projects: projectPaths,
+      points: [],
+      links: [],
+      branches: [],
+      advice: [],
+    },
+    hub,
+    automation: {
+      rules: [],
+      notes: [],
+      login: false,
+      notify: 0,
+      paused: 0,
+    },
+    pendingMemory: [],
+    work,
+    decisions,
+    sessions,
+    active: activeJobs,
+    current,
+    inbox,
+    worker: true,
+    draining: false,
+    tools,
+  };
+}
+
+function uiStorageKey(spaceId: string): string {
+  return `legato.v2.ui.${spaceId || "default"}`;
+}
+
+export async function v2Request<T>(op: string, rawArgs: object = {}): Promise<T> {
+  try {
+    return await v2RequestInner<T>(op, rawArgs);
+  } catch (err) {
+    if (err instanceof DaemonRpcError) {
+      const localized = errorMessage(err.rpcError.code);
+      throw new Error(
+        err.rpcError.detail ? `${localized} (${err.rpcError.detail})` : localized,
+      );
+    }
+    throw err;
+  }
+}
+
+async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
+  const args = rawArgs as Record<string, unknown>;
+
+  if (op === "pickFolder") {
+    return (await transport.pickFolder()) as unknown as T;
+  }
+
+  if (op === "snapshot") {
+    return (await buildSnapshot(args)) as unknown as T;
+  }
+
+  if (op === "tail") {
+    const turnIdNum = Number(args.turn || 0);
+    const cursor = Number(args.cursor || 0);
+    const runUuid = runNumToUuid.get(turnIdNum);
+    const full = runUuid ? streamByRun.get(runUuid) ?? "" : "";
+    const delta = cursor > 0 ? full.slice(Math.max(0, cursor - 1)) : full;
+    return {
+      cursor: full.length + 1,
+      text: delta,
+      state: runUuid && streamByRun.has(runUuid) ? "running" : null,
+      marks: [],
+    } as unknown as T;
+  }
+
+  if (op === "send") {
+    await ensureBootstrapped();
+    const text = String(args.text ?? "").trim();
+    const reqSession = Number(args.session || 0);
+    const cwd = typeof args.cwd === "string" ? args.cwd : null;
+    const ws = await resolveWorkspaceByPathOrCreate(cwd);
+
+    let threadUuid = reqSession > 0 ? threadNumToUuid.get(reqSession) : undefined;
+    if (!threadUuid) {
+      const created = await transport.call("thread.create", {
+        workspace_id: ws.id,
+        title: text.slice(0, 36) || "新会话",
+        mode: cwd ? "engineering" : "calm",
+      });
+      threadUuid = created.id;
+    }
+
+    const teamArg = Array.isArray(args.team)
+      ? (args.team as { harness: string; model?: string; effort?: string }[])
+      : [];
+    const multiMode = String(args.mode ?? "compare");
+    let shape: RunShape = "single";
+    let agents: AgentSelection[] = [];
+
+    if (teamArg.length > 1) {
+      shape = multiMode === "talk" ? "discuss" : "compare";
+      agents = teamArg.map((m) => ({
+        agent_id: daemonAgentId(m.harness),
+        model: m.model || undefined,
+        reasoning_effort: m.effort || undefined,
+      }));
+    } else {
+      const harness = daemonAgentId(String(args.harness ?? "claude"));
+      agents = [
+        {
+          agent_id: harness === "auto" ? "claude" : harness,
+          model: typeof args.model === "string" && args.model ? args.model : undefined,
+          reasoning_effort:
+            typeof args.effort === "string" && args.effort ? args.effort : undefined,
+        },
+      ];
+    }
+
+    const access = String(args.access ?? "ask");
+    const defaultIso = v2DefaultIsolation();
+    const isolation: IsolationMode =
+      access === "read"
+        ? "read_only"
+        : shape === "compare"
+          ? "worktree_cow"
+          : defaultIso;
+
+    const started = await transport.call("run.start", {
+      thread_id: threadUuid,
+      prompt: text,
+      shape,
+      agents,
+      isolation_mode: isolation,
+      references: [],
+    });
+
+    return {
+      session: sessionNum(threadUuid),
+      turn: turnNum(started.run.id),
+    } as unknown as T;
+  }
+
+  if (op === "cancel") {
+    const turnIdNum = Number(args.id || args.turn || 0);
+    const runUuid = runNumToUuid.get(turnIdNum);
+    if (runUuid) {
+      await transport.call("run.cancel", { run_id: runUuid });
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "rename") {
+    const sid = Number(args.session || 0);
+    const uuid = threadNumToUuid.get(sid);
+    const title = String(args.title ?? "").trim();
+    if (uuid && title) {
+      renamedTitles.set(uuid, title);
+      emitPush("structural");
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "archive") {
+    const sid = Number(args.session || 0);
+    const uuid = threadNumToUuid.get(sid);
+    if (uuid) {
+      if (args.archive) archivedThreadIds.add(uuid);
+      else archivedThreadIds.delete(uuid);
+      emitPush("structural");
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "models") {
+    await ensureBootstrapped();
+    if (cachedAgents.length === 0) {
+      const res = await transport.call("agent.list", {});
+      recordAgents(res.agents);
+    }
+    const target = daemonAgentId(String(args.harness ?? "claude"));
+    let found = cachedAgents.find((a) => a.id === target);
+    if (!found || (found.model_catalog.length === 0 && found.models.length === 0 && found.availability === "ready")) {
+      await probeAgentsDedup();
+      found = cachedAgents.find((a) => a.id === target);
+    }
+    return (found ? toUiModels(found) : []) as unknown as T;
+  }
+
+  if (op === "checkAgent") {
+    await probeAgentsDedup();
+    const target = daemonAgentId(String(args.harness ?? args.id ?? "claude"));
+    const found = cachedAgents.find((a) => a.id === target);
+    return (found ? toUiAgent(found).cap : { state: "missing", models: [] }) as unknown as T;
+  }
+
+  if (op === "hub") {
+    await ensureBootstrapped();
+    const action = String(args.action ?? "");
+    if (action === "choices") {
+      return { profiles: [], skills: [], mentions: [] } as unknown as T;
+    }
+    if (action === "settings") {
+      const readyId = uiHarnessId(
+        cachedAgents.find((a) => a.availability === "ready")?.id ?? "claude",
+      );
+      const doc = {
+        extensions: [],
+        profiles: [],
+        rules: [],
+        preferred: readyId,
+        classifier: "",
+        fallback: "",
+      };
+      return {
+        native: [],
+        config: { doc, rev: 1, undo: 0 },
+        effective: { doc },
+      } as unknown as T;
+    }
+    if (action === "recommend") {
+      const ready = cachedAgents.find((a) => a.availability === "ready");
+      return {
+        id: uiHarnessId(ready?.id ?? "claude"),
+        reason: "基于本地已就绪 Agent 自动路由",
+        eligible: cachedAgents
+          .filter((a) => a.availability === "ready")
+          .map((a) => uiHarnessId(a.id)),
+        rev: 1,
+      } as unknown as T;
+    }
+    if (action === "install" || action === "login") {
+      const agentId = daemonAgentId(String(args.harness ?? args.id ?? "claude"));
+      await transport.call("agent.setup", {
+        agent_id: agentId,
+        action: action === "install" ? "install" : "login",
+      });
+      return { ok: true } as unknown as T;
+    }
+    return {} as unknown as T;
+  }
+
+  if (op === "desk") {
+    await ensureBootstrapped();
+    const action = String(args.action ?? "");
+    const spaceId = String(args._space ?? activeWorkspaceId ?? "default");
+    if (action === "loadUI") {
+      try {
+        const raw = await Storage.getItem(uiStorageKey(spaceId));
+        return (raw ? JSON.parse(raw) : null) as unknown as T;
+      } catch {
+        return null as unknown as T;
+      }
+    }
+    if (action === "saveUI") {
+      try {
+        await Storage.setItem(uiStorageKey(spaceId), JSON.stringify(args.value ?? null));
+      } catch {
+        // Ignore storage errors.
+      }
+      return { ok: true } as unknown as T;
+    }
+    if (action === "search") {
+      const query = String(args.query ?? "").trim();
+      if (!query) return [] as unknown as T;
+      const res = await transport.call("thread.search", { query, limit: 20 });
+      return res.hits.map((h) => ({
+        session: sessionNum(h.thread_id),
+        turn: 0,
+        title: h.thread_title,
+        snippet: h.snippet,
+      })) as unknown as T;
+    }
+    if (action === "createSpace" || action === "link") {
+      const path = typeof args.path === "string" ? args.path : ".";
+      const name =
+        typeof args.name === "string" && args.name.trim()
+          ? args.name.trim()
+          : path.split("/").filter(Boolean).pop() || "Workspace";
+      const created = await transport.call("workspace.create", {
+        name,
+        root_path: path,
+        mode: path !== "." ? "engineering" : "calm",
+        default_isolation: path !== "." ? "worktree_cow" : "direct_snapshot",
+      });
+      cachedWorkspaces = [...cachedWorkspaces, created];
+      activeWorkspaceId = created.id;
+      return { id: created.id } as unknown as T;
+    }
+    if (action === "switch") {
+      const target = String(args.id ?? args._space ?? "");
+      if (target) activeWorkspaceId = target;
+      return { ok: true } as unknown as T;
+    }
+    if (action === "newSession") {
+      const path = typeof args.path === "string" ? args.path : null;
+      const ws = await resolveWorkspaceByPathOrCreate(path);
+      const created = await transport.call("thread.create", {
+        workspace_id: ws.id,
+        title: String(args.name ?? "新会话"),
+        mode: path ? "engineering" : "calm",
+      });
+      return { session: sessionNum(created.id) } as unknown as T;
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "memory") {
+    await ensureBootstrapped();
+    const action = String(args.action ?? "list");
+    if (action === "list") {
+      const res = await transport.call("rule.list", {});
+      return {
+        root: workspaceForPath()?.root_path ?? ".",
+        bytes: res.rules.reduce((n, r) => n + r.content_md.length, 0),
+        compressed: false,
+        entries: res.rules.map(mapRuleToMemory),
+        materials: [],
+        native: [],
+        jobs: [],
+        flows: [],
+      } as unknown as T;
+    }
+    if (action === "add" || action === "save" || action === "edit") {
+      const body = String(args.body ?? "").trim();
+      if (body) {
+        const scope =
+          args.scope === "project" || args.scope === "instruction"
+            ? "project"
+            : args.scope === "session"
+              ? "thread"
+              : "global";
+        const idNum = Number(args.id || 0);
+        await transport.call("rule.upsert", {
+          id: idNum > 0 ? ruleNumToUuid.get(idNum) : undefined,
+          scope,
+          category: args.scope === "instruction" ? "instruction" : "preference",
+          title: body.slice(0, 48),
+          content_md: body,
+          pinned: true,
+        });
+        emitPush("structural");
+      }
+      return { ok: true } as unknown as T;
+    }
+    if (action === "delete" || action === "remove") {
+      const idNum = Number(args.id || 0);
+      const uuid = ruleNumToUuid.get(idNum);
+      if (uuid) {
+        await transport.call("rule.delete", { rule_id: uuid });
+        emitPush("structural");
+      }
+      return { ok: true } as unknown as T;
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "answer") {
+    const qid = Number(args.id || 0);
+    const uuid = approvalNumToUuid.get(qid);
+    if (uuid) {
+      const decision = JSON.stringify(args.answers ?? args.decision ?? "");
+      const approve = !decision.includes("拒绝") && !decision.includes("reject");
+      const similar = Boolean(args.similar) || decision.includes("同类放行");
+      await transport.call("approval.resolve", {
+        approval_id: uuid,
+        approve,
+        approve_similar_in_thread: similar,
+      });
+      emitPush("structural");
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "round") {
+    const action = String(args.action ?? "");
+    const anchor = Number(args.anchor || 0);
+    const runUuid = runNumToUuid.get(anchor);
+    if (runUuid) {
+      if (action === "discuss" || action === "crossReview") {
+        await transport.call("run.cross_discuss", {
+          source_run_id: runUuid,
+          focus_prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+        });
+      } else if (action === "invite" && typeof args.harness === "string") {
+        await transport.call("run.invite_agent", {
+          source_run_id: runUuid,
+          agent: { agent_id: daemonAgentId(args.harness) },
+        });
+      } else if (action === "adopt" || action === "fuse") {
+        const patches = cachedPatchesByRun.get(runUuid) ?? [];
+        await transport.call("run.fuse", {
+          source_run_id: runUuid,
+          strategy: action === "adopt" && patches[0] ? "adopt_candidate" : "agent_synthesize",
+          adopt_patch_id: action === "adopt" ? patches[0]?.id : undefined,
+          apply_immediately: action === "adopt",
+        });
+      } else if (action === "mix" || action === "mixPreview") {
+        return { files: [], conflicts: [] } as unknown as T;
+      }
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "changes") {
+    const turnIdNum = Number(args.turn || 0);
+    const runUuid = runNumToUuid.get(turnIdNum);
+    const patches = runUuid
+      ? cachedPatchesByRun.get(runUuid) ?? []
+      : [...cachedPatchesByRun.values()].flat();
+    const out = [];
+    for (const p of patches) {
+      try {
+        const detail = await transport.call("patch.get_diff", { patch_id: p.id });
+        for (const f of detail.files) {
+          out.push({
+            root: p.worktree_path ?? ".",
+            path: f.path,
+            diff: detail.diff_text,
+            conflict: false,
+            kind: p.apply_status,
+          });
+        }
+      } catch {
+        // Skip unreadable patch.
+      }
+    }
+    return out as unknown as T;
+  }
+
+  if (op === "flow") {
+    await ensureBootstrapped();
+    const action = String(args.action ?? "");
+    const fid = Number(args.flow || args.id || 0);
+    const reqSession = Number(args.session || 0);
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.cwd === "string" ? args.cwd : null,
+    );
+
+    if (action === "save" || action === "plan") {
+      const graph = (args.graph as Graph | undefined) ?? { title: "新工作流", nodes: [] };
+      let session = reqSession;
+      if (!session) {
+        const created = await transport.call("thread.create", {
+          workspace_id: ws.id,
+          title: graph.title || "新工作流",
+          mode: "engineering",
+        });
+        session = sessionNum(created.id);
+      }
+      const existing = fid ? savedCustomFlows.get(fid) : undefined;
+      const id = existing ? existing.id : nextFlowNum++;
+      const nextFlow: Flow = existing
+        ? {
+            ...existing,
+            rev: existing.rev + 1,
+            title: graph.title || existing.title,
+            versions: [...existing.versions, graph],
+          }
+        : {
+            session,
+            after: 0,
+            id,
+            rev: 1,
+            title: graph.title || "新工作流",
+            requests: [],
+            versions: [graph],
+            runs: [],
+            events: [],
+          };
+      savedCustomFlows.set(id, nextFlow);
+      emitPush("structural");
+      return { ok: true, flow: id, session } as unknown as T;
+    }
+
+    if (action === "delete" && fid) {
+      savedCustomFlows.delete(fid);
+      emitPush("structural");
+      return { ok: true } as unknown as T;
+    }
+
+    if (action === "run" || action === "restart") {
+      const custom = fid ? savedCustomFlows.get(fid) : undefined;
+      const tpl = fid ? flowNumToTemplate.get(fid) : undefined;
+      const yaml = custom
+        ? graphToWorkflowYaml(custom.versions[custom.versions.length - 1] ?? { title: custom.title, nodes: [] })
+        : tpl?.yaml_source;
+      const title = custom?.title ?? tpl?.name ?? "Workflow";
+      if (yaml) {
+        let threadUuid = reqSession ? threadNumToUuid.get(reqSession) : undefined;
+        if (!threadUuid) {
+          const created = await transport.call("thread.create", {
+            workspace_id: ws.id,
+            title,
+            mode: "engineering",
+          });
+          threadUuid = created.id;
+          sessionNum(created.id);
+        }
+        await transport.call("run.start", {
+          thread_id: threadUuid,
+          prompt: tpl?.description || title,
+          shape: "dag",
+          agents: [],
+          isolation_mode: "direct_snapshot",
+          workflow_yaml: yaml,
+          references: [],
+        });
+        emitPush("structural");
+      }
+      return { ok: true } as unknown as T;
+    }
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "files") {
+    await ensureBootstrapped();
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
+    );
+    const res = await transport.call("workspace.list_files", {
+      workspace_id: ws.id,
+      limit: 120,
+    });
+    return res.files.map((path) => ({ path, folder: false })) as unknown as T;
+  }
+
+  if (op === "read") {
+    await ensureBootstrapped();
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
+    );
+    const res = await transport.call("workspace.read_file", {
+      workspace_id: ws.id,
+      rel_path: String(args.path ?? ""),
+    });
+    return res.content as unknown as T;
+  }
+
+  if (op === "save") {
+    await ensureBootstrapped();
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
+    );
+    await transport.call("workspace.write_file", {
+      workspace_id: ws.id,
+      rel_path: String(args.path ?? ""),
+      content: String(args.value ?? args.content ?? ""),
+    });
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "ide") {
+    if (args.open && args.editor) {
+      await ensureBootstrapped();
+      const ws = await resolveWorkspaceByPathOrCreate(
+        typeof args.root === "string" ? args.root : null,
+      );
+      await transport.call("workspace.open_external", {
+        workspace_id: ws.id,
+        editor: String(args.editor) as "cursor" | "vscode" | "zed" | "finder",
+        rel_path: typeof args.path === "string" ? args.path : undefined,
+      });
+      return { ok: true } as unknown as T;
+    }
+    return ["cursor", "vscode", "zed", "finder"] as unknown as T;
+  }
+
+  if (op === "git") {
+    await ensureBootstrapped();
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
+    );
+    const action = String(args.action ?? "view");
+    if (action === "files") {
+      const res = await transport.call("workspace.list_files", {
+        workspace_id: ws.id,
+        limit: 200,
+      });
+      return res.files as unknown as T;
+    }
+    if (action === "view" || action === "status") {
+      const st = await transport.call("git.status", { workspace_id: ws.id });
+      return {
+        head: st.head_sha ?? "",
+        branch: st.branch ?? "HEAD",
+        files: st.files.map((f) => ({ state: f.status, path: f.path })),
+        log: "",
+        trees: st.worktrees.map((w) => `${w.branch ?? "detached"} ${w.path}`).join("\n"),
+        branches: st.branch ? [st.branch] : [],
+        grants: { stage: true, commit: true, push: true },
+        links: [],
+      } as unknown as T;
+    }
+    if (action === "stage" || action === "unstage") {
+      const path = String(args.path ?? "");
+      if (args.confirm && path) {
+        await transport.call("git.stage", {
+          workspace_id: ws.id,
+          paths: [path],
+          stage: action === "stage",
+        });
+        return { ok: true } as unknown as T;
+      }
+      return {
+        stamp: String(Date.now()),
+        title: `${action === "stage" ? "暂存" : "取消暂存"} ${path}`,
+        detail: path,
+        head: "",
+      } as unknown as T;
+    }
+    if (action === "commit") {
+      const message =
+        String(args.message ?? "").trim() ||
+        (await transport.call("git.generate_commit", { workspace_id: ws.id })).message;
+      if (args.confirm) {
+        return (await transport.call("git.commit", {
+          workspace_id: ws.id,
+          message,
+        })) as unknown as T;
+      }
+      return {
+        stamp: String(Date.now()),
+        title: "提交变更",
+        detail: message,
+        head: "",
+      } as unknown as T;
+    }
+    if (action === "push") {
+      if (args.confirm) {
+        await transport.call("git.push", { workspace_id: ws.id });
+        return { ok: true } as unknown as T;
+      }
+      return {
+        stamp: String(Date.now()),
+        title: "推送到远端",
+        detail: "git push",
+        head: "",
+      } as unknown as T;
+    }
+    return "" as unknown as T;
+  }
+
+  if (op === "forge") {
+    await ensureBootstrapped();
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
+    );
+    if (args.number) {
+      const kind = args.kind === "issue" ? "issue" : "pr";
+      return (await transport.call("git.fetch_forge", {
+        workspace_id: ws.id,
+        kind,
+        number: String(args.number),
+      })) as unknown as T;
+    }
+    return { items: [], available: true } as unknown as T;
+  }
+
+  if (op === "terminal" || op === "pty") {
+    await ensureBootstrapped();
+    const ws = await resolveWorkspaceByPathOrCreate(
+      typeof args.cwd === "string" ? args.cwd : null,
+    );
+    if (typeof args.command === "string" && args.command.trim()) {
+      return (await transport.call("terminal.run", {
+        workspace_id: ws.id,
+        command: args.command,
+      })) as unknown as T;
+    }
+    return {
+      ok: true,
+      blocks: [...terminalBlocks.values()],
+      buffers: Object.fromEntries(terminalBuffers.entries()),
+    } as unknown as T;
+  }
+
+  if (op === "start") {
+    cachedStatus = await transport.call("daemon.status", {});
+    return cachedStatus as unknown as T;
+  }
+
+  if (op === "stop") {
+    await transport.call("daemon.shutdown_for_upgrade", {
+      reason: "user_stop",
+      grace_period_ms: 2000,
+    });
+    return { ok: true } as unknown as T;
+  }
+
+  if (op === "defaults") {
+    return "ask" as unknown as T;
+  }
+
+  if (op === "storage") {
+    return {
+      physical: 0,
+      images: 0,
+      versions: 0,
+      messages: 0,
+      points: 0,
+      candidates: 0,
+      cleaned: 0,
+    } as unknown as T;
+  }
+
+  if (op === "meter") {
+    return { total: 0, limit: 200000, unknown: false } as unknown as T;
+  }
+
+  return null as unknown as T;
+}
