@@ -1,27 +1,39 @@
-import {cleanup, effect, Text, View, type Signal} from "nsh";
+import {cleanup, computed, effect, Text, View, type Signal} from "nsh";
 import {
   RichEditor, RichEditorPlugin, StarterKit, createRichEditor, defineExtension,
   replaceSuggestion, setTextSelection, suggestion, type RichEditorSession, type RichNodeViewProps
 } from "nsh/base";
 import type {InputPastedFile} from "nsh-longbridge";
+import {AgentMark} from "./agentMark";
 import {receiveFiles} from "./attachments";
 import {nameOf, type Client} from "./client";
-import {chipSpans, composerSource, documentEnd, mapChipPos, streamingRanges, type ComposerWord, type DocNode} from "./composerText";
-import {design, markdownStyles} from "./design";
+import {charBefore, chipSpans, composerSource, documentEnd, mapChipPos, slashMeta, streamingRanges, type ComposerWord, type DocNode} from "./composerText";
+import {dark, markdownStyles} from "./design";
 import {Icon, theme as t} from "./common";
-import {parseSeats} from "./workbench";
+import {WhisperTip, type WhisperBadge} from "./surfaces";
+import {modelLine, parseSeats} from "./workbench";
 
-export type ComposerApi={focus():void;blur():void;setSelection(start:number,end:number):void};
+export type TriggerSigil="@"|"#"|"$"|"/";
+export type ComposerApi={focus():void;blur():void;setSelection(start:number,end:number):void;insertTrigger(sigil:TriggerSigil):void};
 type Keys={onEnter:()=>void;onArrow:(delta:number)=>boolean;onEscape:()=>boolean};
 
 const triggers=[{key:"at",tag:"@"},{key:"hash",tag:"#"},{key:"skill",tag:"$"},{key:"slash",tag:"/"}] as const;
-const chipClass="rounded-md border border-border bg-accent px-1.5 font-medium text-foreground";
+const chipClass="rounded-md bg-secondary px-1.5 font-medium text-foreground";
 const streamClass={
   bold:"font-semibold",
   italic:"italic",
   strike:"line-through",
   code:"rounded bg-secondary px-0.5 font-mono text-primary"
 } as const;
+
+function harnessTone(id:string){
+  if(id==="claude")return t().brandClaude;
+  if(id==="codex")return t().brandCodex;
+  if(id==="antigravity")return t().brandAntigravity;
+  if(id==="dsh"||id==="deepseek")return t().brandDsh;
+  if(id==="kimi")return t().brandKimi;
+  return t().muted;
+}
 
 function readWord(editor:RichEditorSession):ComposerWord|null{
   for(const item of triggers){
@@ -51,18 +63,82 @@ export function ComposerField(p:{
   const chips=new RichEditorPlugin("chips");
   let editor!:RichEditorSession;
   function ChipView(props:RichNodeViewProps){
-    const value=()=>String(props.node.attrs.token??"");
-    const icon=()=>{
-      const text=value();
+    const raw=()=>String(props.node.attrs.token??"");
+    const info=computed(()=>{
+      const text=raw();
+      const palette=t();
       if(text.startsWith("@")){
         const names=c.agents().map(id=>({id,label:nameOf(id)}));
-        return parseSeats(text,names)[0]?.harness||"layers";
+        const parsed=parseSeats(text,names)[0];
+        if(parsed){
+          const seat=c.called().find(s=>s.harness===parsed.harness&&(parsed.n?s.n===parsed.n:true));
+          const spec=seat?modelLine({harness:parsed.harness,model:seat.model,effort:seat.effort},c.catalog()," "):"";
+          const cleanSpec=spec&&spec!=="本机默认"&&spec!=="执行者推荐"?spec:"";
+          const profile=seat?c.profiles().find(pr=>pr.target===parsed.harness&&pr.model===seat.model&&pr.effort===seat.effort):undefined;
+          const title=nameOf(parsed.harness)+(parsed.n>1?" "+parsed.n:"");
+          const label=parsed.alias+(parsed.n>1?" "+parsed.n:"");
+          const badge:WhisperBadge={label:profile?profile.name:"执行者",color:harnessTone(parsed.harness)};
+          const detail="模型与强度："+(spec||"本机默认")+(seat?.once?" · 仅本轮":"");
+          return {kind:"agent" as const,harness:parsed.harness,label,sub:cleanSpec,tag:"",mono:false,accent:false,icon:"layers",iconColor:palette.muted,tip:{title,badge,detail,compact:false}};
+        }
+        const label=text.slice(1);
+        return {kind:"other" as const,harness:"",label,sub:"",tag:"",mono:false,accent:false,icon:"layers",iconColor:palette.muted,tip:{title:label,badge:{label:"提及",color:palette.muted},detail:"行内提及原语",compact:true}};
       }
-      return text.startsWith("#")?"files":"layers";
+      if(text.startsWith("$")){
+        const name=text.slice(1);
+        const skill=c.mentions().find(m=>m.name===name);
+        const detail=skill
+          ?skill.holders.map(nameOf).join("、")+(skill.enabled?" · 每次对话自动附带":" · 仅本轮注入技能指引")
+          :"技能指令 · 仅本轮注入上下文";
+        return {kind:"skill" as const,harness:"",label:name,sub:"",tag:"SKILL",mono:false,accent:false,icon:"layers",iconColor:palette.skill,tip:{title:name,badge:{label:"SKILL",color:palette.skill},detail,compact:false}};
+      }
+      if(text.startsWith("#")){
+        const full=text.slice(1);
+        const colon=full.indexOf(":");
+        const path=colon>0?full.slice(0,colon):full;
+        const range=colon>0?full.slice(colon+1):"";
+        const base=path.split("/").pop()||path;
+        return {kind:"file" as const,harness:"",label:base,sub:range,tag:"",mono:true,accent:false,icon:"files",iconColor:palette.muted,tip:{title:base,badge:{label:"FILE",color:palette.muted},detail:path!==base?full:"上下文文件引用",compact:path===base}};
+      }
+      if(text.startsWith("/")){
+        const name=text.slice(1);
+        const meta=slashMeta[name];
+        const accent=meta?meta.accent:false;
+        return {kind:"cmd" as const,harness:"",label:name,sub:"",tag:"",mono:false,accent,icon:meta?.icon||"terminal",iconColor:accent?palette.primary:palette.muted,tip:{title:name,badge:{label:"CMD",color:palette.primary},detail:meta?.desc||("行首命令 /"+name),compact:true}};
+      }
+      return {kind:"other" as const,harness:"",label:text,sub:"",tag:"",mono:false,accent:false,icon:"layers",iconColor:palette.muted,tip:{title:text,compact:true}};
+    });
+    const bg=()=>{
+      const palette=t();
+      if(props.selected)return palette.danger+(dark()?"2a":"18");
+      return info().accent?palette.primary+(dark()?"24":"16"):palette.fill;
     };
-    return <View style={{flexDirection:"row",alignItems:"center",alignSelf:"center",flexShrink:0,gap:4,marginLeft:1,marginRight:1,paddingLeft:6,paddingRight:8,paddingTop:2,paddingBottom:2,borderRadius:design.radius.tag,backgroundColor:t().faint,borderWidth:1,borderColor:props.selected?t().ring:t().primary+"33"}}>
-      <Icon name={icon()} size={13} color={t().primary}/>
-      <Text style={{fontSize:13,fontWeight:560,color:t().ink}}>{value()}</Text>
+    return <View style={{alignSelf:"center",marginLeft:1.5,marginRight:1.5,flexShrink:0}}>
+      <WhisperTip title={info().tip.title} detail={info().tip.detail} badge={info().tip.badge} compact={info().tip.compact} offset={7}>
+        <View style={{
+          flexDirection:"row",alignItems:"center",flexShrink:0,gap:4,
+          height:19,paddingLeft:5,paddingRight:6,borderRadius:5,
+          backgroundColor:bg(),
+          borderWidth:1,borderColor:props.selected?t().danger:"transparent"
+        }}>
+          <If when={info().kind==="agent"&&info().harness} else={<Icon name={info().icon} size={11.5} color={info().iconColor}/>}>
+            <AgentMark id={info().harness} size={12}/>
+          </If>
+          <Text style={{
+            fontFamily:info().mono?"Menlo":undefined,
+            fontSize:info().mono?11:11.5,
+            fontWeight:info().mono?500:540,
+            lineHeight:14,
+            color:info().accent?t().primary:t().ink
+          }}>{info().label}</Text>
+          <If when={info().sub}>
+            <Text style={{fontSize:10.5,fontWeight:440,lineHeight:13,color:t().muted}}>{info().sub}</Text>
+          </If>
+          <If when={info().tag}>
+            <Text style={{fontFamily:"Menlo",fontSize:9,fontWeight:650,lineHeight:12,color:info().iconColor,opacity:0.88}}>{info().tag}</Text>
+          </If>
+        </View>
+      </WhisperTip>
     </View>;
   }
   const chipNode=defineExtension({
@@ -178,6 +254,32 @@ export function ComposerField(p:{
     setSelection(){
       editor.focus();
       editor.run(setTextSelection(documentEnd(doc())));
+    },
+    insertTrigger(sigil){
+      editor.focus();
+      const current=read();
+      if(sigil==="/"){
+        if(!current){
+          editor.run({command:"insertText",text:"/"});
+        }else if(current.startsWith("/")){
+          editor.run(setTextSelection(2));
+        }else{
+          editor.run(setTextSelection(1));
+          editor.run({command:"insertText",text:"/ "});
+          editor.run(setTextSelection(2));
+        }
+      }else{
+        const sel=editor.selection;
+        let head=sel.type==="text"&&typeof sel.head==="number"?sel.head:-1;
+        if(head<1){
+          head=documentEnd(doc());
+          editor.run(setTextSelection(head));
+        }
+        const prev=charBefore(doc(),head);
+        const prefix=prev&&!/\s/.test(prev)?" ":"";
+        editor.run({command:"insertText",text:prefix+sigil});
+      }
+      publish();
     }
   });
   const placeholder=()=>c.planning()?(c.wf.intent()>0?"说说要调整哪些步骤…":"描述分工、执行顺序和完成条件…"):c.multi()?(c.inDiscussion()?"补充约束，或向下一位发言者提问…":c.mode()==="talk"?"想一起讨论什么？":c.latest()?.state==="choice"?"继续追问已选实例…":"发送给 "+c.team().length+" 个实例…"):c.sid()?("发消息给 "+nameOf(c.target())+"…"):"想从哪里开始？";

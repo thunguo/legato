@@ -310,9 +310,9 @@ test("mentions name a seat, keep its model, and distinguish a new one",()=>{
   expect(resolved[0].ambiguous).toBe(false);
 });
 
-import {chipRanges,chipSpans,composerDraft,composerSource,documentEnd,mapChipPos,streamingRanges} from "./composerText";
+import {charBefore,chipRanges,chipSpans,composerDraft,composerSource,documentEnd,mapChipPos,streamingRanges} from "./composerText";
 import {explicitFlow,plannerText} from "./flow";
-import {defineExtension, StarterKit, createRichEditor} from "nsh/base";
+import {defineExtension, StarterKit, createRichEditor, suggestion} from "nsh/base";
 test("completed primitives become ranges and a streamed draft keeps its last line",()=>{
   const paragraph=(text:string)=>({type:"paragraph",content:[{type:"text",text}]});
   const doc={type:"doc",content:[paragraph("hi @Codex 2 next")]};
@@ -398,4 +398,28 @@ test("explicit workflow phrases plan on enter and other requests stay chat",()=>
   expect(explicitFlow("请帮我编排一下")).toBe(false);
   expect(plannerText("/workflow 审查")).toBe(true);
   expect(plannerText("先写代码再审查")).toBe(false);
+});
+
+test("leading slash commands seal only after whitespace while paths and mid-line slashes stay text",()=>{
+  const paragraph=(content:object[])=>({type:"paragraph",content});
+  const text=(value:string)=>({type:"text",text:value});
+  expect(chipSpans({type:"doc",content:[paragraph([text("/workflow 审查 @Codex ")])]},100).map(s=>s.token)).toEqual(["/workflow","@Codex"]);
+  expect(chipSpans({type:"doc",content:[paragraph([text("/plan")])]},5)).toEqual([]);
+  expect(chipSpans({type:"doc",content:[paragraph([text("/tmp/foo bar")])]},100)).toEqual([]);
+  expect(chipSpans({type:"doc",content:[paragraph([text("查看 /plan 详情")])]},100)).toEqual([]);
+  expect(chipSpans({type:"doc",content:[paragraph([text("第一行"),{type:"hardBreak"},text("/review 变更")])]},100).map(s=>s.token)).toEqual(["/review"]);
+  expect(composerSource({type:"doc",content:[paragraph([{type:"chip",attrs:{token:"/workflow"}},text(" 审查")])]})).toBe("/workflow 审查");
+  const mixed={type:"doc",content:[paragraph([text("hi"),{type:"chip",attrs:{token:"@Codex"}},text(" ok")])]};
+  expect(charBefore(mixed,1)).toBe("");
+  expect(charBefore(mixed,3)).toBe("i");
+  expect(charBefore(mixed,4)).toBe("x");
+  expect(charBefore(mixed,5)).toBe(" ");
+  const editor=createRichEditor({
+    extensions:[StarterKit.configure({typography:false,trailingNode:false,image:false,link:{autolink:false}})],
+    plugins:[suggestion({key:"at",char:"@",allowedPrefixes:[" "]})]
+  });
+  try{
+    editor.run({command:"insertText",text:"@"});
+    expect(editor.suggestion("at")?.active).toBe(true);
+  }finally{editor.dispose();}
 });

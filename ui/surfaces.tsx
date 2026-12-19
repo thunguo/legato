@@ -37,7 +37,9 @@ export function reveal(duration:number,shift=0){
   });
 }
 
-export function WhisperTip(p:{title:string;detail?:string;align?:"start"|"center"|"end";placement?:"top"|"bottom";offset?:number;disabled?:boolean;children:JSX.Element}){
+export type WhisperBadge={label:string;color:string;bg?:string};
+
+export function WhisperTip(p:{title:string;detail?:string;meta?:string;badge?:WhisperBadge;compact?:boolean;align?:"start"|"center"|"end";placement?:"top"|"bottom";offset?:number;disabled?:boolean;children:JSX.Element}){
   const open=signal(false),ready=signal(false);
   let anchor!:ViewRef,timer:number|undefined,frame:number|undefined;
   const hide=()=>{
@@ -55,7 +57,8 @@ export function WhisperTip(p:{title:string;detail?:string;align?:"start"|"center
   };
   cleanup(hide);
   const above=()=>(p.placement||"top")==="top";
-  const boxWidth=()=>p.detail?Math.min(256,windowSize().width-28):undefined;
+  const boxWidth=()=>p.detail||p.meta?Math.min(p.compact?232:264,windowSize().width-28):undefined;
+  const badgeBg=(b:WhisperBadge)=>b.bg||(b.color.slice(0,7)+(dark()?"26":"18"));
   return <View ref={v=>anchor=v} onMouseEnter={show} onMouseLeave={hide} style={{...row,flexShrink:1}}>
     {p.children}
     <If when={open()&&!p.disabled}>
@@ -63,8 +66,8 @@ export function WhisperTip(p:{title:string;detail?:string;align?:"start"|"center
         focusable={false} style={{pointerEvents:"none",width:boxWidth()}}>
         <View class="whitespace-normal" macos={{backdrop:{material:"popover",blending:"withinWindow"}}}
           style={{
-            width:boxWidth(),paddingHorizontal:10,paddingVertical:6,
-            borderRadius:8,borderWidth:1,borderColor:t().line,overflow:"hidden",
+            width:boxWidth(),paddingHorizontal:11,paddingVertical:p.compact?6.5:8,
+            borderRadius:10,borderWidth:1,borderColor:t().line,overflow:"hidden",
             backgroundColor:dark()?t().raised+"ec":t().raised+"f5",
             backdropFilter:"blur(18px)",
             boxShadow:t().floatShadow,
@@ -72,9 +75,19 @@ export function WhisperTip(p:{title:string;detail?:string;align?:"start"|"center
             transform:[{translateY:ready()||quiet()?0:(above()?3:-3)}],
             ...motion(110,"opacity, transform")
           }}>
-          <Text class="whitespace-normal" style={{...text(11.5,540,t().ink),lineHeight:16,flexShrink:1}}>{p.title}</Text>
+          <View style={{...row,gap:6,flexWrap:"wrap"}}>
+            <Text class="whitespace-normal" style={{...text(p.badge?12:11.5,p.badge?600:540,t().ink),lineHeight:16,flexShrink:1}}>{p.title}</Text>
+            <If when={p.badge}>{b=>
+              <View style={{paddingHorizontal:5.5,paddingVertical:1.5,borderRadius:4.5,backgroundColor:badgeBg(b()),flexShrink:0}}>
+                <Text style={{fontFamily:"Menlo",fontSize:9.5,fontWeight:600,color:b().color,lineHeight:12}}>{b().label}</Text>
+              </View>
+            }</If>
+          </View>
           <If when={p.detail}>
-            <Text class="whitespace-normal" style={{...muted(11,420),lineHeight:16,marginTop:2,flexShrink:1}}>{p.detail}</Text>
+            <Text class="whitespace-normal" style={{...muted(11.5,420),lineHeight:16.5,marginTop:3,flexShrink:1}}>{p.detail}</Text>
+          </If>
+          <If when={p.meta}>
+            <Text class="whitespace-normal" style={{fontFamily:"Menlo",fontSize:10.5,fontWeight:450,color:t().muted,lineHeight:15,marginTop:3,flexShrink:1}}>{p.meta}</Text>
           </If>
         </View>
       </Overlay>

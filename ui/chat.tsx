@@ -292,7 +292,7 @@ function Composer(p:Props) {
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onComposition={v=>suggest.composing.set(v)}/>
         <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
-          <References c={c} focus={focus} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
+          <References c={c} focus={focus} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
           <Picker/>
           <View style={{flex:1}}/>
           <If when={c.sid()||c.draft()||c.materials().length||c.planning()}><ContextButton c={c}/></If>
