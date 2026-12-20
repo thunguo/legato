@@ -73,6 +73,15 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
     c.flowRevision();
     return v2RoomMessages(p.room.id);
   });
+
+  // Hydrate room messages on mount so compact message count is accurate immediately.
+  effect(() => {
+    const rid = p.room.id;
+    if (!rid || v2RoomMessages(rid).length > 0) return;
+    void v2DiscussionGet(rid)
+      .then(() => c.flowRevision.update((n) => n + 1))
+      .catch(() => {});
+  });
   const packet = computed(() => room().decision_packet ?? null);
   const openTradeoffs = computed(() =>
     (packet()?.open_tradeoffs ?? []).filter((trItem) => !trItem.chosen_option_id),
@@ -694,7 +703,18 @@ export function DiscussionRoomPanel(p: { c: Client }) {
                                   variant="ghost"
                                   size="xs"
                                   onPress={() => openCodeAnchor(c, refStr())}
-                                  style={[actionLayout.row, { paddingHorizontal: 5 }]}
+                                  style={[
+                                    actionLayout.row,
+                                    {
+                                      paddingHorizontal: 7,
+                                      paddingVertical: 2,
+                                      gap: 4,
+                                      borderRadius: radii.tag,
+                                      backgroundColor: t().fill,
+                                      borderWidth: 1,
+                                      borderColor: t().line,
+                                    },
+                                  ]}
                                 >
                                   <Icon name="files" size={11} color={t().primary} />
                                   <Text

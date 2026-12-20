@@ -15,6 +15,8 @@ const DEFAULT_SYMLINK_DIRS: &[&str] = &[
     "venv",
     ".pnpm-store",
     ".yarn/cache",
+    ".nsh/rust",
+    ".nsh/rust-describe",
 ];
 const DEFAULT_COPY_ENV_FILES: &[&str] = &[".env", ".env.local", ".env.development.local"];
 

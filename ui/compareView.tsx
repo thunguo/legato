@@ -197,8 +197,9 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
                 style={[
                   actionLayout.stack,
                   {
-                    padding: 10,
-                    gap: 5,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    gap: 6,
                     borderRadius: radii.field,
                     borderWidth: 1,
                     borderColor: isPicked() ? t().primary : t().line,
@@ -253,7 +254,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
           </Text>
         }
       >
-        <View style={{ ...row, gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
+        <View style={{ ...row, gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
           <ActionButton
             variant="default"
             size="sm"
@@ -262,7 +263,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             loading={busy()}
             onPress={() => void adoptSelected()}
           >
-            {tr("采纳选中方案", "Adopt Selected")}
+            {tr("采纳选中", "Adopt")}
           </ActionButton>
           <ActionButton
             variant="outline"
@@ -280,7 +281,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             disabled={busy()}
             onPress={() => void discussDiffs()}
           >
-            {tr("就差异发起讨论", "Discuss Differences")}
+            {tr("讨论差异", "Discuss")}
           </ActionButton>
           <View style={{ flex: 1 }} />
           <ActionButton
@@ -290,7 +291,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             disabled={busy()}
             onPress={() => void discardAll()}
           >
-            <Text style={text(12, 500, t().muted)}>{tr("全部放弃", "Discard All")}</Text>
+            <Text style={text(12, 500, t().muted)}>{tr("放弃", "Discard")}</Text>
           </ActionButton>
         </View>
       </If>
@@ -346,8 +347,8 @@ export function CompareLimboBar(p: { c: Client }) {
         <Icon name="file_diff" size={13} color={t().primary} />
         <Text style={{ ...text(12, 480, t().copy), flex: 1, minWidth: 140, numberOfLines: 1 }}>
           {tr(
-            `还有 ${pendingLeases().length} 个待决策的隔离候选方案（可随时正常发新消息）`,
-            `${pendingLeases().length} candidate worktree(s) awaiting decision (you can keep chatting freely)`,
+            `${pendingLeases().length} 个待决策候选方案（可随时继续发新消息）`,
+            `${pendingLeases().length} candidate(s) awaiting decision · chat freely`,
           )}
         </Text>
         <ActionButton
@@ -639,17 +640,28 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                     )}
                   </If>
                 </View>
-                <DiffView
-                  {...codeMetrics}
-                  styles={diffStyles()}
-                  testID="compare-diff-view"
-                  patch={rawDiff() || patch().summary}
-                  language={patch().files_changed[0]?.path || "diff"}
-                  layout={splitMode() ? "split" : "unified"}
-                  lineNumbers
-                  softWrap
-                  style={{ flex: 1 }}
-                />
+                <If
+                  when={rawDiff().includes("@@")}
+                  else={
+                    <View style={{ flex: 1, padding: 16, gap: 8, justifyContent: "center", alignItems: "center" }}>
+                      <If when={!diffCache()[patch().id]} else={<Text style={muted(12.5)}>{rawDiff() || patch().summary}</Text>}>
+                        <Spinner size="sm" />
+                      </If>
+                    </View>
+                  }
+                >
+                  <DiffView
+                    {...codeMetrics}
+                    styles={diffStyles()}
+                    testID="compare-diff-view"
+                    patch={rawDiff()}
+                    language={patch().files_changed[0]?.path || "diff"}
+                    layout={splitMode() ? "split" : "unified"}
+                    lineNumbers
+                    softWrap
+                    style={{ flex: 1 }}
+                  />
+                </If>
               </View>
             );
           }}
