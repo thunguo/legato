@@ -1,5 +1,7 @@
 [package]
 name = "legato-native"
+# NSH treats path dependencies in `nsh.json` as SemVer `*`, which rejects pre-release tags
+# like `2.0.0-alpha.1`; keep a stable SemVer here until the workspace version drops `-alpha`.
 version = "2.0.0"
 edition.workspace = true
 publish.workspace = true
@@ -15,6 +17,10 @@ nsh-core = "0.10.0"
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+legato-client.workspace = true
 legato-daemon.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

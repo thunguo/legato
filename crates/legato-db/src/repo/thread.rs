@@ -1,0 +1,313 @@
+use legato_protocol::{Message, MessageRole, MessageSearchHit, Thread, WorkspaceMode};
+use rusqlite::{OptionalExtension, Row, params};
+
+use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
+use crate::error::{DbError, DbResult};
+use crate::pool::Store;
+
+impl Store {
+    pub fn create_thread(
+        &self,
+        workspace_id: &str,
+        project_id: Option<&str>,
+        title: &str,
+        mode: WorkspaceMode,
+    ) -> DbResult<Thread> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let thread = Thread {
+                id: new_id("thr"),
+                workspace_id: workspace_id.to_owned(),
+                project_id: project_id.map(str::to_owned),
+                title: title.to_owned(),
+                mode,
+                pinned: false,
+                archived: false,
+                active_run_id: None,
+                created_at: now,
+                updated_at: now,
+            };
+            conn.execute(
+                "INSERT INTO threads (id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, ?6, ?7)",
+                params![
+                    thread.id,
+                    thread.workspace_id,
+                    thread.project_id,
+                    thread.title,
+                    enum_to_str(&thread.mode)?,
+                    thread.created_at,
+                    thread.updated_at,
+                ],
+            )?;
+            Ok(thread)
+        })
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> DbResult<Thread> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                 FROM threads WHERE id = ?1",
+                params![thread_id],
+                map_thread,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))
+        })
+    }
+
+    pub fn list_threads(
+        &self,
+        workspace_id: Option<&str>,
+        include_archived: bool,
+    ) -> DbResult<Vec<Thread>> {
+        self.with_read(|conn| {
+            let mut out = Vec::new();
+            match (workspace_id, include_archived) {
+                (Some(ws_id), true) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                         FROM threads WHERE workspace_id = ?1 ORDER BY pinned DESC, updated_at DESC",
+                    )?;
+                    for row in stmt.query_map(params![ws_id], map_thread)? {
+                        out.push(row?);
+                    }
+                }
+                (Some(ws_id), false) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                         FROM threads WHERE workspace_id = ?1 AND archived = 0 ORDER BY pinned DESC, updated_at DESC",
+                    )?;
+                    for row in stmt.query_map(params![ws_id], map_thread)? {
+                        out.push(row?);
+                    }
+                }
+                (None, true) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                         FROM threads ORDER BY pinned DESC, updated_at DESC",
+                    )?;
+                    for row in stmt.query_map([], map_thread)? {
+                        out.push(row?);
+                    }
+                }
+                (None, false) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                         FROM threads WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC",
+                    )?;
+                    for row in stmt.query_map([], map_thread)? {
+                        out.push(row?);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn set_thread_active_run(&self, thread_id: &str, run_id: Option<&str>) -> DbResult<Thread> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let changed = conn.execute(
+                "UPDATE threads SET active_run_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![run_id, now, thread_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("thread {thread_id}")));
+            }
+            Ok(())
+        })?;
+        self.get_thread(thread_id)
+    }
+
+    pub fn append_message(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        role: MessageRole,
+        agent_id: Option<&str>,
+        content_md: &str,
+    ) -> DbResult<Message> {
+        self.append_tagged_message(thread_id, run_id, node_id, role, agent_id, content_md, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_tagged_message(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        role: MessageRole,
+        agent_id: Option<&str>,
+        content_md: &str,
+        tag: Option<&str>,
+    ) -> DbResult<Message> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let msg = Message {
+                id: new_id("msg"),
+                thread_id: thread_id.to_owned(),
+                run_id: run_id.map(str::to_owned),
+                node_id: node_id.map(str::to_owned),
+                role,
+                agent_id: agent_id.map(str::to_owned),
+                content_md: content_md.to_owned(),
+                tag: tag.map(str::to_owned),
+                created_at: now,
+            };
+            conn.execute(
+                "INSERT INTO messages (id, thread_id, run_id, node_id, role, agent_id, content_md, tag, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    msg.id,
+                    msg.thread_id,
+                    msg.run_id,
+                    msg.node_id,
+                    enum_to_str(&msg.role)?,
+                    msg.agent_id,
+                    msg.content_md,
+                    msg.tag,
+                    msg.created_at,
+                ],
+            )?;
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            )?;
+            Ok(msg)
+        })
+    }
+
+    pub fn list_messages(&self, thread_id: &str) -> DbResult<Vec<Message>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, run_id, node_id, role, agent_id, content_md, tag, created_at
+                 FROM messages WHERE thread_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id], map_message)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn last_assistant_agent(&self, thread_id: &str) -> DbResult<Option<String>> {
+        self.with_read(|conn| {
+            let agent = conn
+                .query_row(
+                    "SELECT agent_id FROM messages
+                     WHERE thread_id = ?1 AND role = 'assistant' AND agent_id IS NOT NULL AND tag IS NULL
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![thread_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(agent)
+        })
+    }
+
+    /// Full-text search across thread messages using SQLite FTS5 with CJK substring fallback.
+    pub fn search_messages(&self, query: &str, limit: u32) -> DbResult<Vec<MessageSearchHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capped_limit = i64::from(limit.clamp(1, 100));
+        self.with_read(|conn| {
+            // Try FTS5 MATCH first (fast tokenized search).
+            let fts_query = format!("\"{}\"", trimmed.replace('"', "\"\""));
+            let mut hits = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.thread_id, t.title,
+                            snippet(messages_fts, 2, '[', ']', '...', 18),
+                            m.created_at
+                     FROM messages_fts
+                     JOIN messages m ON m.id = messages_fts.message_id
+                     JOIN threads t ON t.id = m.thread_id
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY m.created_at DESC
+                     LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![fts_query, capped_limit], |row| {
+                    Ok(MessageSearchHit {
+                        message_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        thread_title: row.get(2)?,
+                        snippet: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                })? {
+                    hits.push(row?);
+                }
+            }
+
+            // Fallback LIKE scan for CJK or partial-word substrings not split by unicode61.
+            if hits.is_empty() {
+                let pattern = format!("%{trimmed}%");
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.thread_id, t.title, m.content_md, m.created_at
+                     FROM messages m
+                     JOIN threads t ON t.id = m.thread_id
+                     WHERE m.content_md LIKE ?1
+                     ORDER BY m.created_at DESC
+                     LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![pattern, capped_limit], |row| {
+                    let content: String = row.get(3)?;
+                    let snippet: String = content.chars().take(120).collect();
+                    Ok(MessageSearchHit {
+                        message_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        thread_title: row.get(2)?,
+                        snippet,
+                        created_at: row.get(4)?,
+                    })
+                })? {
+                    hits.push(row?);
+                }
+            }
+
+            Ok(hits)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Runs, Run Nodes, Events & Snapshots
+    // -----------------------------------------------------------------------
+}
+
+fn map_thread(row: &Row<'_>) -> rusqlite::Result<Thread> {
+    let mode: String = row.get(4)?;
+    let pinned: i64 = row.get(5)?;
+    let archived: i64 = row.get(6)?;
+    Ok(Thread {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        project_id: row.get(2)?,
+        title: row.get(3)?,
+        mode: str_to_enum(&mode)?,
+        pinned: pinned != 0,
+        archived: archived != 0,
+        active_run_id: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
+    let role: String = row.get(4)?;
+    Ok(Message {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        run_id: row.get(2)?,
+        node_id: row.get(3)?,
+        role: str_to_enum(&role)?,
+        agent_id: row.get(5)?,
+        content_md: row.get(6)?,
+        tag: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}

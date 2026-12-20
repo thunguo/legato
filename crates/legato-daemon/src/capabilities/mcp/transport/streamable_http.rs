@@ -1,0 +1,274 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Method, Request};
+use http_body_util::{BodyExt, Full};
+use legato_protocol::{ErrorCode, RpcError};
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+
+use super::{
+    HttpClient, MCP_PROTOCOL_VERSION, McpClientCallbacks, SseFrameParser, build_http_client,
+    build_reverse_response, extract_jsonrpc_result,
+};
+
+pub(super) struct StreamableHttpTransport {
+    client: HttpClient,
+    url: String,
+    headers: BTreeMap<String, String>,
+    bearer_token: Option<String>,
+    session_id: Arc<RwLock<Option<String>>>,
+    callbacks: McpClientCallbacks,
+}
+
+impl StreamableHttpTransport {
+    pub(super) fn new(
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        bearer_token: Option<String>,
+        _timeout: Duration,
+        callbacks: McpClientCallbacks,
+    ) -> Result<Self, RpcError> {
+        let client = build_http_client()?;
+        Ok(Self {
+            client,
+            url: url.trim().to_owned(),
+            headers: headers.clone(),
+            bearer_token,
+            session_id: Arc::new(RwLock::new(None)),
+            callbacks,
+        })
+    }
+
+    async fn build_post(&self, body: &Value) -> Result<Request<Full<Bytes>>, RpcError> {
+        let payload = serde_json::to_vec(body).map_err(|err| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("JSON encode error: {err}"),
+            )
+        })?;
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION);
+
+        if let Some(sid) = self.session_id.read().await.as_deref() {
+            builder = builder.header("mcp-session-id", sid);
+        }
+        if let Some(token) = self.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        for (k, v) in &self.headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                builder = builder.header(name, val);
+            }
+        }
+        builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|err| {
+                RpcError::new(ErrorCode::InternalError, format!("HTTP build error: {err}"))
+            })
+    }
+
+    pub(super) async fn request(
+        &self,
+        id: i64,
+        msg: &Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let req = self.build_post(msg).await?;
+        let resp = tokio::time::timeout(timeout, self.client.request(req))
+            .await
+            .map_err(|_| {
+                RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!(
+                        "MCP Streamable HTTP request timed out after {}ms",
+                        timeout.as_millis()
+                    ),
+                )
+            })?
+            .map_err(|err| {
+                RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("MCP Streamable HTTP transport error: {err}"),
+                )
+            })?;
+
+        let status = resp.status();
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            && !sid.is_empty()
+        {
+            *self.session_id.write().await = Some(sid.to_owned());
+        }
+
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if status.as_u16() == 401 {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "MCP Streamable HTTP server requires OAuth / Bearer authorization (HTTP 401)",
+            ));
+        }
+        if !status.is_success() {
+            let body_bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&body_bytes);
+            return Err(RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                format!(
+                    "MCP Streamable HTTP returned HTTP {}: {}",
+                    status.as_u16(),
+                    text.trim()
+                ),
+            ));
+        }
+
+        if content_type.contains("text/event-stream") {
+            let mut body = resp.into_body();
+            let mut parser = SseFrameParser::default();
+            let mut matched_result: Option<Result<Value, RpcError>> = None;
+
+            let stream_fut = async {
+                while let Some(frame_res) = body.frame().await {
+                    let frame = frame_res.map_err(|err| {
+                        RpcError::new(
+                            ErrorCode::AgentExecutionFailed,
+                            format!("Streamable HTTP SSE read error: {err}"),
+                        )
+                    })?;
+                    if let Ok(chunk) = frame.into_data() {
+                        for evt in parser.push(&chunk) {
+                            if evt.data.trim().is_empty() {
+                                continue;
+                            }
+                            let Ok(val) = serde_json::from_str::<Value>(&evt.data) else {
+                                continue;
+                            };
+                            if let (Some(req_id), Some(method)) = (
+                                val.get("id").cloned(),
+                                val.get("method").and_then(Value::as_str),
+                            ) {
+                                // Reverse server request delivered mid-stream: reply via POST!
+                                let params =
+                                    val.get("params").cloned().unwrap_or_else(|| json!({}));
+                                let reply = build_reverse_response(
+                                    req_id,
+                                    method.to_owned(),
+                                    params,
+                                    &self.callbacks,
+                                )
+                                .await;
+                                if let Ok(reply_req) = self.build_post(&reply).await {
+                                    let _ = self.client.request(reply_req).await;
+                                }
+                            } else if let Some(method) = val.get("method").and_then(Value::as_str) {
+                                let params =
+                                    val.get("params").cloned().unwrap_or_else(|| json!({}));
+                                (self.callbacks.on_notification)(method.to_owned(), params);
+                            } else if val.get("id").and_then(Value::as_i64) == Some(id) {
+                                matched_result = Some(extract_jsonrpc_result(&val));
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Ok::<(), RpcError>(())
+            };
+
+            tokio::time::timeout(timeout, stream_fut)
+                .await
+                .map_err(|_| {
+                    RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        "MCP Streamable HTTP SSE stream timed out",
+                    )
+                })??;
+
+            matched_result.unwrap_or_else(|| {
+                Err(RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    "MCP Streamable HTTP SSE stream ended without matching response",
+                ))
+            })
+        } else {
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|err| {
+                    RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!("MCP Streamable HTTP body read error: {err}"),
+                    )
+                })?
+                .to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("invalid MCP JSON response: {err}"),
+                )
+            })?;
+            extract_jsonrpc_result(&val)
+        }
+    }
+
+    pub(super) async fn notify(&self, msg: &Value) -> Result<(), RpcError> {
+        let req = self.build_post(msg).await?;
+        let resp = self.client.request(req).await.map_err(|err| {
+            RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                format!("MCP Streamable HTTP notify failed: {err}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                format!(
+                    "MCP Streamable HTTP notify returned HTTP {}",
+                    resp.status().as_u16()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close(&self) {
+        let Some(sid) = self.session_id.write().await.take() else {
+            return;
+        };
+        let mut builder = Request::builder()
+            .method(Method::DELETE)
+            .uri(&self.url)
+            .header("mcp-session-id", sid);
+        if let Some(token) = self.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Ok(req) = builder.body(Full::new(Bytes::new())) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.client.request(req)).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Legacy HTTP+SSE Transport (MCP 2024-11-05)
+// ---------------------------------------------------------------------------

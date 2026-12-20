@@ -3,7 +3,7 @@ name = "legato-cli"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Legato v2 CLI client (`legato`): daemon control, thread inspection, and TypeScript contract generator."
+description = "Legato v2 lightweight CLI client (`legato`): daemon control, thread inspection, MCP stdio relay, and TypeScript contract generator."
 
 [lints]
 workspace = true
@@ -13,7 +13,7 @@ name = "legato"
 path = "src/main.rs"
 
 [dependencies]
-legato-daemon.workspace = true
+legato-client.workspace = true
 legato-protocol.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

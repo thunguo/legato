@@ -9,6 +9,7 @@ description = "Shared strongly-typed domain models, DAG YAML schema, JSON-RPC 2.
 workspace = true
 
 [dependencies]
+legato-ts-derive.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

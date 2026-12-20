@@ -1,0 +1,68 @@
+use std::sync::Arc;
+
+use legato_protocol::{
+    ErrorCode, RpcError, RunCancelParams, RunCrossDiscussParams, RunFuseParams,
+    RunHandoffContinueParams, RunInviteAgentParams, RunStartParams, WorkflowRenderYamlParams,
+    WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowTemplatesParams, WorkflowValidateParams,
+};
+use serde_json::Value;
+
+use super::{DaemonState, decode_params, decode_params_or_default, encode_result};
+
+pub(super) async fn handle(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "run.start" => {
+            let p: RunStartParams = decode_params(params)?;
+            encode_result(state.run_service.start(p).await?)
+        }
+        "run.cancel" => {
+            let p: RunCancelParams = decode_params(params)?;
+            encode_result(state.run_service.cancel(p.run_id).await?)
+        }
+        "run.handoff_continue" => {
+            let p: RunHandoffContinueParams = decode_params(params)?;
+            encode_result(state.run_service.handoff_continue(p).await?)
+        }
+        "run.cross_discuss" => {
+            let p: RunCrossDiscussParams = decode_params(params)?;
+            encode_result(state.run_service.cross_discuss(p).await?)
+        }
+        "run.invite_agent" => {
+            let p: RunInviteAgentParams = decode_params(params)?;
+            encode_result(state.run_service.invite_agent(p).await?)
+        }
+        "run.fuse" => {
+            let p: RunFuseParams = decode_params(params)?;
+            encode_result(state.run_service.fuse(p).await?)
+        }
+        "workflow.validate" => {
+            let p: WorkflowValidateParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_validate(p))
+        }
+        "workflow.save" => {
+            let p: WorkflowSaveParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_save(p).await?)
+        }
+        "workflow.render_yaml" => {
+            let p: WorkflowRenderYamlParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_render_yaml(p)?)
+        }
+        "workflow.templates" => {
+            let p: WorkflowTemplatesParams = decode_params_or_default(params)?;
+            encode_result(state.run_service.workflow_templates(p).await?)
+        }
+        "workflow.save_repo" => {
+            let p: WorkflowSaveRepoParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_save_repo(p).await?)
+        }
+        "workflow.list" => encode_result(state.run_service.workflow_list().await?),
+        _ => Err(RpcError::new(
+            ErrorCode::MethodNotFound,
+            format!("unknown RPC method '{method}'"),
+        )),
+    }
+}

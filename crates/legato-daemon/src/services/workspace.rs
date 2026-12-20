@@ -1,0 +1,331 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use legato_db::Store;
+use legato_protocol::{
+    ErrorCode, ForgeContextItem, GitCommitParams, GitCommitResult, GitFetchForgeParams,
+    GitGenerateCommitParams, GitGenerateCommitResult, GitPushParams, GitPushResult, GitStageParams,
+    GitStatusParams, GitStatusSummary, IsolationMode, Project, ProjectCreateParams, RpcError,
+    RunShape, RunStartParams, RunStartResult, SnapshotListResult, SnapshotRestoreResult,
+    TerminalBlock, TerminalListResult, TerminalRunParams, TerminalTroubleshootParams, Workspace,
+    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
+    WorkspaceOpenExternalParams, WorkspaceOpenExternalResult, WorkspaceReadFileParams,
+    WorkspaceReadFileResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+};
+
+use crate::execution::engine::RunEngine;
+use crate::execution::git_ops::{
+    git_commit, git_fetch_forge_context, git_generate_commit_message, git_push, git_stage_paths,
+    git_status,
+};
+use crate::execution::isolation::{
+    open_in_external_editor, read_safe_workspace_file, restore_snapshot, write_safe_workspace_file,
+};
+use crate::execution::terminal::{TerminalManager, redact_secrets};
+use crate::infra::sandbox::list_safe_workspace_files;
+
+/// Workspace, project, safe file I/O, snapshots, Git operations, and integrated terminal blocks.
+#[derive(Debug, Clone)]
+pub struct WorkspaceService {
+    store: Store,
+    home_dir: PathBuf,
+    terminals: Arc<TerminalManager>,
+    run_engine: Arc<RunEngine>,
+}
+
+impl WorkspaceService {
+    #[must_use]
+    pub fn new(
+        store: Store,
+        home_dir: PathBuf,
+        terminals: Arc<TerminalManager>,
+        run_engine: Arc<RunEngine>,
+    ) -> Self {
+        Self {
+            store,
+            home_dir,
+            terminals,
+            run_engine,
+        }
+    }
+
+    pub async fn list(&self) -> Result<WorkspaceListResult, RpcError> {
+        self.store
+            .run_read(|s| {
+                let workspaces = s.list_workspaces()?;
+                let projects = s.list_projects(None)?;
+                Ok(WorkspaceListResult {
+                    workspaces,
+                    projects,
+                })
+            })
+            .await
+            .map_err(RpcError::from)
+    }
+
+    pub async fn create(&self, params: WorkspaceCreateParams) -> Result<Workspace, RpcError> {
+        if params.name.trim().is_empty() || params.root_path.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "workspace name and root_path are required",
+            ));
+        }
+        self.store
+            .run_write(move |s| {
+                s.create_workspace(
+                    &params.name,
+                    &params.root_path,
+                    params.mode,
+                    params.default_isolation,
+                )
+            })
+            .await
+            .map_err(RpcError::from)
+    }
+
+    pub async fn create_project(&self, params: ProjectCreateParams) -> Result<Project, RpcError> {
+        self.store
+            .run_write(move |s| {
+                s.create_project(
+                    &params.workspace_id,
+                    &params.name,
+                    &params.path,
+                    params.git_remote.as_deref(),
+                    params.default_branch.as_deref(),
+                )
+            })
+            .await
+            .map_err(RpcError::from)
+    }
+
+    async fn workspace_root(&self, workspace_id: &str) -> Result<PathBuf, RpcError> {
+        let wid = workspace_id.to_owned();
+        let ws = self
+            .store
+            .run_read(move |s| s.get_workspace(&wid))
+            .await
+            .map_err(RpcError::from)?;
+        Ok(PathBuf::from(ws.root_path))
+    }
+
+    pub async fn resolve_workspace_or_worktree(
+        &self,
+        workspace_id: &str,
+        worktree_path: Option<&str>,
+    ) -> Result<PathBuf, RpcError> {
+        if let Some(wt) = worktree_path {
+            let wt_path = PathBuf::from(wt);
+            let managed_wt = self.home_dir.join("worktrees");
+            let managed_sb = self.home_dir.join("sandboxes");
+            if wt_path.is_dir()
+                && (wt_path.starts_with(&managed_wt) || wt_path.starts_with(&managed_sb))
+            {
+                return Ok(wt_path);
+            }
+        }
+        self.workspace_root(workspace_id).await
+    }
+
+    pub async fn list_files(
+        &self,
+        params: WorkspaceListFilesParams,
+    ) -> Result<WorkspaceListFilesResult, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let query = params.query;
+        let limit = usize::try_from(params.limit.unwrap_or(50)).unwrap_or(50);
+        let files = tokio::task::spawn_blocking(move || {
+            list_safe_workspace_files(&root, query.as_deref(), limit)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        Ok(WorkspaceListFilesResult { files })
+    }
+
+    pub async fn read_file(
+        &self,
+        params: WorkspaceReadFileParams,
+    ) -> Result<WorkspaceReadFileResult, RpcError> {
+        let base = self
+            .resolve_workspace_or_worktree(&params.workspace_id, params.worktree_path.as_deref())
+            .await?;
+        let rel = params.rel_path.clone();
+        let content = tokio::task::spawn_blocking(move || read_safe_workspace_file(&base, &rel))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        Ok(WorkspaceReadFileResult {
+            rel_path: params.rel_path,
+            content,
+        })
+    }
+
+    pub async fn write_file(
+        &self,
+        params: WorkspaceWriteFileParams,
+    ) -> Result<WorkspaceWriteFileResult, RpcError> {
+        let base = self
+            .resolve_workspace_or_worktree(&params.workspace_id, params.worktree_path.as_deref())
+            .await?;
+        let rel = params.rel_path.clone();
+        let body = params.content;
+        let bytes_written =
+            tokio::task::spawn_blocking(move || write_safe_workspace_file(&base, &rel, &body))
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        Ok(WorkspaceWriteFileResult {
+            rel_path: params.rel_path,
+            bytes_written,
+        })
+    }
+
+    pub async fn open_external(
+        &self,
+        params: WorkspaceOpenExternalParams,
+    ) -> Result<WorkspaceOpenExternalResult, RpcError> {
+        let base = self
+            .resolve_workspace_or_worktree(&params.workspace_id, params.worktree_path.as_deref())
+            .await?;
+        let target = match &params.rel_path {
+            Some(rel) if !rel.trim().is_empty() => base.join(rel),
+            _ => base,
+        };
+        let target_str = target.display().to_string();
+        let editor = params.editor;
+        let line = params.line;
+        let launched =
+            tokio::task::spawn_blocking(move || open_in_external_editor(editor, &target, line))
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        Ok(WorkspaceOpenExternalResult {
+            launched,
+            target_path: target_str,
+        })
+    }
+
+    pub async fn list_snapshots(&self, thread_id: &str) -> Result<SnapshotListResult, RpcError> {
+        let tid = thread_id.to_owned();
+        let snapshots = self
+            .store
+            .run_read(move |s| s.list_snapshots(&tid))
+            .await
+            .map_err(RpcError::from)?;
+        Ok(SnapshotListResult { snapshots })
+    }
+
+    pub async fn restore_snapshot(
+        &self,
+        snapshot_id: String,
+    ) -> Result<SnapshotRestoreResult, RpcError> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || restore_snapshot(&store, &snapshot_id))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_status(&self, params: GitStatusParams) -> Result<GitStatusSummary, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        tokio::task::spawn_blocking(move || git_status(&root))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_stage(&self, params: GitStageParams) -> Result<GitStatusSummary, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let paths = params.paths;
+        let stage = params.stage;
+        tokio::task::spawn_blocking(move || git_stage_paths(&root, &paths, stage))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_generate_commit(
+        &self,
+        params: GitGenerateCommitParams,
+    ) -> Result<GitGenerateCommitResult, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        tokio::task::spawn_blocking(move || git_generate_commit_message(&root))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_commit(&self, params: GitCommitParams) -> Result<GitCommitResult, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let msg = params.message;
+        tokio::task::spawn_blocking(move || git_commit(&root, &msg))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_push(&self, params: GitPushParams) -> Result<GitPushResult, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let remote = params.remote;
+        let branch = params.branch;
+        tokio::task::spawn_blocking(move || git_push(&root, remote.as_deref(), branch.as_deref()))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_fetch_forge(
+        &self,
+        params: GitFetchForgeParams,
+    ) -> Result<ForgeContextItem, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let kind = params.kind;
+        let number = params.number;
+        tokio::task::spawn_blocking(move || git_fetch_forge_context(&root, kind, &number))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn terminal_run(&self, params: TerminalRunParams) -> Result<TerminalBlock, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        self.terminals
+            .run_command(params.workspace_id, root, params.command)
+            .await
+    }
+
+    pub async fn terminal_list(&self, workspace_id: &str) -> TerminalListResult {
+        let blocks = self.terminals.list_blocks(workspace_id).await;
+        TerminalListResult { blocks }
+    }
+
+    pub async fn terminal_troubleshoot(
+        &self,
+        params: TerminalTroubleshootParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let block = self.terminals.get_block(&params.block_id).await?;
+        let redacted_cmd = redact_secrets(&block.command);
+        let redacted_output = redact_secrets(&block.output);
+        let tail: String = redacted_output
+            .chars()
+            .rev()
+            .take(4_000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let note = params
+            .extra_note
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("\nAdditional context: {s}\n"))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Troubleshoot the following failed terminal command and suggest a concrete fix.\n\n\
+             Command: `{redacted_cmd}`\nExit code: {}\n{note}\nOutput (secrets redacted):\n```\n{tail}\n```",
+            block.exit_code.unwrap_or(-1)
+        );
+        self.run_engine
+            .start_run(RunStartParams {
+                thread_id: params.thread_id,
+                prompt,
+                shape: RunShape::Single,
+                agents: vec![params.agent],
+                isolation_mode: IsolationMode::DirectSnapshot,
+                workflow_yaml: None,
+                workflow_def_id: None,
+                permission_mode: None,
+                references: vec![],
+                excluded_memory_ids: Vec::new(),
+            })
+            .await
+    }
+}

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use legato_daemon::{DaemonClient, DaemonConfig, start_server};
+use legato_client::DaemonClient;
+use legato_daemon::{DaemonConfig, start_server};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -49,11 +50,14 @@ async fn main() -> ExitCode {
         let client = match DaemonClient::connect(&socket_path).await {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("legatod mcp failed to connect to {}: {err}", socket_path.display());
+                eprintln!(
+                    "legatod mcp failed to connect to {}: {err}",
+                    socket_path.display()
+                );
                 return ExitCode::FAILURE;
             }
         };
-        return match legato_daemon::mcp::serve_mcp_stdio_with_run(client, run_token).await {
+        return match legato_client::mcp_stdio::serve_mcp_stdio_with_run(client, run_token).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("legatod mcp error: {err}");
@@ -129,7 +133,38 @@ async fn main() -> ExitCode {
         eprintln!("legatod loopback websocket enabled on {ws}");
     }
 
+    // Wire OS termination signals (SIGINT + Unix SIGTERM) directly into graceful daemon teardown
+    // so `.sock`, child MCP servers, PTYs, and the loopback gateway always clean up cleanly.
+    let shutdown_tx = handle.shutdown_handle();
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
     handle.wait().await;
+    signal_task.abort();
     eprintln!("legatod exited cleanly");
     ExitCode::SUCCESS
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

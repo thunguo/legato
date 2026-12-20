@@ -1093,8 +1093,18 @@ dependencies = [
 name = "legato-cli"
 version = "2.0.0-alpha.1"
 dependencies = [
- "legato-daemon",
+ "legato-client",
  "legato-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "legato-client"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "legato-protocol",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -1113,6 +1123,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "ignore",
+ "legato-client",
  "legato-db",
  "legato-gateway",
  "legato-protocol",
@@ -1143,6 +1154,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1168,7 +1180,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "toml_edit",
  "tracing",
  "uuid",
  "zeroize",
@@ -1179,10 +1190,12 @@ name = "legato-native"
 version = "2.0.0"
 dependencies = [
  "futures-channel",
+ "legato-client",
  "legato-daemon",
  "legato-protocol",
  "nsh-core",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -1191,10 +1204,20 @@ dependencies = [
 name = "legato-protocol"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "legato-ts-derive",
  "serde",
  "serde-saphyr",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "legato-ts-derive"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

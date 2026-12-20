@@ -6,9 +6,9 @@ use serde_json::Value;
 
 use super::{GatewayRuntime, build_upstream_request};
 use crate::codecs::{decode_response, encode_request};
+use crate::config::{ProviderView, extract_host};
 use crate::ir::{CanonicalRequest, CanonicalResponse};
 use crate::resilience::{HealthState, UpstreamErrorKind, classify_http_error};
-use crate::vault::{ProviderView, extract_host};
 
 fn configured(
     url: &str,

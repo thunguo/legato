@@ -1,3 +1,4 @@
+use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -5,7 +6,7 @@ use thiserror::Error;
 ///
 /// The backend NEVER returns localized prose as an error contract — the UI maps
 /// each `ErrorCode` through its i18n dictionary (zh-CN / en-US).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     InvalidParams,
@@ -78,7 +79,7 @@ impl ErrorCode {
 }
 
 /// Wire-level structured RPC error payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error, TsExport)]
 #[error("{code:?}: {detail}")]
 pub struct RpcError {
     pub code: ErrorCode,

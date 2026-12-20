@@ -1,0 +1,96 @@
+use std::sync::Arc;
+
+use legato_protocol::{
+    ErrorCode, ProjectCreateParams, RpcError, SnapshotListParams, SnapshotRestoreParams,
+    TerminalListParams, TerminalRunParams, TerminalTroubleshootParams, ThreadCreateParams,
+    ThreadGetParams, ThreadListParams, ThreadSearchParams, WorkspaceCreateParams,
+    WorkspaceListFilesParams, WorkspaceOpenExternalParams, WorkspaceReadFileParams,
+    WorkspaceWriteFileParams,
+};
+use serde_json::Value;
+
+use super::{DaemonState, decode_params, decode_params_or_default, encode_result};
+
+pub(super) async fn handle(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "workspace.list" => encode_result(state.workspace_service.list().await?),
+        "workspace.create" => {
+            let p: WorkspaceCreateParams = decode_params(params)?;
+            encode_result(state.workspace_service.create(p).await?)
+        }
+        "workspace.list_files" => {
+            let p: WorkspaceListFilesParams = decode_params(params)?;
+            encode_result(state.workspace_service.list_files(p).await?)
+        }
+        "workspace.read_file" => {
+            let p: WorkspaceReadFileParams = decode_params(params)?;
+            encode_result(state.workspace_service.read_file(p).await?)
+        }
+        "workspace.write_file" => {
+            let p: WorkspaceWriteFileParams = decode_params(params)?;
+            encode_result(state.workspace_service.write_file(p).await?)
+        }
+        "workspace.open_external" => {
+            let p: WorkspaceOpenExternalParams = decode_params(params)?;
+            encode_result(state.workspace_service.open_external(p).await?)
+        }
+        "project.create" => {
+            let p: ProjectCreateParams = decode_params(params)?;
+            encode_result(state.workspace_service.create_project(p).await?)
+        }
+        "thread.list" => {
+            let p: ThreadListParams = decode_params_or_default(params)?;
+            encode_result(state.thread_service.list(p).await?)
+        }
+        "thread.create" => {
+            let p: ThreadCreateParams = decode_params(params)?;
+            encode_result(state.thread_service.create(p).await?)
+        }
+        "thread.get" => {
+            let p: ThreadGetParams = decode_params(params)?;
+            encode_result(state.thread_service.get_snapshot(&p.thread_id).await?)
+        }
+        "thread.search" => {
+            let p: ThreadSearchParams = decode_params(params)?;
+            encode_result(
+                state
+                    .thread_service
+                    .search(&p.query, p.limit.unwrap_or(20))
+                    .await?,
+            )
+        }
+        "snapshot.list" => {
+            let p: SnapshotListParams = decode_params(params)?;
+            encode_result(state.workspace_service.list_snapshots(&p.thread_id).await?)
+        }
+        "snapshot.restore" => {
+            let p: SnapshotRestoreParams = decode_params(params)?;
+            encode_result(
+                state
+                    .workspace_service
+                    .restore_snapshot(p.snapshot_id)
+                    .await?,
+            )
+        }
+        "terminal.run" => {
+            let p: TerminalRunParams = decode_params(params)?;
+            encode_result(state.workspace_service.terminal_run(p).await?)
+        }
+        "terminal.list" => {
+            let p: TerminalListParams = decode_params(params)?;
+            encode_result(state.workspace_service.terminal_list(&p.workspace_id).await)
+        }
+        "terminal.troubleshoot" => {
+            let p: TerminalTroubleshootParams = decode_params(params)?;
+            encode_result(state.workspace_service.terminal_troubleshoot(p).await?)
+        }
+        _ => Err(RpcError::new(
+            ErrorCode::MethodNotFound,
+            format!("unknown RPC method '{method}'"),
+        )),
+    }
+}
