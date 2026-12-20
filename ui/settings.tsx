@@ -9,7 +9,7 @@ import { View, Text, Scroll, signal, computed, effect, linkedSignal, keymap, win
 
 import {type Client, nameOf,request} from "./client";
 import {locale, setLocale, tr} from "./i18n/index.ts";
-import {v2DaemonStatus,v2DefaultIsolation,v2SetDefaultIsolation} from "./v2Bridge";
+import {v2DaemonStatus,v2DefaultIsolation,v2SetDefaultIsolation,v2SuggestedMemoryCount} from "./v2Bridge";
 import {setSystemNotificationsEnabled,systemNotificationsEnabled} from "./systemNotify";
 import type {IsolationMode} from "./generated/protocol.ts";
 import { Button, Icon, IconButton, text, muted, row, theme as t, dark } from "./common";
@@ -26,7 +26,7 @@ const sections=[
  {name:"供应商与网关",en:"Providers & Gateway",icon:"shield_check",id:"settings-providers",keywords:"第三方 API Key 中转站 网关 Coding Plan 套餐 Ollama LM Studio 本地模型 OpenRouter DeepSeek Anthropic OpenAI Gemini Kimi 智谱 火山 MiniMax 容灾 隔离 provider gateway relay vault"},
  {name:"Skills 与 MCP",en:"Skills & MCP",icon:"terminal",id:"hub-Skills 与 MCP",keywords:"技能 扩展 插件 服务 导入 严格模式 OAuth 审批 审计 skills mcp tools capabilities hub"},
  {name:"自动路由",en:"Auto-Routing",icon:"git_branch",id:"hub-自动路由",keywords:"默认执行者 首选 备用 接力链 跨订阅 限额 冷却 容灾 分类 规则 关键词 routing failover handoff"},
- {name:"记忆",en:"Rules & Memory",icon:"archive",id:"settings-memory",keywords:"上下文 个人偏好 工作空间记忆 共享 rules memory"},
+ {name:"记忆",en:"Rules & Memory",icon:"archive",id:"settings-memory",keywords:"规则 记忆 个人 工作区 AGENTS.md 团队共享 仅自己 rules memory"},
  {name:"工作空间",en:"Workspaces",icon:"folder",id:"open-spaces",keywords:"创建 切换 重命名 workspace workspaces"},
  {name:"本机存储",en:"Local Storage",icon:"archive",id:"settings-storage",keywords:"附件 图片 空间 缓存 检查点 占用 清理 storage"},
  {name:"快捷键",en:"Shortcuts",icon:"square_pen",id:"settings-shortcuts",keywords:"键盘 命令 快捷方式 shortcuts keymap"},
@@ -199,7 +199,7 @@ function About(){
 
 export function Settings(p:Props&{children:JSX.Element}){
  const {c}=p;
- const pending=()=>c.data().pendingMemory.filter(m=>m.scope==="user").length;
+ const pending=()=>{c.data();return v2SuggestedMemoryCount();};
  const from=c.pages().at(-1);
  const fallback:Category=from==="desk"||pending()?"记忆":"通用";
  const isCategory=(name:string):name is Category=>sections.some(s=>s.name===name);
@@ -249,11 +249,11 @@ export function Settings(p:Props&{children:JSX.Element}){
    <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{gap:2,paddingBottom:24}}>
     <If when={!matches().length}><Text style={{...muted(13),padding:9}}>{tr("没有匹配的设置","No matching settings")}</Text></If>
     <Each of={matches()} key={x=>x.id}>{s=>
-     <ActionButton variant="ghost" size="sm" testID={s().id} accessibilityLabel={tr(s().name,s().en)} onPress={()=>choose(s().name)} selected={active(s().name)}
+     <ActionButton variant="ghost" size="sm" testID={s().id} accessibilityLabel={s().name==="记忆"?tr("规则与记忆","Rules & Memory"):tr(s().name,s().en)} onPress={()=>choose(s().name)} selected={active(s().name)}
       style={[actionLayout.row, {...row,height:narrow()?34:37,gap:9,paddingHorizontal:10,borderRadius:design.radius.button,
        marginTop:!query()&&s().name==="快捷键"?15:0,backgroundColor:active(s().name)?t().faint:"transparent"}]}>
       <Icon name={s().icon} size={15} color={active(s().name)?t().primary:t().muted}/>
-      <Text style={{...text(13,active(s().name)?580:460,active(s().name)?t().primary:t().copy),numberOfLines:1,flex:1}}>{tr(s().name,s().en)}</Text>
+      <Text style={{...text(13,active(s().name)?580:460,active(s().name)?t().primary:t().copy),numberOfLines:1,flex:1}}>{s().name==="记忆"?tr("规则与记忆","Rules & Memory"):tr(s().name,s().en)}</Text>
       <If when={s().name==="记忆"&&pending()}><Text style={text(12,550,t().primary)}>{pending()}</Text></If>
      </ActionButton>
     }</Each>

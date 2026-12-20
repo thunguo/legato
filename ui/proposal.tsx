@@ -76,7 +76,7 @@ export function Proposal(p:{c:Client}){
          if(d.scope==="instruction"){
            const library=await request<MemoryData>("memory",{action:"list",_space:which,session:c.sid(),cwd:root});
            if(!current())return;
-           previous.set(library.entries.find(m=>m.scope==="instruction"&&m.state==="active")||null);
+           previous.set(library.entries.find(m=>m.scope==="workspace"&&m.kind==="rule"&&m.state==="active")||null);
          }
          scope.set(d.scope);body.set(d.body);
        }

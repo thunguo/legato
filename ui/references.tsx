@@ -8,6 +8,8 @@ import {chooseFiles} from "./attachments";
 import { Image, View, Text, Scroll, computed, signal, PanResponder, effect, untracked, linkedSignal, windowSize, type ViewRef } from "nsh";
 import { DiffView } from "nsh/base";
 import {type Citation,type Client,type Material,request} from "./client";
+import {inferMemoryKind} from "./memoryCapture";
+import {tr} from "./i18n/index.ts";
 import type {TriggerSigil} from "./composerInput";
 import { fadeOut, reflow, theme as t, Hint, Icon, IconButton, Button, motion, ring, text, muted, row, center, singleLine } from "./common";
 
@@ -343,10 +345,33 @@ export function Attachments(p:{c:Client;focus:()=>void}){
       }}</Each>
     </Scroll>
     </View>
+    <If when={c.materials().some(m=>!!m.selection&&!!m.text.trim())}>
+      {()=>{
+        const sel=()=>c.materials().find(m=>!!m.selection&&!!m.text.trim());
+        return <View testID="selection-remember-bar" style={{...row,gap:8,paddingHorizontal:8,paddingVertical:4,alignItems:"center"}}>
+          <Text style={{...muted(11.5),flex:1,numberOfLines:1}}>
+            {tr("已选中回复片段，可直接引用或记住","Reply excerpt selected — quote or remember")}
+          </Text>
+          <ActionButton variant="outline" size="xs" testID="remember-selection" onPress={()=>{
+            const picked=sel();
+            if(!picked)return;
+            c.openMemoryCapture({
+              text:picked.text.trim(),
+              defaultScope:c.cwd()?"workspace":"personal",
+              defaultKind:inferMemoryKind(picked.text),
+              source:"selection"
+            });
+          }}>
+            {tr("记住这个","Remember this")}
+          </ActionButton>
+        </View>;
+      }}
+    </If>
     <If when={item()}>{m=>
       <View style={{padding:10,gap:7,borderRadius:radii.sheet,borderWidth:1,borderColor:t().line,backgroundColor:t().fill}}>
         <View style={{...row,gap:6,flexWrap:"wrap"}}>
           <Text style={{...muted(),flex:1,numberOfLines:1}}>{m().image?m().name:m().rev||m().name}{view()?.changed?" · 来源有更新":""}{m().live?" · 发送时取最新":" · 固定原文"}</Text>
+          <If when={m().selection&&m().text.trim()}><Button id="remember-selection-preview" label={tr("记住这个","Remember this")} action={()=>c.openMemoryCapture({text:m().text.trim(),defaultScope:c.cwd()?"workspace":"personal",defaultKind:inferMemoryKind(m().text),source:"selection"})}/></If>
           <If when={view()?.patch}><Button label={changes()?"查看正文":"查看变化"} action={()=>changes.update(v=>!v)}/></If>
           <If when={m().id&&m().source?.kind!=="answer"}><Button id="cite-toggle" label={m().live?"改为快照":"动态引用"} action={()=>toggle(m())}/></If>
           <IconButton icon="rotate_ccw" label="核对最新版本" action={()=>void preview(m())}/>

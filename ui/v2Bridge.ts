@@ -63,6 +63,24 @@ import {
   type McpToolsParams,
   type McpToolsResult,
   type McpUpsertParams,
+  type MemoryDeleteResult,
+  type MemoryExportToCliParams,
+  type MemoryExportToCliResult,
+  type MemoryImportApplyParams,
+  type MemoryImportApplyResult,
+  type MemoryImportScanParams,
+  type MemoryImportScanResult,
+  type MemoryItem,
+  type MemoryKind,
+  type MemoryListParams,
+  type MemoryListResult,
+  type MemoryPreviewInjectionParams,
+  type MemoryPreviewInjectionResult,
+  type MemoryResolveSuggestionParams,
+  type MemoryRevisionsResult,
+  type MemoryScope,
+  type MemoryUndoResult,
+  type MemoryUpsertParams,
   type Patch,
   type PermissionMode,
   PROTOCOL_VERSION,
@@ -75,7 +93,6 @@ import {
   type PushEvent,
   type RoutingGroupInfo,
   type RoutingUpsertParams,
-  type RuleMemory,
   type Run,
   type RunNode,
   type RunShape,
@@ -216,6 +233,7 @@ const terminalBuffers = new Map<string, string>();
 let cachedGatewayStatus: GatewayStatus | null = null;
 let cachedMcpServers: McpServerView[] = [];
 let cachedSkills: SkillView[] = [];
+let cachedMemoryItems: MemoryItem[] = [];
 const cachedMcpOAuthByServer = new Map<string, McpOAuthSessionView>();
 const attentionItemsById = new Map<string, AttentionItem>();
 let lastDurableSeq = 0;
@@ -313,6 +331,24 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
       idx === -1
         ? [...cachedSkills, ev.data]
         : cachedSkills.map((s, i) => (i === idx ? ev.data : s));
+  } else if (ev.event === "memory_suggested") {
+    kind = "structural";
+    const idx = cachedMemoryItems.findIndex((m) => m.id === ev.data.id);
+    cachedMemoryItems =
+      idx === -1
+        ? [ev.data, ...cachedMemoryItems]
+        : cachedMemoryItems.map((m, i) => (i === idx ? ev.data : m));
+  } else if (ev.event === "memory_updated") {
+    kind = "structural";
+    void transport
+      .call("memory.list", {})
+      .then((res) => {
+        if (Array.isArray(res?.items)) {
+          cachedMemoryItems = res.items;
+          emitPush("structural");
+        }
+      })
+      .catch(() => {});
   } else if (ev.event === "terminal_output") {
     terminalBuffers.set(
       ev.data.block_id,
@@ -1177,6 +1213,14 @@ async function ensureBootstrapped(): Promise<void> {
           activeWorkspaceId = cachedWorkspaces[0].id;
         }
       }
+      try {
+        const memRes = await transport.call("memory.list", {});
+        if (Array.isArray(memRes?.items)) {
+          cachedMemoryItems = memRes.items;
+        }
+      } catch {
+        // Ignore if running against a test mock without memory.list
+      }
     } finally {
       bootstrapInFlight = null;
     }
@@ -1421,25 +1465,20 @@ function mapAttentionToLegacyQuestion(item: AttentionItem) {
   };
 }
 
-function mapRuleToMemory(rule: RuleMemory) {
-  const scope =
-    rule.scope === "global"
-      ? "user"
-      : rule.scope === "project"
-        ? rule.category === "instruction"
-          ? "instruction"
-          : "project"
-        : "session";
+function mapMemoryItemToLegacyEntry(item: MemoryItem) {
   return {
-    id: ruleNum(rule.id),
-    rev: 1,
-    scope,
-    state: "active" as const,
-    body: rule.title && !rule.content_md.startsWith(rule.title)
-      ? `${rule.title}: ${rule.content_md}`
-      : rule.content_md,
-    source: { manual: true },
-    updated: Math.floor(Date.now() / 1000),
+    id: ruleNum(item.id),
+    memoryId: item.id,
+    rev: item.rev,
+    scope: item.scope,
+    kind: item.kind,
+    storage: item.storage,
+    state: item.state,
+    body: item.content_md,
+    source: item.source,
+    lastUsedAt: item.last_used_at,
+    useCount: item.use_count,
+    updated: Math.floor(item.updated_at / 1000),
   };
 }
 
@@ -1673,6 +1712,8 @@ async function buildSnapshot(args: Record<string, unknown>) {
               fromAgent: receipt.from_agent_id ? uiHarnessId(receipt.from_agent_id) : undefined,
               toAgent: uiHarnessId(receipt.to_agent_id),
               rulesCount: receipt.rules_count,
+              memoryIds: receipt.memory_ids ?? [],
+              runUuid: run.id,
               diffFilesCount: receipt.diff_files_count,
             }
           : null;
@@ -2012,6 +2053,11 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
           ? "auto"
           : "ask";
 
+    const rawExclude = Array.isArray(args.exclude) ? (args.exclude as string[]) : [];
+    const excludedMemoryIds = rawExclude
+      .map((k) => (k.startsWith("mem:") ? k.slice(4) : k.startsWith("mem_") ? k : ""))
+      .filter(Boolean);
+
     const started = await transport.call("run.start", {
       thread_id: threadUuid,
       prompt: text,
@@ -2020,6 +2066,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       isolation_mode: isolation,
       permission_mode: permissionMode,
       references: [],
+      excluded_memory_ids: excludedMemoryIds,
     });
 
     return {
@@ -2249,36 +2296,48 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
   if (op === "memory") {
     await ensureBootstrapped();
     const action = String(args.action ?? "list");
+    const ws = workspaceForPath(typeof args.path === "string" ? args.path : undefined);
+    const workspaceId =
+      typeof args.workspace_id === "string" && args.workspace_id
+        ? args.workspace_id
+        : ws?.id ?? activeWorkspaceId ?? undefined;
+
     if (action === "list") {
-      const res = await transport.call("rule.list", {});
+      const res = await transport.call("memory.list", {
+        workspace_id: workspaceId,
+      });
       return {
-        root: workspaceForPath()?.root_path ?? ".",
-        bytes: res.rules.reduce((n, r) => n + r.content_md.length, 0),
+        root: ws?.root_path ?? ".",
+        bytes: res.items.reduce((n, r) => n + r.content_md.length, 0),
         compressed: false,
-        entries: res.rules.map(mapRuleToMemory),
+        entries: res.items.map(mapMemoryItemToLegacyEntry),
         materials: [],
         native: [],
-        jobs: [],
         flows: [],
       } as unknown as T;
     }
     if (action === "add" || action === "save" || action === "edit") {
       const body = String(args.body ?? "").trim();
       if (body) {
-        const scope =
-          args.scope === "project" || args.scope === "instruction"
-            ? "project"
-            : args.scope === "session"
-              ? "thread"
-              : "global";
+        const rawScope = String(args.scope ?? "personal");
+        const scope: MemoryScope =
+          rawScope === "user" || rawScope === "personal" ? "personal" : "workspace";
+        const kind: MemoryKind =
+          args.kind === "rule" || rawScope === "instruction" ? "rule" : "memory";
         const idNum = Number(args.id || 0);
-        await transport.call("rule.upsert", {
-          id: idNum > 0 ? ruleNumToUuid.get(idNum) : undefined,
+        const existingId =
+          typeof args.memory_id === "string" && args.memory_id
+            ? args.memory_id
+            : idNum > 0
+              ? ruleNumToUuid.get(idNum)
+              : undefined;
+        await transport.call("memory.upsert", {
+          id: existingId,
           scope,
-          category: args.scope === "instruction" ? "instruction" : "preference",
-          title: body.slice(0, 48),
+          workspace_id: scope === "workspace" ? workspaceId : undefined,
+          kind,
+          storage: args.storage === "shared_agents_md" ? "shared_agents_md" : "local",
           content_md: body,
-          pinned: true,
         });
         emitPush("structural");
       }
@@ -2286,9 +2345,39 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     }
     if (action === "delete" || action === "remove") {
       const idNum = Number(args.id || 0);
-      const uuid = ruleNumToUuid.get(idNum);
+      const uuid =
+        typeof args.memory_id === "string" && args.memory_id
+          ? args.memory_id
+          : ruleNumToUuid.get(idNum);
       if (uuid) {
-        await transport.call("rule.delete", { rule_id: uuid });
+        await transport.call("memory.delete", { id: uuid });
+        emitPush("structural");
+      }
+      return { ok: true } as unknown as T;
+    }
+    if (action === "undo") {
+      const idNum = Number(args.id || 0);
+      const uuid =
+        typeof args.memory_id === "string" && args.memory_id
+          ? args.memory_id
+          : ruleNumToUuid.get(idNum);
+      if (uuid) {
+        await transport.call("memory.undo", { id: uuid });
+        emitPush("structural");
+      }
+      return { ok: true } as unknown as T;
+    }
+    if (action === "approve" || action === "dismiss") {
+      const idNum = Number(args.id || 0);
+      const uuid =
+        typeof args.memory_id === "string" && args.memory_id
+          ? args.memory_id
+          : ruleNumToUuid.get(idNum);
+      if (uuid) {
+        await transport.call("memory.resolve_suggestion", {
+          id: uuid,
+          accept: action === "approve",
+        });
         emitPush("structural");
       }
       return { ok: true } as unknown as T;
@@ -2753,4 +2842,155 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
   }
 
   return null as unknown as T;
+}
+
+// ---------------------------------------------------------------------------
+// Direct typed v2 Rules & Memory RPC wrappers (`memory.*`)
+// ---------------------------------------------------------------------------
+
+export function v2CachedWorkspaces(): Workspace[] {
+  return cachedWorkspaces;
+}
+
+export function v2ActiveWorkspaceId(): string | null {
+  return activeWorkspaceId ?? cachedWorkspaces[0]?.id ?? null;
+}
+
+export function v2WorkspaceForPath(path?: string | null): Workspace | undefined {
+  return workspaceForPath(path);
+}
+
+export function v2ThreadUuidForSession(sid: number): string | undefined {
+  return threadNumToUuid.get(sid);
+}
+
+export function v2RunUuidForTurn(turn: number): string | undefined {
+  return runNumToUuid.get(turn);
+}
+
+export function v2CachedMemoryItems(): MemoryItem[] {
+  return cachedMemoryItems;
+}
+
+export function v2SuggestedMemoryCount(): number {
+  return cachedMemoryItems.filter((m) => m.state === "suggested").length;
+}
+
+export async function v2RefreshMemoryCache(): Promise<MemoryItem[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("memory.list", {});
+  const items = Array.isArray(res?.items) ? res.items : [];
+  cachedMemoryItems = items;
+  return items;
+}
+
+export async function v2MemoryList(params: MemoryListParams = {}): Promise<MemoryListResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("memory.list", params);
+  const items = Array.isArray(res?.items) ? res.items : [];
+  if (!params.scope && !params.workspace_id && !params.kind && !params.state && !params.query) {
+    cachedMemoryItems = items;
+  } else {
+    // Merge freshly listed items into cache so lookup by ID (e.g. MemoryUsageChip) stays fresh.
+    const byId = new Map(cachedMemoryItems.map((m) => [m.id, m]));
+    for (const item of items) byId.set(item.id, item);
+    cachedMemoryItems = [...byId.values()];
+  }
+  return {
+    items,
+    global_rev: res?.global_rev ?? 0,
+    rules_tokens_est: res?.rules_tokens_est ?? 0,
+    rules_over_budget: Boolean(res?.rules_over_budget),
+  };
+}
+
+export async function v2MemoryUpsert(params: MemoryUpsertParams): Promise<MemoryItem> {
+  await ensureBootstrapped();
+  const item = await transport.call("memory.upsert", params);
+  const idx = cachedMemoryItems.findIndex((m) => m.id === item.id);
+  cachedMemoryItems =
+    idx === -1
+      ? [item, ...cachedMemoryItems]
+      : cachedMemoryItems.map((m, i) => (i === idx ? item : m));
+  emitPush("structural");
+  return item;
+}
+
+export async function v2MemoryDelete(id: string): Promise<MemoryDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("memory.delete", { id });
+  cachedMemoryItems = cachedMemoryItems.filter((m) => m.id !== id);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2MemoryUndo(id: string): Promise<MemoryUndoResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("memory.undo", { id });
+  const idx = cachedMemoryItems.findIndex((m) => m.id === res.item.id);
+  cachedMemoryItems =
+    idx === -1
+      ? [res.item, ...cachedMemoryItems]
+      : cachedMemoryItems.map((m, i) => (i === idx ? res.item : m));
+  emitPush("structural");
+  return res;
+}
+
+export async function v2MemoryRevisions(memoryId: string): Promise<MemoryRevisionsResult> {
+  await ensureBootstrapped();
+  return transport.call("memory.revisions", { memory_id: memoryId });
+}
+
+export async function v2MemoryResolveSuggestion(
+  params: MemoryResolveSuggestionParams,
+): Promise<MemoryItem> {
+  await ensureBootstrapped();
+  const item = await transport.call("memory.resolve_suggestion", params);
+  if (item.state === "archived") {
+    cachedMemoryItems = cachedMemoryItems.filter((m) => m.id !== item.id);
+  } else {
+    const idx = cachedMemoryItems.findIndex((m) => m.id === item.id);
+    cachedMemoryItems =
+      idx === -1
+        ? [item, ...cachedMemoryItems]
+        : cachedMemoryItems.map((m, i) => (i === idx ? item : m));
+    if (params.replace_memory_id) {
+      cachedMemoryItems = cachedMemoryItems.filter((m) => m.id !== params.replace_memory_id);
+    }
+  }
+  emitPush("structural");
+  return item;
+}
+
+export async function v2MemoryPreviewInjection(
+  params: MemoryPreviewInjectionParams,
+): Promise<MemoryPreviewInjectionResult> {
+  await ensureBootstrapped();
+  return transport.call("memory.preview_injection", params);
+}
+
+export async function v2MemoryImportScan(
+  params: MemoryImportScanParams = {},
+): Promise<MemoryImportScanResult> {
+  await ensureBootstrapped();
+  return transport.call("memory.import_scan", params);
+}
+
+export async function v2MemoryImportApply(
+  params: MemoryImportApplyParams,
+): Promise<MemoryImportApplyResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("memory.import_apply", params);
+  const byId = new Map(cachedMemoryItems.map((m) => [m.id, m]));
+  for (const item of res.imported) byId.set(item.id, item);
+  cachedMemoryItems = [...byId.values()];
+  emitPush("structural");
+  return res;
+}
+
+export async function v2MemoryExportToCli(
+  params: MemoryExportToCliParams,
+): Promise<MemoryExportToCliResult> {
+  await ensureBootstrapped();
+  return transport.call("memory.export_to_cli", params);
 }

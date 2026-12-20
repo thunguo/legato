@@ -33,9 +33,19 @@ import { type Client, type InteractionActivity, type Turn, type CodexStatus, nam
 import { tr } from "./i18n/index.ts";
 import {
   v2AgentSupportsToolPermissions,
+  v2CachedMemoryItems,
   v2RunHandoffContinue,
+  v2RunUuidForTurn,
   v2TurnNumForRun,
 } from "./v2Bridge";
+import {
+  detectRepeatedCorrection,
+  inferMemoryKind,
+  MemoryCaptureSheet,
+  MemorySuggestionBar,
+  MemoryUsageChip,
+  parseQuickMemoryInput,
+} from "./memoryCapture";
 import { QuietButton } from "./formControls";
 import { Button, Hint, Icon, IconButton, motion, singleAction, column, row, center, theme as t, dark, muted, text } from "./common";
 import Light from "../docs/design/reference/Legato-Light.svg";
@@ -237,13 +247,41 @@ function Composer(p:Props) {
     }
   });
   effect(()=>{c.target();c.cwd();c.sid();c.team();void c.choicesForProject();});
+  const quickMemory=computed(()=>parseQuickMemoryInput(c.draft()));
+  const correctionPrompt=signal<string|null>(null);
+  const dismissedCorrections=signal<string[]>([]);
+  const workspacePromptHistory=new Map<string,string[]>();
   const canSend=()=>!c.policyConflict()&&!c.missionOpen()&&!suggest.composing()&&!c.importing()&&!c.importIssues().length&&!c.imageWarning()&&!c.classifying()&&c.ready()&&!!c.draft().trim()&&!c.pending()&&!c.missing()&&!c.data().draining;
   const running=computed(()=>c.jobs().find(j=>c.owner(j.turn)===c.goalId()&&!j.anchor&&(j.state==="running"||j.state==="waiting")));
   const stopping=()=>!!running()&&!c.draft().trim();
   const submit=singleAction(()=>{
+    const raw=c.draft();
+    const captured=parseQuickMemoryInput(raw);
+    if(captured){
+      c.openMemoryCapture({
+        text:captured,
+        defaultScope:c.cwd()?"workspace":"personal",
+        defaultKind:inferMemoryKind(captured),
+        source:"manual",
+        restoreDraftOnCancel:raw
+      });
+      c.draft.set("");
+      return;
+    }
     const job=running();
     if(stopping()&&job){if(!c.pending())void c.act("cancel",{id:job.turn})}
-    else if(canSend())c.send();
+    else if(canSend()){
+      const wsKey=c.cwd()||"__personal__";
+      const wsPrev=workspacePromptHistory.get(wsKey)||[];
+      const turnPrev=(c.current()?.turns||[]).map(turn=>turn.options.submitted||turn.prompt);
+      const prevPrompts=[...wsPrev,...turnPrev];
+      const repeated=detectRepeatedCorrection(prevPrompts,raw);
+      if(repeated&&!dismissedCorrections().includes(repeated)){
+        correctionPrompt.set(repeated);
+      }
+      workspacePromptHistory.set(wsKey,[...wsPrev.slice(-30),raw]);
+      c.send();
+    }
   });
   effect(()=>{
     c.sid();
@@ -255,6 +293,42 @@ function Composer(p:Props) {
     <Goals c={c}/>
     <Organizer c={c}/>
     <Choices/>
+    <If when={c.memoryToast()}>
+      <View testID="memory-saved-toast" style={{...row,gap:8,paddingHorizontal:12,paddingVertical:7,borderRadius:radii.field,borderWidth:1,borderColor:t().line,backgroundColor:t().fill,alignItems:"center"}}>
+        <Icon name="check" size={13} color={t().success}/>
+        <Text style={{...text(12,500,t().ink),flex:1}}>{c.memoryToast()}</Text>
+        <ActionButton variant="ghost" size="xs" onPress={()=>c.openMemoryItem()}>{tr("查看","View")}</ActionButton>
+      </View>
+    </If>
+    <If when={c.memoryCapture()?null:correctionPrompt()}>
+      {prompt=>
+        <View testID="correction-sediment-bar" style={{...row,gap:8,paddingHorizontal:12,paddingVertical:8,borderRadius:radii.field,borderWidth:1,borderColor:t().line,backgroundColor:t().fill,alignItems:"center",flexWrap:"wrap"}}>
+          <Icon name="layers" size={13} color={t().primary}/>
+          <Text style={{...text(12,500,t().ink),flex:1,minWidth:140,numberOfLines:1}}>
+            {tr(`要把「${prompt().slice(0,36)}」记成规则吗？`,`Save "${prompt().slice(0,36)}" as a rule?`)}
+          </Text>
+          <ActionButton variant="outline" size="xs" testID="correction-save-rule" onPress={()=>{
+            const textVal=prompt();
+            correctionPrompt.set(null);
+            c.openMemoryCapture({text:textVal,defaultScope:c.cwd()?"workspace":"personal",defaultKind:"rule",source:"correction"});
+          }}>{tr("记成规则","Save as rule")}</ActionButton>
+          <ActionButton variant="ghost" size="xs" testID="correction-dismiss" onPress={()=>{
+            const textVal=prompt();
+            dismissedCorrections.update(list=>[...list,textVal]);
+            correctionPrompt.set(null);
+          }}>{tr("不用","No thanks")}</ActionButton>
+        </View>
+      }
+    </If>
+    <If when={quickMemory()&&!c.memoryCapture()}>
+      <View testID="quick-memory-hint" style={{...row,gap:6,paddingHorizontal:12,paddingVertical:5,alignItems:"center"}}>
+        <Icon name="layers" size={12} color={t().primary}/>
+        <Text style={muted(11.5)}>
+          {tr("回车将保存为规则或记忆，不会发送给执行者","Press Enter to save as a rule or memory instead of sending")}
+        </Text>
+      </View>
+    </If>
+    <MemoryCaptureSheet c={c} onDone={focus}/>
     <ComposerStatus c={c} focus={focus}/>
     <Proposal c={c}/>
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
@@ -714,9 +788,12 @@ function Conversation(p:Props) {
             </View>}</If>
             <If when={!turn().round}>
             <View style={{gap:10}}>
-              <View style={{...row,gap:8}}>
-                <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
-                <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
+              <View style={{gap:4}}>
+                <View style={{...row,gap:8,flexWrap:"wrap",alignItems:"center"}}>
+                  <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
+                  <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
+                </View>
+                <MemoryUsageChip c={c} turn={turn().turn} memoryIds={turn().handoff?.memoryIds||[]}/>
               </View>
               <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
                 {()=>{
@@ -842,6 +919,7 @@ function Conversation(p:Props) {
               <View style={{...row,gap:3,flexWrap:"wrap"}}>
               <If when={turn().messages.find(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>{m=><View style={{...row,gap:2}}>
                     <Copy value={m().body}/>
+                    <IconButton id={"remember-turn-"+turn().turn} icon="layers" size={14} label={tr("记住这条内容","Remember this")} action={()=>c.openMemoryCapture({text:m().body.slice(0,240),defaultScope:c.cwd()?"workspace":"personal",defaultKind:inferMemoryKind(m().body),source:"selection"})}/>
                     <If when={turn().handoff?.items!==undefined}><IconButton id={"receipt-"+turn().turn} icon="layers" size={14} label="核对此轮输入" action={()=>void c.inspectTurn(turn().turn)}/></If>
                     <IconButton id={"branch-"+m().seq} label="从此回答创建分支" icon="git_branch" size={14} action={()=>c.manage("分支",m().seq)}/>
                     <Pin c={c} id={"pin-"+m().seq} source={{kind:"answer",session:c.sid(),id:turn().turn}}/>
@@ -869,6 +947,25 @@ function Conversation(p:Props) {
             <Each of={attentionForTurn(turn().turn)} key={item=>item.id}>{item=>
               <InlineAttentionCard c={c} item={item()}/>
             }</Each>
+            {()=>{
+              const runUuid=()=>turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn);
+              const suggestionsForTurn=computed(()=>{
+                c.data();
+                if(turn().state!=="done")return [];
+                const rid=runUuid();
+                if(!rid)return [];
+                return v2CachedMemoryItems().filter(
+                  m=>m.state==="suggested"&&m.source.kind==="agent_suggested"&&m.source.run_id===rid
+                );
+              });
+              const activePool=computed(()=>{
+                c.data();
+                return v2CachedMemoryItems().filter(m=>m.state==="active");
+              });
+              return <Each of={suggestionsForTurn()} key={m=>m.id}>{item=>
+                <MemorySuggestionBar c={c} item={item()} activeItems={activePool()}/>
+              }</Each>;
+            }}
             <Each of={c.data().inbox.filter(q=>!q.attentionId&&(q.turn===turn().turn||q.anchor===turn().turn))} key={q=>[q.session,q.turn,q.id].join("/")}>{q=>
               <Request c={c} q={q()} inline/>
             }</Each>

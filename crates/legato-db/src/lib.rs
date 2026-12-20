@@ -2,7 +2,7 @@ pub mod store;
 
 pub use store::{
     AttentionOutboxEntry, BeginResolveOutcome, CreateAskOutcome, DbError, DbResult,
-    NewAttentionItem, Store,
+    NewAttentionItem, Store, estimate_memory_tokens,
 };
 
 #[cfg(test)]
@@ -18,10 +18,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_creates_exactly_18_core_tables() -> DbResult<()> {
+    fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
         let store = Store::open_in_memory()?;
         let tables = store.list_core_tables()?;
-        assert_eq!(tables.len(), 18, "tables: {tables:?}");
+        assert_eq!(tables.len(), 19, "tables: {tables:?}");
         assert_eq!(
             tables,
             vec![
@@ -31,12 +31,13 @@ mod tests {
                 "blob_store",
                 "events",
                 "mcp_audit_logs",
+                "memory_items",
+                "memory_revisions",
                 "messages",
                 "native_bindings",
                 "patches",
                 "projects",
                 "review_comments",
-                "rules_memory",
                 "run_nodes",
                 "runs",
                 "snapshots",
@@ -459,6 +460,287 @@ mod tests {
             &PushEvent::AttentionChanged(migrated),
         )?;
         assert!(seq >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_rules_memory_into_memory_items() -> Result<(), Box<dyn std::error::Error>> {
+        use legato_protocol::{MemoryKind, MemoryListParams, MemoryScope, MemoryState};
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy_rules.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, mode TEXT NOT NULL, default_isolation TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, git_remote TEXT, default_branch TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE threads (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, project_id TEXT, title TEXT NOT NULL, mode TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, active_run_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE rules_memory (id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_id TEXT, category TEXT NOT NULL, title TEXT NOT NULL, content_md TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, source_run_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO workspaces VALUES ('ws_a', 'Alpha', '/tmp/alpha', 'engineering', 'direct_snapshot', 10, 10);
+                 INSERT INTO projects VALUES ('proj_a', 'ws_a', 'alpha', '/tmp/alpha', NULL, 'main', 11, 11);
+                 INSERT INTO threads VALUES ('thr_a', 'ws_a', 'proj_a', 'T1', 'engineering', 0, 0, NULL, 12, 12);
+                 INSERT INTO rules_memory VALUES ('r_glob', 'global', NULL, 'preference', 'Reply Chinese', '请用中文回复', 1, NULL, 100, 100);
+                 INSERT INTO rules_memory VALUES ('r_proj_instr', 'project', 'proj_a', 'instruction', 'Use pnpm', 'Always use pnpm instead of npm', 1, NULL, 101, 101);
+                 INSERT INTO rules_memory VALUES ('r_proj_null', 'project', NULL, 'fact', 'Port', 'Dev server runs on 4321', 0, NULL, 102, 102);
+                 INSERT INTO rules_memory VALUES ('r_thread', 'thread', 'thr_a', 'fact', 'Temp', 'Temporary thread note', 0, NULL, 103, 103);",
+            )?;
+        }
+
+        let store = Store::open(&db_path)?;
+        let tables = store.list_core_tables()?;
+        assert!(!tables.iter().any(|t| t == "rules_memory"));
+        assert!(tables.iter().any(|t| t == "memory_items"));
+        assert!(tables.iter().any(|t| t == "memory_revisions"));
+
+        let glob = store.get_memory_item("r_glob")?;
+        assert_eq!(glob.scope, MemoryScope::Personal);
+        assert_eq!(glob.workspace_id, None);
+        assert_eq!(glob.kind, MemoryKind::Memory);
+        assert_eq!(glob.state, MemoryState::Active);
+
+        let instr = store.get_memory_item("r_proj_instr")?;
+        assert_eq!(instr.scope, MemoryScope::Workspace);
+        assert_eq!(instr.workspace_id.as_deref(), Some("ws_a"));
+        assert_eq!(instr.kind, MemoryKind::Rule);
+        assert_eq!(instr.state, MemoryState::Active);
+
+        let proj_null = store.get_memory_item("r_proj_null")?;
+        assert_eq!(proj_null.scope, MemoryScope::Workspace);
+        assert_eq!(proj_null.workspace_id.as_deref(), Some("ws_a"));
+        assert_eq!(proj_null.kind, MemoryKind::Memory);
+        assert_eq!(proj_null.state, MemoryState::Active);
+
+        let thr = store.get_memory_item("r_thread")?;
+        assert_eq!(thr.state, MemoryState::Archived);
+
+        let active_all = store.list_memory_items(&MemoryListParams::default())?;
+        assert_eq!(active_all.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_isolation_undo_suggestions_and_fts_budget() -> DbResult<()> {
+        use legato_protocol::{
+            MemoryKind, MemoryResolveSuggestionParams, MemoryScope, MemorySource, MemoryState,
+            MemoryStorage, MemoryUpsertParams,
+        };
+
+        let store = Store::open_in_memory()?;
+        let ws_a = store.create_workspace(
+            "Alpha",
+            "/tmp/ws-alpha",
+            WorkspaceMode::Engineering,
+            IsolationMode::DirectSnapshot,
+        )?;
+        let ws_b = store.create_workspace(
+            "Beta",
+            "/tmp/ws-beta",
+            WorkspaceMode::Engineering,
+            IsolationMode::DirectSnapshot,
+        )?;
+
+        // Personal rule + Workspace A rule + Workspace B rule
+        let p_rule = store.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: None,
+                scope: MemoryScope::Personal,
+                workspace_id: None,
+                kind: MemoryKind::Rule,
+                storage: Some(MemoryStorage::Local),
+                content_md: "Always respond concisely in Chinese".to_owned(),
+                source: None,
+            },
+            "user",
+        )?;
+        let a_rule = store.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: None,
+                scope: MemoryScope::Workspace,
+                workspace_id: Some(ws_a.id.clone()),
+                kind: MemoryKind::Rule,
+                storage: Some(MemoryStorage::Local),
+                content_md: "Alpha uses pnpm, never npm".to_owned(),
+                source: None,
+            },
+            "user",
+        )?;
+        let _b_rule = store.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: None,
+                scope: MemoryScope::Workspace,
+                workspace_id: Some(ws_b.id.clone()),
+                kind: MemoryKind::Rule,
+                storage: Some(MemoryStorage::Local),
+                content_md: "Beta uses cargo nextest".to_owned(),
+                source: None,
+            },
+            "user",
+        )?;
+
+        // Workspace A sees Personal + Alpha ONLY
+        let rules_a = store.list_active_rules_for_workspace(&ws_a.id, &[])?;
+        assert_eq!(rules_a.len(), 2);
+        assert!(rules_a.iter().any(|r| r.id == p_rule.id));
+        assert!(rules_a.iter().any(|r| r.id == a_rule.id));
+        assert!(!rules_a.iter().any(|r| r.content_md.contains("Beta")));
+
+        // Workspace B sees Personal + Beta ONLY
+        let rules_b = store.list_active_rules_for_workspace(&ws_b.id, &[])?;
+        assert_eq!(rules_b.len(), 2);
+        assert!(!rules_b.iter().any(|r| r.content_md.contains("Alpha")));
+
+        // Edit -> Undo rolls back content; Delete -> Undo restores from Archive
+        let edited = store.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: Some(a_rule.id.clone()),
+                scope: MemoryScope::Workspace,
+                workspace_id: Some(ws_a.id.clone()),
+                kind: MemoryKind::Rule,
+                storage: Some(MemoryStorage::Local),
+                content_md: "Alpha uses bun".to_owned(),
+                source: None,
+            },
+            "user",
+        )?;
+        assert_eq!(edited.rev, 2);
+        assert_eq!(edited.content_md, "Alpha uses bun");
+
+        let (rolled_back, restored) = store.undo_memory_item(&a_rule.id, "user")?;
+        assert!(!restored);
+        assert_eq!(rolled_back.content_md, "Alpha uses pnpm, never npm");
+
+        let deleted = store
+            .delete_memory_item(&a_rule.id, "user")?
+            .ok_or_else(|| DbError::NotFound("deleted item".into()))?;
+        assert_eq!(deleted.state, MemoryState::Archived);
+        assert_eq!(store.list_active_rules_for_workspace(&ws_a.id, &[])?.len(), 1);
+
+        let (undeleted, restored_flag) = store.undo_memory_item(&a_rule.id, "user")?;
+        assert!(restored_flag);
+        assert_eq!(undeleted.state, MemoryState::Active);
+        assert_eq!(store.list_active_rules_for_workspace(&ws_a.id, &[])?.len(), 2);
+
+        // Suggested memories NEVER enter active injection, cap at 3/run, dedup, and resolve cleanly
+        let s1 = store
+            .create_suggested_memory(
+                MemoryScope::Workspace,
+                Some(&ws_a.id),
+                MemoryKind::Memory,
+                "Test suite runs via cargo test -p legato-daemon",
+                MemorySource::AgentSuggested {
+                    agent_id: "claude".to_owned(),
+                    run_id: "run_1".to_owned(),
+                    thread_id: "thr_1".to_owned(),
+                },
+                Some("run_1"),
+            )?
+            .ok_or_else(|| DbError::NotFound("suggested item".into()))?;
+        assert_eq!(s1.state, MemoryState::Suggested);
+        // Duplicate suggestion is ignored
+        let dup = store.create_suggested_memory(
+            MemoryScope::Workspace,
+            Some(&ws_a.id),
+            MemoryKind::Memory,
+            "  test suite runs via cargo test -p legato-daemon  ",
+            MemorySource::AgentSuggested {
+                agent_id: "claude".to_owned(),
+                run_id: "run_1".to_owned(),
+                thread_id: "thr_1".to_owned(),
+            },
+            Some("run_1"),
+        )?;
+        assert!(dup.is_none());
+        // Not injected while Suggested
+        let before_accept =
+            store.rank_active_memories_for_prompt(&ws_a.id, "cargo test", &[], 8, 1500)?;
+        assert!(before_accept.is_empty());
+
+        // Accept suggestion -> becomes Active and immediately retrievable
+        let accepted = store.resolve_memory_suggestion(&MemoryResolveSuggestionParams {
+            id: s1.id.clone(),
+            accept: true,
+            scope: None,
+            workspace_id: None,
+            kind: None,
+            storage: None,
+            content_md: None,
+            replace_memory_id: None,
+        })?;
+        assert_eq!(accepted.state, MemoryState::Active);
+
+        // 55+ memories: relevant ones rank first and respect N<=8 and token budget
+        for idx in 0..55 {
+            store.upsert_memory_item(
+                &MemoryUpsertParams {
+                    id: None,
+                    scope: MemoryScope::Workspace,
+                    workspace_id: Some(ws_a.id.clone()),
+                    kind: MemoryKind::Memory,
+                    storage: Some(MemoryStorage::Local),
+                    content_md: format!(
+                        "Unrelated architecture note #{idx} about legacy billing tables and CSS themes"
+                    ),
+                    source: None,
+                },
+                "user",
+            )?;
+        }
+        let target_mem = store.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: None,
+                scope: MemoryScope::Workspace,
+                workspace_id: Some(ws_a.id.clone()),
+                kind: MemoryKind::Memory,
+                storage: Some(MemoryStorage::Local),
+                content_md: "前端打包命令使用 pnpm build，测试命令是 cargo test -p legato-daemon"
+                    .to_owned(),
+                source: None,
+            },
+            "user",
+        )?;
+
+        let rev_before = store.current_memory_rev()?;
+        let ranked = store.rank_active_memories_for_prompt(
+            &ws_a.id,
+            "怎么跑 legato-daemon 的 cargo test 以及 pnpm build",
+            &[],
+            8,
+            1500,
+        )?;
+        assert!(ranked.len() <= 8);
+        let total_tokens: usize = ranked
+            .iter()
+            .map(|m| estimate_memory_tokens(&m.content_md))
+            .sum();
+        assert!(total_tokens <= 1500);
+        assert_eq!(ranked[0].id, target_mem.id);
+
+        // Usage recording must NOT bump memory_revisions seq
+        store.record_memory_usage(std::slice::from_ref(&target_mem.id))?;
+        assert_eq!(store.current_memory_rev()?, rev_before);
+        let refreshed = store.get_memory_item(&target_mem.id)?;
+        assert_eq!(refreshed.use_count, 1);
+        assert!(refreshed.last_used_at.is_some());
+
+        // New change after rev_before appears in list_memory_changes_since for ws_a only
+        let added = store.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: None,
+                scope: MemoryScope::Workspace,
+                workspace_id: Some(ws_a.id.clone()),
+                kind: MemoryKind::Rule,
+                storage: Some(MemoryStorage::Local),
+                content_md: "Never run git push without confirmation".to_owned(),
+                source: None,
+            },
+            "user",
+        )?;
+        let deltas_a = store.list_memory_changes_since(&ws_a.id, rev_before)?;
+        assert_eq!(deltas_a.len(), 1);
+        assert_eq!(deltas_a[0].0.id, added.id);
+        let deltas_b = store.list_memory_changes_since(&ws_b.id, rev_before)?;
+        assert!(deltas_b.is_empty());
+
         Ok(())
     }
 }

@@ -319,22 +319,32 @@
 
 ## [ui/memory.tsx](../../ui/memory.tsx)
 
-层级、确认、来源、变更、撤销与删除
+统一「规则与记忆」页面（个人 / 工作区分段、规则始终生效 / 记忆按需想起、AGENTS.md 团队共享 / 仅自己、首次只读导入、撤销与版本回滚、显式 CLI 导出）与精简检查器
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [CopyText](../../ui/memory.tsx#L18) | — | 主题排版与布局 | 路径 |
-| [Section](../../ui/memory.tsx#L21) | — | 主题排版与布局 | 路径 |
-| [Editor](../../ui/memory.tsx#L24) | Textarea | QuietButton、Button | 路径 |
-| [Origin](../../ui/memory.tsx#L39) | — | CopyText、QuietButton | 独立 · 记忆来源与原文复制 |
-| [PendingMemory](../../ui/memory.tsx#L49) | Card | Icon、CopyText、Origin、Button | 独立 · 待确认记忆的采纳和拒绝 |
-| [Entry](../../ui/memory.tsx#L65) | Checkbox | StateLine、CopyText、Origin、QuietButton、Button、Editor | 独立 · 跨空间共享选择与移除 |
-| [List](../../ui/memory.tsx#L99) | — | Button、Editor、CopyText、Entry、QuietButton | 路径 |
-| [Policy](../../ui/memory.tsx#L122) | — | CopyText、QuietButton、Button | 独立 · 项目指令和自动记忆策略 |
-| [MemoryPage](../../ui/memory.tsx#L139) | Button | Settings、PageHeading、List、Icon、Button、CopyText、QuietButton、ProjectRules、Section、Policy、ReviewSettings | 路径、主界面 |
-| [Material](../../ui/memory.tsx#L225) | Button | Icon、QuietButton、CopyText | 路径 |
-| [Inputs](../../ui/memory.tsx#L241) | — | Icon、CopyText、Button、Section、Material、Budget、DecisionPanel、QuietButton、List | 路径、主界面 |
-| [Inspector](../../ui/memory.tsx#L311) | — | Inputs、CopyText、Section、Material、Button | 路径、主界面 |
+| [CopyText](../../ui/memory.tsx#L96) | — | 主题排版与布局 | 路径 |
+| [Section](../../ui/memory.tsx#L112) | — | 主题排版与布局 | 路径 |
+| [MemoryDetailView](../../ui/memory.tsx#L121) | Button、Field、FieldLabel、Select、Textarea | Quiet、PageHeading、Icon | Golden Gate 独立新建/编辑子视图、统一 md 表单、AGENTS.md 托管存储选择与版本恢复 |
+| [MemoryRow](../../ui/memory.tsx#L412) | Button | MemoryKindDot、WhisperTip、IconButton、Icon | Golden Gate 扁平发丝线行、悬停渐显快速转换/可撤销删除、整行点击进入详情编辑 |
+| [MemoryImportView](../../ui/memory.tsx#L557) | Button、Checkbox | Quiet、PageHeading | 独立首次只读导入子视图、全选与整行勾选 |
+| [MemoryCliExportView](../../ui/memory.tsx#L700) | Button、Field、FieldLabel、Select | Quiet、PageHeading、Icon | 独立手动导出到 CLI 子视图（先备份再写入独立托管区块） |
+| [UnifiedMemoryView](../../ui/memory.tsx#L878) | Button、Input、Select、Tabs、TabsList、TabsTrigger | PageHeading、Quiet、Icon、IconButton、MemoryDetailView、MemoryRow、MemoryImportView、MemoryCliExportView、MemorySuggestionBar | Golden Gate 主列表与三子视图、单基线范围标签与搜索、克制导入提示条、待确认与撤销条 |
+| [MemoryPage](../../ui/memory.tsx#L1265) | Button | Settings、UnifiedMemoryView、Icon、Button、CopyText、QuietButton、ProjectRules、Section、ReviewSettings | 统一规则与记忆入口 + 精简项目主页（移除项目指令/记忆子标签） |
+| [Material](../../ui/memory.tsx#L1421) | Button | Icon、QuietButton、CopyText | 路径 |
+| [Inputs](../../ui/memory.tsx#L1465) | — | Icon、CopyText、Button、Section、Material、Budget、DecisionPanel、QuietButton | 实时本轮注入预览、本轮排除、固定本轮原文 |
+| [Inspector](../../ui/memory.tsx#L1661) | — | Inputs、CopyText、Section、Material、Button | 路径、主界面 |
+
+## [ui/memoryCapture.tsx](../../ui/memoryCapture.tsx)
+
+工作流内随手记（`# ` / `/记住` / 选中即记）、每轮「用到 N 条记忆」标签与本轮排除、执行者提议条与冲突替换提示
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [MemoryKindDot](../../ui/memoryCapture.tsx#L35) | — | 主题排版与布局 | 规则（实心圆点）/ 记忆（空心圆环）几何状态点 |
+| [MemoryCaptureSheet](../../ui/memoryCapture.tsx#L53) | Button、Textarea、ToggleGroup、ToggleGroupItem | Icon、IconButton、Quiet | macOS 透明毛玻璃浮层、智能默认规则/记忆推断、单色主按钮一步保存 |
+| [MemoryUsageChip](../../ui/memoryCapture.tsx#L286) | Button | Icon、IconButton、MemoryKindDot | 每轮回复头部「用到 N 条记忆」胶囊、展开本轮规则与记忆明细、本轮不用与跳转编辑 |
+| [MemorySuggestionBar](../../ui/memoryCapture.tsx#L469) | Button | Icon、IconButton | 左侧细色条提议卡、冲突替换提示、单色一键采纳为工作区/个人或先编辑 |
 
 ## [ui/mission.tsx](../../ui/mission.tsx)
 

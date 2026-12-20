@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use legato_db::Store;
+use legato_db::{Store, estimate_memory_tokens};
 use legato_gateway::{
     AgentGatewayBinding, GatewayRuntime, HealthState as GwHealthState, ProviderRecord,
     ProviderView, RoutingGroupRecord, RoutingMember as GwRoutingMember,
@@ -27,7 +27,13 @@ use legato_protocol::{
     McpCapabilityScope, McpConfirmStdioParams, McpDeleteParams, McpImportJsonParams, McpListParams,
     McpOAuthRevokeParams, McpOAuthStartParams, McpParseJsonParams, McpScanNativeParams,
     McpSetScopeParams, McpSetStrictModeParams, McpSetToolPolicyParams, McpTestParams,
-    McpToolsParams, McpUpsertParams, NoteDeliveryMode, PROTOCOL_VERSION, PatchApplyHunksParams,
+    McpToolsParams, McpUpsertParams, MemoryDeleteParams, MemoryDeleteResult,
+    MemoryExportToCliParams, MemoryImportApplyParams, MemoryImportApplyResult, MemoryImportScanParams, MemoryImportScanResult, MemoryKind,
+    MemoryListParams, MemoryListResult, MemoryPreviewInjectionParams,
+    MemoryResolveSuggestionParams, MemoryRevisionsParams, MemoryRevisionsResult, MemoryScope,
+    MemorySource, MemoryState, MemoryStorage, MemoryUndoParams, MemoryUndoResult,
+    MemoryUpdatedEvent, MemoryUpsertParams, NoteDeliveryMode, PROTOCOL_VERSION,
+    PatchApplyHunksParams,
     PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
     PatchGetDiffResult, PatchRevertParams, PatchVerifyParams, ProjectCreateParams,
     ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo,
@@ -67,6 +73,7 @@ use crate::auto_routing::{
     from_gw_auto_routing, from_gw_cooldown, from_gw_local_engine, resolve_auto_route,
     to_gw_auto_routing,
 };
+use crate::context_spine::{RULES_TOKEN_WARNING_THRESHOLD, preview_memory_injection};
 use crate::diff_hunks::{extract_file_diff_section, parse_unified_diff};
 use crate::git_ops::{
     git_commit, git_fetch_forge_context, git_generate_commit_message, git_push, git_stage_paths,
@@ -78,6 +85,10 @@ use crate::isolation::{
     write_safe_workspace_file,
 };
 use crate::mcp_hub::McpHub;
+use crate::memory_sync::{
+    export_memory_to_cli, flush_workspace_shared_rules_to_disk, scan_import_candidates,
+    spawn_agents_md_watcher, sync_workspace_from_agents_md,
+};
 use crate::run_engine::RunEngine;
 use crate::skill_hub::SkillHub;
 use crate::sandbox::list_safe_workspace_files;
@@ -158,6 +169,7 @@ impl DaemonState {
         let auth_flow = Arc::new(AuthFlowManager::new(publisher.clone()));
         let setup_pty = Arc::new(SetupPtyManager::new(publisher.clone()));
         let terminals = Arc::new(TerminalManager::new(publisher.clone()));
+        spawn_agents_md_watcher(store.clone(), publisher.clone(), shutdown_tx.subscribe());
         Ok(Arc::new(Self {
             store,
             agents,
@@ -520,6 +532,7 @@ impl DaemonState {
                         workflow_def_id: None,
                         permission_mode: None,
                         references: refs,
+                        excluded_memory_ids: Vec::new(),
                     })
                     .await?;
                 encode_result(result)
@@ -546,6 +559,7 @@ impl DaemonState {
                         workflow_def_id: None,
                         permission_mode: None,
                         references: vec![],
+                        excluded_memory_ids: Vec::new(),
                     })
                     .await?;
                 encode_result(result)
@@ -678,6 +692,298 @@ impl DaemonState {
                 let p: RuleDeleteParams = decode_params(params)?;
                 let deleted = self.store.delete_rule(&p.rule_id).map_err(RpcError::from)?;
                 encode_result(RuleDeleteResult { deleted })
+            }
+            "memory.list" => {
+                let p: MemoryListParams = if params.is_null() {
+                    MemoryListParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                if let Some(ws_id) = p
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(ws) = self.store.get_workspace(ws_id) {
+                        let _ = sync_workspace_from_agents_md(
+                            &self.store,
+                            &ws.id,
+                            std::path::Path::new(&ws.root_path),
+                        );
+                    }
+                } else if let Ok(workspaces) = self.store.list_workspaces() {
+                    for ws in workspaces {
+                        let _ = sync_workspace_from_agents_md(
+                            &self.store,
+                            &ws.id,
+                            std::path::Path::new(&ws.root_path),
+                        );
+                    }
+                }
+                let items = self.store.list_memory_items(&p).map_err(RpcError::from)?;
+                let global_rev = self.store.current_memory_rev().map_err(RpcError::from)?;
+                let rules_tokens_est: usize = items
+                    .iter()
+                    .filter(|i| i.kind == MemoryKind::Rule && i.state == MemoryState::Active)
+                    .map(|i| estimate_memory_tokens(&i.content_md))
+                    .sum();
+                encode_result(MemoryListResult {
+                    items,
+                    global_rev,
+                    rules_tokens_est,
+                    rules_over_budget: rules_tokens_est > RULES_TOKEN_WARNING_THRESHOLD,
+                })
+            }
+            "memory.upsert" => {
+                let p: MemoryUpsertParams = decode_params(params)?;
+                let previous = p
+                    .id
+                    .as_deref()
+                    .and_then(|id| self.store.get_memory_item(id).ok());
+                let item = self
+                    .store
+                    .upsert_memory_item(&p, "user")
+                    .map_err(RpcError::from)?;
+
+                // Sync workspace AGENTS.md managed block whenever SharedAgentsMd is involved.
+                let mut workspaces_to_flush: Vec<String> = Vec::new();
+                if item.storage == MemoryStorage::SharedAgentsMd
+                    && let Some(ref ws_id) = item.workspace_id
+                {
+                    workspaces_to_flush.push(ws_id.clone());
+                }
+                if let Some(ref prev) = previous
+                    && prev.storage == MemoryStorage::SharedAgentsMd
+                    && let Some(ref prev_ws) = prev.workspace_id
+                    && !workspaces_to_flush.contains(prev_ws)
+                {
+                    workspaces_to_flush.push(prev_ws.clone());
+                }
+                for ws_id in &workspaces_to_flush {
+                    if let Err(err) = flush_workspace_shared_rules_to_disk(&self.store, ws_id) {
+                        // Roll back DB write so SQLite and AGENTS.md never diverge on read-only error.
+                        if let Some(ref prev) = previous {
+                            let _ = self.store.upsert_memory_item(
+                                &MemoryUpsertParams {
+                                    id: Some(prev.id.clone()),
+                                    scope: prev.scope,
+                                    workspace_id: prev.workspace_id.clone(),
+                                    kind: prev.kind,
+                                    storage: Some(prev.storage),
+                                    content_md: prev.content_md.clone(),
+                                    source: Some(prev.source.clone()),
+                                },
+                                "rollback_agents_md_error",
+                            );
+                        } else {
+                            let _ = self
+                                .store
+                                .delete_memory_item(&item.id, "rollback_agents_md_error");
+                        }
+                        return Err(err);
+                    }
+                }
+
+                let global_rev = self.store.current_memory_rev().unwrap_or(0);
+                self.publisher.emit(PushEvent::MemoryUpdated(MemoryUpdatedEvent {
+                    workspace_id: item.workspace_id.clone(),
+                    memory_id: Some(item.id.clone()),
+                    global_rev,
+                }));
+                encode_result(item)
+            }
+            "memory.delete" => {
+                let p: MemoryDeleteParams = decode_params(params)?;
+                let deleted_item = self
+                    .store
+                    .delete_memory_item(&p.id, "user")
+                    .map_err(RpcError::from)?;
+                let deleted = deleted_item.is_some();
+                if let Some(ref item) = deleted_item {
+                    if item.storage == MemoryStorage::SharedAgentsMd
+                        && let Some(ref ws_id) = item.workspace_id
+                    {
+                        let _ = flush_workspace_shared_rules_to_disk(&self.store, ws_id);
+                    }
+                    let global_rev = self.store.current_memory_rev().unwrap_or(0);
+                    self.publisher.emit(PushEvent::MemoryUpdated(MemoryUpdatedEvent {
+                        workspace_id: item.workspace_id.clone(),
+                        memory_id: Some(item.id.clone()),
+                        global_rev,
+                    }));
+                }
+                encode_result(MemoryDeleteResult {
+                    deleted,
+                    item: deleted_item,
+                })
+            }
+            "memory.undo" => {
+                let p: MemoryUndoParams = decode_params(params)?;
+                let (item, restored_from_archive) = self
+                    .store
+                    .undo_memory_item(&p.id, "user")
+                    .map_err(RpcError::from)?;
+                if item.storage == MemoryStorage::SharedAgentsMd
+                    && let Some(ref ws_id) = item.workspace_id
+                {
+                    let _ = flush_workspace_shared_rules_to_disk(&self.store, ws_id);
+                }
+                let global_rev = self.store.current_memory_rev().unwrap_or(0);
+                self.publisher.emit(PushEvent::MemoryUpdated(MemoryUpdatedEvent {
+                    workspace_id: item.workspace_id.clone(),
+                    memory_id: Some(item.id.clone()),
+                    global_rev,
+                }));
+                encode_result(MemoryUndoResult {
+                    item,
+                    restored_from_archive,
+                })
+            }
+            "memory.revisions" => {
+                let p: MemoryRevisionsParams = decode_params(params)?;
+                let revisions = self
+                    .store
+                    .list_memory_revisions(&p.memory_id)
+                    .map_err(RpcError::from)?;
+                encode_result(MemoryRevisionsResult { revisions })
+            }
+            "memory.resolve_suggestion" => {
+                let p: MemoryResolveSuggestionParams = decode_params(params)?;
+                let item = self
+                    .store
+                    .resolve_memory_suggestion(&p)
+                    .map_err(RpcError::from)?;
+                if item.storage == MemoryStorage::SharedAgentsMd
+                    && let Some(ref ws_id) = item.workspace_id
+                {
+                    let _ = flush_workspace_shared_rules_to_disk(&self.store, ws_id);
+                }
+                let global_rev = self.store.current_memory_rev().unwrap_or(0);
+                self.publisher.emit(PushEvent::MemoryUpdated(MemoryUpdatedEvent {
+                    workspace_id: item.workspace_id.clone(),
+                    memory_id: Some(item.id.clone()),
+                    global_rev,
+                }));
+                encode_result(item)
+            }
+            "memory.preview_injection" => {
+                let p: MemoryPreviewInjectionParams = if params.is_null() {
+                    MemoryPreviewInjectionParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                let (ws_id, cwd) = if let Some(tid) =
+                    p.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let thr = self.store.get_thread(tid).map_err(RpcError::from)?;
+                    let ws = self
+                        .store
+                        .get_workspace(&thr.workspace_id)
+                        .map_err(RpcError::from)?;
+                    (ws.id, Some(PathBuf::from(ws.root_path)))
+                } else if let Some(wid) =
+                    p.workspace_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let ws = self.store.get_workspace(wid).map_err(RpcError::from)?;
+                    (ws.id, Some(PathBuf::from(ws.root_path)))
+                } else {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "thread_id or workspace_id is required for memory.preview_injection",
+                    ));
+                };
+                let res = preview_memory_injection(
+                    &self.store,
+                    &ws_id,
+                    p.agent_id.as_deref(),
+                    cwd.as_deref(),
+                    &p.prompt,
+                    &p.excluded_memory_ids,
+                )?;
+                encode_result(res)
+            }
+            "memory.import_scan" => {
+                let p: MemoryImportScanParams = if params.is_null() {
+                    MemoryImportScanParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                let (ws_id, ws_root) = if let Some(wid) =
+                    p.workspace_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let ws = self.store.get_workspace(wid).map_err(RpcError::from)?;
+                    (Some(ws.id), Some(PathBuf::from(ws.root_path)))
+                } else {
+                    (None, None)
+                };
+                let candidates = scan_import_candidates(
+                    &self.store,
+                    ws_id.as_deref(),
+                    ws_root.as_deref(),
+                    None,
+                )?;
+                let unimported_count = candidates.iter().filter(|c| !c.already_imported).count();
+                encode_result(MemoryImportScanResult {
+                    candidates,
+                    unimported_count,
+                })
+            }
+            "memory.import_apply" => {
+                let p: MemoryImportApplyParams = decode_params(params)?;
+                let mut imported = Vec::new();
+                let mut skipped = 0usize;
+                let mut shared_workspaces: Vec<String> = Vec::new();
+                for item in p.items {
+                    let ws = if item.scope == MemoryScope::Workspace {
+                        item.workspace_id.clone().or_else(|| p.workspace_id.clone())
+                    } else {
+                        None
+                    };
+                    let storage = item.storage.unwrap_or(MemoryStorage::Local);
+                    match self.store.upsert_memory_item(
+                        &MemoryUpsertParams {
+                            id: None,
+                            scope: item.scope,
+                            workspace_id: ws.clone(),
+                            kind: item.kind,
+                            storage: Some(storage),
+                            content_md: item.content_md,
+                            source: Some(MemorySource::Imported {
+                                path: item.source_path,
+                            }),
+                        },
+                        "import",
+                    ) {
+                        Ok(created) => {
+                            if created.storage == MemoryStorage::SharedAgentsMd
+                                && let Some(ref w) = created.workspace_id
+                                && !shared_workspaces.contains(w)
+                            {
+                                shared_workspaces.push(w.clone());
+                            }
+                            imported.push(created);
+                        }
+                        Err(_) => skipped += 1,
+                    }
+                }
+                for ws_id in &shared_workspaces {
+                    let _ = flush_workspace_shared_rules_to_disk(&self.store, ws_id);
+                }
+                if !imported.is_empty() {
+                    let global_rev = self.store.current_memory_rev().unwrap_or(0);
+                    self.publisher.emit(PushEvent::MemoryUpdated(MemoryUpdatedEvent {
+                        workspace_id: p.workspace_id,
+                        memory_id: None,
+                        global_rev,
+                    }));
+                }
+                encode_result(MemoryImportApplyResult { imported, skipped })
+            }
+            "memory.export_to_cli" => {
+                let p: MemoryExportToCliParams = decode_params(params)?;
+                let res = export_memory_to_cli(&self.store, &p, None)?;
+                encode_result(res)
             }
             "workflow.validate" => {
                 let p: WorkflowValidateParams = decode_params(params)?;
@@ -834,6 +1140,7 @@ impl DaemonState {
                         workflow_def_id: None,
                         permission_mode: None,
                         references: vec![],
+                        excluded_memory_ids: Vec::new(),
                     })
                     .await?;
                 encode_result(started)
@@ -1452,6 +1759,7 @@ impl DaemonState {
                             id: patch.id,
                             label: patch.title,
                         }],
+                        excluded_memory_ids: Vec::new(),
                     })
                     .await?;
                 encode_result(result)
@@ -2183,6 +2491,7 @@ impl DaemonState {
                         workflow_def_id: None,
                         permission_mode: None,
                         references: refs,
+                        excluded_memory_ids: Vec::new(),
                     })
                     .await?;
                 Ok(RunFuseResult {

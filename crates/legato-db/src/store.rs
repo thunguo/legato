@@ -7,10 +7,12 @@ use legato_protocol::{
     AttentionKind, AttentionLane, AttentionListParams, AttentionMessage, AttentionOption,
     AttentionResolveParams, AttentionStatus, AttentionSummary, AttentionSummaryState, ErrorCode,
     EventsReplayResult, IsolationMode, McpApprovalPolicy, McpAuditLogEntry, McpReferenceWarning,
-    Message, MessageRole, MessageSearchHit, NodeKind, NodeStatus, NoteDeliveryMode, Patch,
-    PatchApplyStatus, PatchFileSummary, Project, PushEvent, ReviewComment, RpcError, RuleCategory,
-    RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus, SequencedPushEvent, SnapshotSummary,
-    Thread, VerificationStatus, WorkflowRecord, Workspace, WorkspaceMode,
+    MemoryItem, MemoryKind, MemoryListParams, MemoryResolveSuggestionParams, MemoryRevision,
+    MemoryScope, MemorySource, MemoryState, MemoryStorage, MemoryUpsertParams, Message,
+    MessageRole, MessageSearchHit, NodeKind, NodeStatus, NoteDeliveryMode, Patch, PatchApplyStatus,
+    PatchFileSummary, Project, PushEvent, ReviewComment, RpcError, RuleCategory, RuleMemory,
+    RuleScope, Run, RunNode, RunShape, RunStatus, SequencedPushEvent, SnapshotSummary, Thread,
+    VerificationStatus, WorkflowRecord, Workspace, WorkspaceMode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -108,6 +110,8 @@ pub enum DbError {
     NotFound(String),
     #[error("approval already resolved: {0}")]
     ApprovalAlreadyResolved(String),
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }
 
 impl From<DbError> for RpcError {
@@ -117,6 +121,7 @@ impl From<DbError> for RpcError {
             DbError::ApprovalAlreadyResolved(id) => {
                 RpcError::new(ErrorCode::ApprovalAlreadyResolved, id)
             }
+            DbError::Invalid(msg) => RpcError::new(ErrorCode::InvalidParams, msg),
             DbError::Sqlite(err) => RpcError::new(ErrorCode::DatabaseError, err.to_string()),
             DbError::Serde(err) => RpcError::new(ErrorCode::InternalError, err.to_string()),
             DbError::LockPoisoned => {
@@ -155,6 +160,7 @@ impl Store {
         Self::migrate_before_schema(&conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::migrate_legacy_approvals(&conn)?;
+        Self::migrate_legacy_rules_memory(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -306,6 +312,201 @@ impl Store {
         Ok(())
     }
 
+    /// Migrate legacy `rules_memory` rows into `memory_items` + `memory_revisions`, then drop `rules_memory`.
+    /// Migration policy (§4.1):
+    /// - `global`  -> Personal + Memory (Local, Active)
+    /// - `project` -> Workspace + Rule (if `instruction`) or Memory (Local, Active); resolves
+    ///   `scope_id` via workspaces / projects, falling back to the oldest workspace.
+    /// - `thread`  -> Archived (session memory retired in favor of pinned verbatim turns).
+    fn migrate_legacy_rules_memory(conn: &Connection) -> DbResult<()> {
+        let has_legacy: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rules_memory')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_legacy {
+            return Ok(());
+        }
+
+        #[allow(clippy::type_complexity)]
+        let legacy_rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+        )> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, scope_id, category, title, content_md, created_at, updated_at
+                 FROM rules_memory
+                 ORDER BY created_at ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let default_ws: Option<String> = conn
+            .query_row(
+                "SELECT id FROM workspaces ORDER BY created_at ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<()> = (|| {
+            for (id, scope_raw, scope_id, category, title, content_md, created_at, updated_at) in
+                legacy_rows
+            {
+                let body = if !content_md.trim().is_empty() {
+                    content_md.trim().to_owned()
+                } else {
+                    title.trim().to_owned()
+                };
+                if body.is_empty() {
+                    continue;
+                }
+
+                let (scope, workspace_id, kind, state) = match scope_raw.as_str() {
+                    "global" => (
+                        MemoryScope::Personal,
+                        None,
+                        MemoryKind::Memory,
+                        MemoryState::Active,
+                    ),
+                    "project" => {
+                        let resolved_ws = Self::resolve_legacy_workspace_id(
+                            conn,
+                            scope_id.as_deref(),
+                            default_ws.as_deref(),
+                        )?;
+                        let kind = if category == "instruction" {
+                            MemoryKind::Rule
+                        } else {
+                            MemoryKind::Memory
+                        };
+                        match resolved_ws {
+                            Some(ws_id) => {
+                                (MemoryScope::Workspace, Some(ws_id), kind, MemoryState::Active)
+                            }
+                            None => (MemoryScope::Personal, None, kind, MemoryState::Active),
+                        }
+                    }
+                    "thread" => {
+                        let thread_ws = scope_id.as_deref().and_then(|tid| {
+                            conn.query_row(
+                                "SELECT workspace_id FROM threads WHERE id = ?1",
+                                params![tid],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        });
+                        let ws = thread_ws.or_else(|| default_ws.clone());
+                        let scope = if ws.is_some() {
+                            MemoryScope::Workspace
+                        } else {
+                            MemoryScope::Personal
+                        };
+                        (scope, ws, MemoryKind::Memory, MemoryState::Archived)
+                    }
+                    _ => (
+                        MemoryScope::Personal,
+                        None,
+                        MemoryKind::Memory,
+                        MemoryState::Active,
+                    ),
+                };
+
+                let source_json = serde_json::to_string(&MemorySource::Manual)?;
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO memory_items (
+                        id, scope, workspace_id, kind, storage, state,
+                        content_md, source_json, last_used_at, use_count, rev,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, 'local', ?5, ?6, ?7, NULL, 0, 1, ?8, ?9)",
+                    params![
+                        id,
+                        enum_to_str(&scope)?,
+                        workspace_id,
+                        enum_to_str(&kind)?,
+                        enum_to_str(&state)?,
+                        body,
+                        source_json,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+                if inserted > 0 {
+                    conn.execute(
+                        "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                         VALUES (?1, 1, ?2, ?3, 'migration', ?4)",
+                        params![id, body, enum_to_str(&state)?, updated_at],
+                    )?;
+                }
+            }
+            conn.execute("DROP TABLE rules_memory", [])?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_legacy_workspace_id(
+        conn: &Connection,
+        scope_id: Option<&str>,
+        default_ws: Option<&str>,
+    ) -> DbResult<Option<String>> {
+        if let Some(sid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_ws: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)",
+                    params![sid],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if is_ws {
+                return Ok(Some(sid.to_owned()));
+            }
+            if let Some(ws_id) = conn
+                .query_row(
+                    "SELECT workspace_id FROM projects WHERE id = ?1",
+                    params![sid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(ws_id));
+            }
+        }
+        Ok(default_ws.map(str::to_owned))
+    }
+
     fn lock(&self) -> DbResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| DbError::LockPoisoned)
     }
@@ -318,6 +519,7 @@ impl Store {
              WHERE type = 'table'
                AND name NOT LIKE 'sqlite_%'
                AND name NOT LIKE 'messages_fts%'
+               AND name NOT LIKE 'memory_items_fts%'
              ORDER BY name ASC",
         )?;
         let rows = stmt
@@ -2114,7 +2316,860 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
-    // Rules & Memory
+    // Rules & Memory (`memory_items` + `memory_revisions` + FTS5)
+    // -----------------------------------------------------------------------
+
+    /// Monotonic global revision counter across all memory mutations (used for HotResume deltas).
+    pub fn current_memory_rev(&self) -> DbResult<i64> {
+        let conn = self.lock()?;
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM memory_revisions",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    pub fn get_memory_item(&self, id: &str) -> DbResult<MemoryItem> {
+        let conn = self.lock()?;
+        get_memory_item_conn(&conn, id)
+    }
+
+    pub fn list_memory_items(&self, p: &MemoryListParams) -> DbResult<Vec<MemoryItem>> {
+        let conn = self.lock()?;
+        let scope_str = p.scope.map(|s| enum_to_str(&s)).transpose()?;
+        let kind_str = p.kind.map(|k| enum_to_str(&k)).transpose()?;
+        let state_str = p.state.map(|s| enum_to_str(&s)).transpose()?;
+        let ws_id = p
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, workspace_id, kind, storage, state,
+                    content_md, source_json, last_used_at, use_count, rev,
+                    created_at, updated_at
+             FROM memory_items
+             WHERE (?1 IS NULL OR scope = ?1)
+               AND (?2 IS NULL OR (scope = 'personal' AND ?1 IS NULL) OR workspace_id = ?2)
+               AND (?3 IS NULL OR kind = ?3)
+               AND (
+                    (?4 IS NOT NULL AND state = ?4)
+                    OR (?4 IS NULL AND state != 'archived')
+               )
+             ORDER BY
+               CASE state WHEN 'suggested' THEN 0 ELSE 1 END ASC,
+               CASE kind WHEN 'rule' THEN 0 ELSE 1 END ASC,
+               updated_at DESC",
+        )?;
+        let mut items = stmt
+            .query_map(params![scope_str, ws_id, kind_str, state_str], map_memory_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // If searching by query, keep items matching either FTS5 or case-insensitive substring.
+        if let Some(q) = p.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let fts_ids = search_memory_fts_ids(&conn, q);
+            let q_lower = q.to_lowercase();
+            items.retain(|item| {
+                fts_ids.contains_key(&item.id) || item.content_md.to_lowercase().contains(&q_lower)
+            });
+            items.sort_by(|a, b| {
+                let sa = fts_ids.get(&a.id).copied().unwrap_or(0.0);
+                let sb = fts_ids.get(&b.id).copied().unwrap_or(0.0);
+                sb.partial_cmp(&sa)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+        }
+        Ok(items)
+    }
+
+    pub fn upsert_memory_item(
+        &self,
+        p: &MemoryUpsertParams,
+        changed_by: &str,
+    ) -> DbResult<MemoryItem> {
+        let content = p.content_md.trim();
+        if content.is_empty() {
+            return Err(DbError::Invalid("memory content cannot be empty".into()));
+        }
+        let (workspace_id, storage) = match p.scope {
+            MemoryScope::Personal => (None, MemoryStorage::Local),
+            MemoryScope::Workspace => {
+                let ws = p
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DbError::Invalid(
+                            "workspace_id is required when scope is workspace".into(),
+                        )
+                    })?
+                    .to_owned();
+                let requested_storage = p.storage.unwrap_or(MemoryStorage::Local);
+                let storage = if p.kind == MemoryKind::Rule {
+                    requested_storage
+                } else {
+                    MemoryStorage::Local
+                };
+                (Some(ws), storage)
+            }
+        };
+
+        let conn = self.lock()?;
+        let now = now_ms();
+        let scope_str = enum_to_str(&p.scope)?;
+        let kind_str = enum_to_str(&p.kind)?;
+        let storage_str = enum_to_str(&storage)?;
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<MemoryItem> = (|| {
+            if let Some(existing_id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(existing) = get_memory_item_conn(&conn, existing_id)
+            {
+                let next_rev = existing.rev + 1;
+                conn.execute(
+                    "UPDATE memory_items
+                     SET scope = ?1,
+                         workspace_id = ?2,
+                         kind = ?3,
+                         storage = ?4,
+                         state = 'active',
+                         content_md = ?5,
+                         rev = ?6,
+                         updated_at = ?7
+                     WHERE id = ?8",
+                    params![
+                        scope_str,
+                        workspace_id,
+                        kind_str,
+                        storage_str,
+                        content,
+                        i64::from(next_rev),
+                        now,
+                        existing_id,
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                     VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+                    params![existing_id, i64::from(next_rev), content, changed_by, now],
+                )?;
+                return get_memory_item_conn(&conn, existing_id);
+            }
+
+            let id = p
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| new_id("mem"));
+            let source = p.source.clone().unwrap_or(MemorySource::Manual);
+            let source_json = serde_json::to_string(&source)?;
+            conn.execute(
+                "INSERT INTO memory_items (
+                    id, scope, workspace_id, kind, storage, state,
+                    content_md, source_json, last_used_at, use_count, rev,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, NULL, 0, 1, ?8, ?8)",
+                params![
+                    id,
+                    scope_str,
+                    workspace_id,
+                    kind_str,
+                    storage_str,
+                    content,
+                    source_json,
+                    now,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                 VALUES (?1, 1, ?2, 'active', ?3, ?4)",
+                params![id, content, changed_by, now],
+            )?;
+            get_memory_item_conn(&conn, &id)
+        })();
+
+        match tx_res {
+            Ok(item) => {
+                conn.execute("COMMIT", [])?;
+                Ok(item)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    /// Soft-delete a memory item (archives it & records a revision so `undo_memory_item` can restore it).
+    pub fn delete_memory_item(&self, id: &str, changed_by: &str) -> DbResult<Option<MemoryItem>> {
+        let conn = self.lock()?;
+        let existing = match get_memory_item_conn(&conn, id) {
+            Ok(item) => item,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let next_rev = existing.rev + 1;
+        let now = now_ms();
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<MemoryItem> = (|| {
+            conn.execute(
+                "UPDATE memory_items
+                 SET state = 'archived', rev = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![i64::from(next_rev), now, id],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                 VALUES (?1, ?2, ?3, 'archived', ?4, ?5)",
+                params![id, i64::from(next_rev), existing.content_md, changed_by, now],
+            )?;
+            get_memory_item_conn(&conn, id)
+        })();
+        match tx_res {
+            Ok(item) => {
+                conn.execute("COMMIT", [])?;
+                Ok(Some(item))
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    /// Undo either a soft-delete (restores from `archived` to `active`) or the latest content edit
+    /// (rolls back `content_md` to the previous revision). Always appends a monotonic revision row.
+    pub fn undo_memory_item(&self, id: &str, changed_by: &str) -> DbResult<(MemoryItem, bool)> {
+        let conn = self.lock()?;
+        let current = get_memory_item_conn(&conn, id)?;
+        let revisions = list_memory_revisions_conn(&conn, id)?;
+        let now = now_ms();
+        let next_rev = current.rev + 1;
+
+        if current.state == MemoryState::Archived {
+            let restore_content = revisions
+                .iter()
+                .find(|r| r.state != MemoryState::Archived)
+                .map(|r| r.content_md.clone())
+                .unwrap_or_else(|| current.content_md.clone());
+            conn.execute("BEGIN IMMEDIATE", [])?;
+            let tx_res: DbResult<MemoryItem> = (|| {
+                conn.execute(
+                    "UPDATE memory_items
+                     SET state = 'active', content_md = ?1, rev = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![restore_content, i64::from(next_rev), now, id],
+                )?;
+                conn.execute(
+                    "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                     VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+                    params![id, i64::from(next_rev), restore_content, changed_by, now],
+                )?;
+                get_memory_item_conn(&conn, id)
+            })();
+            return match tx_res {
+                Ok(item) => {
+                    conn.execute("COMMIT", [])?;
+                    Ok((item, true))
+                }
+                Err(err) => {
+                    let _ = conn.execute("ROLLBACK", []);
+                    Err(err)
+                }
+            };
+        }
+
+        // Active item: roll back to the previous revision with different content (or the second latest rev).
+        let previous = revisions
+            .iter()
+            .skip(1)
+            .find(|r| r.state == MemoryState::Active && r.content_md != current.content_md)
+            .or_else(|| {
+                revisions
+                    .iter()
+                    .skip(1)
+                    .find(|r| r.content_md != current.content_md)
+            })
+            .ok_or_else(|| DbError::Invalid(format!("memory {id} has no previous revision")))?
+            .clone();
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<MemoryItem> = (|| {
+            conn.execute(
+                "UPDATE memory_items
+                 SET state = 'active', content_md = ?1, rev = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![previous.content_md, i64::from(next_rev), now, id],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+                params![id, i64::from(next_rev), previous.content_md, changed_by, now],
+            )?;
+            get_memory_item_conn(&conn, id)
+        })();
+        match tx_res {
+            Ok(item) => {
+                conn.execute("COMMIT", [])?;
+                Ok((item, false))
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn list_memory_revisions(&self, memory_id: &str) -> DbResult<Vec<MemoryRevision>> {
+        let conn = self.lock()?;
+        list_memory_revisions_conn(&conn, memory_id)
+    }
+
+    /// Create a `Suggested` memory item (used by `legato_remember`).
+    /// Strictly enforces D2: NEVER creates an `Active` item, caps at 3 suggestions per run,
+    /// and deduplicates against existing non-archived items.
+    pub fn create_suggested_memory(
+        &self,
+        scope: MemoryScope,
+        workspace_id: Option<&str>,
+        kind: MemoryKind,
+        content_md: &str,
+        source: MemorySource,
+        run_id: Option<&str>,
+    ) -> DbResult<Option<MemoryItem>> {
+        let content = content_md.trim();
+        if content.is_empty() {
+            return Ok(None);
+        }
+        let ws = match scope {
+            MemoryScope::Personal => None,
+            MemoryScope::Workspace => workspace_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        };
+        let effective_scope = if scope == MemoryScope::Workspace && ws.is_none() {
+            MemoryScope::Personal
+        } else {
+            scope
+        };
+
+        let conn = self.lock()?;
+        // Cap at 3 suggestions per run.
+        if let Some(rid) = run_id.filter(|s| !s.is_empty()) {
+            let needle = format!("\"run_id\":\"{rid}\"");
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM memory_items WHERE source_json LIKE ?1",
+                params![format!("%{needle}%")],
+                |row| row.get(0),
+            )?;
+            if count >= 3 {
+                return Ok(None);
+            }
+        }
+
+        // Deduplicate against active or already-suggested items in Personal or same workspace.
+        let normalized = normalize_memory_text(content);
+        let existing_texts: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT content_md FROM memory_items
+                 WHERE state != 'archived'
+                   AND (scope = 'personal' OR (?1 IS NOT NULL AND workspace_id = ?1))",
+            )?;
+            let mapped = stmt.query_map(params![ws], |row| row.get::<_, String>(0))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        if existing_texts
+            .iter()
+            .any(|t| normalize_memory_text(t) == normalized)
+        {
+            return Ok(None);
+        }
+
+        let id = new_id("mem");
+        let now = now_ms();
+        let source_json = serde_json::to_string(&source)?;
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<MemoryItem> = (|| {
+            conn.execute(
+                "INSERT INTO memory_items (
+                    id, scope, workspace_id, kind, storage, state,
+                    content_md, source_json, last_used_at, use_count, rev,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'local', 'suggested', ?5, ?6, NULL, 0, 1, ?7, ?7)",
+                params![
+                    id,
+                    enum_to_str(&effective_scope)?,
+                    ws,
+                    enum_to_str(&kind)?,
+                    content,
+                    source_json,
+                    now,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                 VALUES (?1, 1, ?2, 'suggested', 'agent_suggested', ?3)",
+                params![id, content, now],
+            )?;
+            get_memory_item_conn(&conn, &id)
+        })();
+        match tx_res {
+            Ok(item) => {
+                conn.execute("COMMIT", [])?;
+                Ok(Some(item))
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    /// Accept (with optional overrides & optional replacement of conflicting item) or dismiss a suggestion.
+    pub fn resolve_memory_suggestion(
+        &self,
+        p: &MemoryResolveSuggestionParams,
+    ) -> DbResult<MemoryItem> {
+        let conn = self.lock()?;
+        let current = get_memory_item_conn(&conn, &p.id)?;
+        if current.state != MemoryState::Suggested {
+            return Err(DbError::Invalid(format!(
+                "memory {} is not in suggested state",
+                p.id
+            )));
+        }
+        let now = now_ms();
+        let next_rev = current.rev + 1;
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<MemoryItem> = (|| {
+            if !p.accept {
+                conn.execute(
+                    "UPDATE memory_items
+                     SET state = 'archived', rev = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![i64::from(next_rev), now, current.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                     VALUES (?1, ?2, ?3, 'archived', 'user_dismiss', ?4)",
+                    params![current.id, i64::from(next_rev), current.content_md, now],
+                )?;
+                return get_memory_item_conn(&conn, &current.id);
+            }
+
+            let scope = p.scope.unwrap_or(current.scope);
+            let kind = p.kind.unwrap_or(current.kind);
+            let content = p
+                .content_md
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&current.content_md)
+                .to_owned();
+            let (workspace_id, storage) = match scope {
+                MemoryScope::Personal => (None, MemoryStorage::Local),
+                MemoryScope::Workspace => {
+                    let ws = p
+                        .workspace_id
+                        .as_deref()
+                        .or(current.workspace_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            DbError::Invalid("workspace_id required for workspace memory".into())
+                        })?
+                        .to_owned();
+                    let requested = p.storage.unwrap_or(current.storage);
+                    let storage = if kind == MemoryKind::Rule {
+                        requested
+                    } else {
+                        MemoryStorage::Local
+                    };
+                    (Some(ws), storage)
+                }
+            };
+
+            if let Some(replace_id) = p
+                .replace_memory_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != current.id)
+                && let Ok(old_item) = get_memory_item_conn(&conn, replace_id)
+            {
+                let old_next_rev = old_item.rev + 1;
+                conn.execute(
+                    "UPDATE memory_items SET state = 'archived', rev = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![i64::from(old_next_rev), now, old_item.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                     VALUES (?1, ?2, ?3, 'archived', 'replaced_by_suggestion', ?4)",
+                    params![old_item.id, i64::from(old_next_rev), old_item.content_md, now],
+                )?;
+            }
+
+            conn.execute(
+                "UPDATE memory_items
+                 SET scope = ?1,
+                     workspace_id = ?2,
+                     kind = ?3,
+                     storage = ?4,
+                     state = 'active',
+                     content_md = ?5,
+                     rev = ?6,
+                     updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    enum_to_str(&scope)?,
+                    workspace_id,
+                    enum_to_str(&kind)?,
+                    enum_to_str(&storage)?,
+                    content,
+                    i64::from(next_rev),
+                    now,
+                    current.id,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                 VALUES (?1, ?2, ?3, 'active', 'user_accept', ?4)",
+                params![current.id, i64::from(next_rev), content, now],
+            )?;
+            get_memory_item_conn(&conn, &current.id)
+        })();
+        match tx_res {
+            Ok(item) => {
+                conn.execute("COMMIT", [])?;
+                Ok(item)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    /// Strict workspace-isolated active rules for prompt injection (§4.3).
+    /// NEVER returns `Suggested` or `Archived`, and NEVER leaks rules from other workspaces.
+    pub fn list_active_rules_for_workspace(
+        &self,
+        workspace_id: &str,
+        excluded_ids: &[String],
+    ) -> DbResult<Vec<MemoryItem>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, workspace_id, kind, storage, state,
+                    content_md, source_json, last_used_at, use_count, rev,
+                    created_at, updated_at
+             FROM memory_items
+             WHERE state = 'active'
+               AND kind = 'rule'
+               AND (scope = 'personal' OR (scope = 'workspace' AND workspace_id = ?1))
+             ORDER BY
+               CASE scope WHEN 'personal' THEN 0 ELSE 1 END ASC,
+               created_at ASC",
+        )?;
+        let mut items = stmt
+            .query_map(params![workspace_id], map_memory_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !excluded_ids.is_empty() {
+            items.retain(|i| !excluded_ids.iter().any(|e| e == &i.id));
+        }
+        Ok(items)
+    }
+
+    /// Strict workspace-isolated active memories ranked by FTS5 + CJK/token overlap + recency/usage,
+    /// capped at `max_items` and `token_budget` (§4.3, fixes B4).
+    pub fn rank_active_memories_for_prompt(
+        &self,
+        workspace_id: &str,
+        prompt: &str,
+        excluded_ids: &[String],
+        max_items: usize,
+        token_budget: usize,
+    ) -> DbResult<Vec<MemoryItem>> {
+        if max_items == 0 || token_budget == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, workspace_id, kind, storage, state,
+                    content_md, source_json, last_used_at, use_count, rev,
+                    created_at, updated_at
+             FROM memory_items
+             WHERE state = 'active'
+               AND kind = 'memory'
+               AND (scope = 'personal' OR (scope = 'workspace' AND workspace_id = ?1))
+             ORDER BY updated_at DESC",
+        )?;
+        let mut candidates = stmt
+            .query_map(params![workspace_id], map_memory_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !excluded_ids.is_empty() {
+            candidates.retain(|i| !excluded_ids.iter().any(|e| e == &i.id));
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let trimmed_prompt = prompt.trim();
+        let fts_scores = if trimmed_prompt.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            search_memory_fts_ids(&conn, trimmed_prompt)
+        };
+        let prompt_terms = extract_relevance_terms(trimmed_prompt);
+        let now = now_ms();
+
+        let mut scored: Vec<(MemoryItem, f64, f64)> = candidates
+            .into_iter()
+            .map(|item| {
+                let fts = fts_scores.get(&item.id).copied().unwrap_or(0.0);
+                let lex = compute_lexical_overlap(&prompt_terms, &item.content_md);
+                let relevance = fts + lex;
+                let ws_bonus = if relevance > 0.0 && item.scope == MemoryScope::Workspace {
+                    0.35
+                } else {
+                    0.0
+                };
+                let use_bonus = ((1.0 + f64::from(item.use_count)).ln()) * 0.12;
+                let recency_bonus = item
+                    .last_used_at
+                    .or(Some(item.updated_at))
+                    .map(|ts| {
+                        let age_days = ((now - ts).max(0) as f64) / 86_400_000.0;
+                        0.25 / (1.0 + age_days / 7.0)
+                    })
+                    .unwrap_or(0.0);
+                let total = relevance + ws_bonus + use_bonus + recency_bonus;
+                (item, relevance, total)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+        });
+
+        let has_prompt = !trimmed_prompt.is_empty();
+        let any_relevant = scored.iter().any(|(_, rel, _)| *rel > 0.0);
+
+        let mut selected = Vec::new();
+        let mut used_tokens = 0usize;
+        for (item, relevance, _) in scored {
+            if selected.len() >= max_items {
+                break;
+            }
+            if has_prompt && any_relevant && relevance <= 0.0 {
+                break;
+            }
+            if has_prompt && !any_relevant && selected.len() >= 3 {
+                break;
+            }
+            let est = estimate_memory_tokens(&item.content_md);
+            if used_tokens + est > token_budget {
+                continue;
+            }
+            used_tokens += est;
+            selected.push(item);
+        }
+        Ok(selected)
+    }
+
+    /// Return all personal or workspace-scoped items that changed after `since_seq` (excluding `Suggested`),
+    /// for compact HotResume delta injection (§4.3, fixes B5).
+    pub fn list_memory_changes_since(
+        &self,
+        workspace_id: &str,
+        since_seq: i64,
+    ) -> DbResult<Vec<(MemoryItem, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.scope, m.workspace_id, m.kind, m.storage, m.state,
+                    m.content_md, m.source_json, m.last_used_at, m.use_count, m.rev,
+                    m.created_at, m.updated_at,
+                    MAX(r.seq) AS max_seq
+             FROM memory_items m
+             JOIN memory_revisions r ON r.memory_id = m.id
+             WHERE r.seq > ?1
+               AND r.changed_by != 'agent_suggested'
+               AND m.state != 'suggested'
+               AND (m.scope = 'personal' OR (m.scope = 'workspace' AND m.workspace_id = ?2))
+             GROUP BY m.id
+             ORDER BY max_seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_seq, workspace_id], |row| {
+                let item = map_memory_item(row)?;
+                let action = if item.state == MemoryState::Archived {
+                    "removed".to_owned()
+                } else if item.rev <= 1 {
+                    "added".to_owned()
+                } else {
+                    "updated".to_owned()
+                };
+                Ok((item, action))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record injection usage without bumping `memory_revisions` (so HotResume delta doesn't trigger).
+    pub fn record_memory_usage(&self, ids: &[String]) -> DbResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let now = now_ms();
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<()> = (|| {
+            for id in ids {
+                conn.execute(
+                    "UPDATE memory_items
+                     SET last_used_at = ?1, use_count = use_count + 1
+                     WHERE id = ?2 AND state = 'active'",
+                    params![now, id],
+                )?;
+            }
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    /// Reconcile `SharedAgentsMd` workspace rules with the bullets parsed from `AGENTS.md` managed block.
+    /// Returns `true` if any database row was added, updated, or archived.
+    pub fn sync_shared_agents_md_rules(
+        &self,
+        workspace_id: &str,
+        bullets: &[String],
+    ) -> DbResult<bool> {
+        let desired: Vec<String> = bullets
+            .iter()
+            .map(|b| b.trim().to_owned())
+            .filter(|b| !b.is_empty())
+            .collect();
+        let conn = self.lock()?;
+        let existing: Vec<MemoryItem> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, workspace_id, kind, storage, state,
+                        content_md, source_json, last_used_at, use_count, rev,
+                        created_at, updated_at
+                 FROM memory_items
+                 WHERE scope = 'workspace'
+                   AND workspace_id = ?1
+                   AND kind = 'rule'
+                   AND storage = 'shared_agents_md'
+                   AND state = 'active'
+                 ORDER BY created_at ASC",
+            )?;
+            let mapped = stmt.query_map(params![workspace_id], map_memory_item)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let existing_texts: Vec<&str> = existing.iter().map(|i| i.content_md.trim()).collect();
+        let desired_refs: Vec<&str> = desired.iter().map(String::as_str).collect();
+        if existing_texts == desired_refs {
+            return Ok(false);
+        }
+
+        let now = now_ms();
+        let source_json = serde_json::to_string(&MemorySource::Imported {
+            path: "AGENTS.md".to_owned(),
+        })?;
+        let mut remaining_existing: Vec<MemoryItem> = existing;
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let tx_res: DbResult<()> = (|| {
+            for bullet in &desired {
+                if let Some(pos) = remaining_existing
+                    .iter()
+                    .position(|item| item.content_md.trim() == bullet.as_str())
+                {
+                    remaining_existing.remove(pos);
+                } else {
+                    let id = new_id("mem");
+                    conn.execute(
+                        "INSERT INTO memory_items (
+                            id, scope, workspace_id, kind, storage, state,
+                            content_md, source_json, last_used_at, use_count, rev,
+                            created_at, updated_at
+                         ) VALUES (?1, 'workspace', ?2, 'rule', 'shared_agents_md', 'active', ?3, ?4, NULL, 0, 1, ?5, ?5)",
+                        params![id, workspace_id, bullet, source_json, now],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                         VALUES (?1, 1, ?2, 'active', 'agents_md_sync', ?3)",
+                        params![id, bullet, now],
+                    )?;
+                }
+            }
+            for removed in remaining_existing {
+                let next_rev = removed.rev + 1;
+                conn.execute(
+                    "UPDATE memory_items SET state = 'archived', rev = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![i64::from(next_rev), now, removed.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
+                     VALUES (?1, ?2, ?3, 'archived', 'agents_md_sync', ?4)",
+                    params![removed.id, i64::from(next_rev), removed.content_md, now],
+                )?;
+            }
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+                Ok(true)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(err)
+            }
+        }
+    }
+
+    /// List active `SharedAgentsMd` rules for a workspace in deterministic order (used when writing AGENTS.md).
+    pub fn list_shared_agents_md_rules(&self, workspace_id: &str) -> DbResult<Vec<MemoryItem>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, workspace_id, kind, storage, state,
+                    content_md, source_json, last_used_at, use_count, rev,
+                    created_at, updated_at
+             FROM memory_items
+             WHERE scope = 'workspace'
+               AND workspace_id = ?1
+               AND kind = 'rule'
+               AND storage = 'shared_agents_md'
+               AND state = 'active'
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![workspace_id], map_memory_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Legacy `rule.*` compatibility shims backed by `memory_items`
     // -----------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -2129,39 +3184,67 @@ impl Store {
         pinned: bool,
         source_run_id: Option<&str>,
     ) -> DbResult<RuleMemory> {
-        let conn = self.lock()?;
-        let now = now_ms();
-        let rule_id = id.map(str::to_owned).unwrap_or_else(|| new_id("rule"));
-        conn.execute(
-            "INSERT INTO rules_memory (id, scope, scope_id, category, title, content_md, pinned, source_run_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                scope = excluded.scope,
-                scope_id = excluded.scope_id,
-                category = excluded.category,
-                title = excluded.title,
-                content_md = excluded.content_md,
-                pinned = excluded.pinned,
-                updated_at = excluded.updated_at",
-            params![
-                rule_id,
-                enum_to_str(&scope)?,
-                scope_id,
-                enum_to_str(&category)?,
-                title,
-                content_md,
-                i64::from(pinned),
-                source_run_id,
-                now,
-            ],
+        let t = title.trim();
+        let c = content_md.trim();
+        let body = if !t.is_empty() && !c.is_empty() && !c.starts_with(t) {
+            format!("{t}: {c}")
+        } else if !c.is_empty() {
+            c.to_owned()
+        } else {
+            t.to_owned()
+        };
+        let (mem_scope, workspace_id) = match scope {
+            RuleScope::Global => (MemoryScope::Personal, None),
+            RuleScope::Project | RuleScope::Thread => {
+                let resolved_ws = {
+                    let conn = self.lock()?;
+                    let default_ws: Option<String> = conn
+                        .query_row(
+                            "SELECT id FROM workspaces ORDER BY created_at ASC LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    Self::resolve_legacy_workspace_id(&conn, scope_id, default_ws.as_deref())?
+                };
+                match resolved_ws {
+                    Some(ws) => (MemoryScope::Workspace, Some(ws)),
+                    None => (MemoryScope::Personal, None),
+                }
+            }
+        };
+        let kind = if category == RuleCategory::Instruction {
+            MemoryKind::Rule
+        } else {
+            MemoryKind::Memory
+        };
+        let source = match source_run_id {
+            Some(rid) => MemorySource::AgentSuggested {
+                agent_id: String::new(),
+                run_id: rid.to_owned(),
+                thread_id: String::new(),
+            },
+            None => MemorySource::Manual,
+        };
+        let item = self.upsert_memory_item(
+            &MemoryUpsertParams {
+                id: id.map(str::to_owned),
+                scope: mem_scope,
+                workspace_id,
+                kind,
+                storage: Some(MemoryStorage::Local),
+                content_md: body,
+                source: Some(source),
+            },
+            "legacy_rule_rpc",
         )?;
-        let rule = conn.query_row(
-            "SELECT id, scope, scope_id, category, title, content_md, pinned, source_run_id, created_at, updated_at
-             FROM rules_memory WHERE id = ?1",
-            params![rule_id],
-            map_rule,
-        )?;
-        Ok(rule)
+        let mut legacy = memory_item_to_legacy_rule(&item);
+        legacy.category = category;
+        legacy.pinned = pinned;
+        if let Some(run_id) = source_run_id {
+            legacy.source_run_id = Some(run_id.to_owned());
+        }
+        Ok(legacy)
     }
 
     pub fn list_rules(
@@ -2169,25 +3252,28 @@ impl Store {
         scope: Option<RuleScope>,
         scope_id: Option<&str>,
     ) -> DbResult<Vec<RuleMemory>> {
-        let conn = self.lock()?;
-        let scope_str = scope.map(|s| enum_to_str(&s)).transpose()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, scope, scope_id, category, title, content_md, pinned, source_run_id, created_at, updated_at
-             FROM rules_memory
-             WHERE (?1 IS NULL OR scope = ?1)
-               AND (?2 IS NULL OR scope_id = ?2)
-             ORDER BY pinned DESC, updated_at DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![scope_str, scope_id], map_rule)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mem_scope = scope.map(|s| match s {
+            RuleScope::Global => MemoryScope::Personal,
+            RuleScope::Project | RuleScope::Thread => MemoryScope::Workspace,
+        });
+        let resolved_ws = if let Some(sid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let conn = self.lock()?;
+            Self::resolve_legacy_workspace_id(&conn, Some(sid), None)?.or_else(|| Some(sid.to_owned()))
+        } else {
+            None
+        };
+        let items = self.list_memory_items(&MemoryListParams {
+            scope: mem_scope,
+            workspace_id: resolved_ws,
+            kind: None,
+            state: Some(MemoryState::Active),
+            query: None,
+        })?;
+        Ok(items.iter().map(memory_item_to_legacy_rule).collect())
     }
 
     pub fn delete_rule(&self, rule_id: &str) -> DbResult<bool> {
-        let conn = self.lock()?;
-        let deleted = conn.execute("DELETE FROM rules_memory WHERE id = ?1", params![rule_id])?;
-        Ok(deleted > 0)
+        Ok(self.delete_memory_item(rule_id, "legacy_rule_rpc")?.is_some())
     }
 
     // -----------------------------------------------------------------------
@@ -2832,22 +3918,235 @@ fn map_attention_item(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
     })
 }
 
-fn map_rule(row: &Row<'_>) -> rusqlite::Result<RuleMemory> {
+fn get_memory_item_conn(conn: &Connection, id: &str) -> DbResult<MemoryItem> {
+    conn.query_row(
+        "SELECT id, scope, workspace_id, kind, storage, state,
+                content_md, source_json, last_used_at, use_count, rev,
+                created_at, updated_at
+         FROM memory_items WHERE id = ?1",
+        params![id],
+        map_memory_item,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound(format!("memory_item {id}")))
+}
+
+fn list_memory_revisions_conn(conn: &Connection, memory_id: &str) -> DbResult<Vec<MemoryRevision>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, memory_id, rev, content_md, state, changed_by, created_at
+         FROM memory_revisions
+         WHERE memory_id = ?1
+         ORDER BY seq DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![memory_id], |row| {
+            let rev: i64 = row.get(2)?;
+            let state: String = row.get(4)?;
+            Ok(MemoryRevision {
+                seq: row.get(0)?,
+                memory_id: row.get(1)?,
+                rev: u32::try_from(rev).unwrap_or(1),
+                content_md: row.get(3)?,
+                state: str_to_enum(&state)?,
+                changed_by: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn map_memory_item(row: &Row<'_>) -> rusqlite::Result<MemoryItem> {
     let scope: String = row.get(1)?;
-    let category: String = row.get(3)?;
-    let pinned: i64 = row.get(6)?;
-    Ok(RuleMemory {
+    let kind: String = row.get(3)?;
+    let storage: String = row.get(4)?;
+    let state: String = row.get(5)?;
+    let source_json: String = row.get(7)?;
+    let use_count: i64 = row.get(9)?;
+    let rev: i64 = row.get(10)?;
+    let source: MemorySource = serde_json::from_str(&source_json).unwrap_or(MemorySource::Manual);
+    Ok(MemoryItem {
         id: row.get(0)?,
         scope: str_to_enum(&scope)?,
-        scope_id: row.get(2)?,
-        category: str_to_enum(&category)?,
-        title: row.get(4)?,
-        content_md: row.get(5)?,
-        pinned: pinned != 0,
-        source_run_id: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        workspace_id: row.get(2)?,
+        kind: str_to_enum(&kind)?,
+        storage: str_to_enum(&storage)?,
+        state: str_to_enum(&state)?,
+        content_md: row.get(6)?,
+        source,
+        last_used_at: row.get(8)?,
+        use_count: u32::try_from(use_count).unwrap_or(0),
+        rev: u32::try_from(rev).unwrap_or(1),
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
+}
+
+fn memory_item_to_legacy_rule(item: &MemoryItem) -> RuleMemory {
+    let scope = match item.scope {
+        MemoryScope::Personal => RuleScope::Global,
+        MemoryScope::Workspace => RuleScope::Project,
+    };
+    let category = match item.kind {
+        MemoryKind::Rule => RuleCategory::Instruction,
+        MemoryKind::Memory => RuleCategory::Preference,
+    };
+    let title: String = item.content_md.chars().take(48).collect();
+    RuleMemory {
+        id: item.id.clone(),
+        scope,
+        scope_id: item.workspace_id.clone(),
+        category,
+        title,
+        content_md: item.content_md.clone(),
+        pinned: item.kind == MemoryKind::Rule,
+        source_run_id: match &item.source {
+            MemorySource::AgentSuggested { run_id, .. } => Some(run_id.clone()),
+            _ => None,
+        },
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+    }
+}
+
+fn normalize_memory_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Conservative token estimator covering mixed ASCII + CJK text (~3 chars/token + bullet overhead).
+pub fn estimate_memory_tokens(text: &str) -> usize {
+    let chars = text.chars().count();
+    (chars / 3) + 8
+}
+
+/// Extract sanitized ASCII words and CJK bigrams for bilingual recall.
+fn extract_relevance_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 {
+            let lower = buf.to_lowercase();
+            if !is_stopword(&lower) && !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.len() == 1 {
+            let s = run[0].to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        } else if run.len() >= 2 {
+            for w in run.windows(2) {
+                let s: String = w.iter().collect();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '/' {
+            flush_cjk(&mut cjk_run, &mut terms);
+            ascii_buf.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut terms);
+            cjk_run.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut terms);
+            flush_cjk(&mut cjk_run, &mut terms);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut terms);
+    flush_cjk(&mut cjk_run, &mut terms);
+    terms.truncate(32);
+    terms
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "this"
+            | "that"
+            | "from"
+            | "have"
+            | "will"
+            | "should"
+            | "please"
+            | "help"
+            | "make"
+    )
+}
+
+fn compute_lexical_overlap(terms: &[String], content: &str) -> f64 {
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let lower = content.to_lowercase();
+    let mut score = 0.0;
+    for term in terms {
+        if lower.contains(term.as_str()) {
+            score += if term.is_ascii() && term.len() >= 4 {
+                2.0
+            } else {
+                1.2
+            };
+        }
+    }
+    score
+}
+
+fn search_memory_fts_ids(conn: &Connection, raw_query: &str) -> std::collections::HashMap<String, f64> {
+    let mut scores = std::collections::HashMap::new();
+    let tokens: Vec<String> = raw_query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+        .take(16)
+        .map(|s| format!("\"{}\"", s.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        return scores;
+    }
+    let fts_expr = tokens.join(" OR ");
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT memory_id, bm25(memory_items_fts) AS rank
+         FROM memory_items_fts
+         WHERE memory_items_fts MATCH ?1
+         ORDER BY rank ASC
+         LIMIT 64",
+    ) else {
+        return scores;
+    };
+    if let Ok(rows) = stmt.query_map(params![fts_expr], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+    }) {
+        for (id, bm25) in rows.flatten() {
+            let boost = (3.0 / (1.0 + bm25.abs().min(50.0) * 0.1)) + 1.0;
+            scores.insert(id, boost);
+        }
+    }
+    scores
 }
 
 fn map_workflow(row: &Row<'_>) -> rusqlite::Result<WorkflowRecord> {

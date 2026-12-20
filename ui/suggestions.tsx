@@ -9,6 +9,7 @@ import {v2CachedMcpServers,v2CachedSkills,v2McpList,v2SkillList} from "./v2Bridg
 import type {McpServerView,SkillView} from "./generated/protocol.ts";
 import {matchScore,modelLine,seatChoices,triggerWord} from "./workbench";
 import {slashMeta, type ComposerWord} from "./composerText";
+import {inferMemoryKind, parseQuickMemoryInput} from "./memoryCapture";
 import {References} from "./references";
 import { Icon, muted, text, theme as t, row, singleLine } from "./common";
 
@@ -120,6 +121,9 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
       cmd("inbox",slashMeta.inbox.desc,()=>{replace();c.go("inbox")});
       cmd("context",slashMeta.context.desc,()=>{replace();c.inspector()});
       cmd("workflow",slashMeta.workflow.desc,()=>{replace();c.show("flow")});
+      add(tr("记住","remember"),slashMeta.remember.desc,()=>{replace(tr("/记住 ","/remember "))},"/记住 /remember remember 记住",{
+        group:"命令与模式",icon:"layers",iconColor:palette.primary
+      });
     }else if(tag==="#"){
       if(query){
         for(const m of (c.current()?.messages||[]).slice().reverse()){
@@ -212,6 +216,19 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
   function submit(value:string){
     if(composing())return;
     if(value!==c.draft())change(value);
+    const quickMemory=parseQuickMemoryInput(value);
+    if(quickMemory){
+      browsing=-1;
+      c.openMemoryCapture({
+        text:quickMemory,
+        defaultScope:c.cwd()?"workspace":"personal",
+        defaultKind:inferMemoryKind(quickMemory),
+        source:"manual",
+        restoreDraftOnCancel:value
+      });
+      c.draft.set("");
+      return;
+    }
     const option=options()[current()];
     if(option){option.run();return}
     browsing=-1;c.send();

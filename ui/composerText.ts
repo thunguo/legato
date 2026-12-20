@@ -35,7 +35,8 @@ export const slashMeta:Record<string,SlashMeta>={
   files:{icon:"files",desc:"打开项目文件浏览器",accent:true},
   review:{icon:"file_diff",desc:"查看当前会话的代码变更与 Diff",accent:true},
   context:{icon:"layers",desc:"检查本轮发送给执行者的上下文与容量",accent:true},
-  inbox:{icon:"inbox",desc:"打开待处理的审批与通知收件箱",accent:true}
+  inbox:{icon:"inbox",desc:"打开待处理的审批与通知收件箱",accent:true},
+  remember:{icon:"layers",desc:"随手记住一条规则或记忆（也可用 # 开头）",accent:true}
 };
 
 function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[],marks:MarkPaint[]|null,lineStart=false){

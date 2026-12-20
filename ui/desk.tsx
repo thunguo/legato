@@ -40,7 +40,7 @@ export function Spaces(p:Props&{embedded?:boolean}){const c=p.c;
     <Button primary id="space-create" label={renaming()?"保存名称":"新建工作空间"} action={save} disabled={!name().trim()}/>
   </View>
   <If when={!p.embedded}>
-    <View style={{...wrap,marginTop:12}}><Button label="个人与空间记忆" action={()=>c.openSettings("记忆")}/><Button label="执行者与扩展" action={()=>c.openSettings("执行者")}/></View>
+    <View style={{...wrap,marginTop:12}}><Button label="规则与记忆" action={()=>c.openSettings("记忆")}/><Button label="执行者与扩展" action={()=>c.openSettings("执行者")}/></View>
   </If>
  </View>;
 }

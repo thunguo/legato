@@ -1,4 +1,4 @@
--- Legato v2 Clean-Slate Schema: 17 strongly-typed core tables + FTS5 message index.
+-- Legato v2 Clean-Slate Schema: 19 strongly-typed core tables + FTS5 message & memory indexes.
 -- Requires SQLite WAL mode and PRAGMA foreign_keys = ON.
 
 -- 1. Workspaces (top-level Calm Studio or Engineering ADE space)
@@ -268,20 +268,59 @@ CREATE TABLE IF NOT EXISTS attention_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_attention_outbox_status ON attention_outbox(status, created_at ASC);
 
--- 13. Rules & Memory (layered global / project / thread context)
-CREATE TABLE IF NOT EXISTS rules_memory (
-    id            TEXT PRIMARY KEY NOT NULL,
-    scope         TEXT NOT NULL,
-    scope_id      TEXT,
-    category      TEXT NOT NULL,
-    title         TEXT NOT NULL,
-    content_md    TEXT NOT NULL,
-    pinned        INTEGER NOT NULL DEFAULT 0,
-    source_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+-- 15. Memory Items (Personal / Workspace × Rule / Memory with FTS5 search & revision history)
+CREATE TABLE IF NOT EXISTS memory_items (
+    id           TEXT PRIMARY KEY NOT NULL,
+    scope        TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL,
+    storage      TEXT NOT NULL DEFAULT 'local',
+    state        TEXT NOT NULL DEFAULT 'active',
+    content_md   TEXT NOT NULL,
+    source_json  TEXT NOT NULL DEFAULT '{"kind":"manual"}',
+    last_used_at INTEGER,
+    use_count    INTEGER NOT NULL DEFAULT 0,
+    rev          INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_rules_scope ON rules_memory(scope, scope_id);
+CREATE INDEX IF NOT EXISTS idx_memory_items_scope_ws_state
+    ON memory_items(scope, workspace_id, state, kind, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+    memory_id UNINDEXED,
+    scope UNINDEXED,
+    workspace_id UNINDEXED,
+    content_md,
+    tokenize = 'unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_items_ai AFTER INSERT ON memory_items BEGIN
+    INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md)
+    VALUES (new.id, new.scope, COALESCE(new.workspace_id, ''), new.content_md);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
+    DELETE FROM memory_items_fts WHERE memory_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE OF content_md, scope, workspace_id ON memory_items BEGIN
+    DELETE FROM memory_items_fts WHERE memory_id = old.id;
+    INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md)
+    VALUES (new.id, new.scope, COALESCE(new.workspace_id, ''), new.content_md);
+END;
+
+-- 16. Memory Revisions (ordered revision log for real Undo, rollback, and hot-resume delta tracking)
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id  TEXT NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+    rev        INTEGER NOT NULL,
+    content_md TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    changed_by TEXT NOT NULL DEFAULT 'user',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_revisions_item ON memory_revisions(memory_id, seq DESC);
 
 -- 14. Native Bindings (maps Legato thread + agent to native CLI session IDs)
 CREATE TABLE IF NOT EXISTS native_bindings (

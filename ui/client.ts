@@ -45,12 +45,41 @@ export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
 type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
-export type Scope="workspace"|"user"|"project"|"session"|"instruction";
-export type MemoryEntry={shared?:string[];id:number;rev:number;scope:Scope;state:"active"|"pending"|"deleted";body:string;source:{automation?:number;manual?:boolean;edited?:boolean;session?:number;turn?:number;quote?:string;extractor?:Harness;conflict?:boolean};undo?:boolean;updated?:number;root?:string};
-export type InputItem={key:string;rev:number;seq:number;role:string;harness:string;body:string;title?:string;flow?:number;run?:number;node?:string;id?:number};
-export type MemoryData={root:string;policy?:Harness;bytes:number;compressed:boolean;entries:MemoryEntry[];materials:InputItem[];native:{name:string;body?:string;error?:string}[];jobs:{turn:number;original:number;status:string;harness:Harness;detail?:string;state:string}[];flows:{id:number;session:number;active:number;title:string;runs:number}[]};
-export type Receipt={sent:InputItem[];compressed:boolean;resumed:boolean;turn:number;state:string;prompt:string;target:Harness;excluded:string[]};
-const blank:MemoryData={root:"",entries:[],materials:[],native:[],jobs:[],flows:[],bytes:0,compressed:false};
+export type Scope = "personal" | "workspace";
+export type MemoryEntry = {
+  id: number;
+  memoryId?: string;
+  rev: number;
+  scope: Scope;
+  kind?: "rule" | "memory";
+  storage?: "local" | "shared_agents_md";
+  state: "active" | "suggested" | "archived";
+  body: string;
+  source?: { kind: string; agent_id?: string; run_id?: string; thread_id?: string; path?: string };
+  lastUsedAt?: number | null;
+  useCount?: number;
+  updated?: number;
+};
+export type MemoryCaptureSeed = {
+  text: string;
+  defaultScope?: Scope;
+  defaultKind?: "rule" | "memory";
+  source?: "manual" | "selection" | "correction";
+  replaceId?: string;
+  restoreDraftOnCancel?: string;
+};
+export type InputItem = { key: string; rev: number; seq: number; role: string; harness: string; body: string; title?: string; flow?: number; run?: number; node?: string; id?: number };
+export type MemoryData = {
+  root: string;
+  bytes: number;
+  compressed: boolean;
+  entries: MemoryEntry[];
+  materials: InputItem[];
+  native: { name: string; body?: string; error?: string }[];
+  flows: { id: number; session: number; active: number; title: string; runs: number }[];
+};
+export type Receipt = { sent: InputItem[]; compressed: boolean; resumed: boolean; turn: number; state: string; prompt: string; target: Harness; excluded: string[] };
+const blank: MemoryData = { root: "", entries: [], materials: [], native: [], flows: [], bytes: 0, compressed: false };
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
 export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
 export type Instance={harness:Harness;model:string;effort:string;access:Access};
@@ -78,6 +107,8 @@ export type Turn = Omit<Job, "session"> & {
     fromAgent?: string;
     toAgent?: string;
     rulesCount?: number;
+    memoryIds?: string[];
+    runUuid?: string;
     diffFilesCount?: number;
   } | null;
   failoverOffer?: FailoverOfferEvent | null;
@@ -297,6 +328,23 @@ export function client() {
   }
   const panel=signal(false), floating=signal(false), tab=signal<Tab>("files"), archives=signal(false);
   const library=signal(blank),projectRoot=signal(""),inspect=signal(false),excluded=signal<string[]>([]),receipt=signal<Receipt|null>(null);
+  const memoryCapture=signal<MemoryCaptureSeed|null>(null);
+  const memoryFocusId=signal<string|null>(null);
+  const memoryToast=signal<string>("");
+  function openMemoryCapture(seed:MemoryCaptureSeed){memoryCapture.set(seed);}
+  function closeMemoryCapture(restoreDraft=false){
+    const cur=memoryCapture();
+    memoryCapture.set(null);
+    if(restoreDraft&&cur?.restoreDraftOnCancel&&!draft().trim()){draft.set(cur.restoreDraftOnCancel);}
+  }
+  function notifyMemorySaved(msg:string){
+    memoryToast.set(msg);
+    setTimeout(()=>{if(memoryToast()===msg)memoryToast.set("")},3000);
+  }
+  function openMemoryItem(memoryId?:string){
+    memoryFocusId.set(memoryId||null);
+    openSettings("记忆");
+  }
   const inspectVisible=computed(()=>panel()&&tab()==="context"&&page()==="chat");
   const flowVisible=computed(()=>panel()&&tab()==="flow"&&page()==="chat");
   const suggestFlow=computed(()=>!multi()&&!choice().plan&&!policy()&&wf.intent()===-1&&plannerText(draft())&&/#(?:codex|claude|kimi|opencode|pi|dsh|antigravity)\b|^\s*(?:创建|编排|生成)工作流/i.test(draft()));
@@ -1450,7 +1498,8 @@ export function client() {
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
-    attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory};
+    attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
+    memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem};
 }
 export type Client = ReturnType<typeof client>;
 

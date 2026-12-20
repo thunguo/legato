@@ -93,6 +93,58 @@ export type AttentionDecisionAction =
 export type NoteDeliveryMode = "none" | "inline_with_response" | "queued_as_next_message";
 export type RuleScope = "global" | "project" | "thread";
 export type RuleCategory = "instruction" | "preference" | "decision" | "fact";
+export type MemoryScope = "personal" | "workspace";
+export type MemoryKind = "rule" | "memory";
+export type MemoryStorage = "local" | "shared_agents_md";
+export type MemoryState = "active" | "suggested" | "archived";
+
+export type MemorySource =
+  | {{ kind: "manual" }}
+  | {{ kind: "agent_suggested"; agent_id: string; run_id: string; thread_id: string }}
+  | {{ kind: "imported"; path: string }}
+  | {{ kind: "correction"; thread_id: string }};
+
+export interface MemoryItem {{
+  id: string;
+  scope: MemoryScope;
+  workspace_id: string | null;
+  kind: MemoryKind;
+  storage: MemoryStorage;
+  state: MemoryState;
+  content_md: string;
+  source: MemorySource;
+  last_used_at: number | null;
+  use_count: number;
+  rev: number;
+  created_at: number;
+  updated_at: number;
+}}
+
+export interface MemoryRevision {{
+  seq: number;
+  memory_id: string;
+  rev: number;
+  content_md: string;
+  state: MemoryState;
+  changed_by: string;
+  created_at: number;
+}}
+
+export interface MemoryImportCandidate {{
+  id: string;
+  scope: MemoryScope;
+  kind: MemoryKind;
+  content_md: string;
+  source_path: string;
+  source_label: string;
+  already_imported: boolean;
+}}
+
+export interface MemoryUpdatedEvent {{
+  workspace_id: string | null;
+  memory_id: string | null;
+  global_rev: number;
+}}
 export type AgentAvailability = "ready" | "missing_cli" | "needs_auth" | "unknown" | "mock";
 export type HandoffMode = "hot_resume" | "cross_agent_packet" | "fresh";
 export type SetupAction = "install" | "login";
@@ -210,6 +262,7 @@ export interface HandoffReceipt {{
   to_agent_id: string;
   mode: HandoffMode;
   rules_count: number;
+  memory_ids: string[];
   diff_files_count: number;
   summary_preview: string;
   created_at: number;
@@ -1030,7 +1083,9 @@ export type PushEvent =
   | {{ event: "mcp_state_changed"; data: McpServerView }}
   | {{ event: "mcp_oauth_updated"; data: McpOAuthSessionView }}
   | {{ event: "mcp_bridge_notification"; data: McpBridgeNotificationEvent }}
-  | {{ event: "skill_state_changed"; data: SkillView }};
+  | {{ event: "skill_state_changed"; data: SkillView }}
+  | {{ event: "memory_suggested"; data: MemoryItem }}
+  | {{ event: "memory_updated"; data: MemoryUpdatedEvent }};
 
 export interface RpcRequest<TParams = unknown> {{
   jsonrpc: "2.0";
@@ -1141,6 +1196,7 @@ export interface RunStartParams {{
   workflow_yaml?: string;
   workflow_def_id?: string;
   references?: EntityReference[];
+  excluded_memory_ids?: string[];
 }}
 
 export interface RunStartResult {{
@@ -1256,6 +1312,125 @@ export interface RuleUpsertParams {{
   title: string;
   content_md: string;
   pinned?: boolean;
+}}
+
+export interface MemoryListParams {{
+  scope?: MemoryScope;
+  workspace_id?: string;
+  kind?: MemoryKind;
+  state?: MemoryState;
+  query?: string;
+}}
+
+export interface MemoryListResult {{
+  items: MemoryItem[];
+  global_rev: number;
+  rules_tokens_est: number;
+  rules_over_budget: boolean;
+}}
+
+export interface MemoryUpsertParams {{
+  id?: string;
+  scope: MemoryScope;
+  workspace_id?: string;
+  kind: MemoryKind;
+  storage?: MemoryStorage;
+  content_md: string;
+  source?: MemorySource;
+}}
+
+export interface MemoryDeleteParams {{
+  id: string;
+}}
+
+export interface MemoryDeleteResult {{
+  deleted: boolean;
+  item: MemoryItem | null;
+}}
+
+export interface MemoryUndoParams {{
+  id: string;
+}}
+
+export interface MemoryUndoResult {{
+  item: MemoryItem;
+  restored_from_archive: boolean;
+}}
+
+export interface MemoryRevisionsParams {{
+  memory_id: string;
+}}
+
+export interface MemoryRevisionsResult {{
+  revisions: MemoryRevision[];
+}}
+
+export interface MemoryResolveSuggestionParams {{
+  id: string;
+  accept: boolean;
+  scope?: MemoryScope;
+  workspace_id?: string;
+  kind?: MemoryKind;
+  storage?: MemoryStorage;
+  content_md?: string;
+  replace_memory_id?: string;
+}}
+
+export interface MemoryPreviewInjectionParams {{
+  thread_id?: string;
+  workspace_id?: string;
+  agent_id?: string;
+  prompt?: string;
+  excluded_memory_ids?: string[];
+}}
+
+export interface MemoryPreviewInjectionResult {{
+  rules: MemoryItem[];
+  memories: MemoryItem[];
+  repo_docs: string[];
+  rules_tokens_est: number;
+  memories_tokens_est: number;
+  rules_over_budget: boolean;
+}}
+
+export interface MemoryImportScanParams {{
+  workspace_id?: string;
+}}
+
+export interface MemoryImportScanResult {{
+  candidates: MemoryImportCandidate[];
+  unimported_count: number;
+}}
+
+export interface MemoryImportApplyItem {{
+  scope: MemoryScope;
+  workspace_id?: string;
+  kind: MemoryKind;
+  storage?: MemoryStorage;
+  content_md: string;
+  source_path: string;
+}}
+
+export interface MemoryImportApplyParams {{
+  workspace_id?: string;
+  items: MemoryImportApplyItem[];
+}}
+
+export interface MemoryImportApplyResult {{
+  imported: MemoryItem[];
+  skipped: number;
+}}
+
+export interface MemoryExportToCliParams {{
+  agent_id: string;
+  scope: MemoryScope;
+  workspace_id?: string;
+}}
+
+export interface MemoryExportToCliResult {{
+  target_path: string;
+  backup_path: string | null;
+  exported_count: number;
 }}
 
 export interface WorkflowValidateParams {{
@@ -2099,6 +2274,16 @@ export interface RpcMethodMap {{
   "rule.upsert": {{ params: RuleUpsertParams; result: RuleMemory }};
   "rule.promote_from_run": {{ params: RulePromoteFromRunParams; result: RuleMemory }};
   "rule.delete": {{ params: RuleDeleteParams; result: RuleDeleteResult }};
+  "memory.list": {{ params: MemoryListParams; result: MemoryListResult }};
+  "memory.upsert": {{ params: MemoryUpsertParams; result: MemoryItem }};
+  "memory.delete": {{ params: MemoryDeleteParams; result: MemoryDeleteResult }};
+  "memory.undo": {{ params: MemoryUndoParams; result: MemoryUndoResult }};
+  "memory.revisions": {{ params: MemoryRevisionsParams; result: MemoryRevisionsResult }};
+  "memory.resolve_suggestion": {{ params: MemoryResolveSuggestionParams; result: MemoryItem }};
+  "memory.preview_injection": {{ params: MemoryPreviewInjectionParams; result: MemoryPreviewInjectionResult }};
+  "memory.import_scan": {{ params: MemoryImportScanParams; result: MemoryImportScanResult }};
+  "memory.import_apply": {{ params: MemoryImportApplyParams; result: MemoryImportApplyResult }};
+  "memory.export_to_cli": {{ params: MemoryExportToCliParams; result: MemoryExportToCliResult }};
   "workflow.validate": {{ params: WorkflowValidateParams; result: WorkflowValidateResult }};
   "workflow.render_yaml": {{ params: WorkflowRenderYamlParams; result: WorkflowRenderYamlResult }};
   "workflow.templates": {{ params: WorkflowTemplatesParams; result: WorkflowTemplatesResult }};

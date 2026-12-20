@@ -157,6 +157,7 @@ impl RunEngine {
                     workflow_yaml: None,
                     workflow_def_id: None,
                     references: Vec::new(),
+                    excluded_memory_ids: Vec::new(),
                 })
                 .await;
         })
@@ -283,7 +284,7 @@ impl RunEngine {
         let engine = Arc::clone(self);
         let run_clone = run.clone();
         let ws_label = workspace.name.clone();
-        let proj_id = thread.project_id.clone();
+        let ws_id = thread.workspace_id.clone();
         tokio::spawn(async move {
             let mut completed_keys: std::collections::HashSet<String> = all_nodes
                 .iter()
@@ -321,7 +322,8 @@ impl RunEngine {
                         completed_keys,
                         &cwd,
                         &ws_label,
-                        proj_id.as_deref(),
+                        &ws_id,
+                        &[],
                         &[],
                         &HashMap::new(),
                         &HashMap::new(),
@@ -519,8 +521,9 @@ impl RunEngine {
         let run_clone = run.clone();
         let nodes_clone = nodes.clone();
         let workspace_label = workspace.name.clone();
-        let project_id = thread.project_id.clone();
+        let workspace_id = thread.workspace_id.clone();
         let references = params.references;
+        let excluded_memory_ids = params.excluded_memory_ids;
         let reasoning_map: HashMap<String, Option<String>> = selections
             .iter()
             .map(|s| (s.agent_id.clone(), s.reasoning_effort.clone()))
@@ -542,8 +545,9 @@ impl RunEngine {
                     nodes_clone,
                     cwd,
                     workspace_label,
-                    project_id,
+                    workspace_id,
                     references,
+                    excluded_memory_ids,
                     reasoning_map,
                     binding_map,
                     cancel_rx,
@@ -585,6 +589,7 @@ impl RunEngine {
             workflow_yaml: None,
             workflow_def_id: None,
             references: Vec::new(),
+            excluded_memory_ids: Vec::new(),
         })
         .await
     }
@@ -721,8 +726,9 @@ impl RunEngine {
         nodes: Vec<RunNode>,
         cwd: PathBuf,
         workspace_label: String,
-        project_id: Option<String>,
+        workspace_id: String,
         references: Vec<EntityReference>,
+        excluded_memory_ids: Vec<String>,
         reasoning_map: HashMap<String, Option<String>>,
         binding_map: HashMap<String, Option<AgentGatewayBinding>>,
         cancel_rx: watch::Receiver<bool>,
@@ -748,8 +754,9 @@ impl RunEngine {
                         &run,
                         node,
                         &exec_cwd,
-                        project_id.as_deref(),
+                        &workspace_id,
                         &references,
+                        &excluded_memory_ids,
                         &reasoning_map,
                         &binding_map,
                         pre_snapshot.as_ref(),
@@ -769,8 +776,9 @@ impl RunEngine {
                     &run,
                     &nodes,
                     &exec_cwd,
-                    project_id.as_deref(),
+                    &workspace_id,
                     &references,
+                    &excluded_memory_ids,
                     &reasoning_map,
                     &binding_map,
                     pre_snapshot.as_ref(),
@@ -783,8 +791,9 @@ impl RunEngine {
                     &run,
                     &nodes,
                     &exec_cwd,
-                    project_id.as_deref(),
+                    &workspace_id,
                     &references,
+                    &excluded_memory_ids,
                     &reasoning_map,
                     &binding_map,
                     pre_snapshot.as_ref(),
@@ -798,8 +807,9 @@ impl RunEngine {
                     &nodes,
                     &exec_cwd,
                     &workspace_label,
-                    project_id.as_deref(),
+                    &workspace_id,
                     &references,
+                    &excluded_memory_ids,
                     &reasoning_map,
                     &binding_map,
                     pre_snapshot.as_ref(),
@@ -975,8 +985,9 @@ impl RunEngine {
         run: &Run,
         nodes: &[RunNode],
         cwd: &Path,
-        project_id: Option<&str>,
+        workspace_id: &str,
         references: &[EntityReference],
+        excluded_memory_ids: &[String],
         reasoning_map: &HashMap<String, Option<String>>,
         binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
         pre_snapshot: Option<&SnapshotManifest>,
@@ -992,8 +1003,9 @@ impl RunEngine {
             let run_c = run.clone();
             let node_c = node.clone();
             let cwd_c = cwd.to_path_buf();
-            let proj_c = project_id.map(str::to_owned);
+            let ws_c = workspace_id.to_owned();
             let refs_c = references.to_vec();
+            let excl_c = excluded_memory_ids.to_vec();
             let reason_c = reasoning_map.clone();
             let bind_c = binding_map.clone();
             let shared_snap = pre_snapshot.cloned();
@@ -1045,8 +1057,9 @@ impl RunEngine {
                         &run_c,
                         &node_c,
                         &exec_dir,
-                        proj_c.as_deref(),
+                        &ws_c,
                         &refs_c,
+                        &excl_c,
                         &reason_c,
                         &bind_c,
                         eff_snap,
@@ -1106,8 +1119,9 @@ impl RunEngine {
         run: &Run,
         nodes: &[RunNode],
         cwd: &Path,
-        project_id: Option<&str>,
+        workspace_id: &str,
         references: &[EntityReference],
+        excluded_memory_ids: &[String],
         reasoning_map: &HashMap<String, Option<String>>,
         binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
         pre_snapshot: Option<&SnapshotManifest>,
@@ -1123,8 +1137,9 @@ impl RunEngine {
                 run,
                 perspectives,
                 cwd,
-                project_id,
+                workspace_id,
                 references,
+                excluded_memory_ids,
                 reasoning_map,
                 binding_map,
                 pre_snapshot,
@@ -1141,8 +1156,9 @@ impl RunEngine {
                 run,
                 &synth_node,
                 cwd,
-                project_id,
+                workspace_id,
                 references,
+                excluded_memory_ids,
                 reasoning_map,
                 binding_map,
                 pre_snapshot,
@@ -1162,8 +1178,9 @@ impl RunEngine {
         nodes: &[RunNode],
         cwd: &Path,
         workspace_label: &str,
-        project_id: Option<&str>,
+        workspace_id: &str,
         references: &[EntityReference],
+        excluded_memory_ids: &[String],
         reasoning_map: &HashMap<String, Option<String>>,
         binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
         pre_snapshot: Option<&SnapshotManifest>,
@@ -1175,8 +1192,9 @@ impl RunEngine {
             std::collections::HashSet::new(),
             cwd,
             workspace_label,
-            project_id,
+            workspace_id,
             references,
+            excluded_memory_ids,
             reasoning_map,
             binding_map,
             pre_snapshot,
@@ -1193,8 +1211,9 @@ impl RunEngine {
         mut completed: std::collections::HashSet<String>,
         cwd: &Path,
         workspace_label: &str,
-        project_id: Option<&str>,
+        workspace_id: &str,
         references: &[EntityReference],
+        excluded_memory_ids: &[String],
         reasoning_map: &HashMap<String, Option<String>>,
         binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
         pre_snapshot: Option<&SnapshotManifest>,
@@ -1241,8 +1260,9 @@ impl RunEngine {
                 let run_c = run.clone();
                 let cwd_c = cwd.to_path_buf();
                 let ws_label = workspace_label.to_owned();
-                let proj_c = project_id.map(str::to_owned);
+                let ws_c = workspace_id.to_owned();
                 let refs_c = references.to_vec();
+                let excl_c = excluded_memory_ids.to_vec();
                 let reason_c = reasoning_map.clone();
                 let bind_c = binding_map.clone();
                 let snap_c = pre_snapshot.cloned();
@@ -1257,8 +1277,9 @@ impl RunEngine {
                                     &run_c,
                                     &node,
                                     &cwd_c,
-                                    proj_c.as_deref(),
+                                    &ws_c,
                                     &refs_c,
+                                    &excl_c,
                                     &reason_c,
                                     &bind_c,
                                     snap_c.as_ref(),
@@ -1315,8 +1336,9 @@ impl RunEngine {
         run: &Run,
         node: &RunNode,
         cwd: &Path,
-        project_id: Option<&str>,
+        workspace_id: &str,
         references: &[EntityReference],
+        excluded_memory_ids: &[String],
         reasoning_map: &HashMap<String, Option<String>>,
         binding_map: &HashMap<String, Option<AgentGatewayBinding>>,
         pre_snapshot: Option<&SnapshotManifest>,
@@ -1350,16 +1372,21 @@ impl RunEngine {
             let agent_id = current_slot.agent_id.clone();
 
             // Live Context Spine: decide HotResume vs CrossAgentPacket vs Fresh and push receipt.
+            let effective_prompt = node.input_text.as_deref().unwrap_or(&run.prompt);
             let mut prepared = prepare_agent_context(
                 &self.store,
                 &run.id,
                 &run.thread_id,
-                project_id,
+                workspace_id,
                 &agent_id,
                 Some(&slot_key),
                 cwd,
+                effective_prompt,
                 references,
+                excluded_memory_ids,
             )?;
+            let prepared_memory_rev = prepared.injected_memory_rev;
+            let effective_resume_sid = prepared.resume_session_id.clone();
             if let Some((from_label, summary_line)) = failover_banner.take() {
                 prepared.receipt.mode = HandoffMode::CrossAgentPacket;
                 prepared.receipt.from_agent_id = Some(from_label.clone());
@@ -1537,10 +1564,18 @@ impl RunEngine {
                     if let Some(gw) = self.agents.gateway() {
                         gw.slot_cooldowns.record_success(&slot_key);
                     }
-                    // Persist native CLI session binding tagged with exact slot_key (agent + compute source)
-                    // so switching compute source never reuses an incompatible native session.
-                    if let Some(native_sid) = &out.native_session_id {
-                        let meta_json = serde_json::json!({ "slot_key": slot_key }).to_string();
+                    // Persist native CLI session binding tagged with exact slot_key and last_injected_memory_rev
+                    // so HotResume detects memory changes accurately and cross-source switches never reuse incompatible sessions.
+                    if let Some(native_sid) = out
+                        .native_session_id
+                        .as_deref()
+                        .or(effective_resume_sid.as_deref())
+                    {
+                        let meta_json = serde_json::json!({
+                            "slot_key": slot_key,
+                            "last_injected_memory_rev": prepared_memory_rev,
+                        })
+                        .to_string();
                         let _ = self.store.upsert_native_binding(
                             &run.thread_id,
                             &agent_id,

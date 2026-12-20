@@ -25,7 +25,8 @@ use legato_protocol::{
     McpScanNativeParams, McpScanNativeResult, McpServerView, McpSetScopeParams,
     McpSetStrictModeParams, McpSetToolPolicyParams, McpSourceKind, McpStrictModeResult,
     McpTestParams, McpTestResult, McpToolInfo, McpToolPolicy, McpToolsParams, McpToolsResult,
-    McpTransportKind, McpUpsertParams, NoteDeliveryMode, PushEvent, RpcError, RuleScope,
+    McpTransportKind, McpUpsertParams, MemoryKind, MemoryListParams, MemoryScope, MemorySource,
+    MemoryState, NoteDeliveryMode, PushEvent, RpcError, RuleScope,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
@@ -1421,8 +1422,14 @@ impl McpHub {
             .unwrap_or_else(|| json!({}));
         let progress_token = params.pointer("/_meta/progressToken").cloned();
 
-        // Built-in `legato_*` context tools.
-        if let Some(builtin_res) = self.try_dispatch_builtin_tool(namespaced, &arguments) {
+        // Built-in `legato_*` context tools (with active run session context for memory tools).
+        let run_session = match run_token {
+            Some(tok) => self.run_sessions.read().await.get(tok).cloned(),
+            None => None,
+        };
+        if let Some(builtin_res) =
+            self.try_dispatch_builtin_tool(namespaced, &arguments, run_session.as_ref())
+        {
             return builtin_res;
         }
 
@@ -2684,6 +2691,7 @@ impl McpHub {
         &self,
         name: &str,
         args: &Value,
+        sess: Option<&RunMcpSession>,
     ) -> Option<Result<Value, (i32, String)>> {
         let text_res = match name {
             "legato_search_history" => {
@@ -2766,6 +2774,185 @@ impl McpHub {
                 })();
                 res
             }
+            "legato_remember" => {
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if content.is_empty() {
+                    return Some(Err((-32602, "missing or empty content".to_owned())));
+                }
+                let scope_hint = args.get("scope_hint").and_then(Value::as_str);
+                let workspace_id = sess
+                    .map(|s| s.workspace_id.as_str())
+                    .or_else(|| args.get("workspace_id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let scope = match scope_hint {
+                    Some("personal") => MemoryScope::Personal,
+                    Some("workspace") => {
+                        if workspace_id.is_some() {
+                            MemoryScope::Workspace
+                        } else {
+                            MemoryScope::Personal
+                        }
+                    }
+                    _ => {
+                        if workspace_id.is_some() {
+                            MemoryScope::Workspace
+                        } else {
+                            MemoryScope::Personal
+                        }
+                    }
+                };
+                let kind = match args.get("kind_hint").and_then(Value::as_str) {
+                    Some("rule") => MemoryKind::Rule,
+                    _ => MemoryKind::Memory,
+                };
+                let source = MemorySource::AgentSuggested {
+                    agent_id: sess
+                        .map(|s| s.agent_id.clone())
+                        .unwrap_or_else(|| "mcp".to_owned()),
+                    run_id: sess.map(|s| s.run_id.clone()).unwrap_or_default(),
+                    thread_id: sess.map(|s| s.thread_id.clone()).unwrap_or_default(),
+                };
+                let run_id = sess.map(|s| s.run_id.as_str());
+                self.db
+                    .create_suggested_memory(scope, workspace_id, kind, content, source, run_id)
+                    .map_err(|e| (-32000, e.to_string()))
+                    .and_then(|created| {
+                        if let Some(item) = created {
+                            self.attention
+                                .publisher()
+                                .emit(PushEvent::MemorySuggested(item.clone()));
+                            serde_json::to_string_pretty(&json!({
+                                "status": "suggested",
+                                "active": false,
+                                "item": item,
+                                "message": "Proposed for user review. It remains Suggested and will NOT become active until the user clicks accept."
+                            }))
+                            .map_err(|e| (-32603, e.to_string()))
+                        } else {
+                            serde_json::to_string_pretty(&json!({
+                                "status": "skipped",
+                                "active": false,
+                                "message": "Skipped (duplicate of an existing memory or per-run limit of 3 suggestions reached)."
+                            }))
+                            .map_err(|e| (-32603, e.to_string()))
+                        }
+                    })
+            }
+            "legato_recall" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(8)
+                    .clamp(1, 20);
+                let ws_id = sess
+                    .map(|s| s.workspace_id.as_str())
+                    .or_else(|| args.get("workspace_id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let res: Result<String, (i32, String)> = (|| {
+                    let mut memories = self
+                        .db
+                        .rank_active_memories_for_prompt(
+                            ws_id.unwrap_or(""),
+                            query,
+                            &[],
+                            limit,
+                            4_000,
+                        )
+                        .map_err(|e| (-32000, e.to_string()))?;
+                    if ws_id.is_none() {
+                        memories.retain(|m| m.scope == MemoryScope::Personal);
+                    }
+                    let mut rules = self
+                        .db
+                        .list_memory_items(&MemoryListParams {
+                            scope: if ws_id.is_none() {
+                                Some(MemoryScope::Personal)
+                            } else {
+                                None
+                            },
+                            workspace_id: ws_id.map(str::to_owned),
+                            kind: Some(MemoryKind::Rule),
+                            state: Some(MemoryState::Active),
+                            query: if query.is_empty() {
+                                None
+                            } else {
+                                Some(query.to_owned())
+                            },
+                        })
+                        .map_err(|e| (-32000, e.to_string()))?;
+                    if ws_id.is_none() {
+                        rules.retain(|r| r.scope == MemoryScope::Personal);
+                    }
+                    rules.truncate(limit);
+                    let mut items = Vec::with_capacity(rules.len() + memories.len());
+                    items.extend(rules.iter().cloned());
+                    items.extend(memories.iter().cloned());
+                    items.truncate(limit);
+                    serde_json::to_string_pretty(&json!({
+                        "items": items,
+                        "rules": rules,
+                        "memories": memories
+                    }))
+                    .map_err(|e| (-32603, e.to_string()))
+                })();
+                res
+            }
+            "legato_list_memory" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .and_then(|s| match s {
+                        "personal" => Some(MemoryScope::Personal),
+                        "workspace" => Some(MemoryScope::Workspace),
+                        _ => None,
+                    });
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .and_then(|k| match k {
+                        "rule" => Some(MemoryKind::Rule),
+                        "memory" => Some(MemoryKind::Memory),
+                        _ => None,
+                    });
+                let ws_id = sess
+                    .map(|s| s.workspace_id.as_str())
+                    .or_else(|| args.get("workspace_id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let eff_scope = if ws_id.is_none() && scope == Some(MemoryScope::Workspace) {
+                    return Some(Ok(json!({
+                        "content": [{ "type": "text", "text": "{\"items\":[]}" }]
+                    })));
+                } else if ws_id.is_none() {
+                    Some(MemoryScope::Personal)
+                } else {
+                    scope
+                };
+                self.db
+                    .list_memory_items(&MemoryListParams {
+                        scope: eff_scope,
+                        workspace_id: ws_id.map(str::to_owned),
+                        kind,
+                        state: Some(MemoryState::Active),
+                        query: None,
+                    })
+                    .map_err(|e| (-32000, e.to_string()))
+                    .and_then(|mut items| {
+                        if ws_id.is_none() {
+                            items.retain(|i| i.scope == MemoryScope::Personal);
+                        }
+                        serde_json::to_string_pretty(&json!({ "items": items }))
+                            .map_err(|e| (-32603, e.to_string()))
+                    })
+            }
             "legato_list_rules" => {
                 let scope = args
                     .get("scope")
@@ -2832,8 +3019,44 @@ fn builtin_legato_context_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "legato_remember",
+            "description": "Propose a durable repository fact, convention, or user preference for the user to review and confirm. Creates a Suggested item only (never activates silently; max 3 per run).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Concise rule or factual memory to propose." },
+                    "scope_hint": { "type": "string", "enum": ["personal", "workspace"] },
+                    "kind_hint": { "type": "string", "enum": ["rule", "memory"] }
+                },
+                "required": ["content"]
+            }
+        }),
+        json!({
+            "name": "legato_recall",
+            "description": "Search active Legato rules and memories relevant to a query in Personal scope and the current workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "legato_list_memory",
+            "description": "List active Legato rules and memories for Personal scope and the current workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["personal", "workspace"] },
+                    "kind": { "type": "string", "enum": ["rule", "memory"] }
+                }
+            }
+        }),
+        json!({
             "name": "legato_list_rules",
-            "description": "List active Legato Rules & Memory entries (global, project, or thread scope).",
+            "description": "Compatibility alias for legato_list_memory (global/project/thread scope).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

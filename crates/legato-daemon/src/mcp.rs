@@ -1,7 +1,8 @@
 use legato_protocol::{
-    McpBridgeRpcParams, McpBridgeRpcResult, PatchGetDiffParams, PatchGetDiffResult, PushEvent,
-    RuleListParams, RuleListResult, RuleScope, ThreadGetParams, ThreadSearchParams,
-    ThreadSearchResult, ThreadSnapshot,
+    McpBridgeRpcParams, McpBridgeRpcResult, MemoryKind, MemoryListParams, MemoryListResult,
+    MemoryScope, MemoryState, PatchGetDiffParams, PatchGetDiffResult, PushEvent, RuleListParams,
+    RuleListResult, RuleScope, ThreadGetParams, ThreadSearchParams, ThreadSearchResult,
+    ThreadSnapshot,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -183,8 +184,19 @@ async fn handle_legacy_context_request(client: &DaemonClient, req: &Value) -> Op
                     }
                 },
                 {
+                    "name": "legato_list_memory",
+                    "description": "List active Legato rules and memories for Personal or Workspace scope.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string", "enum": ["personal", "workspace"] },
+                            "kind": { "type": "string", "enum": ["rule", "memory"] }
+                        }
+                    }
+                },
+                {
                     "name": "legato_list_rules",
-                    "description": "List active Legato Rules & Memory entries (global, project, or thread scope).",
+                    "description": "Compatibility alias for legato_list_memory (global, project, or thread scope).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -266,6 +278,43 @@ async fn dispatch_legacy_tool_call(
                 .await
                 .map_err(|e| (-32000, e.detail))?;
             serde_json::to_string_pretty(&diff).map_err(|e| (-32603, e.to_string()))?
+        }
+        "legato_list_memory" => {
+            let scope = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .and_then(|s| match s {
+                    "personal" => Some(MemoryScope::Personal),
+                    "workspace" => Some(MemoryScope::Workspace),
+                    _ => None,
+                });
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(|k| match k {
+                    "rule" => Some(MemoryKind::Rule),
+                    "memory" => Some(MemoryKind::Memory),
+                    _ => None,
+                });
+            let workspace_id = args
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let res: MemoryListResult = client
+                .call(
+                    "memory.list",
+                    &MemoryListParams {
+                        scope,
+                        workspace_id,
+                        kind,
+                        state: Some(MemoryState::Active),
+                        query: None,
+                    },
+                )
+                .await
+                .map_err(|e| (-32000, e.detail))?;
+            serde_json::to_string_pretty(&json!({ "items": res.items }))
+                .map_err(|e| (-32603, e.to_string()))?
         }
         "legato_list_rules" => {
             let scope = args

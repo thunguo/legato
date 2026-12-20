@@ -1,18 +1,24 @@
 use std::path::Path;
 
 use chrono::Utc;
-use legato_db::Store;
+use legato_db::{Store, estimate_memory_tokens};
 use legato_protocol::{
-    EntityReference, HandoffMode, HandoffReceipt, MessageRole, ReferenceKind, RpcError, RuleMemory,
-    RuleScope,
+    EntityReference, HandoffMode, HandoffReceipt, MemoryItem, MemoryKind,
+    MemoryPreviewInjectionResult, MemoryScope, MemoryState, MemoryStorage, MessageRole,
+    ReferenceKind, RpcError,
 };
 
 use crate::isolation::git_diff_stat;
+use crate::memory_sync::{strip_managed_block, sync_workspace_from_agents_md};
 use crate::sandbox::{is_safe_workspace_rel_path, stays_within_workspace};
 
 const MAX_DOC_EXCERPT_CHARS: usize = 2_400;
 const MAX_REF_FILE_CHARS: usize = 3_000;
 const MAX_RECENT_TURNS: usize = 6;
+
+pub const RULES_TOKEN_WARNING_THRESHOLD: usize = 2_000;
+pub const MEMORY_RECALL_MAX_ITEMS: usize = 8;
+pub const MEMORY_RECALL_TOKEN_BUDGET: usize = 1_500;
 
 #[derive(Debug, Clone)]
 pub struct PreparedContext {
@@ -20,23 +26,88 @@ pub struct PreparedContext {
     pub resume_session_id: Option<String>,
     pub system_context: Option<String>,
     pub receipt: HandoffReceipt,
+    pub injected_memory_rev: i64,
+}
+
+/// Harnesses that automatically read `<workspace>/AGENTS.md` from disk on startup.
+/// For these harnesses, `SharedAgentsMd` rules are already read from the file so we do not
+/// duplicate them inside the injected system prompt when `AGENTS.md` exists on disk.
+pub fn harness_reads_agents_md_natively(agent_id: &str) -> bool {
+    matches!(agent_id, "codex" | "opencode" | "pi")
+}
+
+/// Preview exactly which rules, recalled memories, and repository docs will be injected for a turn.
+pub fn preview_memory_injection(
+    store: &Store,
+    workspace_id: &str,
+    _agent_id: Option<&str>,
+    cwd: Option<&Path>,
+    prompt: &str,
+    excluded_memory_ids: &[String],
+) -> Result<MemoryPreviewInjectionResult, RpcError> {
+    if let Some(dir) = cwd {
+        let _ = sync_workspace_from_agents_md(store, workspace_id, dir);
+    }
+    let rules = store
+        .list_active_rules_for_workspace(workspace_id, excluded_memory_ids)
+        .map_err(RpcError::from)?;
+    let memories = store
+        .rank_active_memories_for_prompt(
+            workspace_id,
+            prompt,
+            excluded_memory_ids,
+            MEMORY_RECALL_MAX_ITEMS,
+            MEMORY_RECALL_TOKEN_BUDGET,
+        )
+        .map_err(RpcError::from)?;
+
+    let rules_tokens_est: usize = rules
+        .iter()
+        .map(|r| estimate_memory_tokens(&r.content_md))
+        .sum();
+    let memories_tokens_est: usize = memories
+        .iter()
+        .map(|m| estimate_memory_tokens(&m.content_md))
+        .sum();
+    let repo_docs: Vec<String> = cwd
+        .map(|dir| {
+            discover_repo_instructions(dir)
+                .into_iter()
+                .map(|(name, _)| name.to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(MemoryPreviewInjectionResult {
+        rules,
+        memories,
+        repo_docs,
+        rules_tokens_est,
+        memories_tokens_est,
+        rules_over_budget: rules_tokens_est > RULES_TOKEN_WARNING_THRESHOLD,
+    })
 }
 
 /// Live Context Spine:
-/// 1. Same-agent continuation -> zero-overhead native hot thread resume (`HotResume`)
-/// 2. Cross-agent switch (e.g. Claude -> Codex) -> compact structured handoff packet
-///    carrying active Rules & Memory, repo `AGENTS.md`/`CLAUDE.md`, recent turns,
-///    live workspace diff summary, explicit `@` references, and `legato_context` MCP hint.
+/// 1. Same-agent continuation -> native hot thread resume (`HotResume`) + compact incremental delta
+///    whenever Personal or Workspace rules/memories changed since `last_injected_memory_rev` (fixes B5).
+/// 2. Fresh turn or Cross-agent / Cross-source handoff -> structured context packet with:
+///    - Full active Personal + Workspace Rules (strictly isolated by `workspace_id`, fixes B1/B2/B6)
+///    - Relevance-ranked active Memories within N<=8 / ~1.5k token budget (fixes B4)
+///    - Both `AGENTS.md` and `CLAUDE.md` repo docs without duplicating Legato managed blocks (fixes B7)
+///    - Recent turns on handoff, workspace diff summary, explicit `@` references, and MCP hint.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_agent_context(
     store: &Store,
     run_id: &str,
     thread_id: &str,
-    project_id: Option<&str>,
+    workspace_id: &str,
     target_agent_id: &str,
     target_slot_key: Option<&str>,
     cwd: &Path,
+    prompt: &str,
     references: &[EntityReference],
+    excluded_memory_ids: &[String],
 ) -> Result<PreparedContext, RpcError> {
     let from_agent_id = store
         .last_assistant_agent(thread_id)
@@ -44,18 +115,19 @@ pub fn prepare_agent_context(
     let binding_row = store
         .get_native_binding(thread_id, target_agent_id)
         .map_err(RpcError::from)?;
-    let (stored_session_id, stored_slot_key) = match binding_row {
+    let (stored_session_id, stored_slot_key, stored_memory_rev) = match binding_row {
         Some((sid, meta_json)) => {
-            let slot = serde_json::from_str::<serde_json::Value>(&meta_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("slot_key")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_owned)
-                });
-            (Some(sid), slot)
+            let meta = serde_json::from_str::<serde_json::Value>(&meta_json).ok();
+            let slot = meta
+                .as_ref()
+                .and_then(|v| v.get("slot_key").and_then(|s| s.as_str()))
+                .map(str::to_owned);
+            let mem_rev = meta
+                .as_ref()
+                .and_then(|v| v.get("last_injected_memory_rev").and_then(|n| n.as_i64()));
+            (Some(sid), slot, mem_rev)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
 
     // Never reuse a native CLI session across different compute sources (e.g. Official <-> Gateway
@@ -75,8 +147,27 @@ pub fn prepare_agent_context(
         stored_session_id
     };
 
-    let rules = collect_active_rules(store, project_id, thread_id)?;
+    let _ = sync_workspace_from_agents_md(store, workspace_id, cwd);
+    let current_memory_rev = store.current_memory_rev().map_err(RpcError::from)?;
+    let rules = store
+        .list_active_rules_for_workspace(workspace_id, excluded_memory_ids)
+        .map_err(RpcError::from)?;
+    let memories = store
+        .rank_active_memories_for_prompt(
+            workspace_id,
+            prompt,
+            excluded_memory_ids,
+            MEMORY_RECALL_MAX_ITEMS,
+            MEMORY_RECALL_TOKEN_BUDGET,
+        )
+        .map_err(RpcError::from)?;
     let (diff_files_count, diff_stat_text) = git_diff_stat(cwd);
+
+    let active_memory_ids: Vec<String> = rules
+        .iter()
+        .chain(memories.iter())
+        .map(|item| item.id.clone())
+        .collect();
 
     // 1. Hot resume when continuing with the exact same agent AND compute source and no new explicit @ chips.
     if !source_switched
@@ -84,26 +175,52 @@ pub fn prepare_agent_context(
         && native_session.is_some()
         && references.is_empty()
     {
+        let baseline_rev = stored_memory_rev.unwrap_or(0);
+        let mut deltas = if current_memory_rev > baseline_rev {
+            store
+                .list_memory_changes_since(workspace_id, baseline_rev)
+                .map_err(RpcError::from)?
+        } else {
+            Vec::new()
+        };
+        if !excluded_memory_ids.is_empty() {
+            deltas.retain(|(item, _)| !excluded_memory_ids.iter().any(|e| e == &item.id));
+        }
+
+        let delta_ctx = build_hot_resume_delta_context(&deltas, excluded_memory_ids, store);
+        let _ = store.record_memory_usage(&active_memory_ids);
+
+        let summary_preview = if delta_ctx.is_some() {
+            format!(
+                "Resumed native {target_agent_id} session (+{} updated memory items)",
+                deltas.len()
+            )
+        } else {
+            format!("Resumed native {target_agent_id} session")
+        };
+
         let receipt = HandoffReceipt {
             run_id: run_id.to_owned(),
             thread_id: thread_id.to_owned(),
             from_agent_id,
             to_agent_id: target_agent_id.to_owned(),
             mode: HandoffMode::HotResume,
-            rules_count: rules.len(),
+            rules_count: active_memory_ids.len(),
+            memory_ids: active_memory_ids,
             diff_files_count,
-            summary_preview: format!("Resumed native {target_agent_id} session"),
+            summary_preview,
             created_at: Utc::now().timestamp_millis(),
         };
         return Ok(PreparedContext {
             mode: HandoffMode::HotResume,
             resume_session_id: native_session,
-            system_context: None,
+            system_context: delta_ctx,
             receipt,
+            injected_memory_rev: current_memory_rev,
         });
     }
 
-    // 2. Cross-agent / cross-source handoff or fresh turn with rules/repo instructions/references.
+    // 2. Cross-agent / cross-source handoff or fresh turn with rules/memories/repo docs/references.
     let is_cross_agent = from_agent_id
         .as_deref()
         .is_some_and(|prev| prev != target_agent_id);
@@ -129,23 +246,53 @@ pub fn prepare_agent_context(
         ));
     }
 
-    if !rules.is_empty() {
-        packet.push_str("## Active Rules & Decisions\n");
-        for rule in rules.iter().take(12) {
-            packet.push_str(&format!(
-                "- **{}**: {}\n",
-                rule.title,
-                rule.content_md.trim()
-            ));
+    // Avoid duplicating SharedAgentsMd rules into harnesses that natively read AGENTS.md from disk.
+    let agents_md_on_disk = cwd.join("AGENTS.md").is_file();
+    let skip_shared_agents_md =
+        agents_md_on_disk && harness_reads_agents_md_natively(target_agent_id);
+    let rules_to_render: Vec<&MemoryItem> = rules
+        .iter()
+        .filter(|r| !(skip_shared_agents_md && r.storage == MemoryStorage::SharedAgentsMd))
+        .collect();
+
+    if !rules_to_render.is_empty() {
+        packet.push_str("## Rules (Always Apply)\n");
+        for rule in &rules_to_render {
+            let scope_tag = match rule.scope {
+                MemoryScope::Personal => "Personal",
+                MemoryScope::Workspace => "Workspace",
+            };
+            packet.push_str(&format!("- [{scope_tag}] {}\n", rule.content_md.trim()));
         }
         packet.push('\n');
     }
 
-    // Automatically discover repo AGENTS.md / CLAUDE.md if present.
-    if let Some((doc_name, excerpt)) = discover_repo_instructions(cwd) {
-        packet.push_str(&format!("## Repository Instructions ({doc_name})\n"));
-        packet.push_str(&excerpt);
-        packet.push_str("\n\n");
+    if !memories.is_empty() {
+        packet.push_str("## Relevant Memory\n");
+        for mem in &memories {
+            let scope_tag = match mem.scope {
+                MemoryScope::Personal => "Personal",
+                MemoryScope::Workspace => "Workspace",
+            };
+            packet.push_str(&format!("- [{scope_tag}] {}\n", mem.content_md.trim()));
+        }
+        packet.push('\n');
+    }
+
+    // Discover BOTH repo AGENTS.md and CLAUDE.md if present (fixes B7).
+    // When SharedAgentsMd rules were already rendered above, strip the managed block from AGENTS.md excerpt.
+    for (doc_name, raw_excerpt) in discover_repo_instructions(cwd) {
+        let excerpt = if doc_name == "AGENTS.md" && !skip_shared_agents_md {
+            strip_managed_block(&raw_excerpt)
+        } else {
+            raw_excerpt
+        };
+        let trimmed = excerpt.trim();
+        if !trimmed.is_empty() {
+            packet.push_str(&format!("## Repository Instructions ({doc_name})\n"));
+            packet.push_str(trimmed);
+            packet.push_str("\n\n");
+        }
     }
 
     // Include incremental recent conversation turns for cross-agent or cross-source continuity.
@@ -221,23 +368,24 @@ pub fn prepare_agent_context(
     }
 
     packet.push_str(
-        "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`) for deeper history.\n",
+        "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`, `legato_recall`, `legato_list_memory`). When you discover a durable repository fact or user preference worth remembering long-term, propose it via `legato_remember` (the user will review before saving).\n",
     );
 
+    // Record usage metrics without bumping memory_revisions.
+    let _ = store.record_memory_usage(&active_memory_ids);
+
+    let total_count = active_memory_ids.len();
     let summary_preview = if source_switched {
         format!(
-            "Switched compute source for {target_agent_id} -> fresh session ({} rules, {diff_files_count} diff files)",
-            rules.len()
+            "Switched compute source for {target_agent_id} -> fresh session ({total_count} memory items, {diff_files_count} diff files)"
         )
     } else {
         match (&from_agent_id, mode) {
             (Some(prev), HandoffMode::CrossAgentPacket) => format!(
-                "Synced context {prev} -> {target_agent_id} ({} rules, {diff_files_count} diff files)",
-                rules.len()
+                "Synced context {prev} -> {target_agent_id} ({total_count} memory items, {diff_files_count} diff files)"
             ),
             _ => format!(
-                "Prepared fresh context for {target_agent_id} ({} rules, {diff_files_count} diff files)",
-                rules.len()
+                "Prepared fresh context for {target_agent_id} ({total_count} memory items, {diff_files_count} diff files)"
             ),
         }
     };
@@ -248,7 +396,8 @@ pub fn prepare_agent_context(
         from_agent_id,
         to_agent_id: target_agent_id.to_owned(),
         mode,
-        rules_count: rules.len(),
+        rules_count: total_count,
+        memory_ids: active_memory_ids,
         diff_files_count,
         summary_preview,
         created_at: Utc::now().timestamp_millis(),
@@ -259,36 +408,63 @@ pub fn prepare_agent_context(
         resume_session_id: None,
         system_context: Some(packet),
         receipt,
+        injected_memory_rev: current_memory_rev,
     })
 }
 
-fn collect_active_rules(
+fn build_hot_resume_delta_context(
+    deltas: &[(MemoryItem, String)],
+    excluded_memory_ids: &[String],
     store: &Store,
-    project_id: Option<&str>,
-    thread_id: &str,
-) -> Result<Vec<RuleMemory>, RpcError> {
-    let mut all = Vec::new();
-    all.extend(
-        store
-            .list_rules(Some(RuleScope::Global), None)
-            .map_err(RpcError::from)?,
-    );
-    if let Some(pid) = project_id {
-        all.extend(
-            store
-                .list_rules(Some(RuleScope::Project), Some(pid))
-                .map_err(RpcError::from)?,
-        );
+) -> Option<String> {
+    if deltas.is_empty() && excluded_memory_ids.is_empty() {
+        return None;
     }
-    all.extend(
-        store
-            .list_rules(Some(RuleScope::Thread), Some(thread_id))
-            .map_err(RpcError::from)?,
-    );
-    Ok(all)
+    let mut out = String::from("# Legato Updated Rules & Memory\n\n");
+    if !deltas.is_empty() {
+        out.push_str("Changes since your previous turn (apply immediately):\n");
+        for (item, action) in deltas {
+            let scope_tag = match item.scope {
+                MemoryScope::Personal => "Personal",
+                MemoryScope::Workspace => "Workspace",
+            };
+            let kind_tag = match item.kind {
+                MemoryKind::Rule => "Rule",
+                MemoryKind::Memory => "Memory",
+            };
+            let verb = if item.state == MemoryState::Archived || action == "removed" {
+                "Removed"
+            } else if action == "added" {
+                "Added"
+            } else {
+                "Updated"
+            };
+            out.push_str(&format!(
+                "- [{scope_tag} {kind_tag} · {verb}] {}\n",
+                item.content_md.trim()
+            ));
+        }
+        out.push('\n');
+    }
+    if !excluded_memory_ids.is_empty() {
+        let excluded_texts: Vec<String> = excluded_memory_ids
+            .iter()
+            .filter_map(|id| store.get_memory_item(id).ok())
+            .map(|item| item.content_md.trim().to_owned())
+            .collect();
+        if !excluded_texts.is_empty() {
+            out.push_str("For this turn only, ignore these temporarily excluded items:\n");
+            for text in excluded_texts {
+                out.push_str(&format!("- {text}\n"));
+            }
+            out.push('\n');
+        }
+    }
+    Some(out)
 }
 
-fn discover_repo_instructions(cwd: &Path) -> Option<(&'static str, String)> {
+pub fn discover_repo_instructions(cwd: &Path) -> Vec<(&'static str, String)> {
+    let mut docs = Vec::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let candidate = cwd.join(name);
         if candidate.is_file()
@@ -298,9 +474,9 @@ fn discover_repo_instructions(cwd: &Path) -> Option<(&'static str, String)> {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 let excerpt: String = trimmed.chars().take(MAX_DOC_EXCERPT_CHARS).collect();
-                return Some((name, excerpt));
+                docs.push((name, excerpt));
             }
         }
     }
-    None
+    docs
 }

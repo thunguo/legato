@@ -12,11 +12,13 @@ use crate::domain::{
     McpApprovalPolicy, McpAuditLogEntry, McpBridgeNotificationEvent, McpCapabilityScope,
     McpDetectedNativeEntry, McpInstancePolicy, McpOAuthConfig, McpOAuthSessionView, McpParsedDraft,
     McpPromptInfo, McpReferenceWarning, McpResourceInfo, McpServerView, McpSourceKind, McpToolInfo,
-    McpTransportKind, Message, MessageSearchHit, NodeStatus, Patch, PermissionMode, Project,
-    ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, ReviewComment, RoutingGroupInfo,
-    RoutingMemberInfo, RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run, RunNode,
-    RunShape, RunStatus, SetupAction, SetupEvent, SetupPtyOutputEvent, SkillDetectedNativeEntry,
-    SkillFileEntry, SkillReferenceWarning, SkillRevisionView, SkillScriptInfo, SkillSourceKind,
+    McpTransportKind, MemoryImportCandidate, MemoryItem, MemoryKind, MemoryRevision, MemoryScope,
+    MemorySource, MemoryState, MemoryStorage, MemoryUpdatedEvent, Message, MessageSearchHit,
+    NodeStatus, Patch, PermissionMode, Project, ProviderConfigView, ProviderHealthInfo,
+    ProviderPresetInfo, ReviewComment, RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy,
+    RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus, SetupAction,
+    SetupEvent, SetupPtyOutputEvent, SkillDetectedNativeEntry, SkillFileEntry,
+    SkillReferenceWarning, SkillRevisionView, SkillScriptInfo, SkillSourceKind,
     SkillValidationIssue, SkillView, SlotCooldownInfo, SnapshotSummary, TerminalBlock,
     TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate, Workspace, WorkspaceMode,
 };
@@ -108,6 +110,8 @@ pub enum PushEvent {
     McpOAuthUpdated(McpOAuthSessionView),
     McpBridgeNotification(McpBridgeNotificationEvent),
     SkillStateChanged(SkillView),
+    MemorySuggested(MemoryItem),
+    MemoryUpdated(MemoryUpdatedEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +259,8 @@ pub struct RunStartParams {
     pub workflow_def_id: Option<String>,
     #[serde(default)]
     pub references: Vec<EntityReference>,
+    #[serde(default)]
+    pub excluded_memory_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +420,173 @@ pub struct RuleUpsertParams {
     pub content_md: String,
     #[serde(default)]
     pub pinned: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Redesigned Rules & Memory RPCs (`memory.*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemoryListParams {
+    #[serde(default)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
+    #[serde(default)]
+    pub state: Option<MemoryState>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryListResult {
+    pub items: Vec<MemoryItem>,
+    pub global_rev: i64,
+    pub rules_tokens_est: usize,
+    pub rules_over_budget: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub scope: MemoryScope,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub kind: MemoryKind,
+    #[serde(default)]
+    pub storage: Option<MemoryStorage>,
+    pub content_md: String,
+    #[serde(default)]
+    pub source: Option<MemorySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDeleteResult {
+    pub deleted: bool,
+    pub item: Option<MemoryItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUndoParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUndoResult {
+    pub item: MemoryItem,
+    pub restored_from_archive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRevisionsParams {
+    pub memory_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRevisionsResult {
+    pub revisions: Vec<MemoryRevision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryResolveSuggestionParams {
+    pub id: String,
+    pub accept: bool,
+    #[serde(default)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
+    #[serde(default)]
+    pub storage: Option<MemoryStorage>,
+    #[serde(default)]
+    pub content_md: Option<String>,
+    #[serde(default)]
+    pub replace_memory_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemoryPreviewInjectionParams {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub excluded_memory_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPreviewInjectionResult {
+    pub rules: Vec<MemoryItem>,
+    pub memories: Vec<MemoryItem>,
+    pub repo_docs: Vec<String>,
+    pub rules_tokens_est: usize,
+    pub memories_tokens_est: usize,
+    pub rules_over_budget: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemoryImportScanParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryImportScanResult {
+    pub candidates: Vec<MemoryImportCandidate>,
+    pub unimported_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryImportApplyItem {
+    pub scope: MemoryScope,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub kind: MemoryKind,
+    #[serde(default)]
+    pub storage: Option<MemoryStorage>,
+    pub content_md: String,
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryImportApplyParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub items: Vec<MemoryImportApplyItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryImportApplyResult {
+    pub imported: Vec<MemoryItem>,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryExportToCliParams {
+    pub agent_id: String,
+    pub scope: MemoryScope,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryExportToCliResult {
+    pub target_path: String,
+    pub backup_path: Option<String>,
+    pub exported_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

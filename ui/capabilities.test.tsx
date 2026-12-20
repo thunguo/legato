@@ -469,6 +469,7 @@ function createCapabilityMockDaemon() {
               to_agent_id: "codex",
               mode: "cross_agent_packet",
               rules_count: 3,
+              memory_ids: [],
               diff_files_count: 2,
               summary_preview:
                 "Claude Code 触发 5 小时限额，已携带 3 条工作区规则、2 个变更文件与当前 Skills/MCP 能力集无感交接给 Codex CLI 继续完成单元测试。",
