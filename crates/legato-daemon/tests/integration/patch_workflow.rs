@@ -104,6 +104,7 @@ async fn m2_compare_cross_discuss_mix_by_file_hunk_apply_and_safe_edit()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "Compare -> Cross-Discuss -> MixByFile -> Hunk Apply".to_owned(),
@@ -117,6 +118,7 @@ async fn m2_compare_cross_discuss_mix_by_file_hunk_apply_and_safe_edit()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Refactor architecture and tests".to_owned(),
                 shape: RunShape::Compare,
@@ -458,6 +460,7 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "M3 Verification".to_owned(),
@@ -550,6 +553,7 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Run Parallel CI".to_owned(),
                 shape: RunShape::Dag,

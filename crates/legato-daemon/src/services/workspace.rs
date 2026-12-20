@@ -315,6 +315,7 @@ impl WorkspaceService {
         );
         self.run_engine
             .start_run(RunStartParams {
+                title_input: None,
                 thread_id: params.thread_id,
                 prompt,
                 shape: RunShape::Single,

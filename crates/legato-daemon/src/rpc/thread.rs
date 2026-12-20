@@ -3,9 +3,9 @@ use std::sync::Arc;
 use legato_protocol::{
     ErrorCode, ProjectCreateParams, RpcError, SnapshotListParams, SnapshotRestoreParams,
     TerminalListParams, TerminalRunParams, TerminalTroubleshootParams, ThreadCreateParams,
-    ThreadGetParams, ThreadListParams, ThreadSearchParams, WorkspaceCreateParams,
-    WorkspaceListFilesParams, WorkspaceOpenExternalParams, WorkspaceReadFileParams,
-    WorkspaceWriteFileParams,
+    ThreadGetParams, ThreadListParams, ThreadRenameParams, ThreadSearchParams,
+    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceOpenExternalParams,
+    WorkspaceReadFileParams, WorkspaceWriteFileParams,
 };
 use serde_json::Value;
 
@@ -49,6 +49,10 @@ pub(super) async fn handle(
         "thread.create" => {
             let p: ThreadCreateParams = decode_params(params)?;
             encode_result(state.thread_service.create(p).await?)
+        }
+        "thread.rename" => {
+            let p: ThreadRenameParams = decode_params(params)?;
+            encode_result(state.thread_service.rename(p).await?)
         }
         "thread.get" => {
             let p: ThreadGetParams = decode_params(params)?;

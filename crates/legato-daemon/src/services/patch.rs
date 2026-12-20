@@ -177,6 +177,7 @@ impl PatchService {
         };
         run_engine
             .start_run(RunStartParams {
+                title_input: None,
                 thread_id: patch.thread_id.clone(),
                 prompt,
                 shape: RunShape::Single,

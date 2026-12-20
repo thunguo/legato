@@ -332,6 +332,7 @@ async fn unified_auto_routing_and_smart_tiered_cross_subscription_failover()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "Failover Test".to_owned(),
@@ -400,6 +401,7 @@ async fn unified_auto_routing_and_smart_tiered_cross_subscription_failover()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "请做一次架构 review".to_owned(),
                 shape: RunShape::Single,
@@ -482,6 +484,7 @@ async fn unified_auto_routing_and_smart_tiered_cross_subscription_failover()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "请修改代码文件".to_owned(),
                 shape: RunShape::Single,
@@ -584,6 +587,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "Cross-Source Isolation".to_owned(),
@@ -597,6 +601,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Turn 1 on official subscription".to_owned(),
                 shape: RunShape::Single,
@@ -627,6 +632,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Turn 2 still official".to_owned(),
                 shape: RunShape::Single,
@@ -658,6 +664,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Turn 3 switched to Kimi Coding Plan".to_owned(),
                 shape: RunShape::Single,
@@ -694,6 +701,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Turn 4 stays on Kimi Coding Plan".to_owned(),
                 shape: RunShape::Single,
@@ -727,6 +735,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id,
                 prompt: "Turn 5 switched to GLM Coding Plan".to_owned(),
                 shape: RunShape::Single,

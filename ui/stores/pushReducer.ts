@@ -74,11 +74,23 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "daemon_status":
       return { ...state, daemonStatus: push.data };
 
-    case "thread_updated":
+    case "thread_updated": {
+      // A run can publish an older thread snapshot after a title update.
+      // Keep its run state without reverting a generated or manual title.
+      const current = state.threads.find((thread) => thread.id === push.data.id);
+      const incoming = push.data;
+      const keepTitle = current && (
+        (current.title_source === "manual" && incoming.title_source !== "manual") ||
+        (current.title_source === "generated" && incoming.title_source === "placeholder")
+      );
+      const thread = keepTitle
+        ? { ...incoming, title: current.title, title_source: current.title_source }
+        : incoming;
       return {
         ...state,
-        threads: upsertById(state.threads, push.data, true),
+        threads: upsertById(state.threads, thread, true),
       };
+    }
 
     case "message_created": {
       if (state.activeThreadId && push.data.thread_id !== state.activeThreadId) {

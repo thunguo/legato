@@ -118,6 +118,7 @@ async fn attention_bus_all_kinds_reserved_mcp_idempotency_conflict_security_and_
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "All Kinds Test".to_owned(),
@@ -360,6 +361,7 @@ async fn attention_bus_restart_and_hot_upgrade_reconciliation()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Hot Upgrade Reconcile".to_owned(),
@@ -391,6 +393,7 @@ nodes:
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Run restartable DAG".to_owned(),
                 shape: RunShape::Dag,
@@ -586,6 +589,7 @@ async fn attention_bus_followup_ask_bypass_zero_pollution_and_queued_drain()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Follow-up Ask Test".to_owned(),
@@ -599,6 +603,7 @@ async fn attention_bus_followup_ask_bypass_zero_pollution_and_queued_drain()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Initial analysis".to_owned(),
                 shape: RunShape::Single,
@@ -852,6 +857,7 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "Model Summary Test".to_owned(),
@@ -864,6 +870,7 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id,
                 prompt: "Refactor error handling".to_owned(),
                 shape: RunShape::Single,
@@ -993,6 +1000,7 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: ready_item.thread_id,
                 prompt: "Add metrics endpoint".to_owned(),
                 shape: RunShape::Single,
@@ -1068,6 +1076,7 @@ async fn attention_bus_supplementary_note_inline_and_queued_as_next_message()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Note Delivery Test".to_owned(),
@@ -1525,6 +1534,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_a.id.clone(),
                 project_id: None,
                 title: "Session A · Claude Auth".to_owned(),
@@ -1536,6 +1546,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_a.id.clone(),
                 project_id: None,
                 title: "Session B · Codex DB".to_owned(),
@@ -1547,6 +1558,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_b.id.clone(),
                 project_id: None,
                 title: "Session C · Kimi Cleanup".to_owned(),
@@ -1576,6 +1588,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
             .call(
                 "run.start",
                 &RunStartParams {
+                    title_input: None,
                     thread_id: thr.id.clone(),
                     prompt: prompt.to_owned(),
                     shape: RunShape::Single,

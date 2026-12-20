@@ -1,4 +1,5 @@
 import {type Policy,type Coordination,needsAction} from "./coordination";
+import {composeMessage} from "./composerText";
 import {executionIndex} from "./execution";
 import {fadeOut,reflow} from "./common";
 import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,resolveMentions,seatIntent,type Place,type ChangeRef} from "./workbench";
@@ -1245,8 +1246,8 @@ export function client() {
     const refs=materials().flatMap(f=>f.review?[f.review]:[]);
     return refs.length>1?refs:refs[0];
   };
-  const composePrompt=()=>draft()+plain().filter(f=>!f.review||!selectedReview()).map(f=>"\n\n["+(planning()?"引用":"Legato 附件")+" · "+f.name+"]\n"+f.text).join("");
-  const budgetArgs=computed(()=>JSON.stringify({session:sid(),goal:goalId(),epoch:current()?.goals?.epoch,cwd:cwd(),_space:desk().id,targets:budgetTargets().map(m=>({...m,window:capacity(m)})),prompt:composePrompt(),refs:refArgs(),images:images(),tasks:current()?.tasks?.rev,multi:multi(),exclude:excluded(),
+  const composePrompt=()=>composeMessage(draft(),plain().filter(f=>!f.review||!selectedReview()),planning());
+  const budgetArgs=computed(()=>JSON.stringify({session:sid(),goal:goalId(),epoch:current()?.goals?.epoch,cwd:cwd(),_space:desk().id,targets:budgetTargets().map(m=>({...m,window:capacity(m)})),prompt:composePrompt().text,refs:refArgs(),images:images(),tasks:current()?.tasks?.rev,multi:multi(),exclude:excluded(),
     latest:current()?.messages.at(-1)?.seq,bindings:current()?.bindings,kept:current()?.kept,extra:library().materials.map(x=>[x.key,x.rev]),completed:data().work.items?.length}));
   const measured=signal("");
   const estimates=computed(()=>measured()===budgetArgs()?estimated():[]);
@@ -1346,7 +1347,7 @@ export function client() {
     const extra=guests.length>0&&(seats.length>1||guests.length>0||withYou);
     if(extra&&(guests.length+(withYou?1:0))>4){error.set("一次最多同时发给四位执行者");return}
     if(policy()&&extra){error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return}
-    if(extra&&intent==="sequence"){workflow("plan",{refs:refArgs(),exclude:excluded(),text:composePrompt(),harness:target(),...config(),reveal:false});return}
+    if(extra&&intent==="sequence"){workflow("plan",{refs:refArgs(),exclude:excluded(),text:composePrompt().text,harness:target(),...config(),reveal:false});return}
     if(extra&&intent==="ask"){intentChoice.set(true);return}
     intentChoice.set(false);
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
@@ -1357,7 +1358,7 @@ export function client() {
       const id=Math.max(0,wf.intent());
       const f=wf.items().find(f=>f.id===id);
       if(wf.draft()&&wf.fid()===id){error.set("请先保存或放弃画布上的未保存修改");return;}
-      const text=composePrompt();
+      const text=composePrompt().text;
       workflow("plan",{refs:refArgs(),exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
       return;
     }
@@ -1367,7 +1368,9 @@ export function client() {
     const only=seats.length===1&&!extra?seats[0]:undefined;
     if(only&&!only.once)configure(only.model,only.effort);
     let prefs=only?{model:only.model,effort:only.effort}:config();
-    const text=composePrompt();
+    const message=composePrompt();
+    const text=message.text;
+    const titleInput=current()?.turns.length?undefined:message.titleInput;
     const previous=key();
     queue.set(false);
     if(!checked&&session&&!selectedReview()&&!issuePick()&&/[第#] *[一二三四五六七八九十两0-9]+/.test(draft())){
@@ -1398,7 +1401,7 @@ export function client() {
       teams.set({...teams(),[sid()]:next});mode.set(intent==="talk"?"talk":"compare");
     }
     const batchTeam=multi()?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:target(),model:prefs.model}),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
       clearMatch();clearPolicy();
       if(stage){organizer.set("queue");queue.set(false)}
       excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);

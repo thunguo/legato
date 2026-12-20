@@ -143,7 +143,7 @@ export interface ThreadStore {
   setSearchQuery: (query: string) => Promise<void>;
   selectThread: (threadId: string) => Promise<void>;
   startFreshThread: () => void;
-  createThread: (title?: string) => Promise<Thread | null>;
+  createThread: (title?: string, placeholder?: boolean) => Promise<Thread | null>;
   cancelRun: (runId: string) => Promise<void>;
   restoreSnapshot: (snapshotId: string) => Promise<void>;
 }
@@ -714,13 +714,14 @@ export function AppProviders(props: {
         streamingBuffers: {},
       });
     },
-    createThread: async (title) => {
+    createThread: async (title, placeholder = !title?.trim()) => {
       const wsId = activeWorkspaceId();
       if (!wsId) return null;
       try {
         const created = await transport.call("thread.create", {
           workspace_id: wsId,
           title: title?.trim() || t("nav.newThread"),
+          title_is_placeholder: placeholder,
           mode: mode(),
         });
         page.set("threads");
@@ -1085,9 +1086,11 @@ export function AppProviders(props: {
       submitting.set(true);
       try {
         let threadId = threadStore.activeThreadId();
+        const hasPriorMessages = threadId && threadStore.messages().some((m) => m.role === "user");
         if (!threadId) {
           const created = await threadStore.createThread(
-            prompt.slice(0, 36) || t("composer.shape.dag"),
+            shape === "dag" ? prompt.slice(0, 36) || t("composer.shape.dag") : prompt,
+            shape !== "dag",
           );
           if (!created) return;
           threadId = created.id;
@@ -1095,6 +1098,7 @@ export function AppProviders(props: {
         await transport.call("run.start", {
           thread_id: threadId,
           prompt: prompt || t("composer.shape.dag"),
+          title_input: shape === "dag" || hasPriorMessages ? undefined : prompt,
           shape,
           agents: selectedAgents(),
           isolation_mode: defaultIsolation(),

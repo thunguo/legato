@@ -101,3 +101,15 @@ The service subscribes to `ProviderVault` before reading the initial catalog. Su
 The ranking rules and runtime limits live in `crates/legato-daemon/src/infra/small_model/config.rs`. Exact IDs take precedence over name tokens. Unknown models come last. Each request holds one of three permits through the entire chain. Every attempt targets a single configured provider and model through Gateway, with five seconds for the upstream response including its body. The request ends on success, invalid input, cancellation or exhaustion. A typed JSON call advances when a response fails deserialization. Gateway manages provider health. Model cooldowns expire in memory without changing the saved order.
 
 Run `cargo test -p legato-daemon --lib small_model` to exercise the service against local HTTP fixtures.
+
+## Automatic thread titles
+
+A chat client creates an ordinary thread with `thread.create.title_is_placeholder = true` and supplies the uncombined composer text in `run.start.title_input`. The usual `prompt` can include attachments. It is never used as a fallback for the title request. The server keeps a 36-character preview until a title is available. Named threads and existing rows default to `manual`, including pre-migration events.
+
+The message repository checks for previous user messages and inserts the prompt inside one immediate SQLite transaction. After a successful run start, only the first send in a single, compare or discuss chat can launch a background title task. Stopping the daemon cancels outstanding tasks. No subsequent turn or restart retries a failed job.
+
+`ThreadService` checks eligibility, asks its title module for a single-line result and persists it only while the source remains `placeholder`. The module redacts known credential patterns, limits input to 1,000 characters and uses the shared `SmallModel.generate` fallback chain. Title policy lives in `crates/legato-daemon/src/services/thread/title/config.rs`.
+
+`thread.rename` takes `thread_id` and `title` and always marks the title as manual. Both paths publish `ThreadUpdated` after a successful write. A title change alone does not change the conversation's position in the activity list.
+
+Run `cargo test -p legato-daemon --lib services::thread` for deterministic coverage. To test real inference, sign in to the Codex CLI, set `LEGATO_TEST_CODEX_MODEL` to an available model ID and run `cargo test -p legato-daemon --lib live_codex_thread_title -- --ignored --nocapture`. This opt-in test consumes quota for three synthetic messages. A test-only loopback adapter passes Gateway requests to ephemeral Codex threads and checks the saved titles under the normal five-second deadline.

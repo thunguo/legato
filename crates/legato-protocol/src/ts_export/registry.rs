@@ -22,6 +22,7 @@ pub(super) fn emit_protocol_manifest(out: &mut String) {
             NodeKind,
             NodeStatus,
             MessageRole,
+            TitleSource,
             VerificationStatus,
             PatchApplyStatus,
             // Attention & Memory Domain
@@ -182,6 +183,7 @@ pub(super) fn emit_protocol_manifest(out: &mut String) {
             EventsReplayResult,
             // Thread / Run / Workflow RPCs
             ThreadCreateParams,
+            ThreadRenameParams,
             ThreadListParams,
             ThreadListResult,
             ThreadGetParams,
@@ -373,6 +375,7 @@ pub(super) fn emit_protocol_manifest(out: &mut String) {
             "project.create" => (ProjectCreateParams, Project),
             "thread.list" => (ThreadListParams, ThreadListResult),
             "thread.create" => (ThreadCreateParams, Thread),
+            "thread.rename" => (ThreadRenameParams, Thread),
             "thread.get" => (ThreadGetParams, ThreadSnapshot),
             "thread.search" => (ThreadSearchParams, ThreadSearchResult),
             "run.start" => (RunStartParams, RunStartResult),

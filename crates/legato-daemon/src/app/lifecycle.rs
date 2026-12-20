@@ -124,6 +124,7 @@ impl DaemonHandle {
         let _ = self.shutdown_tx.send(true);
         self.state.auth_flow.cancel_all();
         self.state.setup_pty.shutdown_all();
+        self.state.run_service.stop_title_tasks().await;
         self.state.mcp_hub.shutdown_all().await;
         self.tasks.finish_all().await;
         if let Some(gw) = self.gateway.take() {

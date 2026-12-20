@@ -231,7 +231,7 @@ export function Desk(p:Props){const c=p.c;
     <If when={tab()==="项目"}><Projects c={c}/></If>
     <If when={tab()==="搜索"}><Search c={c}/></If>
     <If when={tab()==="分支"||tab()==="检查点"}>
-     <If when={!!c.sid()} else={<Button label="先创建会话" action={()=>c.deskAction("newSession",{name:"新会话",path:c.project()},r=>c.switchTo(r.session))}/>}>
+     <If when={!!c.sid()} else={<Button label="先创建会话" action={()=>c.deskAction("newSession",{path:c.project()},r=>c.switchTo(r.session))}/>}>
       <If when={tab()==="分支"}><Branch c={c}/></If>
       <If when={tab()==="检查点"}><History c={c}/></If>
      </If>

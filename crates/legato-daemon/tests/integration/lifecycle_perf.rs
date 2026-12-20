@@ -284,6 +284,7 @@ async fn ws_push_event_streaming_and_events_replay_contract()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_rec.id.clone(),
                 project_id: None,
                 title: "Replay check".to_owned(),

@@ -1,24 +1,37 @@
+mod title;
+
+use std::sync::Arc;
+
 use legato_db::Store;
 use legato_protocol::{
-    AttentionListParams, PushEvent, RpcError, Thread, ThreadCreateParams, ThreadListParams,
-    ThreadListResult, ThreadSearchResult, ThreadSnapshot,
+    AttentionListParams, ErrorCode, PushEvent, RpcError, Thread, ThreadCreateParams,
+    ThreadListParams, ThreadListResult, ThreadRenameParams, ThreadSearchResult, ThreadSnapshot,
+    TitleSource,
 };
+use tokio::sync::Mutex;
 
-use crate::infra::EventPublisher;
+use crate::infra::{EventPublisher, SmallModel};
 
 /// Single source of truth for thread lifecycle, snapshots, and FTS5 message search.
 /// Shared by both JSON-RPC (`rpc/thread.rs`) and built-in MCP tools (`legato_get_thread_context`,
 /// `legato_search_threads`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ThreadService {
     store: Store,
     publisher: EventPublisher,
+    small_model: Arc<SmallModel>,
+    title_updates: Mutex<()>,
 }
 
 impl ThreadService {
     #[must_use]
-    pub fn new(store: Store, publisher: EventPublisher) -> Self {
-        Self { store, publisher }
+    pub fn new(store: Store, publisher: EventPublisher, small_model: Arc<SmallModel>) -> Self {
+        Self {
+            store,
+            publisher,
+            small_model,
+            title_updates: Mutex::new(()),
+        }
     }
 
     pub async fn list(&self, params: ThreadListParams) -> Result<ThreadListResult, RpcError> {
@@ -36,16 +49,21 @@ impl ThreadService {
         let thread = self
             .store
             .run_write(move |s| {
-                let title = if params.title.trim().is_empty() {
-                    "Untitled Thread"
+                let (title, source) = if params.title_is_placeholder {
+                    (title::placeholder(&params.title), TitleSource::Placeholder)
                 } else {
-                    params.title.trim()
+                    (params.title.trim().to_owned(), TitleSource::Manual)
                 };
-                s.create_thread(
+                s.create_thread_with_source(
                     &params.workspace_id,
                     params.project_id.as_deref(),
-                    title,
+                    if title.is_empty() {
+                        "Untitled Thread"
+                    } else {
+                        &title
+                    },
                     params.mode,
+                    source,
                 )
             })
             .await
@@ -53,6 +71,58 @@ impl ThreadService {
         self.publisher
             .emit(PushEvent::ThreadUpdated(thread.clone()));
         Ok(thread)
+    }
+
+    pub async fn rename(&self, params: ThreadRenameParams) -> Result<Thread, RpcError> {
+        self.update_title(params.thread_id, params.title, TitleSource::Manual)
+            .await?
+            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "thread not found"))
+    }
+
+    pub(crate) async fn auto_generate_title(&self, thread_id: String, input: String) {
+        let id = thread_id.clone();
+        // Check before sending any text, then guard the write again in SQLite.
+        let source = self
+            .store
+            .run_read(move |s| Ok(s.get_thread(&id)?.title_source))
+            .await;
+        if !matches!(source, Ok(TitleSource::Placeholder)) {
+            return;
+        }
+        if let Some(title) = title::generate(&self.small_model, &input).await
+            && self
+                .update_title(thread_id, title, TitleSource::Generated)
+                .await
+                .is_err()
+        {
+            tracing::warn!("could not persist generated thread title");
+        }
+    }
+
+    async fn update_title(
+        &self,
+        thread_id: String,
+        title: String,
+        source: TitleSource,
+    ) -> Result<Option<Thread>, RpcError> {
+        if title.trim().is_empty() || title.trim().chars().any(char::is_control) {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "expected a non-empty, single-line title",
+            ));
+        }
+        // Preserve publication order across simultaneous rename and generation.
+        // No title lock is held during inference.
+        let _guard = self.title_updates.lock().await;
+        let updated = self
+            .store
+            .run_write(move |s| s.update_thread_title(&thread_id, title.trim(), source))
+            .await?;
+        if let Some(thread) = &updated {
+            self.publisher
+                .emit(PushEvent::ThreadUpdated(thread.clone()));
+        }
+        Ok(updated)
     }
 
     pub async fn get_snapshot(&self, thread_id: &str) -> Result<ThreadSnapshot, RpcError> {

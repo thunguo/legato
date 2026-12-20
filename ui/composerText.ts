@@ -12,6 +12,13 @@ export function composerDraft(markdown:string){
   return markdown.endsWith("\n")?markdown.slice(0,-1):markdown;
 }
 
+// Keep the draft separate from the assembled prompt. Only the draft can be
+// forwarded to the title model, which can use a different Gateway provider.
+export function composeMessage(draft:string,files:readonly {name:string;text:string}[],planning:boolean){
+  const text=draft+files.map(f=>"\n\n["+(planning?"引用":"Legato 附件")+" · "+f.name+"]\n"+f.text).join("");
+  return {text,titleInput:draft.trim()};
+}
+
 const primitive=/(^|\s)([@#$][^\s@#$]+(?:\s+\d+)?)(?=$|\s)/g;
 const leadingSlash=/^(\/[a-z][a-z0-9-]*)(?=\s)/;
 const codeHash=/^#(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line|region|endregion|!|\[|#+$|[0-9a-fA-F]{3,8}$|\d+$)/i;

@@ -29,3 +29,7 @@ Legato v2 distills multi-agent collaboration and software engineering into six c
 Internal text and JSON tasks can use enabled Gateway models across workspaces. A task may send the same instruction and input to multiple providers, including a different provider from the active chat. Each attempt may consume quota or incur charges, including attempts on larger models. Saving a provider updates the local candidate list without submitting a prompt.
 
 内部文本和 JSON 任务共用已启用的 Gateway 模型。任务会优先尝试轻量模型。遇到失败或结果无效时，同一份指令和输入可能发往多家供应商，包括当前对话以外的供应商。每次尝试都可能消耗额度或产生费用，也可能使用价格更高的大模型。保存供应商配置只会更新本地候选列表，不会触发推理。
+
+New chats can receive a short title in the background. The first message's text, limited to 1,000 characters after filtering common credential patterns, may go to multiple configured providers. File attachments and reference bodies are excluded. Manual names are saved and take precedence over generated titles.
+
+新会话会在后台尝试生成一次标题。系统会过滤常见密钥格式，最多将首条消息的 1,000 个字符发送给已配置的模型供应商。降级时可能调用多家供应商。附件和引用的正文不会用于生成标题。手动设置的标题会保存，并始终优先。
