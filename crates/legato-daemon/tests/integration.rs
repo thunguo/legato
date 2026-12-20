@@ -1,0 +1,9 @@
+mod integration {
+    mod attention_inbox;
+    pub mod common;
+    mod core_runs;
+    mod lifecycle_perf;
+    mod memory_rules;
+    mod patch_workflow;
+    mod routing_gateway;
+}

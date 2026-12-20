@@ -1,0 +1,640 @@
+pub mod cli_sync;
+
+use crate::execution::routing::{local_engine_to_protocol, resolve_auto_route};
+use crate::infra::orchestration_store::OrchestrationStore;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use legato_gateway::{
+    GatewayRuntime, HealthState as GwHealthState, ProviderRecord, ProviderView, RoutingGroupRecord,
+    RoutingMember as GwRoutingMember, RoutingStrategy as GwRoutingStrategy,
+    WireProtocol as GwWireProtocol, builtin_presets, extract_host,
+};
+use legato_protocol::{
+    AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthStartParams, AgentAuthStartResult,
+    AgentBinding, AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
+    AgentCliSyncParams, AgentCliSyncResult, AgentInfo, AgentListResult, AgentSetupParams,
+    AgentSetupResult, AutoRouteDecision, AutoRoutingGetResult, AutoRoutingPreviewParams,
+    AutoRoutingResetCooldownParams, AutoRoutingSetParams, ErrorCode, GatewayStatus,
+    GatewayWireProtocol, IsolationMode, LocalEnginesResult, ProviderConfigView,
+    ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo, ProviderHealthState,
+    ProviderListResult, ProviderPresetInfo, ProviderPresetsResult, ProviderResetHealthParams,
+    ProviderTestParams, ProviderTestResult, ProviderUpsertParams, PushEvent, RoutingDeleteParams,
+    RoutingDeleteResult, RoutingGroupInfo, RoutingListResult, RoutingMemberInfo, RoutingStrategy,
+    RoutingUpsertParams, RpcError, SetupAction, SetupPtyAckResult, SetupPtyCloseParams,
+    SetupPtyResizeParams, SetupPtyStartParams, SetupPtyStartResult, SetupPtyWriteParams,
+};
+use uuid::Uuid;
+
+use crate::execution::{
+    AgentRegistry, AuthFlowManager, SetupPtyManager, run_setup_command_streaming,
+};
+use crate::infra::EventPublisher;
+
+/// Orchestrates agents, auth flows, mini-PTY setup, gateway providers, routing groups,
+/// agent bindings, auto-routing rules, failover cooldowns, and opt-in global CLI sync.
+#[derive(Debug, Clone)]
+pub struct OrchestrationService {
+    agents: Arc<AgentRegistry>,
+    gateway: Arc<GatewayRuntime>,
+    orchestration: Arc<OrchestrationStore>,
+    publisher: EventPublisher,
+    auth_flow: Arc<AuthFlowManager>,
+    setup_pty: Arc<SetupPtyManager>,
+}
+
+impl OrchestrationService {
+    #[must_use]
+    pub fn new(
+        agents: Arc<AgentRegistry>,
+        gateway: Arc<GatewayRuntime>,
+        orchestration: Arc<OrchestrationStore>,
+        publisher: EventPublisher,
+        auth_flow: Arc<AuthFlowManager>,
+        setup_pty: Arc<SetupPtyManager>,
+    ) -> Self {
+        Self {
+            agents,
+            gateway,
+            orchestration,
+            publisher,
+            auth_flow,
+            setup_pty,
+        }
+    }
+
+    pub fn agent_list(&self) -> AgentListResult {
+        AgentListResult {
+            agents: self.agents.list(),
+        }
+    }
+
+    pub async fn agent_probe(&self) -> Result<AgentListResult, RpcError> {
+        let agents_ref = Arc::clone(&self.agents);
+        let refreshed = tokio::task::spawn_blocking(move || agents_ref.refresh())
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        for agent in &refreshed {
+            self.publisher
+                .emit(PushEvent::AgentStatusChanged(agent.clone()));
+        }
+        Ok(AgentListResult { agents: refreshed })
+    }
+
+    pub fn agent_setup(&self, params: AgentSetupParams) -> Result<AgentSetupResult, RpcError> {
+        let command = self.agents.setup_command(&params.agent_id, params.action)?;
+        let publisher = self.publisher.clone();
+        let agents_ref = Arc::clone(&self.agents);
+        let cmd_clone = command.clone();
+        let agent_id = params.agent_id;
+        let action = params.action;
+        tokio::task::spawn_blocking(move || {
+            run_setup_command_streaming(agent_id.clone(), action, cmd_clone, {
+                let pub_clone = publisher.clone();
+                move |ev| {
+                    pub_clone.emit(PushEvent::AgentSetupProgress(ev));
+                }
+            });
+            let updated = agents_ref.refresh();
+            if let Some(info) = updated.into_iter().find(|a| a.id == agent_id) {
+                publisher.emit(PushEvent::AgentStatusChanged(info));
+            }
+        });
+        Ok(AgentSetupResult {
+            started: true,
+            command,
+        })
+    }
+
+    pub async fn agent_auth_start(
+        &self,
+        params: AgentAuthStartParams,
+    ) -> Result<AgentAuthStartResult, RpcError> {
+        let event = self
+            .auth_flow
+            .start_auth(
+                params.agent_id,
+                params.method_id,
+                params.api_key,
+                params.base_url,
+                Arc::clone(&self.gateway),
+                Arc::clone(&self.agents),
+            )
+            .await?;
+        self.emit_gateway_updated();
+        Ok(AgentAuthStartResult {
+            started: true,
+            event,
+        })
+    }
+
+    pub fn agent_auth_cancel(&self, params: AgentAuthCancelParams) -> AgentAuthCancelResult {
+        AgentAuthCancelResult {
+            cancelled: self.auth_flow.cancel(&params.agent_id),
+        }
+    }
+
+    pub fn agent_binding_list(&self) -> AgentBindingsResult {
+        let bindings = self
+            .orchestration
+            .agent_bindings()
+            .into_iter()
+            .map(|(agent_id, binding)| AgentBindingEntry { agent_id, binding })
+            .collect();
+        AgentBindingsResult { bindings }
+    }
+
+    pub async fn agent_binding_set(
+        &self,
+        params: AgentBindingSetParams,
+    ) -> Result<AgentInfo, RpcError> {
+        let orch = Arc::clone(&self.orchestration);
+        let agent_id = params.agent_id.clone();
+        let binding = params.binding;
+        tokio::task::spawn_blocking(move || orch.set_agent_binding(&agent_id, binding))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+            .map_err(RpcError::from)?;
+        let info = self.agents.info_for(&params.agent_id).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("unknown agent '{}'", params.agent_id),
+            )
+        })?;
+        self.publisher
+            .emit(PushEvent::AgentStatusChanged(info.clone()));
+        self.emit_gateway_updated();
+        Ok(info)
+    }
+
+    pub async fn agent_cli_sync(
+        &self,
+        params: AgentCliSyncParams,
+    ) -> Result<AgentCliSyncResult, RpcError> {
+        let binding = self.orchestration.binding_for_agent(&params.agent_id);
+        let (target_url, default_model) = match binding {
+            AgentBinding::LegatoGateway {
+                target_id,
+                default_model,
+            } => (self.gateway.target_base_url(&target_id), default_model),
+            AgentBinding::NativeOfficial => {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "bind this agent to a Legato gateway provider before syncing global CLI config",
+                ));
+            }
+        };
+        let home_dir = self.orchestration.home_dir().to_path_buf();
+        let agent_id = params.agent_id.clone();
+        let token = self.gateway.token.clone();
+        let backup = tokio::task::spawn_blocking(move || {
+            cli_sync::sync_global_cli_config(
+                &home_dir,
+                &agent_id,
+                &target_url,
+                &token,
+                default_model.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        .map_err(RpcError::from)?;
+        Ok(AgentCliSyncResult {
+            synced: true,
+            backup_path: backup.display().to_string(),
+            message: format!("已备份原配置并同步 {} 到 Legato 网关", params.agent_id),
+        })
+    }
+
+    pub async fn agent_cli_rollback(
+        &self,
+        params: AgentCliSyncParams,
+    ) -> Result<AgentCliSyncResult, RpcError> {
+        let home_dir = self.orchestration.home_dir().to_path_buf();
+        let agent_id = params.agent_id.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            cli_sync::rollback_global_cli_config(&home_dir, &agent_id)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        .map_err(RpcError::from)?;
+        Ok(AgentCliSyncResult {
+            synced: false,
+            backup_path: restored.display().to_string(),
+            message: format!("已从备份恢复 {} 本机配置", params.agent_id),
+        })
+    }
+
+    #[must_use]
+    pub fn gateway_status(&self) -> GatewayStatus {
+        let snap = self.gateway.status_snapshot();
+        GatewayStatus {
+            running: snap.running,
+            listen_url: snap.listen_url,
+            port: snap.port,
+            provider_count: snap.provider_count,
+            enabled_provider_count: snap.enabled_provider_count,
+            routing_group_count: snap.routing_group_count,
+            health: snap
+                .health
+                .into_iter()
+                .map(|h| {
+                    let host = self
+                        .gateway
+                        .vault
+                        .get_provider(&h.provider_id)
+                        .map(|(p, _)| extract_host(&p.base_url))
+                        .unwrap_or_default();
+                    ProviderHealthInfo {
+                        provider_id: h.provider_id,
+                        host,
+                        state: match h.state {
+                            GwHealthState::Healthy => ProviderHealthState::Healthy,
+                            GwHealthState::CoolingDown => ProviderHealthState::CoolingDown,
+                            GwHealthState::CircuitOpen => ProviderHealthState::CircuitOpen,
+                            GwHealthState::AuthFailed => ProviderHealthState::AuthInvalid,
+                        },
+                        cooldown_remaining_secs: h.cooldown_remaining_secs,
+                        consecutive_failures: h.consecutive_failures,
+                        ewma_ttfb_ms: h.ewma_ttfb_ms,
+                        last_error: h.last_error,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub async fn detect_local_engines(&self) -> LocalEnginesResult {
+        let engines = self
+            .gateway
+            .detect_local_engines()
+            .await
+            .into_iter()
+            .map(local_engine_to_protocol)
+            .collect();
+        LocalEnginesResult { engines }
+    }
+
+    pub fn auto_routing_get(&self) -> AutoRoutingGetResult {
+        let config = self.orchestration.get_auto_routing();
+        let cooldowns = self.orchestration.slot_cooldowns.snapshot_all();
+        AutoRoutingGetResult { config, cooldowns }
+    }
+
+    pub async fn auto_routing_set(
+        &self,
+        params: AutoRoutingSetParams,
+    ) -> Result<AutoRoutingGetResult, RpcError> {
+        let orch = Arc::clone(&self.orchestration);
+        let config = params.config;
+        let saved = tokio::task::spawn_blocking(move || orch.set_auto_routing(config))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+            .map_err(RpcError::from)?;
+        let cooldowns = self.orchestration.slot_cooldowns.snapshot_all();
+        self.emit_gateway_updated();
+        Ok(AutoRoutingGetResult {
+            config: saved,
+            cooldowns,
+        })
+    }
+
+    pub fn auto_routing_preview(&self, params: AutoRoutingPreviewParams) -> AutoRouteDecision {
+        resolve_auto_route(
+            &self.agents,
+            &params.prompt,
+            params
+                .isolation_mode
+                .unwrap_or(IsolationMode::DirectSnapshot),
+        )
+    }
+
+    pub fn auto_routing_reset_cooldown(
+        &self,
+        params: AutoRoutingResetCooldownParams,
+    ) -> AutoRoutingGetResult {
+        self.orchestration
+            .slot_cooldowns
+            .reset(params.slot_key.as_deref());
+        let config = self.orchestration.get_auto_routing();
+        let cooldowns = self.orchestration.slot_cooldowns.snapshot_all();
+        self.emit_gateway_updated();
+        AutoRoutingGetResult { config, cooldowns }
+    }
+
+    pub fn provider_presets(&self) -> ProviderPresetsResult {
+        let presets = builtin_presets()
+            .into_iter()
+            .map(|p| ProviderPresetInfo {
+                id: p.id,
+                name: p.name,
+                protocol: wire_protocol_from_gateway(p.protocol),
+                base_url: p.base_url,
+                default_models: p.default_models,
+                docs_hint: p.docs_hint,
+            })
+            .collect();
+        ProviderPresetsResult { presets }
+    }
+
+    pub fn provider_list(&self) -> ProviderListResult {
+        let providers = self
+            .gateway
+            .vault
+            .list_providers()
+            .into_iter()
+            .map(provider_view_from_gateway)
+            .collect();
+        let health = self.gateway_status().health;
+        ProviderListResult { providers, health }
+    }
+
+    pub async fn provider_upsert(
+        &self,
+        params: ProviderUpsertParams,
+    ) -> Result<ProviderConfigView, RpcError> {
+        let id = params
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("prov_{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let existing = self.gateway.vault.get_provider(&id).map(|(r, _)| r);
+        let rec = ProviderRecord {
+            id: id.clone(),
+            name: params.name,
+            preset_id: params
+                .preset_id
+                .or_else(|| existing.as_ref().and_then(|e| e.preset_id.clone())),
+            protocol: wire_protocol_to_gateway(params.protocol),
+            base_url: params.base_url,
+            enabled: params
+                .enabled
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled)),
+            models: params.models,
+            default_model: params.default_model,
+            extra_headers: params.extra_headers.into_iter().collect(),
+            created_at: existing.as_ref().map_or(0, |e| e.created_at),
+            updated_at: 0,
+        };
+        let secret_opt = params.api_key.filter(|k| !k.trim().is_empty());
+        let gw = Arc::clone(&self.gateway);
+        let saved = tokio::task::spawn_blocking(move || gw.vault.upsert_provider(rec, secret_opt))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+            .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+        self.emit_gateway_updated();
+        self.emit_all_bound_agents_changed();
+        Ok(provider_view_from_gateway(saved))
+    }
+
+    pub async fn provider_delete(
+        &self,
+        params: ProviderDeleteParams,
+    ) -> Result<ProviderDeleteResult, RpcError> {
+        let gw = Arc::clone(&self.gateway);
+        let orch = Arc::clone(&self.orchestration);
+        let id = params.id;
+        let deleted = tokio::task::spawn_blocking(move || {
+            let deleted = gw
+                .vault
+                .delete_provider(&id)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+            if deleted {
+                let _ = orch.prune_target(&id);
+            }
+            Ok::<_, RpcError>(deleted)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        self.emit_gateway_updated();
+        self.emit_all_bound_agents_changed();
+        Ok(ProviderDeleteResult { deleted })
+    }
+
+    pub async fn provider_test(&self, params: ProviderTestParams) -> ProviderTestResult {
+        let resolved_key = params.api_key.filter(|k| !k.trim().is_empty()).or_else(|| {
+            params
+                .id
+                .as_deref()
+                .and_then(|id| self.gateway.vault.get_provider(id))
+                .and_then(|(_, key)| key)
+        });
+        let headers: HashMap<String, String> = params.extra_headers.into_iter().collect();
+        let res = self
+            .gateway
+            .probe_provider_models(
+                wire_protocol_to_gateway(params.protocol),
+                &params.base_url,
+                resolved_key.as_deref(),
+                &headers,
+            )
+            .await;
+        ProviderTestResult {
+            ok: res.ok,
+            latency_ms: res.latency_ms,
+            status_code: res.status_code,
+            models: res.models,
+            error: res.error,
+        }
+    }
+
+    pub fn provider_reset_health(&self, params: ProviderResetHealthParams) -> GatewayStatus {
+        if let Some((rec, _)) = self.gateway.vault.get_provider(&params.id) {
+            self.gateway
+                .resilience
+                .reset_provider(&rec.id, Some(&extract_host(&rec.base_url)));
+        }
+        let status = self.gateway_status();
+        self.publisher
+            .emit(PushEvent::GatewayUpdated(status.clone()));
+        status
+    }
+
+    pub fn routing_list(&self) -> RoutingListResult {
+        let groups = self
+            .gateway
+            .vault
+            .list_routing_groups()
+            .into_iter()
+            .map(routing_group_from_gateway)
+            .collect();
+        RoutingListResult { groups }
+    }
+
+    pub async fn routing_upsert(
+        &self,
+        params: RoutingUpsertParams,
+    ) -> Result<RoutingGroupInfo, RpcError> {
+        let id = params
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("grp_{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let rec = RoutingGroupRecord {
+            id,
+            name: params.name,
+            strategy: routing_strategy_to_gateway(params.strategy),
+            members: params
+                .members
+                .into_iter()
+                .map(|m| GwRoutingMember {
+                    provider_id: m.provider_id,
+                    model: m.model,
+                })
+                .collect(),
+        };
+        let gw = Arc::clone(&self.gateway);
+        let saved = tokio::task::spawn_blocking(move || gw.vault.upsert_routing_group(rec))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+            .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+        self.emit_gateway_updated();
+        self.emit_all_bound_agents_changed();
+        Ok(routing_group_from_gateway(saved))
+    }
+
+    pub async fn routing_delete(
+        &self,
+        params: RoutingDeleteParams,
+    ) -> Result<RoutingDeleteResult, RpcError> {
+        let gw = Arc::clone(&self.gateway);
+        let orch = Arc::clone(&self.orchestration);
+        let id = params.id;
+        let deleted = tokio::task::spawn_blocking(move || {
+            let deleted = gw
+                .vault
+                .delete_routing_group(&id)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+            if deleted {
+                let _ = orch.prune_target(&format!("route:{id}"));
+            }
+            Ok::<_, RpcError>(deleted)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        self.emit_gateway_updated();
+        self.emit_all_bound_agents_changed();
+        Ok(RoutingDeleteResult { deleted })
+    }
+
+    pub fn setup_pty_start(
+        &self,
+        params: SetupPtyStartParams,
+    ) -> Result<SetupPtyStartResult, RpcError> {
+        let command = match params.command.filter(|s| !s.trim().is_empty()) {
+            Some(c) => c,
+            None => self
+                .agents
+                .setup_command(&params.agent_id, SetupAction::Login)?,
+        };
+        self.setup_pty.start(
+            params.agent_id,
+            command,
+            params.cols.unwrap_or(96),
+            params.rows.unwrap_or(24),
+            Arc::clone(&self.agents),
+        )
+    }
+
+    pub fn setup_pty_write(
+        &self,
+        params: SetupPtyWriteParams,
+    ) -> Result<SetupPtyAckResult, RpcError> {
+        let ok = self.setup_pty.write(&params.session_id, &params.data)?;
+        Ok(SetupPtyAckResult { ok })
+    }
+
+    pub fn setup_pty_resize(
+        &self,
+        params: SetupPtyResizeParams,
+    ) -> Result<SetupPtyAckResult, RpcError> {
+        let ok = self
+            .setup_pty
+            .resize(&params.session_id, params.cols, params.rows)?;
+        Ok(SetupPtyAckResult { ok })
+    }
+
+    pub fn setup_pty_close(&self, params: SetupPtyCloseParams) -> SetupPtyAckResult {
+        SetupPtyAckResult {
+            ok: self.setup_pty.close(&params.session_id),
+        }
+    }
+
+    fn emit_gateway_updated(&self) {
+        self.publisher
+            .emit(PushEvent::GatewayUpdated(self.gateway_status()));
+    }
+
+    fn emit_all_bound_agents_changed(&self) {
+        for agent in self.agents.list() {
+            self.publisher.emit(PushEvent::AgentStatusChanged(agent));
+        }
+    }
+}
+
+fn wire_protocol_to_gateway(p: GatewayWireProtocol) -> GwWireProtocol {
+    match p {
+        GatewayWireProtocol::Anthropic => GwWireProtocol::Anthropic,
+        GatewayWireProtocol::OpenAiChat => GwWireProtocol::OpenAiChat,
+        GatewayWireProtocol::OpenAiResponses => GwWireProtocol::OpenAiResponses,
+        GatewayWireProtocol::Gemini => GwWireProtocol::Gemini,
+    }
+}
+
+fn wire_protocol_from_gateway(p: GwWireProtocol) -> GatewayWireProtocol {
+    match p {
+        GwWireProtocol::Anthropic => GatewayWireProtocol::Anthropic,
+        GwWireProtocol::OpenAiChat => GatewayWireProtocol::OpenAiChat,
+        GwWireProtocol::OpenAiResponses => GatewayWireProtocol::OpenAiResponses,
+        GwWireProtocol::Gemini => GatewayWireProtocol::Gemini,
+    }
+}
+
+fn routing_strategy_to_gateway(s: RoutingStrategy) -> GwRoutingStrategy {
+    match s {
+        RoutingStrategy::PriorityOrder => GwRoutingStrategy::PriorityOrder,
+        RoutingStrategy::RoundRobin => GwRoutingStrategy::RoundRobin,
+        RoutingStrategy::LeastLatency => GwRoutingStrategy::LeastLatency,
+    }
+}
+
+fn routing_strategy_from_gateway(s: GwRoutingStrategy) -> RoutingStrategy {
+    match s {
+        GwRoutingStrategy::PriorityOrder => RoutingStrategy::PriorityOrder,
+        GwRoutingStrategy::RoundRobin => RoutingStrategy::RoundRobin,
+        GwRoutingStrategy::LeastLatency => RoutingStrategy::LeastLatency,
+    }
+}
+
+fn provider_view_from_gateway(v: ProviderView) -> ProviderConfigView {
+    ProviderConfigView {
+        id: v.id,
+        name: v.name,
+        preset_id: v.preset_id,
+        protocol: wire_protocol_from_gateway(v.protocol),
+        base_url: v.base_url,
+        enabled: v.enabled,
+        has_api_key: v.has_api_key,
+        api_key_masked: v.api_key_masked,
+        models: v.models,
+        default_model: v.default_model,
+        extra_headers: v.extra_headers.into_iter().collect::<BTreeMap<_, _>>(),
+        created_at: v.created_at,
+        updated_at: v.updated_at,
+    }
+}
+
+fn routing_group_from_gateway(g: RoutingGroupRecord) -> RoutingGroupInfo {
+    RoutingGroupInfo {
+        id: g.id,
+        name: g.name,
+        strategy: routing_strategy_from_gateway(g.strategy),
+        members: g
+            .members
+            .into_iter()
+            .map(|m| RoutingMemberInfo {
+                provider_id: m.provider_id,
+                model: m.model,
+            })
+            .collect(),
+    }
+}

@@ -1,0 +1,654 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use legato_db::NewAttentionItem;
+use legato_protocol::{
+    AgentBinding, AttentionKind, AttentionOption, AttentionSummaryState, ErrorCode,
+    FailoverOfferEvent, FailoverPolicyMode, HandoffMode, IsolationMode, NodeStatus, PushEvent,
+    RpcError, Run, RunDeltaEvent, RunNode,
+};
+use tokio::sync::mpsc;
+
+use super::RunEngine;
+use crate::execution::context_spine::{ContextSpineInput, prepare_agent_context};
+use crate::execution::isolation::{SnapshotManifest, diff_workspace_against_manifest};
+use crate::execution::routing::{current_slot_for_run, format_slot_label, next_failover_candidate};
+use crate::execution::types::{AdapterRunRequest, BridgeAttentionContext};
+use crate::infra::orchestration_store::{
+    classify_cli_failure, execution_slot_key, is_failover_eligible,
+};
+use crate::infra::runtime_contracts::RunMcpRegistration;
+
+impl RunEngine {
+    pub(super) async fn execute_agent_node(
+        &self,
+        run: &Run,
+        node: &RunNode,
+        ctx: &super::RunExecutionContext,
+        pre_snapshot: Option<&SnapshotManifest>,
+        role_label: &str,
+    ) -> Result<String, RpcError> {
+        let cwd = ctx.cwd.as_path();
+        let workspace_id = ctx.workspace_id.as_str();
+        let references = ctx.references.as_slice();
+        let excluded_memory_ids = ctx.excluded_memory_ids.as_slice();
+        let reasoning_map = &ctx.reasoning_map;
+        let binding_map = &ctx.binding_map;
+        let cancel_rx = ctx.cancel_rx.clone();
+        const MAX_FAILOVER_ATTEMPTS: usize = 4;
+
+        let initial_agent_id = node.agent_id.as_deref().unwrap_or("legato-demo");
+        let initial_override = binding_map.get(initial_agent_id).cloned().flatten();
+        let mut current_slot = current_slot_for_run(
+            &self.agents,
+            initial_agent_id,
+            initial_override.as_ref(),
+            node.model.as_deref(),
+        );
+        let mut tried_keys: Vec<String> = Vec::new();
+        let mut failover_banner: Option<(String, String)> = None;
+        let mut carry_over_mcp_grants = None;
+
+        let nid_running = node.id.clone();
+        if let Ok(running) = self
+            .store
+            .run_write(move |s| {
+                s.update_run_node(
+                    &nid_running,
+                    NodeStatus::Running,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .await
+        {
+            self.emit(PushEvent::RunNodeUpdated(running));
+        }
+
+        for _attempt in 0..MAX_FAILOVER_ATTEMPTS {
+            let slot_key = execution_slot_key(&current_slot);
+            tried_keys.push(slot_key.clone());
+            let agent_id = current_slot.agent_id.clone();
+
+            // Live Context Spine: decide HotResume vs CrossAgentPacket vs Fresh and push receipt.
+            let effective_prompt = node.input_text.as_deref().unwrap_or(&run.prompt).to_owned();
+            let store_ctx = self.store.clone();
+            let rid_ctx = run.id.clone();
+            let tid_ctx = run.thread_id.clone();
+            let wid_ctx = workspace_id.to_owned();
+            let aid_ctx = agent_id.clone();
+            let slot_ctx = slot_key.clone();
+            let cwd_ctx = cwd.to_path_buf();
+            let refs_ctx = references.to_vec();
+            let excl_ctx = excluded_memory_ids.to_vec();
+            let mut prepared = tokio::task::spawn_blocking(move || {
+                prepare_agent_context(
+                    &store_ctx,
+                    ContextSpineInput {
+                        run_id: &rid_ctx,
+                        thread_id: &tid_ctx,
+                        workspace_id: &wid_ctx,
+                        target_agent_id: &aid_ctx,
+                        target_slot_key: Some(&slot_ctx),
+                        cwd: &cwd_ctx,
+                        prompt: &effective_prompt,
+                        references: &refs_ctx,
+                        excluded_memory_ids: &excl_ctx,
+                    },
+                )
+            })
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+            let prepared_memory_rev = prepared.injected_memory_rev;
+            let effective_resume_sid = prepared.resume_session_id.clone();
+            if let Some((from_label, summary_line)) = failover_banner.take() {
+                prepared.receipt.mode = HandoffMode::CrossAgentPacket;
+                prepared.receipt.from_agent_id = Some(from_label.clone());
+                prepared.receipt.summary_preview = summary_line.clone();
+                let mut ctx = format!(
+                    "# Legato Automatic Cross-Subscription Failover\n\
+                     {summary_line}\n\
+                     Continue cleanly from the active context and workspace state below.\n\n"
+                );
+                if let Some(prev_ctx) = prepared.system_context.take() {
+                    ctx.push_str(&prev_ctx);
+                }
+                prepared.system_context = Some(ctx);
+                prepared.resume_session_id = None;
+            }
+            if let Ok(payload) = serde_json::to_string(&prepared.receipt) {
+                let rid_ev = run.id.clone();
+                let nid_ev = node.id.clone();
+                let tid_ev = run.thread_id.clone();
+                let _ = self
+                    .store
+                    .run_write(move |s| {
+                        s.append_event(
+                            &rid_ev,
+                            Some(&nid_ev),
+                            &tid_ev,
+                            "handoff_prepared",
+                            &payload,
+                        )
+                    })
+                    .await;
+            }
+            self.emit(PushEvent::HandoffPrepared(prepared.receipt));
+
+            let adapter_res = self
+                .agents
+                .resolve_for_binding(&agent_id, Some(&current_slot.binding));
+
+            let result = match adapter_res {
+                Ok(adapter) => {
+                    let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
+                    let publisher = self.publisher.clone();
+                    let run_id = run.id.clone();
+                    let node_id = node.id.clone();
+                    let thread_id = run.thread_id.clone();
+                    let agent_id_opt = Some(agent_id.clone());
+
+                    let forwarder = tokio::spawn(async move {
+                        while let Some(chunk) = chunk_rx.recv().await {
+                            publisher.emit(PushEvent::RunDelta(RunDeltaEvent {
+                                run_id: run_id.clone(),
+                                node_id: node_id.clone(),
+                                thread_id: thread_id.clone(),
+                                agent_id: agent_id_opt.clone(),
+                                chunk,
+                                done: false,
+                            }));
+                        }
+                    });
+
+                    let (ws_id, ws_name, thr_title) = self.thread_context_meta(&run.thread_id);
+                    let perm_mode = self
+                        .permission_mode_for_run(&run.id, run.isolation_mode)
+                        .await;
+                    let slot_label = current_slot.label.clone().unwrap_or_else(|| {
+                        format_slot_label(&self.agents, &agent_id, &current_slot.binding)
+                    });
+                    let (gw_target_id, gw_model) = match &current_slot.binding {
+                        AgentBinding::LegatoGateway {
+                            target_id,
+                            default_model,
+                        } => (
+                            Some(target_id.clone()),
+                            current_slot.model.clone().or_else(|| default_model.clone()),
+                        ),
+                        AgentBinding::NativeOfficial => (None, current_slot.model.clone()),
+                    };
+                    let mcp_inj = self
+                        .mcp_hub
+                        .prepare_run_injection(RunMcpRegistration {
+                            workspace_id: ws_id.clone(),
+                            workspace_name: ws_name.clone(),
+                            workspace_root: cwd.to_path_buf(),
+                            thread_id: run.thread_id.clone(),
+                            thread_title: thr_title.clone(),
+                            run_id: run.id.clone(),
+                            node_id: node.id.clone(),
+                            agent_id: agent_id.clone(),
+                            slot_key: Some(slot_key.clone()),
+                            slot_label: Some(slot_label.clone()),
+                            original_input: run.prompt.clone(),
+                            gateway_target_id: gw_target_id,
+                            gateway_model: gw_model,
+                            socket_path: self.socket_path.clone(),
+                            hub_binary_override: None,
+                            user_home_override: None,
+                            carry_over_grants: carry_over_mcp_grants.clone(),
+                        })
+                        .await;
+                    carry_over_mcp_grants = self.mcp_hub.grants_for_run(&mcp_inj.run_token).await;
+                    let run_mcp_token = mcp_inj.run_token.clone();
+
+                    // Append progressive Skill disclosure summary (names + 1-line descriptions ONLY)
+                    // onto system context; full SKILL.md bodies are fetched on demand via `skill_read`.
+                    let effective_system_context = match (
+                        prepared.system_context,
+                        mcp_inj.skill_prompt_section.as_deref(),
+                    ) {
+                        (Some(base), Some(skill_sec)) if !base.trim().is_empty() => {
+                            Some(format!("{base}\n\n{skill_sec}"))
+                        }
+                        (_, Some(skill_sec)) => Some(skill_sec.to_owned()),
+                        (base, None) => base,
+                    };
+
+                    let req = AdapterRunRequest {
+                        agent_id: agent_id.clone(),
+                        model: current_slot.model.clone().or_else(|| node.model.clone()),
+                        reasoning_effort: reasoning_map.get(&agent_id).cloned().flatten(),
+                        prompt: node
+                            .input_text
+                            .clone()
+                            .unwrap_or_else(|| run.prompt.clone()),
+                        system_context: effective_system_context,
+                        resume_session_id: prepared.resume_session_id,
+                        isolation_mode: run.isolation_mode,
+                        cwd: cwd.to_path_buf(),
+                        role_label: role_label.to_owned(),
+                        binding_override: Some(current_slot.binding.clone()),
+                        attention_ctx: Some(BridgeAttentionContext {
+                            attention: Arc::clone(&self.attention),
+                            workspace_id: ws_id,
+                            workspace_name: ws_name,
+                            thread_id: run.thread_id.clone(),
+                            thread_title: thr_title,
+                            run_id: run.id.clone(),
+                            node_id: node.id.clone(),
+                            agent_id: agent_id.clone(),
+                            slot_key: Some(slot_key.clone()),
+                            slot_label: Some(slot_label),
+                            original_input: run.prompt.clone(),
+                            permission_mode: perm_mode,
+                            cancel_rx: cancel_rx.clone(),
+                        }),
+                        mcp_injection: Some(mcp_inj),
+                    };
+
+                    let run_res = adapter.run_streaming(req, chunk_tx).await;
+                    self.mcp_hub.release_run_session(&run_mcp_token).await;
+                    let _ = forwarder.await;
+
+                    self.emit(PushEvent::RunDelta(RunDeltaEvent {
+                        run_id: run.id.clone(),
+                        node_id: node.id.clone(),
+                        thread_id: run.thread_id.clone(),
+                        agent_id: Some(agent_id.clone()),
+                        chunk: String::new(),
+                        done: true,
+                    }));
+
+                    run_res
+                }
+                Err(err) => Err(err),
+            };
+
+            if *cancel_rx.borrow() {
+                let nid_c = node.id.clone();
+                if let Ok(cancelled) = self
+                    .store
+                    .run_write(move |s| {
+                        s.update_run_node(
+                            &nid_c,
+                            NodeStatus::Cancelled,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    })
+                    .await
+                {
+                    self.emit(PushEvent::RunNodeUpdated(cancelled));
+                }
+                return Ok(String::new());
+            }
+
+            match result {
+                Ok(out) => {
+                    if let Some(orch) = self.agents.orchestration() {
+                        orch.slot_cooldowns.record_success(&slot_key);
+                    }
+                    // Persist native CLI session binding tagged with exact slot_key and last_injected_memory_rev
+                    // so HotResume detects memory changes accurately and cross-source switches never reuse incompatible sessions.
+                    let native_sid_opt = out
+                        .native_session_id
+                        .clone()
+                        .or_else(|| effective_resume_sid.clone());
+                    let tid_s = run.thread_id.clone();
+                    let aid_s = agent_id.clone();
+                    let cwd_str = cwd.display().to_string();
+                    let nid_s = node.id.clone();
+                    let full_text_db = out.full_text.clone();
+                    let tokens_in = out.tokens_in;
+                    let tokens_out = out.tokens_out;
+                    let meta_json = serde_json::json!({
+                        "slot_key": slot_key,
+                        "last_injected_memory_rev": prepared_memory_rev,
+                    })
+                    .to_string();
+                    if let Ok(done_node) = self
+                        .store
+                        .run_write(move |s| {
+                            if let Some(native_sid) = native_sid_opt.as_deref() {
+                                let _ = s.upsert_native_binding(
+                                    &tid_s, &aid_s, native_sid, &cwd_str, &meta_json,
+                                );
+                            }
+                            s.update_run_node(
+                                &nid_s,
+                                NodeStatus::Succeeded,
+                                Some(&full_text_db),
+                                Some(0),
+                                Some(tokens_in),
+                                Some(tokens_out),
+                                None,
+                            )
+                        })
+                        .await
+                    {
+                        self.emit(PushEvent::RunNodeUpdated(done_node));
+                    }
+                    return Ok(out.full_text);
+                }
+                Err(err) => {
+                    let failure_kind = classify_cli_failure(&err.detail);
+                    if is_failover_eligible(failure_kind)
+                        && let Some(orch) = self.agents.orchestration()
+                    {
+                        orch.slot_cooldowns
+                            .record_failure(&slot_key, failure_kind, &err.detail);
+
+                        if let Some(next_slot) = next_failover_candidate(&self.agents, &tried_keys)
+                        {
+                            let changed_files_count =
+                                if run.isolation_mode == IsolationMode::ReadOnly {
+                                    0
+                                } else if let Some(before) = pre_snapshot {
+                                    diff_workspace_against_manifest(&self.store, cwd, before)
+                                        .map(|d| d.files_changed.len())
+                                        .unwrap_or(0)
+                                } else {
+                                    0
+                                };
+
+                            let policy = orch.get_auto_routing().failover_policy;
+                            let auto_proceed = match policy {
+                                FailoverPolicyMode::AlwaysAuto => true,
+                                FailoverPolicyMode::SmartTiered => changed_files_count == 0,
+                                FailoverPolicyMode::ManualOnly => false,
+                            };
+
+                            let from_label = current_slot.label.clone().unwrap_or_else(|| {
+                                format_slot_label(
+                                    &self.agents,
+                                    &current_slot.agent_id,
+                                    &current_slot.binding,
+                                )
+                            });
+                            let to_label = next_slot.label.clone().unwrap_or_else(|| {
+                                format_slot_label(
+                                    &self.agents,
+                                    &next_slot.agent_id,
+                                    &next_slot.binding,
+                                )
+                            });
+
+                            if auto_proceed {
+                                let summary =
+                                    format!("自动接力：{from_label} 触发限额/异常 → {to_label}");
+                                let (ws_id, ws_name, thr_title) =
+                                    self.thread_context_meta(&run.thread_id);
+                                let _ = self.attention.raise(NewAttentionItem {
+                                    kind: AttentionKind::HandoffDone,
+                                    workspace_id: ws_id,
+                                    workspace_name: ws_name,
+                                    thread_id: run.thread_id.clone(),
+                                    thread_title: thr_title,
+                                    run_id: Some(run.id.clone()),
+                                    node_id: Some(node.id.clone()),
+                                    agent_id: Some(next_slot.agent_id.clone()),
+                                    slot_key: Some(execution_slot_key(&next_slot)),
+                                    slot_label: Some(to_label.clone()),
+                                    group_key: Some(run.id.clone()),
+                                    title: format!("{from_label} 受限，已交给 {to_label} 继续"),
+                                    question: summary.clone(),
+                                    consequence: String::new(),
+                                    evidence_json: serde_json::json!({
+                                        "from_slot": from_label,
+                                        "to_slot": to_label,
+                                        "failure_kind": failure_kind,
+                                        "error": err.detail,
+                                    })
+                                    .to_string(),
+                                    options: Vec::new(),
+                                    original_input: run.prompt.clone(),
+                                    summary: None,
+                                    summary_state: AttentionSummaryState::None,
+                                    resolver_ref: None,
+                                });
+                                failover_banner = Some((from_label, summary));
+                                current_slot = next_slot;
+                                continue;
+                            }
+
+                            // SmartTiered mid-write (changed_files_count > 0) or ManualOnly:
+                            // Do NOT blindly mix edits — emit FailoverOffered AND raise a unified
+                            // `failover_offer` item in AttentionBus so Inbox and banner stay synced!
+                            let offer = FailoverOfferEvent {
+                                run_id: run.id.clone(),
+                                node_id: node.id.clone(),
+                                thread_id: run.thread_id.clone(),
+                                from_slot: current_slot.clone(),
+                                suggested_slot: next_slot.clone(),
+                                failure_kind,
+                                reason: err.detail.clone(),
+                                changed_files_count,
+                                prompt: node
+                                    .input_text
+                                    .clone()
+                                    .unwrap_or_else(|| run.prompt.clone()),
+                                created_at: chrono::Utc::now().timestamp_millis(),
+                            };
+                            let offer_json =
+                                serde_json::to_string(&offer).unwrap_or_else(|_| "{}".to_owned());
+                            let rid_fo = run.id.clone();
+                            let nid_fo = node.id.clone();
+                            let tid_fo = run.thread_id.clone();
+                            let offer_json_ev = offer_json.clone();
+                            let _ = self
+                                .store
+                                .run_write(move |s| {
+                                    s.append_event(
+                                        &rid_fo,
+                                        Some(&nid_fo),
+                                        &tid_fo,
+                                        "failover_offered",
+                                        &offer_json_ev,
+                                    )
+                                })
+                                .await;
+                            let (ws_id, ws_name, thr_title) =
+                                self.thread_context_meta(&run.thread_id);
+                            let _ = self.attention.raise(NewAttentionItem {
+                                kind: AttentionKind::FailoverOffer,
+                                workspace_id: ws_id,
+                                workspace_name: ws_name,
+                                thread_id: run.thread_id.clone(),
+                                thread_title: thr_title,
+                                run_id: Some(run.id.clone()),
+                                node_id: Some(node.id.clone()),
+                                agent_id: Some(current_slot.agent_id.clone()),
+                                slot_key: Some(execution_slot_key(&current_slot)),
+                                slot_label: Some(from_label.clone()),
+                                group_key: Some(run.id.clone()),
+                                title: format!("{from_label} 受限，是否由 {to_label} 接力继续？"),
+                                question: format!(
+                                    "当前工作区已有 {changed_files_count} 个文件改动。确认后将携带 Context Spine 与当前 Diff 交给 {to_label} 继续完成。"
+                                ),
+                                consequence: format!(
+                                    "将以 {to_label} 发起新原生会话并接着处理未完成的改动。"
+                                ),
+                                evidence_json: offer_json,
+                                options: vec![
+                                    AttentionOption {
+                                        id: "accept_failover".to_owned(),
+                                        label: format!("由 {to_label} 带 Diff 接力继续"),
+                                        description: Some("保留当前改动并交接上下文".to_owned()),
+                                        action: Some("accept_failover".to_owned()),
+                                        high_impact: true,
+                                    },
+                                    AttentionOption {
+                                        id: "decline_failover".to_owned(),
+                                        label: "暂不接力".to_owned(),
+                                        description: Some("保持当前状态由你手动处理".to_owned()),
+                                        action: Some("decline_failover".to_owned()),
+                                        high_impact: false,
+                                    },
+                                ],
+                                original_input: run.prompt.clone(),
+                                summary: None,
+                                summary_state: AttentionSummaryState::None,
+                                resolver_ref: Some(run.id.clone()),
+                            });
+                            self.emit(PushEvent::FailoverOffered(offer));
+                        }
+                    }
+
+                    let nid_f = node.id.clone();
+                    if let Ok(failed_node) = self
+                        .store
+                        .run_write(move |s| {
+                            s.update_run_node(
+                                &nid_f,
+                                NodeStatus::Failed,
+                                None,
+                                Some(1),
+                                None,
+                                None,
+                                Some("AGENT_EXECUTION_FAILED"),
+                            )
+                        })
+                        .await
+                    {
+                        self.emit(PushEvent::RunNodeUpdated(failed_node));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            "all failover slots exhausted",
+        ))
+    }
+
+    pub(super) async fn execute_command_node(
+        &self,
+        run: &Run,
+        node: &RunNode,
+        cwd: &Path,
+    ) -> Result<String, RpcError> {
+        let cmd_str = node.input_text.as_deref().unwrap_or("").trim();
+        if cmd_str.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::WorkflowInvalid,
+                "command node has empty command",
+            ));
+        }
+
+        let nid_cmd_run = node.id.clone();
+        if let Ok(running) = self
+            .store
+            .run_write(move |s| {
+                s.update_run_node(
+                    &nid_cmd_run,
+                    NodeStatus::Running,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .await
+        {
+            self.emit(PushEvent::RunNodeUpdated(running));
+        }
+
+        let cmd_owned = cmd_str.to_owned();
+        let run_dir = if cwd.is_dir() {
+            cwd.to_path_buf()
+        } else {
+            PathBuf::from(".")
+        };
+        let output = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || {
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(cmd_owned)
+                    .current_dir(run_dir)
+                    .output()
+            }),
+        )
+        .await
+        .map_err(|_| RpcError::new(ErrorCode::AgentExecutionFailed, "command node timed out"))?
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = if stderr.is_empty() {
+            stdout.into_owned()
+        } else {
+            format!("{stdout}\n{stderr}")
+        };
+        let exit_code = output.status.code().unwrap_or(-1);
+
+        self.emit(PushEvent::RunDelta(RunDeltaEvent {
+            run_id: run.id.clone(),
+            node_id: node.id.clone(),
+            thread_id: run.thread_id.clone(),
+            agent_id: None,
+            chunk: combined.clone(),
+            done: true,
+        }));
+
+        if output.status.success() {
+            let nid_done = node.id.clone();
+            let combined_db = combined.clone();
+            if let Ok(done_node) = self
+                .store
+                .run_write(move |s| {
+                    s.update_run_node(
+                        &nid_done,
+                        NodeStatus::Succeeded,
+                        Some(&combined_db),
+                        Some(exit_code),
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .await
+            {
+                self.emit(PushEvent::RunNodeUpdated(done_node));
+            }
+            Ok(combined)
+        } else {
+            let nid_fail = node.id.clone();
+            let combined_db = combined.clone();
+            if let Ok(failed_node) = self
+                .store
+                .run_write(move |s| {
+                    s.update_run_node(
+                        &nid_fail,
+                        NodeStatus::Failed,
+                        Some(&combined_db),
+                        Some(exit_code),
+                        None,
+                        None,
+                        Some("AGENT_EXECUTION_FAILED"),
+                    )
+                })
+                .await
+            {
+                self.emit(PushEvent::RunNodeUpdated(failed_node));
+            }
+            Err(RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                format!("command exited with status {exit_code}"),
+            ))
+        }
+    }
+}

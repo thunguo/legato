@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{IsolationMode, NodeKind};
@@ -8,7 +9,7 @@ use crate::error::{ErrorCode, RpcError};
 /// Declarative workflow definition serialized as YAML (bidirectional Canvas <-> YAML).
 ///
 /// Only three node kinds exist: `agent`, `command`, and `gate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowDef {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -18,13 +19,14 @@ pub struct WorkflowDef {
     pub nodes: Vec<WorkflowNode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowNode {
     pub id: String,
     pub kind: NodeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional)]
     pub deps: Vec<String>,
     /// Used when `kind == NodeKind::Agent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,14 +44,14 @@ pub struct WorkflowNode {
 }
 
 /// Result of validating a DAG workflow definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowValidation {
     pub valid: bool,
     pub topological_order: Vec<String>,
     pub issues: Vec<WorkflowIssue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowIssue {
     pub code: ErrorCode,
     pub node_id: Option<String>,

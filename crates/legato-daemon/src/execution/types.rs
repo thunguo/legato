@@ -1,0 +1,76 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use legato_protocol::{AgentBinding, AgentInfo, IsolationMode, PermissionMode, RpcError};
+use tokio::sync::{mpsc, watch};
+
+use crate::infra::AttentionBus;
+pub use crate::infra::harness_specs::CliDialect;
+use crate::infra::runtime_contracts::McpRunInjection;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Interactive context supplied to bidirectional Harness protocol bridges so mid-run
+/// permission requests and questions flow straight into the global Attention Bus / Inbox.
+#[derive(Debug, Clone)]
+pub struct BridgeAttentionContext {
+    pub attention: Arc<AttentionBus>,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub slot_key: Option<String>,
+    pub slot_label: Option<String>,
+    pub original_input: String,
+    pub permission_mode: PermissionMode,
+    pub cancel_rx: watch::Receiver<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterRunRequest {
+    pub agent_id: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub prompt: String,
+    pub system_context: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub isolation_mode: IsolationMode,
+    pub cwd: PathBuf,
+    pub role_label: String,
+    /// Optional per-run gateway binding override (used by Auto-Routing slots & failover chains
+    /// without mutating the agent's persisted default binding).
+    pub binding_override: Option<AgentBinding>,
+    /// Optional interactive Attention Bus context for live bidirectional protocol bridges.
+    pub attention_ctx: Option<BridgeAttentionContext>,
+    /// Optional process-scoped Legato MCP Hub injection carried across failover handoffs.
+    pub mcp_injection: Option<McpRunInjection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterRunOutput {
+    pub full_text: String,
+    pub native_session_id: Option<String>,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub stderr_diagnostics: Option<String>,
+}
+
+pub trait AgentAdapter: Send + Sync + std::fmt::Debug {
+    fn id(&self) -> &str;
+    fn info(&self) -> AgentInfo;
+    /// Whether this adapter can run an isolated read-only bypass query (for Inbox follow-up asks)
+    /// without disturbing any in-flight interactive process or mutating native sessions.
+    fn supports_read_only_bypass(&self) -> bool {
+        true
+    }
+    fn run_streaming(
+        &self,
+        req: AdapterRunRequest,
+        chunks: mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'_, Result<AdapterRunOutput, RpcError>>;
+}

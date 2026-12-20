@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use legato_daemon::{DaemonClient, DaemonConfig, start_server};
+use legato_client::{DaemonClient, default_socket_path, mcp_stdio};
 use legato_protocol::{
     AgentListResult, DaemonStatus, ThreadListParams, ThreadListResult, generate_typescript,
 };
@@ -44,11 +44,11 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let socket_path = socket_override.unwrap_or_else(|| DaemonConfig::default_home().socket_path);
+    let socket_path = socket_override.clone().unwrap_or_else(default_socket_path);
 
     match cmd {
         "export-types" => handle_export_types(&positional[1..]),
-        "daemon" => handle_daemon(&positional[1..]).await,
+        "daemon" => handle_daemon(socket_override.as_deref(), &positional[1..]).await,
         "status" => handle_status(&socket_path).await,
         "ping" => handle_ping(&socket_path).await,
         "agents" => handle_agents(&socket_path).await,
@@ -73,7 +73,7 @@ fn print_help() {
            ping                             Verify protocol handshake with legatod\n\
            agents                           List discovered agent adapters\n\
            threads                          List active threads\n\
-           mcp                              Run legato_context MCP server over stdio\n\
+           mcp                              Run Legato MCP Hub stdio relay\n\
            upgrade-stop                     Gracefully drain and stop daemon for upgrade\n\
            export-types [--check] [--out P] Generate or verify ui/generated/protocol.ts\n",
         env!("CARGO_PKG_VERSION")
@@ -145,39 +145,45 @@ fn handle_export_types(args: &[&str]) -> ExitCode {
     }
 }
 
-async fn handle_daemon(args: &[&str]) -> ExitCode {
-    let mut config = DaemonConfig::default_home();
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == "--ws-port"
-            && let Some(&port_str) = args.get(idx + 1)
-        {
-            match port_str.parse::<u16>() {
-                Ok(p) => config.ws_port = Some(p),
-                Err(_) => {
-                    eprintln!("invalid --ws-port: {port_str}");
-                    return ExitCode::FAILURE;
-                }
-            }
-            idx += 2;
-            continue;
-        }
-        idx += 1;
-    }
-
-    let handle = match start_server(config).await {
-        Ok(h) => h,
-        Err(err) => {
-            eprintln!("failed to start daemon: {err}");
-            return ExitCode::FAILURE;
-        }
+/// Locate the sibling `legatod` binary next to `legato` (falling back to `legatod` on `PATH`).
+fn resolve_legatod_binary() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "legatod.exe"
+    } else {
+        "legatod"
     };
-    println!("legatod listening on {}", handle.socket_path.display());
-    if let Some(ws) = &handle.ws_url {
-        println!("loopback ws: {ws}");
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
     }
-    handle.wait().await;
-    ExitCode::SUCCESS
+    PathBuf::from(bin_name)
+}
+
+async fn handle_daemon(socket_override: Option<&Path>, args: &[&str]) -> ExitCode {
+    let legatod = resolve_legatod_binary();
+    let mut cmd = tokio::process::Command::new(&legatod);
+    if let Some(sock) = socket_override {
+        cmd.arg("--socket").arg(sock);
+    }
+    cmd.args(args);
+    match cmd.status().await {
+        Ok(status) => match status.code() {
+            Some(0) => ExitCode::SUCCESS,
+            Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            None => ExitCode::FAILURE,
+        },
+        Err(err) => {
+            eprintln!(
+                "failed to launch {} (ensure `legatod` is built next to `legato` or on PATH): {err}",
+                legatod.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn handle_status(socket_path: &Path) -> ExitCode {
@@ -298,7 +304,7 @@ async fn handle_mcp(socket_path: &Path, args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(err) = legato_daemon::mcp::serve_mcp_stdio_with_run(client, run_token).await {
+    if let Err(err) = mcp_stdio::serve_mcp_stdio_with_run(client, run_token).await {
         eprintln!("mcp server error: {err}");
         return ExitCode::FAILURE;
     }

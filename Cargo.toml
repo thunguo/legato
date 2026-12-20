@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/legato-ts-derive",
     "crates/legato-protocol",
+    "crates/legato-client",
     "crates/legato-db",
     "crates/legato-gateway",
     "crates/legato-daemon",
@@ -48,6 +50,7 @@ tokio = { version = "1", features = [
     "net",
     "process",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }
@@ -55,7 +58,9 @@ tokio-tungstenite = "0.28"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 
+legato-ts-derive = { path = "crates/legato-ts-derive" }
 legato-protocol = { path = "crates/legato-protocol" }
+legato-client = { path = "crates/legato-client" }
 legato-db = { path = "crates/legato-db" }
 legato-gateway = { path = "crates/legato-gateway" }
 legato-daemon = { path = "crates/legato-daemon" }

@@ -1,0 +1,260 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use legato_db::Store;
+use legato_gateway::{GatewayHandle, ProviderVault, start_gateway};
+use legato_protocol::PushEvent;
+use rand::RngCore;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::context::{DaemonRuntimeInfo, DaemonState};
+use super::transport::{RpcDispatcher, bind_uds, serve_uds, serve_ws};
+use crate::execution::AgentRegistry;
+use crate::infra::memory_support::agents_md::spawn_agents_md_watcher;
+use crate::infra::{OrchestrationError, OrchestrationStore};
+
+/// Tracks every daemon-owned background task so shutdown is deterministic with zero orphan tasks.
+#[derive(Debug, Default)]
+pub(crate) struct TaskTracker {
+    /// Cooperative tasks that listen to `shutdown_rx` and flush/clean up before exiting.
+    cooperative: Vec<JoinHandle<()>>,
+    /// Best-effort one-shot startup tasks (e.g. live CLI refresh) aborted immediately on shutdown.
+    abort_on_shutdown: Vec<JoinHandle<()>>,
+}
+
+impl TaskTracker {
+    pub(crate) fn track_cooperative(&mut self, handle: JoinHandle<()>) {
+        self.cooperative.push(handle);
+    }
+
+    pub(crate) fn track_abortable(&mut self, handle: JoinHandle<()>) {
+        self.abort_on_shutdown.push(handle);
+    }
+
+    pub(crate) async fn finish_all(&mut self) {
+        for task in self.abort_on_shutdown.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        for task in self.cooperative.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Configuration for starting a `legatod` instance.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub home_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub db_path: PathBuf,
+    /// Optional loopback WebSocket port (`Some(0)` picks an ephemeral port; `None` disables WS).
+    pub ws_port: Option<u16>,
+    /// Allow falling back to deterministic local streaming when external CLIs are absent.
+    pub allow_mock_fallback: bool,
+    /// Execute real local CLI binaries (`claude`, `codex`, `agy`, ...) when ready.
+    pub live_cli_execution: bool,
+    /// Per-chunk streaming pacing for demo/mock adapter (zero in fast tests).
+    pub mock_chunk_delay: Duration,
+}
+
+impl DaemonConfig {
+    /// Default configuration rooted under `LEGATO_HOME` (or `~/.legato-v2`).
+    #[must_use]
+    pub fn default_home() -> Self {
+        let home_dir = legato_client::default_home_dir();
+        let socket_path = home_dir.join("legatod.sock");
+        let db_path = home_dir.join("legato.sqlite3");
+        Self {
+            home_dir,
+            socket_path,
+            db_path,
+            ws_port: None,
+            allow_mock_fallback: true,
+            live_cli_execution: true,
+            mock_chunk_delay: Duration::from_millis(20),
+        }
+    }
+}
+
+/// Handle to a running daemon server instance.
+#[derive(Debug)]
+pub struct DaemonHandle {
+    pub socket_path: PathBuf,
+    pub ws_url: Option<String>,
+    pub ws_token: Option<String>,
+    pub db_path: PathBuf,
+    pub state: Arc<DaemonState>,
+    shutdown_tx: watch::Sender<bool>,
+    gateway: Option<GatewayHandle>,
+    tasks: TaskTracker,
+}
+
+impl DaemonHandle {
+    /// Obtain a clone of the shutdown signal sender so callers (including OS signal handlers)
+    /// can trigger graceful shutdown while awaiting `wait()`.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
+    /// Signal graceful shutdown and run unified idempotent teardown.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.teardown_once().await;
+    }
+
+    /// Wait until shutdown is triggered (e.g. via `daemon.shutdown_for_upgrade`, `SIGINT`, or `SIGTERM`),
+    /// then execute the exact same unified teardown sequence.
+    pub async fn wait(mut self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        if !*rx.borrow() {
+            let _ = rx.wait_for(|v| *v).await;
+        }
+        self.teardown_once().await;
+    }
+
+    /// Single deterministic teardown path shared by `shutdown()` and `wait()`.
+    async fn teardown_once(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.state.auth_flow.cancel_all();
+        self.state.setup_pty.shutdown_all();
+        self.state.mcp_hub.shutdown_all().await;
+        self.tasks.finish_all().await;
+        if let Some(gw) = self.gateway.take() {
+            gw.shutdown().await;
+        }
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("database error: {0}")]
+    Db(#[from] legato_db::DbError),
+    #[error("gateway error: {0}")]
+    Gateway(#[from] legato_gateway::GatewayError),
+    #[error("vault error: {0}")]
+    Vault(#[from] legato_gateway::VaultError),
+    #[error("orchestration error: {0}")]
+    Orchestration(#[from] OrchestrationError),
+    #[error("rpc error: {0}")]
+    Rpc(#[from] legato_protocol::RpcError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Start `legatod` with UDS listener, independent loopback AI gateway, and optional WS listener.
+pub async fn start_server_with_dispatcher(
+    config: DaemonConfig,
+    dispatcher: RpcDispatcher,
+) -> Result<DaemonHandle, ServerError> {
+    std::fs::create_dir_all(&config.home_dir)?;
+    let store = Store::open(&config.db_path)?;
+    let vault = Arc::new(ProviderVault::open(&config.home_dir)?);
+    let orchestration = Arc::new(OrchestrationStore::open(&config.home_dir)?);
+    let gateway = start_gateway(vault).await?;
+    let gateway_rt = Arc::clone(&gateway.runtime);
+
+    let agents = Arc::new(AgentRegistry::discover(
+        config.allow_mock_fallback,
+        config.live_cli_execution,
+        config.mock_chunk_delay,
+        Some(Arc::clone(&gateway_rt)),
+        Some(Arc::clone(&orchestration)),
+    ));
+
+    let uds_listener = bind_uds(&config.socket_path)?;
+
+    let (ws_listener, ws_url, ws_token) = if let Some(port) = config.ws_port {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+        let local_addr = listener.local_addr()?;
+        let token = generate_ws_token();
+        let url = format!("ws://127.0.0.1:{}/ws", local_addr.port());
+        (Some(listener), Some(url), Some(token))
+    } else {
+        (None, None, None)
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let provider_changes = gateway_rt.vault.subscribe_config_changes();
+    let state = DaemonState::new(
+        store,
+        Arc::clone(&agents),
+        gateway_rt,
+        orchestration,
+        DaemonRuntimeInfo {
+            home_dir: config.home_dir.clone(),
+            socket_path: config.socket_path.clone(),
+            ws_url: ws_url.clone(),
+            db_path: config.db_path.clone(),
+        },
+        shutdown_tx.clone(),
+    )?;
+
+    let mut tasks = TaskTracker::default();
+
+    if config.live_cli_execution {
+        let bg_agents = Arc::clone(&agents);
+        let bg_publisher = state.publisher.clone();
+        tasks.track_abortable(tokio::spawn(async move {
+            if let Ok(refreshed) = tokio::task::spawn_blocking(move || bg_agents.refresh()).await {
+                for agent in refreshed {
+                    bg_publisher.emit(PushEvent::AgentStatusChanged(agent));
+                }
+            }
+        }));
+    }
+
+    tasks.track_cooperative(spawn_agents_md_watcher(
+        state.store.clone(),
+        state.publisher.clone(),
+        shutdown_rx.clone(),
+    ));
+    tasks.track_cooperative(tokio::spawn(
+        Arc::clone(&state.small_model).monitor(provider_changes, shutdown_rx.clone()),
+    ));
+
+    {
+        let st = Arc::clone(&state);
+        let disp = Arc::clone(&dispatcher);
+        let sock = config.socket_path.clone();
+        let rx = shutdown_rx.clone();
+        tasks.track_cooperative(tokio::spawn(async move {
+            serve_uds(uds_listener, sock, st, disp, rx).await;
+        }));
+    }
+
+    if let (Some(listener), Some(token)) = (ws_listener, ws_token.clone()) {
+        let st = Arc::clone(&state);
+        let disp = Arc::clone(&dispatcher);
+        let rx = shutdown_rx.clone();
+        tasks.track_cooperative(tokio::spawn(async move {
+            serve_ws(listener, token, st, disp, rx).await;
+        }));
+    }
+
+    Ok(DaemonHandle {
+        socket_path: config.socket_path,
+        ws_url,
+        ws_token,
+        db_path: config.db_path,
+        state,
+        shutdown_tx,
+        gateway: Some(gateway),
+        tasks,
+    })
+}
+
+fn generate_ws_token() -> String {
+    let mut bytes = [0u8; 24];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}

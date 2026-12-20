@@ -1,0 +1,15 @@
+[package]
+name = "legato-client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Lightweight async UDS JSON-RPC 2.0 client, upgrade negotiation, default paths, and pure stdio MCP relay for legatod."
+
+[lints]
+workspace = true
+
+[dependencies]
+legato-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -1,0 +1,247 @@
+pub use crate::infra::attention_bus::{AttentionBus, ExternalDeliveryFn};
+
+use std::sync::Arc;
+
+use legato_db::Store;
+use legato_protocol::{
+    AttentionAskParams, AttentionAskResult, AttentionDecision, AttentionDecisionAction,
+    AttentionItem, AttentionKind, AttentionListParams, AttentionListResult,
+    AttentionMarkReadResult, AttentionResolveParams, AttentionResolveResult, AttentionStatus,
+    FailoverOfferEvent, FuseStrategy, NoteDeliveryMode, PushEvent, RpcError, RunFuseParams,
+    RunHandoffContinueParams,
+};
+
+use crate::execution::engine::RunEngine;
+use crate::services::run::RunService;
+
+/// Application-level Inbox & Attention Bus facade coordinating live waiters,
+/// external delivery targets (`HumanGate`, `FailoverOffer`, `CandidatePick`),
+/// follow-up asks, and summary retries.
+#[derive(Debug, Clone)]
+pub struct AttentionService {
+    bus: Arc<AttentionBus>,
+    store: Store,
+    run_engine: Arc<RunEngine>,
+    run_service: Arc<RunService>,
+}
+
+impl AttentionService {
+    #[must_use]
+    pub fn new(
+        bus: Arc<AttentionBus>,
+        store: Store,
+        run_engine: Arc<RunEngine>,
+        run_service: Arc<RunService>,
+    ) -> Self {
+        Self {
+            bus,
+            store,
+            run_engine,
+            run_service,
+        }
+    }
+
+    pub async fn list(&self, params: AttentionListParams) -> Result<AttentionListResult, RpcError> {
+        let (items, actionable_count, unread_activity_count) = self
+            .store
+            .run_read(move |s| {
+                let items = s.list_attention_items(&params)?;
+                let actionable_count = s.count_actionable_attention()?;
+                let unread_activity_count = s.count_unread_activity()?;
+                Ok((items, actionable_count, unread_activity_count))
+            })
+            .await
+            .map_err(RpcError::from)?;
+        let latest_seq = self.bus.publisher().latest_seq();
+        Ok(AttentionListResult {
+            items,
+            actionable_count,
+            unread_activity_count,
+            latest_seq,
+        })
+    }
+
+    pub async fn get(&self, item_id: &str) -> Result<AttentionItem, RpcError> {
+        let id = item_id.to_owned();
+        self.store
+            .run_read(move |s| s.get_attention_item(&id))
+            .await
+            .map_err(RpcError::from)
+    }
+
+    pub async fn mark_read(
+        &self,
+        item_ids: Vec<String>,
+    ) -> Result<AttentionMarkReadResult, RpcError> {
+        let (updated_count, unread_activity_count, changed) = self
+            .store
+            .run_write(move |s| {
+                let (updated_count, unread_activity_count) = s.mark_attention_read(&item_ids)?;
+                let mut changed = Vec::with_capacity(item_ids.len());
+                for id in &item_ids {
+                    if let Ok(item) = s.get_attention_item(id) {
+                        changed.push(item);
+                    }
+                }
+                Ok((updated_count, unread_activity_count, changed))
+            })
+            .await
+            .map_err(RpcError::from)?;
+        for item in changed {
+            self.bus.publisher().emit(PushEvent::AttentionChanged(item));
+        }
+        Ok(AttentionMarkReadResult {
+            updated_count,
+            unread_activity_count,
+        })
+    }
+
+    pub async fn ask(&self, params: AttentionAskParams) -> Result<AttentionAskResult, RpcError> {
+        self.run_engine.ask_followup(params).await
+    }
+
+    pub async fn retry_summary(&self, item_id: &str) -> Result<AttentionItem, RpcError> {
+        self.run_engine.retry_item_summary(item_id).await
+    }
+
+    pub async fn resolve(
+        self: &Arc<Self>,
+        params: AttentionResolveParams,
+    ) -> Result<AttentionResolveResult, RpcError> {
+        let svc = Arc::clone(self);
+        let external: ExternalDeliveryFn = Box::new(move |item, decision| {
+            let s = Arc::clone(&svc);
+            Box::pin(async move { s.deliver_external(item, decision).await })
+        });
+        let result = self.bus.resolve(params, Some(external)).await?;
+
+        // If delivery succeeded and the user's supplementary note could not be sent inline
+        // with the protocol response, dispatch/queue it as the next user message in the thread.
+        if !result.conflict
+            && !result.idempotent_replay
+            && result.item.status == AttentionStatus::Resolved
+            && let Some(dec) = &result.item.decision
+            && dec.note_delivery == NoteDeliveryMode::QueuedAsNextMessage
+            && let Some(note) = dec.note.as_deref()
+            && !note.trim().is_empty()
+        {
+            self.run_engine
+                .enqueue_supplementary_note(
+                    &result.item.thread_id,
+                    note.to_owned(),
+                    result.item.agent_id.clone(),
+                    None,
+                )
+                .await;
+        }
+        Ok(result)
+    }
+
+    async fn deliver_external(
+        &self,
+        item: AttentionItem,
+        decision: AttentionDecision,
+    ) -> Result<NoteDeliveryMode, String> {
+        let has_note = decision
+            .note
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        match item.kind {
+            AttentionKind::HumanGate => {
+                let run_id = item
+                    .run_id
+                    .as_deref()
+                    .ok_or_else(|| "human_gate missing run_id".to_owned())?;
+                let node_id = item
+                    .node_id
+                    .as_deref()
+                    .or(item.resolver_ref.as_deref())
+                    .ok_or_else(|| "human_gate missing node_id".to_owned())?;
+                let approved = matches!(
+                    decision.action,
+                    AttentionDecisionAction::Allow | AttentionDecisionAction::AllowSimilar
+                );
+                self.run_engine
+                    .resume_reattached_dag_gate(run_id, node_id, approved, decision.note.as_deref())
+                    .await
+                    .map_err(|e| e.detail)?;
+                Ok(if has_note {
+                    NoteDeliveryMode::InlineWithResponse
+                } else {
+                    NoteDeliveryMode::None
+                })
+            }
+            AttentionKind::FailoverOffer => {
+                if matches!(
+                    decision.action,
+                    AttentionDecisionAction::AcceptFailover | AttentionDecisionAction::Allow
+                ) {
+                    let offer: FailoverOfferEvent = serde_json::from_str(&item.evidence_json)
+                        .map_err(|e| format!("invalid failover_offer evidence: {e}"))?;
+                    self.run_engine
+                        .handoff_continue(RunHandoffContinueParams {
+                            run_id: offer.run_id,
+                            target_slot: offer.suggested_slot,
+                        })
+                        .await
+                        .map_err(|e| e.detail)?;
+                }
+                Ok(if has_note {
+                    NoteDeliveryMode::QueuedAsNextMessage
+                } else {
+                    NoteDeliveryMode::None
+                })
+            }
+            AttentionKind::CandidatePick => {
+                if decision.action == AttentionDecisionAction::ChooseCandidate
+                    && let Some(run_id) = item.run_id.as_deref()
+                {
+                    let chosen_node = decision
+                        .chosen_node_id
+                        .clone()
+                        .or_else(|| decision.selected_option_ids.first().cloned());
+                    if let Some(node_id) = chosen_node {
+                        let rid = run_id.to_owned();
+                        let patches = self
+                            .store
+                            .run_read(move |s| s.list_patches_for_run(&rid))
+                            .await
+                            .unwrap_or_default();
+                        if let Some(patch) = patches
+                            .into_iter()
+                            .find(|p| p.node_id.as_deref() == Some(node_id.as_str()))
+                        {
+                            self.run_service
+                                .fuse(RunFuseParams {
+                                    source_run_id: run_id.to_owned(),
+                                    strategy: FuseStrategy::AdoptCandidate,
+                                    adopt_patch_id: Some(patch.id),
+                                    file_picks: Vec::new(),
+                                    synthesizer: None,
+                                    instructions: None,
+                                    apply_immediately: true,
+                                })
+                                .await
+                                .map_err(|e| e.detail)?;
+                        }
+                    }
+                }
+                Ok(if has_note {
+                    NoteDeliveryMode::QueuedAsNextMessage
+                } else {
+                    NoteDeliveryMode::None
+                })
+            }
+            AttentionKind::Permission
+            | AttentionKind::Question
+            | AttentionKind::McpToolApproval
+            | AttentionKind::McpElicitation
+            | AttentionKind::McpSampling => Err(
+                "target execution process is no longer active; cannot deliver decision".to_owned(),
+            ),
+            AttentionKind::RunCompleted | AttentionKind::RunFailed | AttentionKind::HandoffDone => {
+                Err("activity notification does not accept an approval decision".to_owned())
+            }
+        }
+    }
+}

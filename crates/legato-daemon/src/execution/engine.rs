@@ -1,0 +1,585 @@
+mod agent_node;
+mod dag_gate;
+mod dispatch;
+mod followup;
+mod summary;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use legato_db::Store;
+use legato_protocol::{
+    AgentBinding, AgentSelection, ErrorCode, IsolationMode, MessageRole, NodeKind, PermissionMode,
+    PushEvent, RpcError, Run, RunHandoffContinueParams, RunNode, RunShape, RunStartParams,
+    RunStartResult, RunStatus, WorkflowDef, WorkflowNode,
+};
+use tokio::sync::{Mutex, watch};
+
+use crate::execution::AgentRegistry;
+use crate::execution::routing::resolve_auto_route;
+use crate::infra::runtime_contracts::RunCapabilityBridge;
+use crate::infra::{AttentionBus, EventPublisher};
+
+#[derive(Debug, Clone)]
+pub(super) struct QueuedSupplementaryNote {
+    note: String,
+    agent_id: Option<String>,
+    binding: Option<legato_protocol::AgentBinding>,
+}
+
+/// Shared execution-time context threaded through Single / Compare / Discuss / DAG execution.
+#[derive(Debug, Clone)]
+pub(super) struct RunExecutionContext {
+    pub cwd: PathBuf,
+    pub workspace_label: String,
+    pub workspace_id: String,
+    pub references: Vec<legato_protocol::EntityReference>,
+    pub excluded_memory_ids: Vec<String>,
+    pub reasoning_map: HashMap<String, Option<String>>,
+    pub binding_map: HashMap<String, Option<AgentBinding>>,
+    pub cancel_rx: watch::Receiver<bool>,
+}
+
+#[derive(Debug)]
+pub struct RunEngine {
+    pub(super) store: Store,
+    pub(super) agents: Arc<AgentRegistry>,
+    pub(super) home_dir: PathBuf,
+    pub(super) socket_path: PathBuf,
+    pub(super) publisher: EventPublisher,
+    pub(super) attention: Arc<AttentionBus>,
+    pub(super) mcp_hub: Arc<dyn RunCapabilityBridge>,
+    pub(super) active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pending_notes: Mutex<HashMap<String, Vec<QueuedSupplementaryNote>>>,
+    pub(super) run_permissions: Mutex<HashMap<String, PermissionMode>>,
+}
+
+impl RunEngine {
+    #[must_use]
+    pub fn new(
+        store: Store,
+        agents: Arc<AgentRegistry>,
+        home_dir: PathBuf,
+        socket_path: PathBuf,
+        publisher: EventPublisher,
+        attention: Arc<AttentionBus>,
+        mcp_hub: Arc<dyn RunCapabilityBridge>,
+    ) -> Self {
+        Self {
+            store,
+            agents,
+            home_dir,
+            socket_path,
+            publisher,
+            attention,
+            mcp_hub,
+            active_cancels: Mutex::new(HashMap::new()),
+            pending_notes: Mutex::new(HashMap::new()),
+            run_permissions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(super) async fn permission_mode_for_run(
+        &self,
+        run_id: &str,
+        isolation: IsolationMode,
+    ) -> PermissionMode {
+        if isolation == IsolationMode::ReadOnly {
+            return PermissionMode::ReadOnly;
+        }
+        self.run_permissions
+            .lock()
+            .await
+            .get(run_id)
+            .copied()
+            .unwrap_or(PermissionMode::Ask)
+    }
+
+    /// Queue a supplementary user note that could not be carried inline in the protocol response.
+    /// If the thread has no active run, dispatches immediately as the next user message; otherwise
+    /// dispatches automatically as soon as the current run finishes.
+    pub async fn enqueue_supplementary_note(
+        self: &Arc<Self>,
+        thread_id: &str,
+        note: String,
+        agent_id: Option<String>,
+        binding: Option<legato_protocol::AgentBinding>,
+    ) {
+        let trimmed = note.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let tid = thread_id.to_owned();
+        let thread_busy = self
+            .store
+            .run_read(move |s| s.get_thread(&tid))
+            .await
+            .ok()
+            .and_then(|t| t.active_run_id)
+            .is_some();
+        if thread_busy {
+            self.pending_notes
+                .lock()
+                .await
+                .entry(thread_id.to_owned())
+                .or_default()
+                .push(QueuedSupplementaryNote {
+                    note: trimmed,
+                    agent_id,
+                    binding,
+                });
+        } else {
+            self.dispatch_supplementary_note(thread_id.to_owned(), trimmed, agent_id, binding)
+                .await;
+        }
+    }
+
+    fn dispatch_supplementary_note(
+        self: &Arc<Self>,
+        thread_id: String,
+        note: String,
+        agent_id: Option<String>,
+        binding: Option<legato_protocol::AgentBinding>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let engine = Arc::clone(self);
+        Box::pin(async move {
+            let agents = match agent_id {
+                Some(aid) if !aid.trim().is_empty() => vec![AgentSelection {
+                    agent_id: aid,
+                    model: None,
+                    reasoning_effort: None,
+                    role_tag: Some("Supplementary Note".to_owned()),
+                    binding_override: binding,
+                }],
+                _ => Vec::new(),
+            };
+            let _ = engine
+                .start_run(RunStartParams {
+                    thread_id,
+                    prompt: note,
+                    shape: RunShape::Single,
+                    agents,
+                    isolation_mode: IsolationMode::DirectSnapshot,
+                    permission_mode: None,
+                    workflow_yaml: None,
+                    workflow_def_id: None,
+                    references: Vec::new(),
+                    excluded_memory_ids: Vec::new(),
+                })
+                .await;
+        })
+    }
+
+    pub(super) async fn drain_queued_notes_for_thread(self: &Arc<Self>, thread_id: &str) {
+        let queued = self.pending_notes.lock().await.remove(thread_id);
+        let Some(notes) = queued else {
+            return;
+        };
+        if notes.is_empty() {
+            return;
+        }
+        let combined = notes
+            .iter()
+            .map(|n| n.note.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let last = notes.into_iter().last();
+        let (agent_id, binding) = match last {
+            Some(n) => (n.agent_id, n.binding),
+            None => (None, None),
+        };
+        let fut =
+            self.dispatch_supplementary_note(thread_id.to_owned(), combined, agent_id, binding);
+        tokio::spawn(fut);
+    }
+
+    pub async fn active_run_count(&self) -> usize {
+        self.active_cancels.lock().await.len()
+    }
+
+    pub fn emit(&self, event: PushEvent) {
+        self.publisher.emit(event);
+    }
+
+    pub(super) fn thread_context_meta(&self, thread_id: &str) -> (String, String, String) {
+        if let Ok(thread) = self.store.get_thread(thread_id) {
+            let ws_name = self
+                .store
+                .get_workspace(&thread.workspace_id)
+                .map(|w| w.name)
+                .unwrap_or_else(|_| thread.workspace_id.clone());
+            (thread.workspace_id, ws_name, thread.title)
+        } else {
+            (
+                "unknown".to_owned(),
+                "Workspace".to_owned(),
+                "Session".to_owned(),
+            )
+        }
+    }
+
+    /// Cancel an active run if it is still running.
+    pub async fn cancel_run(&self, run_id: &str) -> Result<RunStatus, RpcError> {
+        let cancel_tx = self.active_cancels.lock().await.get(run_id).cloned();
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(true);
+            let rid = run_id.to_owned();
+            let updated = self
+                .store
+                .run_write(move |s| {
+                    s.update_run_status(&rid, RunStatus::Cancelled, None, None, None)
+                })
+                .await
+                .map_err(RpcError::from)?;
+            self.emit(PushEvent::RunUpdated(updated.clone()));
+            return Ok(updated.status);
+        }
+        let rid = run_id.to_owned();
+        let existing = self
+            .store
+            .run_read(move |s| s.get_run(&rid))
+            .await
+            .map_err(RpcError::from)?;
+        Ok(existing.status)
+    }
+
+    /// Wait up to `grace` for all running tasks to settle (used by `daemon.shutdown_for_upgrade`).
+    pub async fn drain(&self, grace: Duration) -> usize {
+        let initial = self.active_run_count().await;
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.active_run_count().await > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        initial
+    }
+
+    /// Start a polymorphic Run (`single | discuss | compare | dag`) and stream real-time push events.
+    pub async fn start_run(
+        self: &Arc<Self>,
+        params: RunStartParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let tid_lookup = params.thread_id.clone();
+        let (thread, workspace) = self
+            .store
+            .run_read(move |s| {
+                let thread = s.get_thread(&tid_lookup)?;
+                let workspace = s.get_workspace(&thread.workspace_id)?;
+                Ok((thread, workspace))
+            })
+            .await
+            .map_err(RpcError::from)?;
+        let cwd = PathBuf::from(&workspace.root_path);
+
+        let parsed_dag = if params.shape == RunShape::Dag {
+            let yaml = params.workflow_yaml.as_deref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::WorkflowInvalid,
+                    "shape 'dag' requires workflow_yaml",
+                )
+            })?;
+            let def = WorkflowDef::from_yaml(yaml)?;
+            let validation = def.validate();
+            if !validation.valid {
+                let first_code = validation
+                    .issues
+                    .first()
+                    .map_or(ErrorCode::WorkflowInvalid, |i| i.code);
+                let detail = validation
+                    .issues
+                    .iter()
+                    .map(|i| i.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(RpcError::new(first_code, detail));
+            }
+            Some((def, validation.topological_order))
+        } else {
+            None
+        };
+
+        let selections = resolve_agent_selections(
+            &self.agents,
+            &params.agents,
+            &params.prompt,
+            params.isolation_mode,
+        );
+
+        let thread_id_for_db = thread.id.clone();
+        let prompt_for_db = params.prompt.clone();
+        let shape_for_db = params.shape;
+        let isolation_for_db = params.isolation_mode;
+        let workflow_def_id_for_db = params.workflow_def_id.clone();
+        let selections_for_db = selections.clone();
+        let (user_msg, run, updated_thread, nodes) = self
+            .store
+            .run_write(move |s| {
+                let primary_agent = selections_for_db.first().map(|sel| sel.agent_id.as_str());
+                let user_msg = s.append_message(
+                    &thread_id_for_db,
+                    None,
+                    None,
+                    MessageRole::User,
+                    None,
+                    &prompt_for_db,
+                )?;
+                let run = s.create_run(
+                    &thread_id_for_db,
+                    shape_for_db,
+                    isolation_for_db,
+                    &prompt_for_db,
+                    primary_agent,
+                    workflow_def_id_for_db.as_deref(),
+                )?;
+                let updated_thread = s.set_thread_active_run(&thread_id_for_db, Some(&run.id))?;
+                let nodes = materialize_nodes(
+                    s,
+                    &run,
+                    &prompt_for_db,
+                    &selections_for_db,
+                    parsed_dag.as_ref(),
+                )?;
+                Ok((user_msg, run, updated_thread, nodes))
+            })
+            .await
+            .map_err(RpcError::from)?;
+        self.emit(PushEvent::MessageCreated(user_msg));
+        self.emit(PushEvent::ThreadUpdated(updated_thread));
+        self.emit(PushEvent::RunUpdated(run.clone()));
+        for node in &nodes {
+            self.emit(PushEvent::RunNodeUpdated(node.clone()));
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .await
+            .insert(run.id.clone(), cancel_tx);
+        let eff_perm = if run.isolation_mode == IsolationMode::ReadOnly {
+            PermissionMode::ReadOnly
+        } else {
+            params.permission_mode.unwrap_or(PermissionMode::Ask)
+        };
+        self.run_permissions
+            .lock()
+            .await
+            .insert(run.id.clone(), eff_perm);
+
+        let engine = Arc::clone(self);
+        let run_clone = run.clone();
+        let nodes_clone = nodes.clone();
+        let workspace_label = workspace.name.clone();
+        let workspace_id = thread.workspace_id.clone();
+        let references = params.references;
+        let excluded_memory_ids = params.excluded_memory_ids;
+        let reasoning_map: HashMap<String, Option<String>> = selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.reasoning_effort.clone()))
+            .collect();
+        let binding_map: HashMap<String, Option<AgentBinding>> = selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.binding_override.clone()))
+            .collect();
+
+        let ctx = RunExecutionContext {
+            cwd,
+            workspace_label,
+            workspace_id,
+            references,
+            excluded_memory_ids,
+            reasoning_map,
+            binding_map,
+            cancel_rx,
+        };
+        tokio::spawn(async move {
+            engine.execute_run_task(run_clone, nodes_clone, ctx).await;
+        });
+
+        Ok(RunStartResult { run, nodes })
+    }
+
+    /// Execute a 1-click mid-write failover continuation from a previously failed run onto
+    /// `params.target_slot`, preserving workspace diff and context via Live Context Spine.
+    pub async fn handoff_continue(
+        self: &Arc<Self>,
+        params: RunHandoffContinueParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let rid = params.run_id.clone();
+        let prev_run = self
+            .store
+            .run_read(move |s| s.get_run(&rid))
+            .await
+            .map_err(RpcError::from)?;
+        let continuation_prompt = format!(
+            "Continue the previous task that was interrupted due to quota/rate limits. \
+             Inspect any existing modifications in the current workspace diff and finish cleanly without duplicating completed work:\n\n{}",
+            prev_run.prompt
+        );
+        self.start_run(RunStartParams {
+            thread_id: prev_run.thread_id,
+            prompt: continuation_prompt,
+            shape: RunShape::Single,
+            agents: vec![AgentSelection {
+                agent_id: params.target_slot.agent_id,
+                model: params.target_slot.model,
+                reasoning_effort: None,
+                role_tag: Some("Failover Continuation".to_owned()),
+                binding_override: Some(params.target_slot.binding),
+            }],
+            isolation_mode: prev_run.isolation_mode,
+            permission_mode: None,
+            workflow_yaml: None,
+            workflow_def_id: None,
+            references: Vec::new(),
+            excluded_memory_ids: Vec::new(),
+        })
+        .await
+    }
+}
+
+fn materialize_nodes(
+    store: &Store,
+    run: &Run,
+    prompt: &str,
+    selections: &[AgentSelection],
+    parsed_dag: Option<&(WorkflowDef, Vec<String>)>,
+) -> legato_db::DbResult<Vec<RunNode>> {
+    let mut nodes = Vec::new();
+    match run.shape {
+        RunShape::Single => {
+            let sel = &selections[0];
+            let node = store.create_run_node(
+                &run.id,
+                "answer",
+                NodeKind::Agent,
+                &format!("Agent · {}", sel.agent_id),
+                Some(&sel.agent_id),
+                sel.model.as_deref(),
+                &[],
+                Some(prompt),
+            )?;
+            nodes.push(node);
+        }
+        RunShape::Compare => {
+            for (idx, sel) in selections.iter().enumerate() {
+                let key = format!("candidate_{}", idx + 1);
+                let role_suffix = sel
+                    .role_tag
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                let node = store.create_run_node(
+                    &run.id,
+                    &key,
+                    NodeKind::Agent,
+                    &format!("Candidate {} · {}{role_suffix}", idx + 1, sel.agent_id),
+                    Some(&sel.agent_id),
+                    sel.model.as_deref(),
+                    &[],
+                    Some(prompt),
+                )?;
+                nodes.push(node);
+            }
+        }
+        RunShape::Discuss => {
+            let mut perspective_keys = Vec::new();
+            for (idx, sel) in selections.iter().enumerate() {
+                let key = format!("perspective_{}", idx + 1);
+                perspective_keys.push(key.clone());
+                let role_suffix = sel
+                    .role_tag
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                let node = store.create_run_node(
+                    &run.id,
+                    &key,
+                    NodeKind::Agent,
+                    &format!("Perspective {} · {}{role_suffix}", idx + 1, sel.agent_id),
+                    Some(&sel.agent_id),
+                    sel.model.as_deref(),
+                    &[],
+                    Some(prompt),
+                )?;
+                nodes.push(node);
+            }
+            let chair = &selections[0];
+            let synth = store.create_run_node(
+                &run.id,
+                "synthesis",
+                NodeKind::Agent,
+                &format!("Synthesis · {}", chair.agent_id),
+                Some(&chair.agent_id),
+                chair.model.as_deref(),
+                &perspective_keys,
+                Some(prompt),
+            )?;
+            nodes.push(synth);
+        }
+        RunShape::Dag => {
+            if let Some((def, topo_order)) = parsed_dag {
+                let by_id: HashMap<&str, &WorkflowNode> =
+                    def.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+                for node_id in topo_order {
+                    if let Some(wf_node) = by_id.get(node_id.as_str()) {
+                        let label = wf_node.label.clone().unwrap_or_else(|| wf_node.id.clone());
+                        let input_text = match wf_node.kind {
+                            NodeKind::Agent => wf_node.prompt.as_deref(),
+                            NodeKind::Command => wf_node.command.as_deref(),
+                            NodeKind::Gate => wf_node.gate_prompt.as_deref(),
+                        };
+                        let node = store.create_run_node(
+                            &run.id,
+                            &wf_node.id,
+                            wf_node.kind,
+                            &label,
+                            wf_node.agent.as_deref(),
+                            wf_node.model.as_deref(),
+                            &wf_node.deps,
+                            input_text,
+                        )?;
+                        nodes.push(node);
+                    }
+                }
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+fn resolve_agent_selections(
+    agents: &AgentRegistry,
+    input: &[AgentSelection],
+    prompt: &str,
+    isolation_mode: IsolationMode,
+) -> Vec<AgentSelection> {
+    if input.is_empty() {
+        let decision = resolve_auto_route(agents, prompt, isolation_mode);
+        return vec![AgentSelection {
+            agent_id: decision.slot.agent_id,
+            model: decision.slot.model,
+            reasoning_effort: None,
+            role_tag: Some(decision.reason),
+            binding_override: Some(decision.slot.binding),
+        }];
+    }
+    input
+        .iter()
+        .take(4)
+        .map(|sel| {
+            if sel.agent_id.eq_ignore_ascii_case("auto") {
+                let decision = resolve_auto_route(agents, prompt, isolation_mode);
+                AgentSelection {
+                    agent_id: decision.slot.agent_id,
+                    model: sel.model.clone().or(decision.slot.model),
+                    reasoning_effort: sel.reasoning_effort.clone(),
+                    role_tag: sel.role_tag.clone().or(Some(decision.reason)),
+                    binding_override: sel.binding_override.clone().or(Some(decision.slot.binding)),
+                }
+            } else {
+                sel.clone()
+            }
+        })
+        .collect()
+}

@@ -1,0 +1,366 @@
+use std::collections::BTreeMap;
+
+use legato_ts_derive::TsExport;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAvailability {
+    Ready,
+    MissingCli,
+    NeedsAuth,
+    #[default]
+    Unknown,
+    Mock,
+}
+
+/// Explicitly declared adapter capabilities so UI degrades cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+pub struct AgentCapabilities {
+    pub streaming: bool,
+    pub native_session_resume: bool,
+    pub tool_permissions: bool,
+    pub structured_diff: bool,
+    pub vision: bool,
+    pub cost_reporting: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupAction {
+    Install,
+    Login,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStage {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Streaming setup progress for Magpie-style in-app CLI install and OAuth login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct SetupEvent {
+    pub agent_id: String,
+    pub action: SetupAction,
+    pub stage: SetupStage,
+    pub line: String,
+    pub auth_url: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+/// One dynamically discovered model offered by a local CLI agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethodKind {
+    OauthBrowser,
+    DeviceCode,
+    ApiKey,
+    InteractivePty,
+}
+
+/// One structured authentication method advertised by a CLI (ACP `authMethods`, Codex login, Claude auth).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AuthMethodInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub kind: AuthMethodKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayWireProtocol {
+    Anthropic,
+    #[serde(rename = "openai_chat")]
+    OpenAiChat,
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderHealthState {
+    Healthy,
+    CoolingDown,
+    CircuitOpen,
+    AuthInvalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    #[default]
+    PriorityOrder,
+    RoundRobin,
+    LeastLatency,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ProviderPresetInfo {
+    pub id: String,
+    pub name: String,
+    pub protocol: GatewayWireProtocol,
+    pub base_url: String,
+    pub default_models: Vec<String>,
+    pub docs_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ProviderConfigView {
+    pub id: String,
+    pub name: String,
+    pub preset_id: Option<String>,
+    pub protocol: GatewayWireProtocol,
+    pub base_url: String,
+    pub enabled: bool,
+    pub has_api_key: bool,
+    pub api_key_masked: Option<String>,
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ProviderHealthInfo {
+    pub provider_id: String,
+    pub host: String,
+    pub state: ProviderHealthState,
+    pub cooldown_remaining_secs: u64,
+    pub consecutive_failures: u32,
+    pub ewma_ttfb_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RoutingMemberInfo {
+    pub provider_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RoutingGroupInfo {
+    pub id: String,
+    pub name: String,
+    pub strategy: RoutingStrategy,
+    pub members: Vec<RoutingMemberInfo>,
+}
+
+/// Zero-pollution per-agent execution source inside Legato.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AgentBinding {
+    #[default]
+    NativeOfficial,
+    LegatoGateway {
+        target_id: String,
+        #[serde(default)]
+        default_model: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct GatewayStatus {
+    pub running: bool,
+    pub listen_url: String,
+    pub port: u16,
+    pub provider_count: usize,
+    pub enabled_provider_count: usize,
+    pub routing_group_count: usize,
+    pub health: Vec<ProviderHealthInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAuthStage {
+    Starting,
+    AwaitingBrowser,
+    AwaitingDeviceCode,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Real-time structured authentication progress event pushed from `legatod`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AgentAuthEvent {
+    pub agent_id: String,
+    pub method_id: String,
+    pub stage: AgentAuthStage,
+    pub message: String,
+    pub auth_url: Option<String>,
+    pub device_code: Option<String>,
+    pub verification_uri: Option<String>,
+}
+
+/// Real-time raw terminal chunk from an embedded setup/login mini-PTY session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct SetupPtyOutputEvent {
+    pub session_id: String,
+    pub agent_id: String,
+    pub chunk: String,
+    pub exited: bool,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AgentInfo {
+    pub id: String,
+    pub display_name: String,
+    pub binary_name: String,
+    pub availability: AgentAvailability,
+    pub version: Option<String>,
+    pub auth_source: Option<String>,
+    pub default_model: Option<String>,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub model_catalog: Vec<ModelInfo>,
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub auth_methods: Vec<AuthMethodInfo>,
+    #[serde(default)]
+    pub active_binding: Option<AgentBinding>,
+    pub capabilities: AgentCapabilities,
+    pub install_hint: Option<String>,
+    pub login_hint: Option<String>,
+    pub diagnostics: Option<String>,
+}
+
+/// Policy controlling automatic vs confirmation-gated cross-subscription failover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum FailoverPolicyMode {
+    #[default]
+    SmartTiered,
+    AlwaysAuto,
+    ManualOnly,
+}
+
+/// Structured execution failure classification for CLI harnesses and official subscriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionFailureKind {
+    QuotaExhausted,
+    RateLimited,
+    AuthRequired,
+    Unavailable,
+    Other,
+}
+
+/// Unified execution slot pairing a harness (`agent_id`) with its compute source
+/// (official subscription or a specific Legato Gateway provider / routing pool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ExecutionSlot {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub agent_id: String,
+    pub binding: AgentBinding,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_slot_enabled")]
+    pub enabled: bool,
+}
+
+const fn default_slot_enabled() -> bool {
+    true
+}
+
+/// Prompt/access auto-routing rule mapping matching tasks to a target `ExecutionSlot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AutoRouteRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub access_filter: Option<String>,
+    pub target: ExecutionSlot,
+    #[serde(default = "default_slot_enabled")]
+    pub enabled: bool,
+}
+
+/// Unified daemon-persisted Auto-Routing + Cross-Subscription Failover configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
+pub struct AutoRoutingConfig {
+    #[serde(default)]
+    pub default_slot: Option<ExecutionSlot>,
+    #[serde(default)]
+    pub rules: Vec<AutoRouteRule>,
+    #[serde(default)]
+    pub failover_chain: Vec<ExecutionSlot>,
+    #[serde(default)]
+    pub failover_policy: FailoverPolicyMode,
+}
+
+/// Live cooldown snapshot for one execution slot (`agent_id::native_official` or `agent_id::gateway::<target>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct SlotCooldownInfo {
+    pub slot_key: String,
+    pub state: ProviderHealthState,
+    pub failure_kind: Option<ExecutionFailureKind>,
+    pub cooldown_remaining_secs: u64,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+}
+
+/// Live localhost probe result for Ollama / LM Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct LocalEngineInfo {
+    pub preset_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub protocol: GatewayWireProtocol,
+    pub running: bool,
+    pub latency_ms: u64,
+    pub models: Vec<String>,
+}
+
+/// Result of resolving an `"auto"` run against rules, default slot, and live cooldowns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AutoRouteDecision {
+    pub slot: ExecutionSlot,
+    pub reason: String,
+    pub matched_rule_name: Option<String>,
+    pub skipped_cooling_slots: Vec<String>,
+    pub fallback_chain: Vec<ExecutionSlot>,
+}
+
+/// Server push event emitted when SmartTiered (mid-write) or ManualOnly pauses a failed run
+/// and offers a 1-click Live Context Spine handoff to the next healthy slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct FailoverOfferEvent {
+    pub run_id: String,
+    pub node_id: String,
+    pub thread_id: String,
+    pub from_slot: ExecutionSlot,
+    pub suggested_slot: ExecutionSlot,
+    pub failure_kind: ExecutionFailureKind,
+    pub reason: String,
+    pub changed_files_count: usize,
+    pub prompt: String,
+    pub created_at: i64,
+}

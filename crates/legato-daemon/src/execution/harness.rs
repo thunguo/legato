@@ -1,0 +1,11 @@
+mod adapters;
+mod discovery;
+pub mod injection;
+pub mod registry;
+pub mod subprocess;
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::infra::harness_specs::{ALL_HARNESSES, HarnessSpec, find_harness};
+pub use registry::{AgentRegistry, extract_https_url, run_setup_command_streaming};

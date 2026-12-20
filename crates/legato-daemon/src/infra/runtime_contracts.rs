@@ -1,0 +1,81 @@
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use legato_protocol::McpTransportKind;
+use tokio::sync::Mutex;
+
+/// Shared thread/run-scoped `(server_id, tool_name)` approval grants carried across failover.
+pub type ToolGrantSet = Arc<Mutex<HashSet<(String, String)>>>;
+
+/// Direct-mode MCP server descriptor (used only as explicit per-server exception when
+/// `direct_mode == true`; secrets are resolved strictly for this single process injection).
+#[derive(Debug, Clone)]
+pub struct DirectMcpSpec {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub transport: McpTransportKind,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Process-scoped MCP injection descriptor attached to a single `AdapterRunRequest`.
+#[derive(Debug, Clone)]
+pub struct McpRunInjection {
+    pub run_token: String,
+    pub hub_server_name: String,
+    pub hub_command: String,
+    pub hub_args: Vec<String>,
+    pub direct_servers: Vec<DirectMcpSpec>,
+    pub strict_mode: bool,
+    pub deduped_native_names: Vec<String>,
+    /// Compact progressive-disclosure Skills system prompt (names + 1-line summaries ONLY).
+    pub skill_prompt_section: Option<String>,
+}
+
+/// Metadata passed by `RunEngine` when registering an active run with the Capability Hub.
+#[derive(Debug, Clone)]
+pub struct RunMcpRegistration {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workspace_root: PathBuf,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub slot_key: Option<String>,
+    pub slot_label: Option<String>,
+    pub original_input: String,
+    pub gateway_target_id: Option<String>,
+    pub gateway_model: Option<String>,
+    pub socket_path: PathBuf,
+    pub hub_binary_override: Option<PathBuf>,
+    pub user_home_override: Option<PathBuf>,
+    /// Optional carried-over session grants from a previous slot during failover handoff.
+    pub carry_over_grants: Option<ToolGrantSet>,
+}
+
+/// Decoupled capability-injection bridge invoked by `execution::engine::RunEngine` so the
+/// execution layer has zero direct compile-time dependency on `capabilities::mcp::McpHub`.
+pub trait RunCapabilityBridge: Send + Sync + std::fmt::Debug {
+    fn prepare_run_injection(
+        &self,
+        reg: RunMcpRegistration,
+    ) -> Pin<Box<dyn Future<Output = McpRunInjection> + Send + '_>>;
+
+    fn grants_for_run(
+        &self,
+        run_token: &str,
+    ) -> Pin<Box<dyn Future<Output = Option<ToolGrantSet>> + Send + '_>>;
+
+    fn release_run_session(&self, run_token: &str)
+    -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}

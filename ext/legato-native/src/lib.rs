@@ -37,8 +37,8 @@ mod desktop {
     use std::sync::{Arc, OnceLock};
 
     use futures_channel::oneshot;
-    use legato_daemon::client::UpgradeNegotiation;
-    use legato_daemon::{DaemonClient, DaemonConfig, DaemonHandle, start_server};
+    use legato_client::{DaemonClient, UpgradeNegotiation};
+    use legato_daemon::{DaemonConfig, DaemonHandle, start_server};
     use legato_protocol::{ErrorCode, PushEvent, RpcError};
     use serde_json::{Value, json};
     use tokio::runtime::Runtime;
@@ -49,10 +49,25 @@ mod desktop {
 
     type PushReceiver = Arc<Mutex<broadcast::Receiver<(u64, PushEvent)>>>;
 
+    pub(super) struct ConnectionSlot {
+        init_lock: Mutex<()>,
+        pub(super) client: Mutex<Option<DaemonClient>>,
+        pub(super) embedded: Mutex<Option<DaemonHandle>>,
+    }
+
+    impl ConnectionSlot {
+        pub(super) fn new() -> Self {
+            Self {
+                init_lock: Mutex::new(()),
+                client: Mutex::new(None),
+                embedded: Mutex::new(None),
+            }
+        }
+    }
+
     struct BridgeState {
         runtime: Runtime,
-        client: Mutex<Option<DaemonClient>>,
-        embedded: Mutex<Option<DaemonHandle>>,
+        conn: ConnectionSlot,
         subscriptions: Mutex<HashMap<String, PushReceiver>>,
     }
 
@@ -67,8 +82,7 @@ mod desktop {
                 .map(|runtime| {
                     Arc::new(BridgeState {
                         runtime,
-                        client: Mutex::new(None),
-                        embedded: Mutex::new(None),
+                        conn: ConnectionSlot::new(),
                         subscriptions: Mutex::new(HashMap::new()),
                     })
                 })
@@ -81,14 +95,26 @@ mod desktop {
     }
 
     async fn ensure_client(st: &BridgeState) -> Result<DaemonClient, RpcError> {
-        {
-            let guard = st.client.lock().await;
-            if let Some(existing) = guard.as_ref() {
-                return Ok(existing.clone());
-            }
+        let config = DaemonConfig::default_home();
+        ensure_client_with_config(&st.conn, &config).await
+    }
+
+    pub(super) async fn ensure_client_with_config(
+        conn: &ConnectionSlot,
+        config: &DaemonConfig,
+    ) -> Result<DaemonClient, RpcError> {
+        // Fast path: already connected.
+        if let Some(existing) = conn.client.lock().await.as_ref() {
+            return Ok(existing.clone());
         }
 
-        let config = DaemonConfig::default_home();
+        // Serialize cold-start connect / upgrade negotiation / embedded boot so concurrent
+        // startup RPCs never race to double-connect or double-spawn `legatod`.
+        let _init_guard = conn.init_lock.lock().await;
+        if let Some(existing) = conn.client.lock().await.as_ref() {
+            return Ok(existing.clone());
+        }
+
         let expected_version = legato_daemon::DAEMON_VERSION;
 
         let client = match DaemonClient::connect(&config.socket_path).await {
@@ -102,7 +128,7 @@ mod desktop {
             {
                 UpgradeNegotiation::Ready(_) => existing,
                 UpgradeNegotiation::DrainedForRestart { .. } => {
-                    let mut emb_guard = st.embedded.lock().await;
+                    let mut emb_guard = conn.embedded.lock().await;
                     let handle = start_server(config.clone()).await.map_err(|err| {
                         RpcError::new(ErrorCode::DaemonUnavailable, err.to_string())
                     })?;
@@ -115,7 +141,7 @@ mod desktop {
             Err(_) => {
                 // Start an in-process legatod server listening on the standard UDS socket
                 // so desktop UI always boots cleanly without manual daemon setup.
-                let mut emb_guard = st.embedded.lock().await;
+                let mut emb_guard = conn.embedded.lock().await;
                 if emb_guard.is_none() {
                     let handle = start_server(config.clone()).await.map_err(|err| {
                         RpcError::new(ErrorCode::DaemonUnavailable, err.to_string())
@@ -128,7 +154,7 @@ mod desktop {
             }
         };
 
-        let mut guard = st.client.lock().await;
+        let mut guard = conn.client.lock().await;
         *guard = Some(client.clone());
         Ok(client)
     }
@@ -162,7 +188,7 @@ mod desktop {
                     Ok(v) => encode_ok(v),
                     Err(err) => {
                         if err.code == ErrorCode::DaemonUnavailable {
-                            *st.client.lock().await = None;
+                            *st.conn.client.lock().await = None;
                         }
                         encode_err(err)
                     }
@@ -312,6 +338,9 @@ mod desktop {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;
 
 #[module]
 impl Daemon {

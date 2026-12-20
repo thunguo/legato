@@ -1,0 +1,436 @@
+use legato_protocol::{IsolationMode, NodeKind, NodeStatus, Run, RunNode, RunShape, RunStatus};
+use rusqlite::{OptionalExtension, Row, params};
+
+use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
+use crate::error::{DbError, DbResult};
+use crate::pool::Store;
+
+impl Store {
+    pub fn create_run(
+        &self,
+        thread_id: &str,
+        shape: RunShape,
+        isolation_mode: IsolationMode,
+        prompt: &str,
+        primary_agent_id: Option<&str>,
+        workflow_def_id: Option<&str>,
+    ) -> DbResult<Run> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let run = Run {
+                id: new_id("run"),
+                thread_id: thread_id.to_owned(),
+                shape,
+                status: RunStatus::Queued,
+                isolation_mode,
+                prompt: prompt.to_owned(),
+                primary_agent_id: primary_agent_id.map(str::to_owned),
+                workflow_def_id: workflow_def_id.map(str::to_owned),
+                base_snapshot_id: None,
+                summary_md: None,
+                error_code: None,
+                error_detail: None,
+                started_at: None,
+                finished_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            conn.execute(
+                "INSERT INTO runs (
+                    id, thread_id, shape, status, isolation_mode, prompt,
+                    primary_agent_id, workflow_def_id, base_snapshot_id,
+                    summary_md, error_code, error_detail,
+                    started_at, finished_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, NULL, NULL, NULL, ?9, ?10)",
+                params![
+                    run.id,
+                    run.thread_id,
+                    enum_to_str(&run.shape)?,
+                    enum_to_str(&run.status)?,
+                    enum_to_str(&run.isolation_mode)?,
+                    run.prompt,
+                    run.primary_agent_id,
+                    run.workflow_def_id,
+                    run.created_at,
+                    run.updated_at,
+                ],
+            )?;
+            Ok(run)
+        })
+    }
+
+    pub fn get_run(&self, run_id: &str) -> DbResult<Run> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, thread_id, shape, status, isolation_mode, prompt,
+                        primary_agent_id, workflow_def_id, base_snapshot_id,
+                        summary_md, error_code, error_detail,
+                        started_at, finished_at, created_at, updated_at
+                 FROM runs WHERE id = ?1",
+                params![run_id],
+                map_run,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("run {run_id}")))
+        })
+    }
+
+    pub fn list_runs(&self, thread_id: &str) -> DbResult<Vec<Run>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, shape, status, isolation_mode, prompt,
+                        primary_agent_id, workflow_def_id, base_snapshot_id,
+                        summary_md, error_code, error_detail,
+                        started_at, finished_at, created_at, updated_at
+                 FROM runs WHERE thread_id = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id], map_run)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn update_run_status(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        summary_md: Option<&str>,
+        error_code: Option<&str>,
+        error_detail: Option<&str>,
+    ) -> DbResult<Run> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let started_at = matches!(status, RunStatus::Running).then_some(now);
+            let finished_at = matches!(
+                status,
+                RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
+            )
+            .then_some(now);
+            let changed = conn.execute(
+                "UPDATE runs
+                 SET status = ?1,
+                     summary_md = COALESCE(?2, summary_md),
+                     error_code = COALESCE(?3, error_code),
+                     error_detail = COALESCE(?4, error_detail),
+                     started_at = COALESCE(started_at, ?5),
+                     finished_at = COALESCE(?6, finished_at),
+                     updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    enum_to_str(&status)?,
+                    summary_md,
+                    error_code,
+                    error_detail,
+                    started_at,
+                    finished_at,
+                    now,
+                    run_id,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("run {run_id}")));
+            }
+            Ok(())
+        })?;
+        self.get_run(run_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_run_node(
+        &self,
+        run_id: &str,
+        node_key: &str,
+        kind: NodeKind,
+        label: &str,
+        agent_id: Option<&str>,
+        model: Option<&str>,
+        deps: &[String],
+        input_text: Option<&str>,
+    ) -> DbResult<RunNode> {
+        self.with_write(|conn| {
+            let node = RunNode {
+                id: new_id("node"),
+                run_id: run_id.to_owned(),
+                node_key: node_key.to_owned(),
+                kind,
+                label: label.to_owned(),
+                agent_id: agent_id.map(str::to_owned),
+                model: model.map(str::to_owned),
+                status: NodeStatus::Pending,
+                deps: deps.to_vec(),
+                worktree_path: None,
+                input_text: input_text.map(str::to_owned),
+                output_md: String::new(),
+                exit_code: None,
+                tokens_in: 0,
+                tokens_out: 0,
+                cost_usd: 0.0,
+                error_code: None,
+                started_at: None,
+                finished_at: None,
+            };
+            let deps_json = serde_json::to_string(&node.deps)?;
+            conn.execute(
+                "INSERT INTO run_nodes (
+                    id, run_id, node_key, kind, label, agent_id, model, status,
+                    deps_json, worktree_path, input_text, output_md, exit_code,
+                    tokens_in, tokens_out, cost_usd, error_code, started_at, finished_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, '', NULL, 0, 0, 0.0, NULL, NULL, NULL)",
+                params![
+                    node.id,
+                    node.run_id,
+                    node.node_key,
+                    enum_to_str(&node.kind)?,
+                    node.label,
+                    node.agent_id,
+                    node.model,
+                    enum_to_str(&node.status)?,
+                    deps_json,
+                    node.input_text,
+                ],
+            )?;
+            Ok(node)
+        })
+    }
+
+    pub fn get_run_node(&self, node_id: &str) -> DbResult<RunNode> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, run_id, node_key, kind, label, agent_id, model, status,
+                        deps_json, worktree_path, input_text, output_md, exit_code,
+                        tokens_in, tokens_out, cost_usd, error_code, started_at, finished_at
+                 FROM run_nodes WHERE id = ?1",
+                params![node_id],
+                map_run_node,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("run_node {node_id}")))
+        })
+    }
+
+    pub fn list_run_nodes_for_run(&self, run_id: &str) -> DbResult<Vec<RunNode>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, node_key, kind, label, agent_id, model, status,
+                        deps_json, worktree_path, input_text, output_md, exit_code,
+                        tokens_in, tokens_out, cost_usd, error_code, started_at, finished_at
+                 FROM run_nodes WHERE run_id = ?1 ORDER BY rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id], map_run_node)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_run_nodes_for_thread(&self, thread_id: &str) -> DbResult<Vec<RunNode>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT n.id, n.run_id, n.node_key, n.kind, n.label, n.agent_id, n.model, n.status,
+                        n.deps_json, n.worktree_path, n.input_text, n.output_md, n.exit_code,
+                        n.tokens_in, n.tokens_out, n.cost_usd, n.error_code, n.started_at, n.finished_at
+                 FROM run_nodes n
+                 JOIN runs r ON r.id = n.run_id
+                 WHERE r.thread_id = ?1
+                 ORDER BY n.rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id], map_run_node)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn update_run_node_worktree(
+        &self,
+        node_id: &str,
+        worktree_path: &str,
+    ) -> DbResult<RunNode> {
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE run_nodes SET worktree_path = ?1 WHERE id = ?2",
+                params![worktree_path, node_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("run_node {node_id}")));
+            }
+            Ok(())
+        })?;
+        self.get_run_node(node_id)
+    }
+
+    pub fn update_run_node(
+        &self,
+        node_id: &str,
+        status: NodeStatus,
+        output_md: Option<&str>,
+        exit_code: Option<i32>,
+        tokens_in: Option<i64>,
+        tokens_out: Option<i64>,
+        error_code: Option<&str>,
+    ) -> DbResult<RunNode> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let started_at = matches!(status, NodeStatus::Running).then_some(now);
+            let finished_at = matches!(
+                status,
+                NodeStatus::Succeeded
+                    | NodeStatus::Failed
+                    | NodeStatus::Skipped
+                    | NodeStatus::Cancelled
+            )
+            .then_some(now);
+            let changed = conn.execute(
+                "UPDATE run_nodes
+                 SET status = ?1,
+                     output_md = COALESCE(?2, output_md),
+                     exit_code = COALESCE(?3, exit_code),
+                     tokens_in = COALESCE(?4, tokens_in),
+                     tokens_out = COALESCE(?5, tokens_out),
+                     error_code = COALESCE(?6, error_code),
+                     started_at = COALESCE(started_at, ?7),
+                     finished_at = COALESCE(?8, finished_at)
+                 WHERE id = ?9",
+                params![
+                    enum_to_str(&status)?,
+                    output_md,
+                    exit_code,
+                    tokens_in,
+                    tokens_out,
+                    error_code,
+                    started_at,
+                    finished_at,
+                    node_id,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("run_node {node_id}")));
+            }
+            Ok(())
+        })?;
+        self.get_run_node(node_id)
+    }
+
+    pub fn update_run_base_snapshot(&self, run_id: &str, snapshot_id: &str) -> DbResult<()> {
+        self.with_write(|conn| {
+            conn.execute(
+                "UPDATE runs SET base_snapshot_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![snapshot_id, now_ms(), run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_native_binding(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        native_session_id: &str,
+        cwd: &str,
+        metadata_json: &str,
+    ) -> DbResult<()> {
+        self.with_write(|conn| {
+            conn.execute(
+                "INSERT INTO native_bindings (id, thread_id, agent_id, native_session_id, cwd, metadata_json, last_used_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(thread_id, agent_id) DO UPDATE SET
+                    native_session_id = excluded.native_session_id,
+                    cwd = excluded.cwd,
+                    metadata_json = excluded.metadata_json,
+                    last_used_at = excluded.last_used_at",
+                params![
+                    new_id("bind"),
+                    thread_id,
+                    agent_id,
+                    native_session_id,
+                    cwd,
+                    metadata_json,
+                    now_ms(),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_native_session_id(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+    ) -> DbResult<Option<String>> {
+        Ok(self
+            .get_native_binding(thread_id, agent_id)?
+            .map(|(session_id, _)| session_id))
+    }
+
+    pub fn get_native_binding(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+    ) -> DbResult<Option<(String, String)>> {
+        self.with_read(|conn| {
+            let binding = conn
+                .query_row(
+                    "SELECT native_session_id, metadata_json FROM native_bindings WHERE thread_id = ?1 AND agent_id = ?2",
+                    params![thread_id, agent_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            Ok(binding)
+        })
+    }
+}
+
+fn map_run(row: &Row<'_>) -> rusqlite::Result<Run> {
+    let shape: String = row.get(2)?;
+    let status: String = row.get(3)?;
+    let isolation: String = row.get(4)?;
+    Ok(Run {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        shape: str_to_enum(&shape)?,
+        status: str_to_enum(&status)?,
+        isolation_mode: str_to_enum(&isolation)?,
+        prompt: row.get(5)?,
+        primary_agent_id: row.get(6)?,
+        workflow_def_id: row.get(7)?,
+        base_snapshot_id: row.get(8)?,
+        summary_md: row.get(9)?,
+        error_code: row.get(10)?,
+        error_detail: row.get(11)?,
+        started_at: row.get(12)?,
+        finished_at: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+fn map_run_node(row: &Row<'_>) -> rusqlite::Result<RunNode> {
+    let kind: String = row.get(3)?;
+    let status: String = row.get(7)?;
+    let deps_json: String = row.get(8)?;
+    let deps: Vec<String> = serde_json::from_str(&deps_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    Ok(RunNode {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        node_key: row.get(2)?,
+        kind: str_to_enum(&kind)?,
+        label: row.get(4)?,
+        agent_id: row.get(5)?,
+        model: row.get(6)?,
+        status: str_to_enum(&status)?,
+        deps,
+        worktree_path: row.get(9)?,
+        input_text: row.get(10)?,
+        output_md: row.get(11)?,
+        exit_code: row.get(12)?,
+        tokens_in: row.get(13)?,
+        tokens_out: row.get(14)?,
+        cost_usd: row.get(15)?,
+        error_code: row.get(16)?,
+        started_at: row.get(17)?,
+        finished_at: row.get(18)?,
+    })
+}

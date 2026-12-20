@@ -2,42 +2,38 @@
 
 ## Repository Layout
 
-Single Cargo workspace (`unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::dbg_macro = "deny"`) + thin NSH frontend:
+Single Cargo workspace (`unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::dbg_macro = "deny"`, `clippy::unimplemented = "deny"`, zero `mod.rs`) + thin NSH frontend:
 
 ```text
 legato/
-├── Cargo.toml                         # Unified 6-crate workspace + strict lints
+├── Cargo.toml                         # Unified 8-crate workspace + strict lints
 ├── crates/
-│   ├── legato-protocol/               # 6 domain models, ErrorCode, 3-node DAG YAML, JSON-RPC 2.0 + TS generator
-│   ├── legato-db/                     # Clean 15-table SQLite WAL + FTS5 + SHA-256 blob_store
-│   ├── legato-gateway/                # Provider vault, protocol codecs, health and single-provider inference
-│   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`)
-│   │   ├── src/transport.rs           # Full-duplex UDS NDJSON + Bearer-authenticated loopback WS push
-│   │   ├── src/client.rs              # Multiplexed DaemonClient + automatic hot-upgrade handshake
-│   │   ├── src/router.rs              # 40+ typed RPC methods (zero untyped Value spaghetti)
-│   │   ├── src/small_model/           # Shared text/typed JSON inference and ordered model fallback
-│   │   ├── src/run_engine.rs          # Polymorphic Run engine (single/compare/discuss/parallel-layer DAG)
-│   │   ├── src/adapter.rs             # Real streaming CLI adapters (Claude/Codex/ACP) + Magpie probe & setup
-│   │   ├── src/context_spine.rs       # HotResume vs CrossAgentPacket handoff + AGENTS.md/CLAUDE.md discovery
-│   │   ├── src/mcp.rs                 # Standard stdio `legato_context` MCP server (4 precision tools)
-│   │   ├── src/sandbox.rs             # Precision path safety (allows `.github/**`/`.gitignore`, blocks `.env`/`*.key`)
-│   │   ├── src/isolation.rs           # DirectSnapshot atomic rollback, per-candidate Git Worktree / APFS CoW, IDE jump
-│   │   ├── src/diff_hunks.rs          # Pure-Rust Unified Diff Hunk parser, selective Hunk filter, MixByFile extractor
-│   │   ├── src/workflows.rs           # Built-in templates, `.legato/workflows/*.yaml` sync, 5-field Cron scheduler
-│   │   ├── src/terminal.rs            # Native `$SHELL` OSC-133 command blocks + automatic secret redactor
-│   │   ├── src/git_ops.rs             # Minimal Git (stage/silent commit/push/worktrees) + `gh`/`glab` context fetch
-│   │   └── src/perf_tests.rs          # Hot-upgrade handoff, 500-file repo scan/snapshot, 1k FTS5 + 50 concurrent RPC stress tests
-│   └── legato-cli/                    # `legato` CLI (`daemon`, `status`, `ping`, `agents`, `threads`, `mcp`, `export-types`)
-├── ext/legato-native/                 # Thin NSH 0.10.0 bridge (zero SQLite, zero polling, auto hot-upgrade)
+│   ├── legato-ts-derive/              # Proc-macro `#[derive(TsExport)]` for compile-time Rust -> TS generation
+│   ├── legato-protocol/               # Domain models, ErrorCode, 3-node DAG YAML, JSON-RPC 2.0 + TS manifest (`ts_export/`)
+│   ├── legato-client/                 # Lightweight UDS DaemonClient, hot-upgrade handshake, stdio MCP relay
+│   ├── legato-db/                     # SQLite WAL + 4-reader pool (`pool.rs`, `tx.rs`) + 9 domain repos (`repo/`) + FTS5 + SHA-256 blob_store
+│   ├── legato-gateway/                # Independent loopback AI gateway (`config.rs`, `secrets.rs`, `codecs/`, `resilience.rs`, `server/`)
+│   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`) with strict 6-layer DAG:
+│   │   ├── src/lib.rs                 # Minimal public lifecycle API + composition root binding `app` & `rpc`
+│   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
+│   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/dag_gate/followup/summary), context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
+│   │   ├── src/services/              # L2: 7 domain facades (thread, workspace, patch, run, attention, memory, orchestration)
+│   │   ├── src/capabilities/          # L3: unified Capability Hub — McpHub (`mcp/`) + SkillHub (`skill/`)
+│   │   ├── src/app/                   # L4: DaemonState (`context.rs`), TaskTracker + teardown (`lifecycle.rs`), unified UDS/WS `run_session_loop` (`transport.rs`)
+│   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory, orchestration, capabilities)
+│   │   └── tests/integration/         # End-to-end integration & stress test suite (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf)
+│   └── legato-cli/                    # Lightweight `legato` CLI (`daemon`, `status`, `ping`, `agents`, `threads`, `mcp`, `upgrade-stop`, `export-types`) — depends only on `legato-client` + `legato-protocol`
+├── ext/legato-native/                 # Thin NSH desktop bridge (zero SQLite, zero polling, `init_lock`-serialized cold start & auto hot-upgrade)
 ├── ui/
-│   ├── generated/protocol.ts          # Auto-generated from Rust (enforced in CI via `export-types --check`)
+│   ├── generated/protocol.ts          # Auto-generated from Rust (enforced in CI via `legato export-types --check`)
 │   ├── design.ts                      # Locked 4px spacing grid, 5 font sizes, 3 weights, semantic `theme.json`
 │   ├── i18n/                          # Built-in zh-CN & en-US dictionaries + ErrorCode translator + Longbridge sync
 │   ├── transport/daemon.ts            # NativeDaemonTransport (UDS push) + WebSocketDaemonTransport
-│   ├── stores/                        # 6 focused NSH context() stores + PushEventBatcher (32ms) + pure logic modules
-│   └── components/                    # Idiomatic nsh-longbridge views (Sidebar, Header, Composer, Timeline, RightWorkspace, TerminalDock, ApprovalInbox, RulesView, OnboardingCard, SettingsView)
+│   ├── stores/                        # Focused NSH context() stores + PushEventBatcher (32ms) + pure logic modules
+│   └── *.tsx                          # Idiomatic nsh-longbridge views (Chat, Inbox, Memory, Providers, AutoRouting, Capabilities, Settings, Workbench)
 ├── scripts/
-│   ├── setup-nsh.py                   # Safe NSH 0.10.0 override setup (respects local `.cargo/config.toml`)
+│   ├── check-ui.py                    # nsh-longbridge UI boundary & component registry audit
+│   ├── setup-nsh.py                   # Safe NSH override setup (respects local `.cargo/config.toml`)
 │   └── release-macos.sh               # macOS release build, hardened-runtime codesign, notarization & checksum
 └── tests/                             # Node native tests: composer, dag, deltaBatcher, design_audit, fuse, i18n, inbox, pushReducer
 ```
@@ -45,25 +41,26 @@ legato/
 ## Zero-Polling Push & Hot-Upgrade Handshake
 
 ```text
-NSH UI (6 Domain Stores + 32ms PushEventBatcher)
+NSH UI (Domain Stores + 32ms PushEventBatcher)
    │
    ├── Desktop: ext/legato-native (Daemon.call + async Daemon.nextEvent)
    │      ├── Auto handshake: `daemon.hello` -> if outdated & idle, auto `daemon.shutdown_for_upgrade` -> spawn fresh `legatod`
-   │      └── Unix Domain Socket (multiplexed NDJSON RpcRequest / WireFrame)
+   │      └── Unix Domain Socket (multiplexed NDJSON RpcRequest / WireFrame via `legato-client`)
    │
    └── Remote / Mobile / Web: WebSocketDaemonTransport
           └── Authenticated WS (`Authorization: Bearer <token>` or `?token=...`)
                  │
                  ▼
-          legatod (Tokio Async Runtime)
-            ├── RunEngine + Live Context Spine + Isolation (DirectSnapshot / Worktree / APFS CoW)
-            ├── AgentRegistry (Claude / Codex / ACP streaming + Magpie setup)
-            ├── TerminalManager (OSC-133 + secret redaction) + Minimal Git / gh / glab
-            ├── `legato_context` MCP (`legato mcp`)
-            └── SQLite WAL + FTS5 (strictly 15 core data tables + `messages_fts`)
+          legatod (Tokio Async Runtime · Strict 6-Layer DAG)
+            ├── L5 rpc/ -> L4 app/ (DaemonState + unified UDS/WS SessionLoop + TaskTracker)
+            ├── L3 capabilities/ (McpHub + SkillHub + progressive disclosure + per-tool approvals)
+            ├── L2 services/ (Thread / Workspace / Patch / Run / Attention / Memory / Orchestration)
+            ├── L1 execution/ (RunEngine + Live Context Spine + Routing + 7-Harness Bridges + Isolation)
+            ├── L0 infra/ (EventPublisher + AttentionBus + OrchestrationStore + HarnessSpec + SmallModel)
+            └── SQLite WAL + 4-reader pool + FTS5 (`legato-db`) & loopback multi-protocol AI Gateway (`legato-gateway`)
 ```
 
-## The 15 SQLite Core Tables
+## Core SQLite Tables (`legato-db`)
 
 1. `workspaces` — Calm Studio / Engineering ADE roots
 2. `projects` — Git repositories inside a workspace
@@ -71,15 +68,16 @@ NSH UI (6 Domain Stores + 32ms PushEventBatcher)
 4. `runs` — polymorphic execution (`single | discuss | compare | dag`)
 5. `run_nodes` — `agent`, `command`, or `gate` nodes (with per-candidate `worktree_path`)
 6. `messages` (+ `messages_fts` virtual index & triggers) — full-text + CJK searchable history
-7. `events` — append-only run & handoff audit log
+7. `events` — sequenced append-only run, handoff, and `events.replay` push log
 8. `snapshots` — atomic pre/post-run rollback manifests
 9. `blob_store` — SHA-256 content-addressed deduplicated blobs
 10. `patches` — first-class `Patch & Verify` records
 11. `review_comments` — inline file/line review threads
-12. `approvals` — unified inbox with idempotent transitions & batch similar-in-thread support
-13. `rules_memory` — 3-layer (`global | project | thread`) rules, preferences, decisions (`source_run_id`), and facts
-14. `native_bindings` — `thread_id × agent_id` to native CLI session IDs for `HotResume`
-15. `workflow_defs` — saved declarative workflows with validated 5-field cron schedules
+12. `attention_items` / `attention_messages` / `attention_outbox` — global inbox state machine, follow-up asks, idempotent durable delivery outbox
+13. `memory_items` / `memory_revisions` (+ `memory_items_fts`) — workspace-isolated Personal & Workspace Rules / Memories with revision undo and `AGENTS.md` sync
+14. `mcp_audit_logs` — per-invocation MCP tool audit & approval history
+15. `native_bindings` — `thread_id × agent_id` to native CLI session IDs for `HotResume`
+16. `workflow_defs` — saved declarative workflows with validated 5-field cron schedules
 
 ## SmallModel
 
@@ -100,6 +98,6 @@ let intent = state.small_model
 
 The service subscribes to `ProviderVault` before reading the initial catalog. Successful provider saves and deletions signal a private `watch<()>` channel. The existing client broadcast continues independently. The first reader after a change rebuilds the ordered list. A background task persists it atomically to `small-model.json` in the daemon home. Only provider IDs, model IDs and tiers are cached. Startup reconstructs the list from Gateway, using any valid cache to preserve same-tier order.
 
-The ranking rules and runtime limits live in `crates/legato-daemon/src/small_model/config.rs`. Exact IDs take precedence over name tokens. Unknown models come last. Each request holds one of three permits through the entire chain. Every attempt targets a single configured provider and model through Gateway, with five seconds for the upstream response including its body. The request ends on success, invalid input, cancellation or exhaustion. A typed JSON call advances when a response fails deserialization. Gateway manages provider health. Model cooldowns expire in memory without changing the saved order.
+The ranking rules and runtime limits live in `crates/legato-daemon/src/infra/small_model/config.rs`. Exact IDs take precedence over name tokens. Unknown models come last. Each request holds one of three permits through the entire chain. Every attempt targets a single configured provider and model through Gateway, with five seconds for the upstream response including its body. The request ends on success, invalid input, cancellation or exhaustion. A typed JSON call advances when a response fails deserialization. Gateway manages provider health. Model cooldowns expire in memory without changing the saved order.
 
 Run `cargo test -p legato-daemon --lib small_model` to exercise the service against local HTTP fixtures.

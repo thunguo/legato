@@ -1,0 +1,452 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use legato_protocol::{
+    AttentionKind, ErrorCode, IsolationMode, MessageRole, PushEvent, RpcError, Run, RunNode,
+    RunShape, RunStatus,
+};
+
+use super::RunEngine;
+use crate::execution::isolation::{
+    SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
+    prepare_isolated_slot,
+};
+
+impl RunEngine {
+    pub(super) async fn execute_run_task(
+        self: Arc<Self>,
+        run: Run,
+        nodes: Vec<RunNode>,
+        ctx: super::RunExecutionContext,
+    ) {
+        let rid_running = run.id.clone();
+        if let Ok(running) = self
+            .store
+            .run_write(move |s| {
+                s.update_run_status(&rid_running, RunStatus::Running, None, None, None)
+            })
+            .await
+        {
+            self.emit(PushEvent::RunUpdated(running));
+        }
+
+        let orig_cwd = ctx.cwd.clone();
+        // Prepare isolation workspace (WorktreeCoW or DirectSnapshot) + pre-run atomic snapshot.
+        let (exec_cwd, worktree_lease, pre_snapshot): (
+            PathBuf,
+            Option<WorktreeLease>,
+            Option<SnapshotManifest>,
+        ) = self.prepare_execution_workspace(&run, &orig_cwd).await;
+        let exec_ctx = super::RunExecutionContext {
+            cwd: exec_cwd.clone(),
+            ..ctx
+        };
+
+        let outcome: Result<String, RpcError> = match run.shape {
+            RunShape::Single => {
+                if let Some(node) = nodes.first() {
+                    self.execute_agent_node(
+                        &run,
+                        node,
+                        &exec_ctx,
+                        pre_snapshot.as_ref(),
+                        "Primary Answer",
+                    )
+                    .await
+                } else {
+                    Err(RpcError::new(
+                        ErrorCode::InternalError,
+                        "single run missing node",
+                    ))
+                }
+            }
+            RunShape::Compare => {
+                self.execute_parallel_nodes(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                    .await
+            }
+            RunShape::Discuss => {
+                self.execute_discuss_run(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                    .await
+            }
+            RunShape::Dag => {
+                self.execute_dag_nodes(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                    .await
+            }
+        };
+
+        // Capture post-run Patch if workspace files changed relative to pre-run snapshot.
+        let mut changed_files_summary: Vec<String> = Vec::new();
+        if let Some(before) = pre_snapshot {
+            let store_diff = self.store.clone();
+            let dir_diff = exec_cwd.clone();
+            let computed_opt = tokio::task::spawn_blocking(move || {
+                diff_workspace_against_manifest(&store_diff, &dir_diff, &before).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(computed) = computed_opt
+                && !computed.files_changed.is_empty()
+            {
+                changed_files_summary = computed
+                    .files_changed
+                    .iter()
+                    .map(|f| format!("{} (+{} / -{})", f.path, f.additions, f.deletions))
+                    .collect();
+                let title: String = run.prompt.chars().take(60).collect();
+                let summary = format!("{} file(s) changed", computed.files_changed.len());
+                let base_ref = worktree_lease.as_ref().and_then(|l| l.base_ref.clone());
+                let wt_str = worktree_lease
+                    .as_ref()
+                    .map(|l| l.worktree_path.display().to_string());
+                let rid = run.id.clone();
+                let last_nid = nodes.last().map(|n| n.id.clone());
+                let tid = run.thread_id.clone();
+                let diff_text = computed.diff_text;
+                let files_changed = computed.files_changed;
+                if let Ok(patch) = self
+                    .store
+                    .run_write(move |s| {
+                        s.create_patch(
+                            &rid,
+                            last_nid.as_deref(),
+                            &tid,
+                            &title,
+                            &summary,
+                            base_ref.as_deref(),
+                            None,
+                            wt_str.as_deref(),
+                            &diff_text,
+                            &files_changed,
+                        )
+                    })
+                    .await
+                {
+                    self.emit(PushEvent::PatchUpdated(patch));
+                }
+            }
+        }
+
+        let mut terminal_kind: Option<AttentionKind> = None;
+        let mut terminal_output = String::new();
+        let mut terminal_error: Option<String> = None;
+
+        let final_run = match outcome {
+            Ok(summary) => {
+                let status = if *exec_ctx.cancel_rx.borrow() {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Succeeded
+                };
+                if status == RunStatus::Succeeded {
+                    terminal_kind = Some(AttentionKind::RunCompleted);
+                    terminal_output = summary.clone();
+                }
+                let tid = run.thread_id.clone();
+                let rid = run.id.clone();
+                let primary_agent = run.primary_agent_id.clone();
+                let (msg_opt, updated_run) = self
+                    .store
+                    .run_write(move |s| {
+                        let msg_opt = if status == RunStatus::Succeeded {
+                            s.append_message(
+                                &tid,
+                                Some(&rid),
+                                None,
+                                MessageRole::Assistant,
+                                primary_agent.as_deref(),
+                                &summary,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let updated =
+                            s.update_run_status(&rid, status, Some(&summary), None, None)?;
+                        Ok((msg_opt, updated))
+                    })
+                    .await
+                    .map(|(m, u)| (m, Ok(u)))
+                    .unwrap_or_else(|e| (None, Err(e)));
+                if let Some(msg) = msg_opt {
+                    self.emit(PushEvent::MessageCreated(msg));
+                }
+                updated_run
+            }
+            Err(err) => {
+                terminal_kind = Some(AttentionKind::RunFailed);
+                terminal_error = Some(err.detail.clone());
+                let code_str = serde_json::to_string(&err.code)
+                    .unwrap_or_else(|_| "\"INTERNAL_ERROR\"".to_owned());
+                let code_clean = code_str.trim_matches('"').to_owned();
+                let rid = run.id.clone();
+                let detail = err.detail.clone();
+                self.store
+                    .run_write(move |s| {
+                        s.update_run_status(
+                            &rid,
+                            RunStatus::Failed,
+                            None,
+                            Some(&code_clean),
+                            Some(&detail),
+                        )
+                    })
+                    .await
+            }
+        };
+
+        if let Ok(updated) = final_run {
+            self.emit(PushEvent::RunUpdated(updated.clone()));
+            // Raise CandidatePick blocking item when a Compare run completes with >= 2 candidates.
+            if updated.shape == RunShape::Compare && updated.status == RunStatus::Succeeded {
+                self.raise_compare_candidate_pick(&updated);
+            }
+            // Raise RunCompleted / RunFailed activity item and kick off hidden model summary.
+            if let Some(kind) = terminal_kind {
+                let primary_agent = updated
+                    .primary_agent_id
+                    .clone()
+                    .or_else(|| nodes.first().and_then(|n| n.agent_id.clone()));
+                let primary_binding = primary_agent
+                    .as_deref()
+                    .and_then(|aid| exec_ctx.binding_map.get(aid).cloned().flatten());
+                self.raise_terminal_activity_and_summarize(super::summary::TerminalActivityInput {
+                    run: &updated,
+                    kind,
+                    primary_agent,
+                    primary_binding,
+                    cwd: &orig_cwd,
+                    output_text: terminal_output,
+                    changed_files: changed_files_summary,
+                    error_detail: terminal_error,
+                });
+            }
+        }
+        let tid_clear = run.thread_id.clone();
+        if let Ok(thread) = self
+            .store
+            .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
+            .await
+        {
+            self.emit(PushEvent::ThreadUpdated(thread));
+        }
+        self.active_cancels.lock().await.remove(&run.id);
+        self.run_permissions.lock().await.remove(&run.id);
+
+        // Drain any queued follow-up asks and supplementary notes now that the primary run has settled.
+        self.drain_queued_asks_for_thread(&run.thread_id).await;
+        self.drain_queued_notes_for_thread(&run.thread_id).await;
+    }
+
+    pub(super) async fn prepare_execution_workspace(
+        &self,
+        run: &Run,
+        cwd: &Path,
+    ) -> (PathBuf, Option<WorktreeLease>, Option<SnapshotManifest>) {
+        if !cwd.is_dir() || run.isolation_mode == IsolationMode::ReadOnly {
+            return (cwd.to_path_buf(), None, None);
+        }
+
+        let store = self.store.clone();
+        let home = self.home_dir.clone();
+        let root = cwd.to_path_buf();
+        let run_id = run.id.clone();
+        let thread_id = run.thread_id.clone();
+        let isolation = run.isolation_mode;
+
+        tokio::task::spawn_blocking(move || {
+            let mut lease = None;
+            let exec_dir = if isolation == IsolationMode::WorktreeCow {
+                match prepare_isolated_slot(&home, &root, &run_id) {
+                    Ok(wt) => {
+                        let p = wt.worktree_path.clone();
+                        lease = Some(wt);
+                        p
+                    }
+                    Err(_) => root.clone(),
+                }
+            } else {
+                root.clone()
+            };
+
+            let manifest =
+                match capture_snapshot(&store, &exec_dir, &thread_id, Some(&run_id), "pre_run") {
+                    Ok((snap_id, manifest)) => {
+                        let _ = store.update_run_base_snapshot(&run_id, &snap_id);
+                        Some(manifest)
+                    }
+                    Err(_) => None,
+                };
+            (exec_dir, lease, manifest)
+        })
+        .await
+        .unwrap_or_else(|_| (cwd.to_path_buf(), None, None))
+    }
+
+    async fn execute_parallel_nodes(
+        self: &Arc<Self>,
+        run: &Run,
+        nodes: &[RunNode],
+        ctx: &super::RunExecutionContext,
+        pre_snapshot: Option<&SnapshotManifest>,
+    ) -> Result<String, RpcError> {
+        let isolate_each = run.shape == RunShape::Compare
+            && run.isolation_mode == IsolationMode::WorktreeCow
+            && ctx.cwd.is_dir();
+
+        let mut handles = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let engine = Arc::clone(self);
+            let run_c = run.clone();
+            let node_c = node.clone();
+            let mut slot_ctx = ctx.clone();
+            let shared_snap = pre_snapshot.cloned();
+            handles.push(tokio::spawn(async move {
+                let mut exec_dir = slot_ctx.cwd.clone();
+                let mut slot_lease = None;
+                let mut before_manifest = None;
+
+                if isolate_each {
+                    let slot_id = format!("{}_{}", run_c.id, node_c.node_key);
+                    let home = engine.home_dir.clone();
+                    let root = slot_ctx.cwd.clone();
+                    let store = engine.store.clone();
+                    let thread_id = run_c.thread_id.clone();
+                    let run_id = run_c.id.clone();
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        let lease = prepare_isolated_slot(&home, &root, &slot_id).ok()?;
+                        let (_snap, manifest) = capture_snapshot(
+                            &store,
+                            &lease.worktree_path,
+                            &thread_id,
+                            Some(&run_id),
+                            "pre_candidate",
+                        )
+                        .ok()?;
+                        Some((lease, manifest))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((lease, manifest)) = prepared {
+                        exec_dir = lease.worktree_path.clone();
+                        let nid_wt = node_c.id.clone();
+                        let wt_path_str = exec_dir.display().to_string();
+                        if let Ok(updated_node) = engine
+                            .store
+                            .run_write(move |s| s.update_run_node_worktree(&nid_wt, &wt_path_str))
+                            .await
+                        {
+                            engine.emit(PushEvent::RunNodeUpdated(updated_node));
+                        }
+                        slot_lease = Some(lease);
+                        before_manifest = Some(manifest);
+                    }
+                }
+
+                slot_ctx.cwd = exec_dir.clone();
+                let eff_snap = before_manifest.as_ref().or(shared_snap.as_ref());
+                let output = engine
+                    .execute_agent_node(&run_c, &node_c, &slot_ctx, eff_snap, &node_c.label)
+                    .await?;
+
+                // Persist per-candidate Patch if this candidate modified files in its isolated slot.
+                if let Some(before) = before_manifest {
+                    let store_diff = engine.store.clone();
+                    let dir_diff = exec_dir.clone();
+                    let computed_opt = tokio::task::spawn_blocking(move || {
+                        diff_workspace_against_manifest(&store_diff, &dir_diff, &before).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(computed) = computed_opt
+                        && !computed.files_changed.is_empty()
+                    {
+                        let wt_str = slot_lease
+                            .as_ref()
+                            .map(|l| l.worktree_path.display().to_string());
+                        let base_ref = slot_lease.as_ref().and_then(|l| l.base_ref.clone());
+                        let summary = format!(
+                            "{} · {} file(s) changed",
+                            node_c.label,
+                            computed.files_changed.len()
+                        );
+                        let rid = run_c.id.clone();
+                        let nid = node_c.id.clone();
+                        let tid = run_c.thread_id.clone();
+                        let label = node_c.label.clone();
+                        let diff_text = computed.diff_text;
+                        let files_changed = computed.files_changed;
+                        if let Ok(patch) = engine
+                            .store
+                            .run_write(move |s| {
+                                s.create_patch(
+                                    &rid,
+                                    Some(&nid),
+                                    &tid,
+                                    &label,
+                                    &summary,
+                                    base_ref.as_deref(),
+                                    None,
+                                    wt_str.as_deref(),
+                                    &diff_text,
+                                    &files_changed,
+                                )
+                            })
+                            .await
+                        {
+                            engine.emit(PushEvent::PatchUpdated(patch));
+                        }
+                    }
+                }
+
+                Ok::<_, RpcError>(output)
+            }));
+        }
+
+        let mut sections = Vec::new();
+        for handle in handles {
+            let text = handle
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+            sections.push(text);
+        }
+        Ok(sections.join("\n---\n\n"))
+    }
+
+    async fn execute_discuss_run(
+        self: &Arc<Self>,
+        run: &Run,
+        nodes: &[RunNode],
+        ctx: &super::RunExecutionContext,
+        pre_snapshot: Option<&SnapshotManifest>,
+    ) -> Result<String, RpcError> {
+        let (perspectives, synth_opt) = match nodes.split_last() {
+            Some((last, rest)) if last.node_key == "synthesis" => (rest, Some(last)),
+            _ => (nodes, None),
+        };
+
+        let round_one = self
+            .execute_parallel_nodes(run, perspectives, ctx, pre_snapshot)
+            .await?;
+
+        if let Some(synth) = synth_opt {
+            let mut synth_node = synth.clone();
+            synth_node.input_text = Some(format!(
+                "Synthesize the following team perspectives into one unified recommendation:\n\n{round_one}"
+            ));
+            self.execute_agent_node(
+                run,
+                &synth_node,
+                ctx,
+                pre_snapshot,
+                "Cross-Discussion Synthesis",
+            )
+            .await
+        } else {
+            Ok(round_one)
+        }
+    }
+}
