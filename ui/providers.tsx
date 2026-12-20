@@ -56,14 +56,33 @@ type SubView =
   | { kind: "provider"; editing: ProviderConfigView | null; preset: ProviderPresetInfo | null }
   | { kind: "routing" };
 
-const primaryPresetIds = [
+type PresetGroupKind = "cloud" | "coding_plan" | "local";
+
+const cloudPrimaryIds = [
   "openrouter",
-  "kimi-coding",
-  "glm-coding",
   "deepseek",
   "anthropic-relay",
   "openai-relay",
 ];
+
+const codingPlanIds = [
+  "kimi-coding",
+  "glm-coding",
+  "ark-coding",
+  "minimax-coding",
+];
+
+const localPresetIds = ["ollama", "lmstudio"];
+
+function presetGroupOf(id: string): PresetGroupKind {
+  if (codingPlanIds.includes(id)) return "coding_plan";
+  if (localPresetIds.includes(id)) return "local";
+  return "cloud";
+}
+
+function isLocalPreset(id?: string | null): boolean {
+  return !!id && localPresetIds.includes(id);
+}
 
 const presetMeta: Record<string, { zh: string; en: string; descZh: string; descEn: string; abbr: string; icon?: string }> = {
   openrouter: {
@@ -105,15 +124,15 @@ const presetMeta: Record<string, { zh: string; en: string; descZh: string; descE
   ollama: {
     zh: "Ollama 本地模型",
     en: "Ollama (Local)",
-    descZh: "127.0.0.1:11434 · 免 Key",
-    descEn: "127.0.0.1:11434 · No key",
+    descZh: "127.0.0.1:11434 · 无需 Key",
+    descEn: "127.0.0.1:11434 · No Key Required",
     abbr: "OL",
   },
   lmstudio: {
     zh: "LM Studio 本地",
     en: "LM Studio (Local)",
-    descZh: "127.0.0.1:1234 · 免 Key",
-    descEn: "127.0.0.1:1234 · No key",
+    descZh: "127.0.0.1:1234 · 无需 Key",
+    descEn: "127.0.0.1:1234 · No Key Required",
     abbr: "LM",
   },
   deepseek: {
@@ -500,14 +519,24 @@ function ProviderDetailView(p: {
             <NavigationMenu
               trigger={presetMenu}
               align="end"
-              width={230}
-              items={p.presets.map((pre) => ({
-                id: "preset-item-" + pre.id,
-                label: presetTitle(pre),
-                hint: protocolLabel(pre.protocol),
-                selected: presetId() === pre.id,
-                action: () => applyPreset(pre),
-              }))}
+              width={252}
+              items={(() => {
+                const groups: { kind: PresetGroupKind; list: ProviderPresetInfo[] }[] = [
+                  { kind: "cloud", list: p.presets.filter((x) => presetGroupOf(x.id) === "cloud") },
+                  { kind: "coding_plan", list: p.presets.filter((x) => presetGroupOf(x.id) === "coding_plan") },
+                  { kind: "local", list: p.presets.filter((x) => presetGroupOf(x.id) === "local") },
+                ];
+                return groups.flatMap((g, gi) =>
+                  g.list.map((pre, pi) => ({
+                    id: "preset-item-" + pre.id,
+                    label: presetTitle(pre),
+                    hint: g.kind === "local" ? tr("无需 Key", "No Key") : g.kind === "coding_plan" ? "Coding Plan" : protocolLabel(pre.protocol),
+                    divider: gi > 0 && pi === 0,
+                    selected: presetId() === pre.id,
+                    action: () => applyPreset(pre),
+                  })),
+                );
+              })()}
             />
           </If>
         </If>
@@ -1152,7 +1181,8 @@ export function ProvidersPanel(p: Props) {
   const localEngines = signal<LocalEngineInfo[]>([]);
   const detectingLocal = signal(false);
   const view = signal<SubView>({ kind: "list" });
-  const showMorePresets = signal(false);
+  const showMoreCloudPresets = signal(false);
+  const showPresetCatalog = signal(false);
   const showAllAgents = signal(false);
   const notice = signal("");
 
@@ -1162,16 +1192,30 @@ export function ProvidersPanel(p: Props) {
     return map;
   });
 
-  const primaryPresets = computed(() =>
-    primaryPresetIds
+  const cloudPrimaryPresets = computed(() =>
+    cloudPrimaryIds
       .map((id) => presets().find((x) => x.id === id))
       .filter((x): x is ProviderPresetInfo => !!x),
   );
-  const extraPresets = computed(() =>
-    presets().filter((x) => !primaryPresetIds.includes(x.id)),
+  const cloudExtraPresets = computed(() =>
+    presets().filter((x) => presetGroupOf(x.id) === "cloud" && !cloudPrimaryIds.includes(x.id)),
   );
-  const starterRows = computed(() =>
-    pairRows(showMorePresets() ? presets() : primaryPresets()),
+  const cloudRows = computed(() =>
+    pairRows(showMoreCloudPresets() ? [...cloudPrimaryPresets(), ...cloudExtraPresets()] : cloudPrimaryPresets()),
+  );
+  const codingPlanRows = computed(() =>
+    pairRows(
+      codingPlanIds
+        .map((id) => presets().find((x) => x.id === id))
+        .filter((x): x is ProviderPresetInfo => !!x),
+    ),
+  );
+  const localRows = computed(() =>
+    pairRows(
+      localPresetIds
+        .map((id) => presets().find((x) => x.id === id))
+        .filter((x): x is ProviderPresetInfo => !!x),
+    ),
   );
 
   const allAgents = computed(() =>
@@ -1425,25 +1469,8 @@ export function ProvidersPanel(p: Props) {
             </View>
           </If>
 
-          {/* Section 1: API Providers — Compact 2-Column Starter Grid when empty; Crisp Flat List when populated */}
-          <View style={{ gap: 10 }}>
-            <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={muted(12, 560)}>
-                {providers().length > 0
-                  ? tr(`已接入的服务商 (${providers().length})`, `Connected Providers (${providers().length})`)
-                  : tr("快速接入常用服务商、Coding Plan 或本地引擎", "Quick Connect API, Coding Plan, or Local Engine")}
-              </Text>
-              <ActionButton
-                variant="ghost"
-                size="xs"
-                testID="detect-local-engines-btn"
-                loading={detectingLocal()}
-                onPress={() => void detectLocal()}
-              >
-                {tr("探测本地模型", "Detect Local Engines")}
-              </ActionButton>
-            </View>
-
+          {/* Section 1: API Providers — Connected List (when populated) + 3-Group Presets (Cloud API / Coding Plan / Local Models) */}
+          <View style={{ gap: 14 }}>
             <If when={localEngines().some((e) => e.running)}>
               <View style={{ gap: 6 }}>
                 <Each of={localEngines().filter((e) => e.running)} key={(e) => e.preset_id}>
@@ -1475,8 +1502,8 @@ export function ProvidersPanel(p: Props) {
                         </View>
                         <Text style={{ ...muted(11), numberOfLines: 1 }}>
                           {eng().models.length > 0
-                            ? tr(`${eng().models.length} 个本地模型可用`, `${eng().models.length} local models ready`)
-                            : eng().base_url}
+                            ? tr(`${eng().models.length} 个本地模型可用 · 无需 Key`, `${eng().models.length} local models ready · No Key`)
+                            : `${eng().base_url} · ${tr("无需 Key", "No Key")}`}
                         </Text>
                       </View>
                       <ActionButton
@@ -1493,150 +1520,328 @@ export function ProvidersPanel(p: Props) {
               </View>
             </If>
 
-            <If when={providers().length === 0}>
+            <If when={providers().length > 0}>
               <View style={{ gap: 8 }}>
-                <Each of={starterRows()} key={(pair) => pair.map((x) => x.id).join("-")}>
-                  {(pair) => (
-                    <View style={{ ...row, gap: 8 }}>
-                      <Each of={pair()} key={(pre) => pre.id}>
-                        {(pre) => (
+                <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={muted(12, 560)}>
+                    {tr(`已接入的服务商 (${providers().length})`, `Connected Providers (${providers().length})`)}
+                  </Text>
+                  <View style={{ ...row, gap: 4 }}>
+                    <If when={!showPresetCatalog()}>
+                      <ActionButton
+                        variant="ghost"
+                        size="xs"
+                        testID="detect-local-engines-inline-btn"
+                        loading={detectingLocal()}
+                        onPress={() => void detectLocal()}
+                      >
+                        {tr("探测本地模型", "Detect Local")}
+                      </ActionButton>
+                    </If>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID="toggle-preset-catalog"
+                      onPress={() => showPresetCatalog.set(!showPresetCatalog())}
+                    >
+                      {showPresetCatalog()
+                        ? tr("收起预设模板", "Hide Presets")
+                        : tr("浏览预设模板", "Browse Presets")}
+                    </ActionButton>
+                  </View>
+                </View>
+
+                <View style={{ borderTopWidth: 1, borderColor: t().line }}>
+                  <Each of={providers()} key={(x) => x.id}>
+                    {(prov) => {
+                      const hm = () => healthMeta(healthById().get(prov().id));
+                      return (
+                        <View
+                          testID={"provider-row-" + prov().id}
+                          style={{
+                            ...row,
+                            gap: 12,
+                            height: 58,
+                            borderBottomWidth: 1,
+                            borderColor: t().line,
+                          }}
+                        >
                           <ActionButton
-                            variant="outline"
+                            variant="ghost"
                             size="sm"
-                            testID={"quick-preset-" + pre().id}
-                            accessibilityLabel={presetTitle(pre())}
-                            onPress={() => {
-                              const picked = pre();
-                              setTimeout(() => openNew(picked), 0);
-                            }}
+                            testID={"provider-open-" + prov().id}
+                            accessibilityLabel={prov().name}
+                            onPress={() => openEdit(prov())}
                             style={[
                               actionLayout.row,
-                              {
-                                ...row,
-                                flex: 1,
-                                minWidth: 0,
-                                height: 58,
-                                paddingHorizontal: 12,
-                                gap: 10,
-                                borderRadius: radii.field,
-                              },
+                              { ...row, flex: 1, minWidth: 0, height: 54, paddingHorizontal: 0, gap: 12 },
                             ]}
                           >
                             <ProviderMark
-                              presetId={pre().id}
-                              name={presetTitle(pre())}
-                              protocol={pre().protocol}
+                              presetId={prov().preset_id}
+                              name={prov().name}
+                              protocol={prov().protocol}
                               size={28}
                             />
                             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                              <Text style={{ ...text(13, 550), numberOfLines: 1 }}>
-                                {presetTitle(pre())}
-                              </Text>
-                              <Text style={{ ...muted(11), numberOfLines: 1 }}>
-                                {presetSubtitle(pre())}
+                              <View style={{ ...row, gap: 8 }}>
+                                <Text style={{ ...text(14, 540), numberOfLines: 1 }}>{prov().name}</Text>
+                                <Text style={muted(11)}>
+                                  {isLocalPreset(prov().preset_id)
+                                    ? tr("本地 · 无需 Key", "Local · No Key")
+                                    : protocolLabel(prov().protocol)}
+                                </Text>
+                              </View>
+                              <Text style={{ ...muted(12), numberOfLines: 1 }}>
+                                {shortHost(prov().base_url)}
+                                {prov().api_key_masked ? ` · ${prov().api_key_masked}` : ""}
+                                {prov().models.length > 0
+                                  ? ` · ${tr(`${prov().models.length} 个模型`, `${prov().models.length} models`)}`
+                                  : ""}
                               </Text>
                             </View>
-                            <Icon name="chevron_right" size={12} />
+                            <View style={{ ...row, gap: 6 }}>
+                              <View
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: radii.round,
+                                  backgroundColor: prov().enabled ? hm().color : t().border,
+                                }}
+                              />
+                              <Text style={text(12, 460, hm().unhealthy ? hm().color : t().muted)}>
+                                {hm().label}
+                              </Text>
+                            </View>
+                            <Icon name="chevron_right" size={13} />
                           </ActionButton>
-                        )}
-                      </Each>
-                      <If when={pair().length === 1}>
-                        <View style={{ flex: 1 }} />
-                      </If>
-                    </View>
-                  )}
-                </Each>
-
-                <If when={extraPresets().length > 0}>
-                  <ActionButton
-                    variant="ghost"
-                    size="xs"
-                    testID="toggle-more-presets"
-                    onPress={() => showMorePresets.set(!showMorePresets())}
-                    style={[actionLayout.row, { ...row, gap: 5, marginTop: 2, alignSelf: "flex-start" }]}
-                  >
-                    <Icon name={showMorePresets() ? "chevron_down" : "chevron_right"} size={12} />
-                    <Text style={muted(12, 500)}>
-                      {showMorePresets()
-                        ? tr("收起更多服务商", "Show fewer presets")
-                        : tr("更多服务商与本地引擎（Gemini、MiniMax、火山方舟、Ollama、LM Studio、通用中转站）", `More presets & local engines (${extraPresets().length})`)}
-                    </Text>
-                  </ActionButton>
-                </If>
+                          <Switch
+                            testID={"provider-toggle-" + prov().id}
+                            checked={prov().enabled}
+                            accessibilityLabel={tr(`启用 ${prov().name}`, `Enable ${prov().name}`)}
+                            onChange={(e) => void toggleEnabled(prov(), e.checked)}
+                          />
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
               </View>
             </If>
 
-            <If when={providers().length > 0}>
-              <View style={{ borderTopWidth: 1, borderColor: t().line }}>
-                <Each of={providers()} key={(x) => x.id}>
-                  {(prov) => {
-                    const hm = () => healthMeta(healthById().get(prov().id));
-                    return (
-                      <View
-                        testID={"provider-row-" + prov().id}
-                        style={{
-                          ...row,
-                          gap: 12,
-                          height: 58,
-                          borderBottomWidth: 1,
-                          borderColor: t().line,
-                        }}
-                      >
-                        <ActionButton
-                          variant="ghost"
-                          size="sm"
-                          testID={"provider-open-" + prov().id}
-                          accessibilityLabel={prov().name}
-                          onPress={() => openEdit(prov())}
-                          style={[
-                            actionLayout.row,
-                            { ...row, flex: 1, minWidth: 0, height: 54, paddingHorizontal: 0, gap: 12 },
-                          ]}
-                        >
-                          <ProviderMark
-                            presetId={prov().preset_id}
-                            name={prov().name}
-                            protocol={prov().protocol}
-                            size={28}
-                          />
-                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <View style={{ ...row, gap: 8 }}>
-                              <Text style={{ ...text(14, 540), numberOfLines: 1 }}>{prov().name}</Text>
-                              <Text style={muted(11)}>{protocolLabel(prov().protocol)}</Text>
-                            </View>
-                            <Text style={{ ...muted(12), numberOfLines: 1 }}>
-                              {shortHost(prov().base_url)}
-                              {prov().api_key_masked ? ` · ${prov().api_key_masked}` : ""}
-                              {prov().models.length > 0
-                                ? ` · ${tr(`${prov().models.length} 个模型`, `${prov().models.length} models`)}`
-                                : ""}
-                            </Text>
-                          </View>
-                          <View style={{ ...row, gap: 6 }}>
-                            <View
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: radii.round,
-                                backgroundColor: prov().enabled ? hm().color : t().border,
+            <If when={providers().length === 0 || showPresetCatalog()}>
+              <View testID="provider-preset-groups" style={{ gap: 18 }}>
+                {/* Group 1: Cloud API */}
+                <View testID="preset-group-cloud" style={{ gap: 8 }}>
+                  <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
+                    <Text style={muted(12, 560)}>{tr("云端 API", "Cloud API")}</Text>
+                    <Text style={muted(11)}>
+                      {tr("按量 API 或第三方中转站，经网关跨协议复用", "Pay-as-you-go APIs & relays via Gateway")}
+                    </Text>
+                  </View>
+                  <Each of={cloudRows()} key={(pair) => pair.map((x) => x.id).join("-")}>
+                    {(pair) => (
+                      <View style={{ ...row, gap: 8 }}>
+                        <Each of={pair()} key={(pre) => pre.id}>
+                          {(pre) => (
+                            <ActionButton
+                              variant="outline"
+                              size="sm"
+                              testID={"quick-preset-" + pre().id}
+                              accessibilityLabel={presetTitle(pre())}
+                              onPress={() => {
+                                const picked = pre();
+                                setTimeout(() => openNew(picked), 0);
                               }}
-                            />
-                            <Text style={text(12, 460, hm().unhealthy ? hm().color : t().muted)}>
-                              {hm().label}
-                            </Text>
-                          </View>
-                          <Icon name="chevron_right" size={13} />
-                        </ActionButton>
-                        <Switch
-                          testID={"provider-toggle-" + prov().id}
-                          checked={prov().enabled}
-                          accessibilityLabel={tr(`启用 ${prov().name}`, `Enable ${prov().name}`)}
-                          onChange={(e) => void toggleEnabled(prov(), e.checked)}
-                        />
+                              style={[
+                                actionLayout.row,
+                                {
+                                  ...row,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  height: 58,
+                                  paddingHorizontal: 12,
+                                  gap: 10,
+                                  borderRadius: radii.field,
+                                },
+                              ]}
+                            >
+                              <ProviderMark
+                                presetId={pre().id}
+                                name={presetTitle(pre())}
+                                protocol={pre().protocol}
+                                size={28}
+                              />
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <Text style={{ ...text(13, 550), numberOfLines: 1 }}>
+                                  {presetTitle(pre())}
+                                </Text>
+                                <Text style={{ ...muted(11), numberOfLines: 1 }}>
+                                  {presetSubtitle(pre())}
+                                </Text>
+                              </View>
+                              <Icon name="chevron_right" size={12} />
+                            </ActionButton>
+                          )}
+                        </Each>
+                        <If when={pair().length === 1}>
+                          <View style={{ flex: 1 }} />
+                        </If>
                       </View>
-                    );
-                  }}
-                </Each>
+                    )}
+                  </Each>
+                  <If when={cloudExtraPresets().length > 0}>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID="toggle-more-presets"
+                      onPress={() => showMoreCloudPresets.set(!showMoreCloudPresets())}
+                      style={[actionLayout.row, { ...row, gap: 5, alignSelf: "flex-start" }]}
+                    >
+                      <Icon name={showMoreCloudPresets() ? "chevron_down" : "chevron_right"} size={12} />
+                      <Text style={muted(12, 500)}>
+                        {showMoreCloudPresets()
+                          ? tr("收起更多云端 API", "Show fewer Cloud APIs")
+                          : tr(
+                              `展开其余 ${cloudExtraPresets().length} 个云端 API（Gemini、Kimi、智谱、硅基流动、火山方舟、通用中转站）`,
+                              `Show ${cloudExtraPresets().length} more Cloud APIs`,
+                            )}
+                      </Text>
+                    </ActionButton>
+                  </If>
+                </View>
+
+                {/* Group 2: Coding Plan */}
+                <View testID="preset-group-coding-plan" style={{ gap: 8 }}>
+                  <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
+                    <Text style={muted(12, 560)}>{tr("Coding Plan 编程套餐", "Coding Plans")}</Text>
+                    <Text style={muted(11)}>
+                      {tr("一份包月编程套餐跨全部执行者通用", "Use one monthly Coding Plan across all Harnesses")}
+                    </Text>
+                  </View>
+                  <Each of={codingPlanRows()} key={(pair) => pair.map((x) => x.id).join("-")}>
+                    {(pair) => (
+                      <View style={{ ...row, gap: 8 }}>
+                        <Each of={pair()} key={(pre) => pre.id}>
+                          {(pre) => (
+                            <ActionButton
+                              variant="outline"
+                              size="sm"
+                              testID={"quick-preset-" + pre().id}
+                              accessibilityLabel={presetTitle(pre())}
+                              onPress={() => {
+                                const picked = pre();
+                                setTimeout(() => openNew(picked), 0);
+                              }}
+                              style={[
+                                actionLayout.row,
+                                {
+                                  ...row,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  height: 58,
+                                  paddingHorizontal: 12,
+                                  gap: 10,
+                                  borderRadius: radii.field,
+                                },
+                              ]}
+                            >
+                              <ProviderMark
+                                presetId={pre().id}
+                                name={presetTitle(pre())}
+                                protocol={pre().protocol}
+                                size={28}
+                              />
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <Text style={{ ...text(13, 550), numberOfLines: 1 }}>
+                                  {presetTitle(pre())}
+                                </Text>
+                                <Text style={{ ...muted(11), numberOfLines: 1 }}>
+                                  {presetSubtitle(pre())}
+                                </Text>
+                              </View>
+                              <Icon name="chevron_right" size={12} />
+                            </ActionButton>
+                          )}
+                        </Each>
+                        <If when={pair().length === 1}>
+                          <View style={{ flex: 1 }} />
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+
+                {/* Group 3: Local Models (No API Key Required) */}
+                <View testID="preset-group-local" style={{ gap: 8 }}>
+                  <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
+                    <View style={{ ...row, gap: 8 }}>
+                      <Text style={muted(12, 560)}>{tr("本地模型", "Local Models")}</Text>
+                      <Badge variant="secondary">{tr("无需 Key", "No Key Required")}</Badge>
+                    </View>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID="detect-local-engines-btn"
+                      loading={detectingLocal()}
+                      onPress={() => void detectLocal()}
+                    >
+                      {tr("探测本地模型", "Detect Local Engines")}
+                    </ActionButton>
+                  </View>
+
+                  <Each of={localRows()} key={(pair) => pair.map((x) => x.id).join("-")}>
+                    {(pair) => (
+                      <View style={{ ...row, gap: 8 }}>
+                        <Each of={pair()} key={(pre) => pre.id}>
+                          {(pre) => (
+                            <ActionButton
+                              variant="outline"
+                              size="sm"
+                              testID={"quick-preset-" + pre().id}
+                              accessibilityLabel={presetTitle(pre())}
+                              onPress={() => {
+                                const picked = pre();
+                                setTimeout(() => openNew(picked), 0);
+                              }}
+                              style={[
+                                actionLayout.row,
+                                {
+                                  ...row,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  height: 58,
+                                  paddingHorizontal: 12,
+                                  gap: 10,
+                                  borderRadius: radii.field,
+                                },
+                              ]}
+                            >
+                              <ProviderMark
+                                presetId={pre().id}
+                                name={presetTitle(pre())}
+                                protocol={pre().protocol}
+                                size={28}
+                              />
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <Text style={{ ...text(13, 550), numberOfLines: 1 }}>
+                                  {presetTitle(pre())}
+                                </Text>
+                                <Text style={{ ...muted(11), numberOfLines: 1 }}>
+                                  {presetSubtitle(pre())}
+                                </Text>
+                              </View>
+                              <Icon name="chevron_right" size={12} />
+                            </ActionButton>
+                          )}
+                        </Each>
+                        <If when={pair().length === 1}>
+                          <View style={{ flex: 1 }} />
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                </View>
               </View>
             </If>
           </View>

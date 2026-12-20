@@ -24,6 +24,12 @@ import {
   type AutoRouteDecision,
   type AutoRoutingConfig,
   type AutoRoutingGetResult,
+  type CapabilityImportParams,
+  type CapabilityImportResult,
+  type CapabilityScanParams,
+  type CapabilityScanResult,
+  type CapabilityScopeSetParams,
+  type CapabilityScopeSetResult,
   type DaemonStatus,
   type ExecutionSlot,
   type FailoverOfferEvent,
@@ -31,6 +37,32 @@ import {
   type HandoffReceipt,
   type IsolationMode,
   type LocalEngineInfo,
+  type McpAuditListParams,
+  type McpAuditListResult,
+  type McpConfirmStdioParams,
+  type McpDeleteParams,
+  type McpDeleteResult,
+  type McpImportJsonParams,
+  type McpImportJsonResult,
+  type McpListParams,
+  type McpListResult,
+  type McpOAuthRevokeParams,
+  type McpOAuthSessionView,
+  type McpOAuthStartParams,
+  type McpParseJsonParams,
+  type McpParseJsonResult,
+  type McpScanNativeParams,
+  type McpScanNativeResult,
+  type McpServerView,
+  type McpSetScopeParams,
+  type McpSetStrictModeParams,
+  type McpSetToolPolicyParams,
+  type McpStrictModeResult,
+  type McpTestParams,
+  type McpTestResult,
+  type McpToolsParams,
+  type McpToolsResult,
+  type McpUpsertParams,
   type Patch,
   type PermissionMode,
   PROTOCOL_VERSION,
@@ -49,6 +81,25 @@ import {
   type RunShape,
   type SetupPtyOutputEvent,
   type SetupPtyStartResult,
+  type SkillDeleteParams,
+  type SkillDeleteResult,
+  type SkillHistoryParams,
+  type SkillHistoryResult,
+  type SkillInstallParams,
+  type SkillInstallResult,
+  type SkillListParams,
+  type SkillListResult,
+  type SkillPreviewParams,
+  type SkillPreviewResult,
+  type SkillReadParams,
+  type SkillReadResult,
+  type SkillRollbackParams,
+  type SkillSaveParams,
+  type SkillSaveResult,
+  type SkillSetScopeParams,
+  type SkillUpdateParams,
+  type SkillUpdateResult,
+  type SkillView,
   type SlotCooldownInfo,
   type TerminalBlock,
   type Thread,
@@ -163,6 +214,9 @@ const ptyListenersBySession = new Map<string, Set<(ev: SetupPtyOutputEvent) => v
 const terminalBlocks = new Map<string, TerminalBlock>();
 const terminalBuffers = new Map<string, string>();
 let cachedGatewayStatus: GatewayStatus | null = null;
+let cachedMcpServers: McpServerView[] = [];
+let cachedSkills: SkillView[] = [];
+const cachedMcpOAuthByServer = new Map<string, McpOAuthSessionView>();
 const attentionItemsById = new Map<string, AttentionItem>();
 let lastDurableSeq = 0;
 let replaying = false;
@@ -242,6 +296,23 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
   } else if (ev.event === "gateway_updated") {
     kind = "structural";
     cachedGatewayStatus = ev.data;
+  } else if (ev.event === "mcp_state_changed") {
+    kind = "structural";
+    const idx = cachedMcpServers.findIndex((s) => s.id === ev.data.id);
+    cachedMcpServers =
+      idx === -1
+        ? [...cachedMcpServers, ev.data]
+        : cachedMcpServers.map((s, i) => (i === idx ? ev.data : s));
+  } else if (ev.event === "mcp_oauth_updated") {
+    kind = "structural";
+    cachedMcpOAuthByServer.set(ev.data.server_id, ev.data);
+  } else if (ev.event === "skill_state_changed") {
+    kind = "structural";
+    const idx = cachedSkills.findIndex((s) => s.id === ev.data.id);
+    cachedSkills =
+      idx === -1
+        ? [...cachedSkills, ev.data]
+        : cachedSkills.map((s, i) => (i === idx ? ev.data : s));
   } else if (ev.event === "terminal_output") {
     terminalBuffers.set(
       ev.data.block_id,
@@ -761,6 +832,218 @@ export async function v2SetupPtyClose(sessionId: string): Promise<boolean> {
   return res.ok;
 }
 
+// ---------------------------------------------------------------------------
+// Unified Capability Hub (MCP + Skills + Native Detection & Batch Import)
+// ---------------------------------------------------------------------------
+
+export function v2CachedMcpServers(): McpServerView[] {
+  return cachedMcpServers;
+}
+
+export function v2CachedMcpOAuth(serverId: string): McpOAuthSessionView | null {
+  return cachedMcpOAuthByServer.get(serverId) ?? null;
+}
+
+export function v2CachedSkills(): SkillView[] {
+  return cachedSkills;
+}
+
+export async function v2McpList(params: McpListParams = {}): Promise<McpListResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("mcp.list", params);
+  cachedMcpServers = res.servers;
+  return res;
+}
+
+export async function v2McpUpsert(params: McpUpsertParams): Promise<McpServerView> {
+  await ensureBootstrapped();
+  const view = await transport.call("mcp.upsert", params);
+  const idx = cachedMcpServers.findIndex((s) => s.id === view.id);
+  cachedMcpServers =
+    idx === -1
+      ? [...cachedMcpServers, view]
+      : cachedMcpServers.map((s, i) => (i === idx ? view : s));
+  emitPush("structural");
+  return view;
+}
+
+export async function v2McpConfirmStdio(params: McpConfirmStdioParams): Promise<McpServerView> {
+  await ensureBootstrapped();
+  const view = await transport.call("mcp.confirm_stdio", params);
+  emitPush("structural");
+  return view;
+}
+
+export async function v2McpParseJson(params: McpParseJsonParams): Promise<McpParseJsonResult> {
+  await ensureBootstrapped();
+  return transport.call("mcp.parse_json", params);
+}
+
+export async function v2McpImportJson(params: McpImportJsonParams): Promise<McpImportJsonResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("mcp.import_json", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2McpDelete(params: McpDeleteParams): Promise<McpDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("mcp.delete", params);
+  if (res.deleted) {
+    cachedMcpServers = cachedMcpServers.filter((s) => s.id !== params.server_id);
+    cachedMcpOAuthByServer.delete(params.server_id);
+    emitPush("structural");
+  }
+  return res;
+}
+
+export async function v2McpTest(params: McpTestParams): Promise<McpTestResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("mcp.test", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2McpTools(params: McpToolsParams = {}): Promise<McpToolsResult> {
+  await ensureBootstrapped();
+  return transport.call("mcp.tools", params);
+}
+
+export async function v2McpSetToolPolicy(params: McpSetToolPolicyParams): Promise<McpServerView> {
+  await ensureBootstrapped();
+  const view = await transport.call("mcp.set_tool_policy", params);
+  emitPush("structural");
+  return view;
+}
+
+export async function v2McpSetScope(params: McpSetScopeParams): Promise<McpServerView> {
+  await ensureBootstrapped();
+  const view = await transport.call("mcp.set_scope", params);
+  emitPush("structural");
+  return view;
+}
+
+export async function v2McpSetStrictMode(params: McpSetStrictModeParams): Promise<McpStrictModeResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("mcp.set_strict_mode", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2McpOAuthStart(params: McpOAuthStartParams): Promise<McpOAuthSessionView> {
+  await ensureBootstrapped();
+  const sess = await transport.call("mcp.oauth_start", params);
+  cachedMcpOAuthByServer.set(sess.server_id, sess);
+  emitPush("structural");
+  return sess;
+}
+
+export async function v2McpOAuthRevoke(params: McpOAuthRevokeParams): Promise<McpServerView> {
+  await ensureBootstrapped();
+  const view = await transport.call("mcp.oauth_revoke", params);
+  cachedMcpOAuthByServer.delete(params.server_id);
+  emitPush("structural");
+  return view;
+}
+
+export async function v2McpAuditList(params: McpAuditListParams = {}): Promise<McpAuditListResult> {
+  await ensureBootstrapped();
+  return transport.call("mcp.audit_list", params);
+}
+
+export async function v2McpScanNative(params: McpScanNativeParams = {}): Promise<McpScanNativeResult> {
+  await ensureBootstrapped();
+  return transport.call("mcp.scan_native", params);
+}
+
+export async function v2SkillList(params: SkillListParams = {}): Promise<SkillListResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("skill.list", params);
+  cachedSkills = res.skills;
+  return res;
+}
+
+export async function v2SkillPreview(params: SkillPreviewParams): Promise<SkillPreviewResult> {
+  await ensureBootstrapped();
+  return transport.call("skill.preview", params);
+}
+
+export async function v2SkillInstall(params: SkillInstallParams): Promise<SkillInstallResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("skill.install", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2SkillRead(params: SkillReadParams): Promise<SkillReadResult> {
+  await ensureBootstrapped();
+  return transport.call("skill.read", params);
+}
+
+export async function v2SkillSave(params: SkillSaveParams): Promise<SkillSaveResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("skill.save", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2SkillHistory(params: SkillHistoryParams): Promise<SkillHistoryResult> {
+  await ensureBootstrapped();
+  return transport.call("skill.history", params);
+}
+
+export async function v2SkillRollback(params: SkillRollbackParams): Promise<SkillSaveResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("skill.rollback", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2SkillUpdate(params: SkillUpdateParams): Promise<SkillUpdateResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("skill.update", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2SkillSetScope(params: SkillSetScopeParams): Promise<SkillView> {
+  await ensureBootstrapped();
+  const view = await transport.call("skill.set_scope", params);
+  emitPush("structural");
+  return view;
+}
+
+export async function v2SkillDelete(params: SkillDeleteParams): Promise<SkillDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("skill.delete", params);
+  if (res.deleted) {
+    cachedSkills = cachedSkills.filter((s) => s.id !== params.skill_id);
+    emitPush("structural");
+  }
+  return res;
+}
+
+export async function v2CapabilityScan(params: CapabilityScanParams = {}): Promise<CapabilityScanResult> {
+  await ensureBootstrapped();
+  return transport.call("capability.scan", params);
+}
+
+export async function v2CapabilityImport(params: CapabilityImportParams): Promise<CapabilityImportResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("capability.import", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2CapabilityScopeSet(
+  params: CapabilityScopeSetParams,
+): Promise<CapabilityScopeSetResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("capability.scope_set", params);
+  emitPush("structural");
+  return res;
+}
+
 export function onSetupPtyOutput(
   sessionId: string,
   listener: (ev: SetupPtyOutputEvent) => void,
@@ -848,41 +1131,57 @@ export async function v2TroubleshootBlock(
   };
 }
 
+let bootstrapInFlight: Promise<void> | null = null;
+
 async function ensureBootstrapped(): Promise<void> {
-  ensureSubscribed();
-  if (!helloDone) {
-    const hello = await transport.call("daemon.hello", {
-      client_name: "legato-studio-ui",
-      client_version: "2.0.0-alpha.1",
-      protocol_version: PROTOCOL_VERSION,
-    });
-    cachedStatus = hello.status;
-    helloDone = true;
+  if (helloDone && cachedWorkspaces.length > 0) return;
+  if (bootstrapInFlight) return bootstrapInFlight;
+  bootstrapInFlight = (async () => {
     try {
-      const saved = await Storage.getItem(ISOLATION_KEY);
-      if (saved === "direct_snapshot" || saved === "worktree_cow" || saved === "read_only") {
-        cachedIsolation = saved;
+      ensureSubscribed();
+      if (!helloDone) {
+        const hello = await transport.call("daemon.hello", {
+          client_name: "legato-studio-ui",
+          client_version: "2.0.0-alpha.1",
+          protocol_version: PROTOCOL_VERSION,
+        });
+        cachedStatus = hello.status;
+        helloDone = true;
+        try {
+          const saved = await Storage.getItem(ISOLATION_KEY);
+          if (saved === "direct_snapshot" || saved === "worktree_cow" || saved === "read_only") {
+            cachedIsolation = saved;
+          }
+        } catch {
+          // ignore storage errors
+        }
       }
-    } catch {
-      // ignore storage errors
+      if (cachedWorkspaces.length === 0) {
+        const wsRes = await transport.call("workspace.list", {});
+        cachedWorkspaces = wsRes.workspaces;
+        if (cachedWorkspaces.length === 0) {
+          try {
+            const created = await transport.call("workspace.create", {
+              name: "Legato Studio",
+              root_path: ".",
+              mode: "calm",
+              default_isolation: "direct_snapshot",
+            });
+            cachedWorkspaces = [created];
+          } catch {
+            const retry = await transport.call("workspace.list", {});
+            cachedWorkspaces = retry.workspaces;
+          }
+        }
+        if (!activeWorkspaceId && cachedWorkspaces.length > 0) {
+          activeWorkspaceId = cachedWorkspaces[0].id;
+        }
+      }
+    } finally {
+      bootstrapInFlight = null;
     }
-  }
-  if (cachedWorkspaces.length === 0) {
-    const wsRes = await transport.call("workspace.list", {});
-    cachedWorkspaces = wsRes.workspaces;
-    if (cachedWorkspaces.length === 0) {
-      const created = await transport.call("workspace.create", {
-        name: "Legato Studio",
-        root_path: ".",
-        mode: "calm",
-        default_isolation: "direct_snapshot",
-      });
-      cachedWorkspaces = [created];
-    }
-    if (!activeWorkspaceId) {
-      activeWorkspaceId = cachedWorkspaces[0].id;
-    }
-  }
+  })();
+  return bootstrapInFlight;
 }
 
 function uiHarnessId(daemonId: string): string {
@@ -1371,6 +1670,10 @@ async function buildSnapshot(args: Record<string, unknown>) {
               items: receipt.rules_count + receipt.diff_files_count,
               transferred: [] as number[],
               summary: receipt.summary_preview || undefined,
+              fromAgent: receipt.from_agent_id ? uiHarnessId(receipt.from_agent_id) : undefined,
+              toAgent: uiHarnessId(receipt.to_agent_id),
+              rulesCount: receipt.rules_count,
+              diffFilesCount: receipt.diff_files_count,
             }
           : null;
 
@@ -1782,7 +2085,40 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     await ensureBootstrapped();
     const action = String(args.action ?? "");
     if (action === "choices") {
-      return { skills: [], mentions: [] } as unknown as T;
+      try {
+        const wsRoot = typeof args.cwd === "string" && args.cwd ? args.cwd : undefined;
+        const ws = wsRoot ? cachedWorkspaces.find((w) => w.root_path === wsRoot) : undefined;
+        const [skillRes, mcpRes] = await Promise.all([
+          transport.call("skill.list", {
+            workspace_id: ws?.id,
+            workspace_root: wsRoot,
+          }),
+          transport.call("mcp.list", { workspace_id: ws?.id }),
+        ]);
+        cachedSkills = skillRes.skills;
+        cachedMcpServers = mcpRes.servers;
+        const allUiAgents = cachedAgents.map((a) => uiHarnessId(a.id));
+        const mentions = skillRes.skills
+          .filter((s) => s.enabled)
+          .map((s) => ({
+            name: s.slug,
+            title: s.name,
+            description: s.description,
+            enabled: s.enabled,
+            holders:
+              s.harnesses.length > 0
+                ? s.harnesses.map((h) => uiHarnessId(h))
+                : allUiAgents.length > 0
+                  ? allUiAgents
+                  : ["claude", "codex", "antigravity", "kimi", "opencode", "dsh", "pi"],
+          }));
+        return {
+          skills: skillRes.skills.map((s) => s.slug),
+          mentions,
+        } as unknown as T;
+      } catch {
+        return { skills: [], mentions: [] } as unknown as T;
+      }
     }
     if (action === "settings") {
       const readyId = uiHarnessId(

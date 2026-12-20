@@ -8,6 +8,7 @@ import {AgentMark} from "./agentMark";
 import {receiveFiles} from "./attachments";
 import {nameOf, type Client} from "./client";
 import {tr} from "./i18n/index.ts";
+import {v2CachedMcpServers, v2CachedSkills} from "./v2Bridge";
 import {charBefore, chipSpans, composerSource, documentEnd, mapChipPos, slashMeta, streamingRanges, type ComposerWord, type DocNode} from "./composerText";
 import {dark, markdownStyles} from "./design";
 import {Icon, theme as t} from "./common";
@@ -69,6 +70,18 @@ export function ComposerField(p:{
       const text=raw();
       const palette=t();
       if(text.startsWith("@")){
+        if(text.startsWith("@mcp:")){
+          const slug=text.slice(5);
+          const srv=v2CachedMcpServers().find(s=>s.slug===slug||s.name===slug);
+          const title=srv?.name||slug;
+          const detail=srv
+            ?tr(
+                `${srv.tools.length>0?srv.tools.length+" 个工具 · ":""}通过 Legato MCP 中枢优先调用`,
+                `${srv.tools.length>0?srv.tools.length+" tools · ":""}Dispatched via Legato MCP Hub`,
+              )
+            :tr("Legato MCP 服务引用","Legato MCP Server reference");
+          return {kind:"mcp" as const,harness:"",label:title,sub:"",tag:"MCP",mono:false,accent:true,icon:"terminal",iconColor:palette.primary,tip:{title,badge:{label:"MCP",color:palette.primary},detail,compact:false}};
+        }
         const names=c.agents().map(id=>({id,label:nameOf(id)}));
         const parsed=parseSeats(text,names)[0];
         if(parsed){
@@ -86,11 +99,14 @@ export function ComposerField(p:{
       }
       if(text.startsWith("$")){
         const name=text.slice(1);
+        const liveSk=v2CachedSkills().find(s=>s.slug===name||s.name===name);
         const skill=c.mentions().find(m=>m.name===name);
-        const detail=skill
-          ?skill.holders.map(nameOf).join("、")+(skill.enabled?" · 每次对话自动附带":" · 仅本轮注入技能指引")
-          :"技能指令 · 仅本轮注入上下文";
-        return {kind:"skill" as const,harness:"",label:name,sub:"",tag:"SKILL",mono:false,accent:false,icon:"layers",iconColor:palette.skill,tip:{title:name,badge:{label:"SKILL",color:palette.skill},detail,compact:false}};
+        const detail=liveSk?.description
+          ||skill?.description
+          ||(skill
+            ?skill.holders.map(nameOf).join("、")+(skill.enabled?" · 每次对话自动附带":" · 仅本轮注入技能指引")
+            :"技能指令 · 仅本轮注入上下文");
+        return {kind:"skill" as const,harness:"",label:liveSk?.name||skill?.title||name,sub:"",tag:"SKILL",mono:false,accent:false,icon:"layers",iconColor:palette.skill,tip:{title:liveSk?.name||name,badge:{label:"SKILL",color:palette.skill},detail,compact:false}};
       }
       if(text.startsWith("#")){
         const full=text.slice(1);

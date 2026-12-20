@@ -70,7 +70,16 @@ export type Turn = Omit<Job, "session"> & {
   deliveryResult?:{ok:number;empty:number;skipped:number};
   assessment?:number;criteria?:number;dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
   elapsed?:number; usage?:number; cuts?:{id:number;at:number}[]; deltaChars?:number; streamText?:string; options:{policy?:Policy;mission?:number;terminal?:string;staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
-  handoff: { mode: "new" | "resume" | "verbatim" | "compressed"; items?:number; transferred: number[]; summary?: string } | null;
+  handoff: {
+    mode: "new" | "resume" | "verbatim" | "compressed";
+    items?: number;
+    transferred: number[];
+    summary?: string;
+    fromAgent?: string;
+    toAgent?: string;
+    rulesCount?: number;
+    diffFilesCount?: number;
+  } | null;
   failoverOffer?: FailoverOfferEvent | null;
 };
 type Message = { turn: number; seq: number; role: "user" | "assistant" | "question" | "answer" | "guidance" | "tool"; body: string; tag?: string | null };
@@ -1130,7 +1139,7 @@ export function client() {
   });
   const choiceScope=computed(()=>JSON.stringify([desk().id,cwd(),target(),mentionTargets()]));
   const skills=linkedSignal<string[]>(()=>{choiceScope();return []});
-  const mentions=linkedSignal<{name:string;holders:string[];copy?:boolean;enabled?:boolean}[]>(()=>{choiceScope();return []});
+  const mentions=linkedSignal<{name:string;title?:string;description?:string;holders:string[];copy?:boolean;enabled?:boolean}[]>(()=>{choiceScope();return []});
   const rec=signal<Route|null>(null),routeKey=signal(""),classifying=signal(false);
   const inputKey=()=>JSON.stringify([draft(),sid(),goalId(),cwd(),access(),materials().map(f=>[f.name,f.id,f.live])]);
   const route=computed(()=>target()==="auto"&&routeKey()===inputKey()?rec():null);
@@ -1141,7 +1150,7 @@ export function client() {
     const path=cwd(),h=target(),space=desk().id,n=++choiceSerial,harnesses=mentionTargets(),asked=harnesses.join("|");
     const active=()=>!stopped&&n===choiceSerial&&path===cwd()&&h===target()&&space===desk().id&&asked===mentionTargets().join("|");
     try{
-      const v=await request<{skills:string[];mentions?:{name:string;holders:string[];copy?:boolean;enabled?:boolean}[]}>("hub",{action:"choices",cwd:path,harness:h==="auto"?harnesses[0]||"codex":h,harnesses,_space:space||undefined});
+      const v=await request<{skills:string[];mentions?:{name:string;title?:string;description?:string;holders:string[];copy?:boolean;enabled?:boolean}[]}>("hub",{action:"choices",cwd:path,harness:h==="auto"?harnesses[0]||"codex":h,harnesses,_space:space||undefined});
       if(active()){skills.set(v.skills);mentions.set(v.mentions||[])}
     }catch(e){if(active())error.set((e as Error).message)}
   }

@@ -15,6 +15,7 @@ import type {IsolationMode} from "./generated/protocol.ts";
 import { Button, Icon, IconButton, text, muted, row, theme as t, dark } from "./common";
 import {NavigationMenu, menuTrigger} from "./navigationMenu";
 import {HubSection} from "./hub";
+import {CapabilitiesPanel} from "./capabilities";
 import {ProvidersPanel} from "./providers";
 import {AutoRoutingPanel} from "./autoRouting";
 import {Spaces} from "./desk";
@@ -23,7 +24,7 @@ const sections=[
  {name:"通用",en:"General",icon:"sliders_horizontal",id:"settings-general",keywords:"外观 主题 浅色 深色 语言 English 中文 跟随系统 对话 输入框 模型 推理强度 effort 通知 登录启动 后台服务 appearance theme language focus isolation"},
  {name:"执行者",en:"Agents",icon:"layers",id:"open-hub",keywords:"本机连接 检测 工具 Harness ACP 登录 agents probe install login"},
  {name:"供应商与网关",en:"Providers & Gateway",icon:"shield_check",id:"settings-providers",keywords:"第三方 API Key 中转站 网关 Coding Plan 套餐 Ollama LM Studio 本地模型 OpenRouter DeepSeek Anthropic OpenAI Gemini Kimi 智谱 火山 MiniMax 容灾 隔离 provider gateway relay vault"},
- {name:"Skills 与 MCP",en:"Skills & MCP",icon:"terminal",id:"hub-Skills 与 MCP",keywords:"技能 扩展 插件 服务 skills mcp"},
+ {name:"Skills 与 MCP",en:"Skills & MCP",icon:"terminal",id:"hub-Skills 与 MCP",keywords:"技能 扩展 插件 服务 导入 严格模式 OAuth 审批 审计 skills mcp tools capabilities hub"},
  {name:"自动路由",en:"Auto-Routing",icon:"git_branch",id:"hub-自动路由",keywords:"默认执行者 首选 备用 接力链 跨订阅 限额 冷却 容灾 分类 规则 关键词 routing failover handoff"},
  {name:"记忆",en:"Rules & Memory",icon:"archive",id:"settings-memory",keywords:"上下文 个人偏好 工作空间记忆 共享 rules memory"},
  {name:"工作空间",en:"Workspaces",icon:"folder",id:"open-spaces",keywords:"创建 切换 重命名 workspace workspaces"},
@@ -263,16 +264,15 @@ export function Settings(p:Props&{children:JSX.Element}){
     <View style={{position:"absolute",left:0,right:0,top:0,bottom:0,display:selected()===name()?"flex":"none"}}>
     <Scroll keyboardShouldPersistTaps="handled" style={{flex:1}} contentStyle={{paddingTop:3,paddingBottom:40,paddingRight:6}}>
      <If when={name()==="通用"}><General c={c}/></If>
+     <If when={name()==="执行者"}><HubSection c={c}/></If>
      <If when={name()==="供应商与网关"}><ProvidersPanel c={c}/></If>
+     <If when={name()==="Skills 与 MCP"}><CapabilitiesPanel c={c}/></If>
      <If when={name()==="自动路由"}><AutoRoutingPanel c={c}/></If>
      <If when={name()==="记忆"}>{p.children}</If>
      <If when={name()==="工作空间"}><Spaces c={c} embedded/></If>
      <If when={name()==="本机存储"}><StoragePanel c={c}/></If>
      <If when={name()==="快捷键"}><Shortcuts/></If>
      <If when={name()==="关于 Legato"}><About/></If>
-     <If when={["执行者","Skills 与 MCP"].includes(name())}>
-      <HubSection c={c} tab={name()}/>
-     </If>
     </Scroll>
     </View>
    }</Each>

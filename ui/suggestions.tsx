@@ -4,6 +4,9 @@ import { Button as ActionButton } from "nsh-longbridge";
 import { linkedSignal, View, Text, signal, computed, effect, keymap } from "nsh";
 import {AgentMark} from "./agentMark";
 import {type Client,request,nameOf} from "./client";
+import {tr} from "./i18n/index.ts";
+import {v2CachedMcpServers,v2CachedSkills,v2McpList,v2SkillList} from "./v2Bridge";
+import type {McpServerView,SkillView} from "./generated/protocol.ts";
 import {matchScore,modelLine,seatChoices,triggerWord} from "./workbench";
 import {slashMeta, type ComposerWord} from "./composerText";
 import {References} from "./references";
@@ -27,6 +30,8 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
   const visible=computed(()=>open()&&word()?.tag==="#"?c.cwd():null);
   const current=linkedSignal(()=>{word();return 0});
   const files=linkedSignal<string[]>(()=>{visible();c.sid();return []});
+  const liveMcps=signal<McpServerView[]>(v2CachedMcpServers());
+  const liveSkills=signal<SkillView[]>(v2CachedSkills());
   let browsing=-1,original="";
   function change(value:string){
     browsing=-1;dismissed.set("");cursor.set(value.length);c.draft.set(value);c.queue.set(false);
@@ -53,6 +58,21 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     }).then(list=>{if(active)files.set(list)}).catch(()=>{});
     return ()=>{active=false};
   });
+  effect(()=>{
+    const tag=open()?word()?.tag:null;
+    if(tag!=="@"&&tag!=="$")return;
+    let active=true;
+    if(tag==="@"){
+      const cached=v2CachedMcpServers();
+      if(cached.length)liveMcps.set(cached);
+      void v2McpList({}).then(res=>{if(active)liveMcps.set(res.servers)}).catch(()=>{});
+    }else if(tag==="$"){
+      const cached=v2CachedSkills();
+      if(cached.length)liveSkills.set(cached);
+      void v2SkillList({workspace_root:c.cwd()||undefined}).then(res=>{if(active)liveSkills.set(res.skills)}).catch(()=>{});
+    }
+    return ()=>{active=false};
+  });
   const options=computed(()=>{
     const w=word(),rows:Suggestion[]=[];
     if(!w||!open())return rows;
@@ -65,16 +85,26 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     if(tag==="$"){
       const selected=c.multi()?c.team().map(v=>v.harness):[c.target()];
       const usable=selected.filter(id=>id&&id!=="auto");
-      for(const skill of c.mentions()){
-        const holders=skill.holders.filter(id=>usable.includes(id));
-        if(!holders.length)continue;
-        const who=holders.map(nameOf).join("、");
-        add(skill.name,who+(skill.enabled?" · 每次对话附带":" · 仅本轮注入"),()=>replace("$"+skill.name+" "),skill.name,{
-          group:"技能",icon:"layers",iconColor:palette.skill,badge:{label:"SKILL",color:palette.skill}
+      const seen=new Set<string>();
+      for(const sk of liveSkills()){
+        if(!sk.enabled)continue;
+        seen.add(sk.slug);
+        const desc=sk.description?.trim()||tr("已启用 · 运行时按需渐进披露","Enabled · progressive disclosure");
+        add(sk.name,desc,()=>replace("$"+sk.slug+" "),`${sk.slug} ${sk.name} ${sk.description}`,{
+          group:tr("技能","Skills"),icon:"layers",iconColor:palette.skill,badge:{label:"SKILL",color:palette.skill}
         });
       }
-      if(!c.mentions().length)add("管理技能","前往设置配置 Skills 与 MCP",()=>{replace();c.openSettings("Skills 与 MCP")},"",{
-        group:"技能",icon:"settings",iconColor:palette.muted
+      for(const skill of c.mentions()){
+        if(seen.has(skill.name))continue;
+        const holders=usable.length?skill.holders.filter(id=>usable.includes(id)):skill.holders;
+        if(usable.length&&!holders.length)continue;
+        const desc=skill.description?.trim()||(holders.map(nameOf).join("、")+(skill.enabled?tr(" · 每次对话附带"," · attached every turn"):tr(" · 仅本轮注入"," · this turn only")));
+        add(skill.title||skill.name,desc,()=>replace("$"+skill.name+" "),`${skill.name} ${skill.title||""} ${skill.description||""}`,{
+          group:tr("技能","Skills"),icon:"layers",iconColor:palette.skill,badge:{label:"SKILL",color:palette.skill}
+        });
+      }
+      if(!rows.length)add(tr("管理 Skills 与 MCP","Manage Skills & MCP"),tr("前往设置安装或导入技能","Install or import Skills in Settings"),()=>{replace();c.openSettings("Skills 与 MCP")},"",{
+        group:tr("技能","Skills"),icon:"settings",iconColor:palette.muted
       });
     }else if(tag==="/"){
       const cmd=(id:string,help:string,run:()=>void)=>add(id,help,run,"/"+id+" "+id,{
@@ -117,7 +147,7 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
       if(!rows.length&&query)add(query,"按路径引用",()=>use(query),query,{group:"项目文件",icon:"files",iconColor:palette.muted});
       if(!paths.length&&!query)add("选择项目文件","在侧栏浏览项目文件",()=>{replace();c.show("files")},"",{group:"项目文件",icon:"folder",iconColor:palette.muted});
     }else if(tag==="@"){
-      // Surface only currently available Harnesses.
+      // Surface currently available Harnesses + enabled Legato MCP servers (@mcp:<slug>).
       const ready=c.agents().filter(id=>!c.unavailable(id));
       const pool=ready.length?ready:c.agents();
       const names=pool.map(id=>({id,label:nameOf(id)}));
@@ -129,7 +159,22 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
         add(seat.label,help,()=>{
           replace(seat.token);
           if(seat.model)c.tuneSeat(seat.harness,seat.n,{model:seat.model,once:false});
-        },seat.key,{group:"当前可用执行者",harness:seat.harness});
+        },seat.key,{group:tr("当前可用执行者","Available Agents"),harness:seat.harness});
+      }
+      const enabledMcps=liveMcps().filter(s=>s.enabled);
+      for(const srv of enabledMcps){
+        const proto=srv.transport==="streamable_http"?"HTTP":srv.transport==="sse"?"SSE":"stdio";
+        const help=srv.tools.length>0
+          ?tr(`${srv.tools.length} 个工具 · ${proto}`,`${srv.tools.length} tools · ${proto}`)
+          :`${proto} · ${srv.command||srv.url||tr("Legato 中枢","Legato Hub")}`;
+        add(srv.name,help,()=>replace("@mcp:"+srv.slug+" "),`mcp:${srv.slug} mcp ${srv.slug} ${srv.name}`,{
+          group:tr("MCP 服务","MCP Servers"),icon:"terminal",iconColor:palette.primary,badge:{label:"MCP",color:palette.primary}
+        });
+      }
+      if(!enabledMcps.length&&query.toLowerCase().startsWith("mcp")){
+        add(tr("配置 MCP 服务","Configure MCP Servers"),tr("前往「Skills 与 MCP」粘贴 JSON 或导入","Paste JSON or import in Skills & MCP"),()=>{replace();c.openSettings("Skills 与 MCP")},"mcp",{
+          group:tr("MCP 服务","MCP Servers"),icon:"settings",iconColor:palette.muted
+        });
       }
     }
     return rows.sort((a,b)=>a.score-b.score).slice(0,24);

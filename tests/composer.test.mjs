@@ -126,7 +126,7 @@ test("RichEditor chipSpans ignores code/shell/npm/hex tokens while preserving re
         content: [
           {
             type: "text",
-            text: "Fix #include and $PATH with @types/node for #123 using @Codex #src/a.ts $plan",
+            text: "Fix #include and $PATH with @types/node for #123 using @Codex @mcp:github #src/a.ts $plan",
           },
         ],
       },
@@ -134,6 +134,6 @@ test("RichEditor chipSpans ignores code/shell/npm/hex tokens while preserving re
   };
   assert.deepEqual(
     chipSpans(doc, 1000).map((s) => s.token),
-    ["@Codex", "#src/a.ts", "$plan"],
+    ["@Codex", "@mcp:github", "#src/a.ts", "$plan"],
   );
 });

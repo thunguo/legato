@@ -83,11 +83,11 @@
 
 ## [ui/autoRouting.tsx](../../ui/autoRouting.tsx)
 
-统一执行槽位自动路由、任务分流规则、读写分级跨订阅接力链与实时冷却状态
+统一执行槽位自动路由、任务分流规则、读写分级跨订阅接力链与实时冷却倒计时
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [AutoRoutingPanel](../../ui/autoRouting.tsx#L124) | Button、Field、FieldLabel、Input、Select、Switch | PageHeading、IconButton、AgentMark、Icon | 设置页 · 统一 md 表单尺寸的默认槽位、关键词分流规则与跨订阅接力链 |
+| [AutoRoutingPanel](../../ui/autoRouting.tsx#L139) | Button、Field、FieldLabel、Input、Select、Switch | PageHeading、IconButton、AgentMark、Icon | 设置页 · 统一 md 表单尺寸的默认槽位、关键词分流规则、跨订阅接力链与实时 1 秒冷却倒计时 |
 
 ## [ui/budget.tsx](../../ui/budget.tsx)
 
@@ -97,6 +97,21 @@
 |---|---|---|---|
 | [ContextButton](../../ui/budget.tsx#L38) | Button | CapacityRing | 路径、主界面 |
 | [Budget](../../ui/budget.tsx#L47) | Card、Progress | 主题排版与布局 | 路径、主界面 |
+
+## [ui/capabilities.tsx](../../ui/capabilities.tsx)
+
+统一 Skills 与 MCP 能力中枢：原生能力只读检测与筛选批量导入、粘贴 README mcpServers JSON 实时自动解析、stdio 安全确认、OAuth 2.1 授权、逐工具审批与批量策略、Skill 校验/内置编辑器/脏状态保护/历史回滚与按执行者原生配置隔离
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [CapabilityMark](../../ui/capabilities.tsx#L248) | — | Icon | 设置页 · 与供应商页对齐的 28px/40px 语义图标块 |
+| [ScopeSegment](../../ui/capabilities.tsx#L282) | ToggleGroup、ToggleGroupItem | 主题排版与布局 | 设置页 · 全局 / 仅当前工作区一步分段切换 |
+| [CapabilityImportView](../../ui/capabilities.tsx#L321) | Badge、Button、Checkbox、Input、Select、ToggleGroup、ToggleGroupItem | Quiet | 设置页 · 按类型与来源筛选、搜索、智能默认勾选、顶部 stdio 门禁与条件显示冲突策略 |
+| [McpInstallView](../../ui/capabilities.tsx#L810) | Button、Checkbox、Field、FieldLabel、Input、Select、Switch、Tabs、TabsContent、TabsList、TabsTrigger、Textarea、ToggleGroup、ToggleGroupItem | CapabilityMark、ScopeSegment、Quiet、Icon | 设置页 · 粘贴 JSON 220ms 实时自动解析、填入示例、分段协议选择与渐进展开高级选项 |
+| [McpDetailView](../../ui/capabilities.tsx#L1452) | AlertDialog、AlertDialogCancel、AlertDialogContent、AlertDialogDescription、AlertDialogFooter、AlertDialogHeader、AlertDialogTitle、Button、Select、Switch | CapabilityMark、ScopeSegment、Quiet、Icon | 设置页 · 一步确认并测试连接、OAuth 2.1 授权/吊销、批量工具策略（全部自动/全部询问）、审计日志与底部危险区卸载确认 |
+| [SkillInstallView](../../ui/capabilities.tsx#L2036) | Button、Field、FieldLabel、Input、Tabs、TabsContent、TabsList、TabsTrigger、Textarea | CapabilityMark、ScopeSegment、Quiet、Icon | 设置页 · 新建（实时 `$slug` 预览）/ Git URL 子目录 / 本地路径 / Zip 安装、脚本风险预览与分段范围选择 |
+| [SkillDetailView](../../ui/capabilities.tsx#L2435) | AlertDialog、AlertDialogCancel、AlertDialogContent、AlertDialogDescription、AlertDialogFooter、AlertDialogHeader、AlertDialogTitle、Badge、Button、Input、Switch、Textarea | CapabilityMark、ScopeSegment、Quiet | 设置页 · 1-Click 多文件切换、未保存脏状态检测与还原、人性化版本历史回滚与底部危险区卸载确认 |
+| [CapabilitiesPanel](../../ui/capabilities.tsx#L2851) | Badge、Button、Input、Switch、Tabs、TabsContent、TabsList、TabsTrigger | PageHeading、IconButton、Quiet、Icon、AgentMark、CapabilityMark、CapabilityImportView、McpInstallView、McpDetailView、SkillInstallView、SkillDetailView | 设置页 · 零标签噪音扁平列表、可点击检测导流条、内联筛选与 7 执行者原生配置隔离 |
 
 ## [ui/chat.tsx](../../ui/chat.tsx)
 
@@ -267,16 +282,14 @@
 
 ## [ui/hub.tsx](../../ui/hub.tsx)
 
-执行者发现、路由、技能及 MCP
+本机执行者发现、健康检查、应用内登录与自定义 ACP 入口
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [SkillCatalog](../../ui/hub.tsx#L24) | Tabs、TabsList、TabsTrigger、TabsContent、AlertDialog、AlertDialogContent、AlertDialogHeader、AlertDialogTitle、AlertDialogDescription、AlertDialogFooter、AlertDialogCancel、AlertDialogAction | Help、QuietButton | 主界面 |
-| [Help](../../ui/hub.tsx#L119) | — | 主题排版与布局 | 主界面 |
-| [Agents](../../ui/hub.tsx#L120) | — | AgentList、AgentChecks | 主界面 |
-| [AgentList](../../ui/hub.tsx#L127) | — | PageHeading、Quiet、FormEntry、Help、Button、QuietButton、AgentRow | 主界面 |
-| [Manage](../../ui/hub.tsx#L159) | Checkbox | QuietButton、Button、Help、Icon、FormEntry、SkillCatalog | 独立 · 备用派发同意框、技能及 MCP 参数输入 |
-| [HubSection](../../ui/hub.tsx#L296) | — | QuietButton、Manage、Agents | 独立 · 设置页执行者与扩展区 |
+| [Help](../../ui/hub.tsx#L15) | — | 主题排版与布局 | 主界面 |
+| [Agents](../../ui/hub.tsx#L17) | — | AgentList、AgentChecks | 主界面 |
+| [AgentList](../../ui/hub.tsx#L25) | — | PageHeading、Quiet、FormEntry、Help、Button、QuietButton、AgentRow | 主界面 |
+| [HubSection](../../ui/hub.tsx#L54) | — | Agents | 设置页 · 本机执行者管理 |
 
 ## [ui/imageViewer.tsx](../../ui/imageViewer.tsx)
 
@@ -417,15 +430,15 @@
 
 ## [ui/providers.tsx](../../ui/providers.tsx)
 
-第三方与非官方 API 服务商管理、主从详情配置、容灾池与按执行者隔离绑定
+第三方与非官方 API 服务商管理（云端 API / Coding Plan / 本地模型三分组预设）、主从详情配置、容灾池与按执行者隔离绑定
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [ProviderMark](../../ui/providers.tsx#L218) | — | Icon | 设置页 · 服务商品牌图标与缩写徽章 |
-| [ProviderDetailView](../../ui/providers.tsx#L254) | Button、Field、FieldLabel、Input、InputGroup、InputGroupAddon、InputGroupPasswordToggle、Select | ProviderMark、Quiet、Icon、NavigationMenu、AgentMark | 设置页 · 统一 md 表单尺寸、密钥显隐切换、可搜索模型选择与一步绑定 |
-| [FailoverPoolView](../../ui/providers.tsx#L604) | Button、Field、FieldLabel、Input、Select | Quiet、Icon | 设置页 · 统一 md 表单尺寸的多服务商容灾池编排 |
-| [AgentSourceRow](../../ui/providers.tsx#L735) | Button | AgentMark、Icon、NavigationMenu | 设置页 · 单行按执行者来源切换及菜单内显式本机 CLI 同步与恢复 |
-| [ProvidersPanel](../../ui/providers.tsx#L911) | Badge、Button、Switch | PageHeading、IconButton、Quiet、Icon、ProviderMark、ProviderDetailView、FailoverPoolView、AgentSourceRow | 设置页 · 双列精选快捷接入、零盒感独立网关状态与渐进式容灾池 |
+| [ProviderMark](../../ui/providers.tsx#L289) | — | Icon | 设置页 · 服务商品牌图标与缩写徽章 |
+| [ProviderDetailView](../../ui/providers.tsx#L331) | Button、Field、FieldLabel、Input、InputGroup、InputGroupAddon、InputGroupPasswordToggle、Select | ProviderMark、Quiet、Icon、NavigationMenu、AgentMark | 设置页 · 统一 md 表单尺寸、密钥显隐切换、分组预设模板、可搜索模型选择与一步绑定 |
+| [FailoverPoolView](../../ui/providers.tsx#L834) | Button、Field、FieldLabel、Input、Select | Quiet、Icon | 设置页 · 统一 md 表单尺寸的多服务商容灾池编排 |
+| [AgentSourceRow](../../ui/providers.tsx#L975) | Button | AgentMark、Icon、NavigationMenu | 设置页 · 单行按执行者来源切换及菜单内显式本机 CLI 同步与恢复 |
+| [ProvidersPanel](../../ui/providers.tsx#L1174) | Badge、Button、Switch | PageHeading、IconButton、Quiet、Icon、ProviderMark、ProviderDetailView、FailoverPoolView、AgentSourceRow | 设置页 · 云端 API / Coding Plan / 本地模型（无需 Key）三分组预设与渐进式容灾池 |
 
 ## [ui/recipients.tsx](../../ui/recipients.tsx)
 
@@ -526,13 +539,13 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Option](../../ui/settings.tsx#L31) | Switch | 主题排版与布局 | 路径、主界面 |
-| [Appearance](../../ui/settings.tsx#L42) | Button | Icon、NavigationMenu | 路径、主界面 |
-| [General](../../ui/settings.tsx#L63) | — | PageHeading、Appearance、Option | 路径、主界面 |
-| [Shortcuts](../../ui/settings.tsx#L87) | Kbd | PageHeading | 路径 |
-| [StoragePanel](../../ui/settings.tsx#L100) | — | Button | 独立 · 计算占用、刷新与二次确认 |
-| [About](../../ui/settings.tsx#L129) | — | PageHeading | 路径 |
-| [Settings](../../ui/settings.tsx#L196) | Input、Button | Icon、IconButton、General、ProvidersPanel、Spaces、StoragePanel、Shortcuts、About、HubSection | 路径、主界面 |
+| [Option](../../ui/settings.tsx#L38) | Switch | 主题排版与布局 | 路径、主界面 |
+| [Appearance](../../ui/settings.tsx#L49) | Button | Icon、NavigationMenu | 路径、主界面 |
+| [General](../../ui/settings.tsx#L70) | — | PageHeading、Appearance、Option | 路径、主界面 |
+| [Shortcuts](../../ui/settings.tsx#L138) | Kbd | PageHeading | 路径 |
+| [StoragePanel](../../ui/settings.tsx#L151) | — | Button | 独立 · 计算占用、刷新与二次确认 |
+| [About](../../ui/settings.tsx#L180) | — | PageHeading | 路径 |
+| [Settings](../../ui/settings.tsx#L200) | Input、Button | Icon、IconButton、General、HubSection、ProvidersPanel、CapabilitiesPanel、AutoRoutingPanel、Spaces、StoragePanel、Shortcuts、About | 路径、主界面 |
 
 ## [ui/suggestions.tsx](../../ui/suggestions.tsx)
 

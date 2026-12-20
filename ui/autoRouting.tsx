@@ -6,7 +6,7 @@ import {
   Select,
   Switch,
 } from "nsh-longbridge";
-import { View, Text, signal, computed, cleanup } from "nsh";
+import { View, Text, signal, computed, effect, cleanup } from "nsh";
 import { actionLayout, radii } from "./design";
 import { center, Icon, IconButton, muted, row, text, theme as t } from "./common";
 import { PageHeading } from "./surfaces";
@@ -121,6 +121,21 @@ function policyDescription(mode: FailoverPolicyMode): string {
   }
 }
 
+function formatCountdown(secs: number): string {
+  const s = Math.max(0, Math.ceil(secs));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${String(rem).padStart(2, "0")}s`;
+  }
+  return `${s}s`;
+}
+
 export function AutoRoutingPanel(p: Props) {
   const { c } = p;
   const config = signal<AutoRoutingConfig>({
@@ -130,6 +145,8 @@ export function AutoRoutingPanel(p: Props) {
     failover_policy: "smart_tiered",
   });
   const cooldowns = signal<SlotCooldownInfo[]>([]);
+  const cooldownFetchedAt = signal(Date.now());
+  const nowMs = signal(Date.now());
   const providers = signal<ProviderConfigView[]>([]);
   const groups = signal<RoutingGroupInfo[]>([]);
   const saving = signal(false);
@@ -268,6 +285,21 @@ export function AutoRoutingPanel(p: Props) {
     return map;
   });
 
+  function liveRemainingSecs(cd?: SlotCooldownInfo): number {
+    if (!cd) return 0;
+    const elapsed = Math.max(0, (nowMs() - cooldownFetchedAt()) / 1000);
+    return Math.max(0, Math.ceil(cd.cooldown_remaining_secs - elapsed));
+  }
+
+  effect(() => {
+    const hasActive = cooldowns().some((x) => x.cooldown_remaining_secs > 0);
+    if (!hasActive) return;
+    const id = setInterval(() => {
+      nowMs.set(Date.now());
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
   const policyItems: { value: FailoverPolicyMode; title: string }[] = [
     { value: "smart_tiered", title: tr("智能读写分级（推荐）", "Smart Read/Write Tiered (Recommended)") },
     { value: "always_auto", title: tr("始终自动接力", "Always Auto-Failover") },
@@ -289,6 +321,9 @@ export function AutoRoutingPanel(p: Props) {
       ]);
       config.set(ar.config);
       cooldowns.set(ar.cooldowns);
+      const ts = Date.now();
+      cooldownFetchedAt.set(ts);
+      nowMs.set(ts);
       providers.set(provRes.providers);
       groups.set(grpList);
     } catch (e) {
@@ -311,6 +346,9 @@ export function AutoRoutingPanel(p: Props) {
       const res = await v2AutoRoutingSet(next);
       config.set(res.config);
       cooldowns.set(res.cooldowns);
+      const ts = Date.now();
+      cooldownFetchedAt.set(ts);
+      nowMs.set(ts);
       if (msg) notice.set(msg);
     } catch (e) {
       notice.set((e as Error).message);
@@ -386,6 +424,9 @@ export function AutoRoutingPanel(p: Props) {
       const res = await v2AutoRoutingResetCooldown(slotKey);
       config.set(res.config);
       cooldowns.set(res.cooldowns);
+      const ts = Date.now();
+      cooldownFetchedAt.set(ts);
+      nowMs.set(ts);
       notice.set(tr("已清除冷却状态", "Cooldowns cleared"));
     } catch (e) {
       notice.set((e as Error).message);
@@ -800,6 +841,8 @@ export function AutoRoutingPanel(p: Props) {
               {(slot, idx) => {
                 const key = () => slotCooldownKey(slot().agent_id, slot().binding);
                 const cd = () => cooldownByKey().get(key());
+                const remSecs = () => liveRemainingSecs(cd());
+                const isCooling = () => !!cd() && remSecs() > 0;
                 return (
                   <View
                     testID={"failover-slot-row-" + idx()}
@@ -828,10 +871,10 @@ export function AutoRoutingPanel(p: Props) {
                         {formatSlotTitle(slot(), allAgents(), providers(), groups())}
                       </Text>
                       <Text style={{ ...muted(11), numberOfLines: 1 }}>
-                        {cd()
+                        {isCooling()
                           ? tr(
-                              `冷却中 · 剩余 ${cd()!.cooldown_remaining_secs}s`,
-                              `Cooling down · ${cd()!.cooldown_remaining_secs}s left`,
+                              `冷却中 · 剩余 ${formatCountdown(remSecs())}`,
+                              `Cooling down · ${formatCountdown(remSecs())} left`,
                             )
                           : slot().binding.mode === "native_official"
                             ? tr("官方原生订阅通道", "Native Official Subscription")
@@ -844,11 +887,11 @@ export function AutoRoutingPanel(p: Props) {
                           width: 6,
                           height: 6,
                           borderRadius: radii.round,
-                          backgroundColor: cd() ? t().warning : t().success,
+                          backgroundColor: isCooling() ? t().warning : t().success,
                         }}
                       />
-                      <Text style={muted(11)}>
-                        {cd() ? tr("冷却中", "Cooling") : tr("就绪", "Ready")}
+                      <Text style={text(11, isCooling() ? 540 : 460, isCooling() ? t().warning : t().muted)}>
+                        {isCooling() ? formatCountdown(remSecs()) : tr("就绪", "Ready")}
                       </Text>
                     </View>
                     <View style={{ ...row, gap: 2 }}>

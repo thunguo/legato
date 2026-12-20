@@ -598,6 +598,7 @@ function Conversation(p:Props) {
     });
   });
   const outputs=signal<number[]>([]);
+  const handoffOpen=signal<number[]>([]);
   const checkStatus=(turn:Turn)=>{
     const r=turn.deliveryResult;
     return r?.empty?"未发现用例":r?.skipped?"部分检查已跳过":r?.ok?"检查通过":"检查未通过";
@@ -716,12 +717,72 @@ function Conversation(p:Props) {
               <View style={{...row,gap:8}}>
                 <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
                 <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
-                <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
-                  <Text style={muted(11)}>
-                    {turn().handoff?.summary || handoffSentence(turn().handoff!.mode,turn().handoff?.items??turn().handoff?.transferred.length)}
-                  </Text>
-                </If>
               </View>
+              <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
+                {()=>{
+                  const h=()=>turn().handoff!;
+                  const open=()=>handoffOpen().includes(turn().turn);
+                  const toggle=()=>handoffOpen.update(ids=>ids.includes(turn().turn)?ids.filter(id=>id!==turn().turn):[...ids,turn().turn]);
+                  const title=()=>{
+                    const from=h().fromAgent?nameOf(h().fromAgent!):"";
+                    const to=nameOf(h().toAgent||turn().harness);
+                    if(from&&from!==to)return tr(`已自动接力 · 从 ${from} 交给 ${to} 继续`,`Handed off · ${from} → ${to}`);
+                    return handoffSentence(h().mode,h().items??h().transferred.length);
+                  };
+                  const meta=()=>{
+                    const parts:string[]=[];
+                    if(h().rulesCount)parts.push(tr(`${h().rulesCount} 条规则`,`${h().rulesCount} rule(s)`));
+                    if(h().diffFilesCount)parts.push(tr(`${h().diffFilesCount} 个变更文件`,`${h().diffFilesCount} changed file(s)`));
+                    parts.push(tr("Skills 与 MCP 自动随行","Skills & MCP carried over"));
+                    return parts.join(" · ");
+                  };
+                  return <View
+                    testID={"handoff-receipt-"+turn().turn}
+                    style={{
+                      gap:8,
+                      paddingVertical:8,
+                      paddingHorizontal:11,
+                      borderRadius:design.radius.field,
+                      borderWidth:1,
+                      borderColor:t().line,
+                      backgroundColor:t().fill,
+                    }}
+                  >
+                    <View style={{...row,gap:8,alignItems:"center"}}>
+                      <Icon name="git_branch" size={14} color={t().primary}/>
+                      <View style={{flex:1,minWidth:0,gap:1}}>
+                        <Text style={{...text(12,560),numberOfLines:1}}>{title()}</Text>
+                        <Text style={{...muted(11),numberOfLines:1}}>{meta()}</Text>
+                      </View>
+                      <ActionButton
+                        variant="ghost"
+                        size="xs"
+                        testID={"handoff-toggle-"+turn().turn}
+                        onPress={toggle}
+                      >
+                        {open()?tr("收起交接内容","Hide Handoff"):tr("查看交接内容","View Handoff")}
+                      </ActionButton>
+                    </View>
+                    <If when={open()}>
+                      <View selectable style={{gap:6,paddingTop:7,borderTopWidth:1,borderColor:t().line}}>
+                        <Text style={{...muted(12),lineHeight:18}}>
+                          {h().summary||handoffSentence(h().mode,h().items??h().transferred.length)}
+                        </Text>
+                        <View style={{...row,gap:8}}>
+                          <ActionButton
+                            variant="outline"
+                            size="xs"
+                            testID={"handoff-inspect-ctx-"+turn().turn}
+                            onPress={()=>void c.inspectTurn(turn().turn)}
+                          >
+                            {tr("核对完整上下文","Inspect Full Context")}
+                          </ActionButton>
+                        </View>
+                      </View>
+                    </If>
+                  </View>;
+                }}
+              </If>
               <If when={turn().steps?.length&&(turn().state==="running"||turn().state==="waiting"||c.expanded()[turn().turn])}>
                <Each of={turn().steps||[]}>{step=>
                 <View style={{...row,gap:7}}>
