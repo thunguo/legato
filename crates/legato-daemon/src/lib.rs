@@ -16,6 +16,7 @@ pub mod router;
 pub mod run_engine;
 pub mod sandbox;
 pub mod server;
+pub mod skill_hub;
 pub mod small_model;
 pub mod terminal;
 pub mod transport;
@@ -385,7 +386,10 @@ mod tests {
             .pointer("/result/tools")
             .and_then(|v| v.as_array())
             .ok_or("missing tools array")?;
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 7);
+        assert!(tools.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some("skill_list")));
+        assert!(tools.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some("skill_read")));
+        assert!(tools.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some("skill_files")));
 
         let rules_call = mcp::handle_mcp_request(
             &client,

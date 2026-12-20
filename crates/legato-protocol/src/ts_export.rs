@@ -906,6 +906,99 @@ export interface McpBridgeNotificationEvent {{
   notification: unknown;
 }}
 
+export type SkillSourceKind =
+  | "created_in_legato"
+  | "local_dir"
+  | "local_file"
+  | "zip"
+  | "git"
+  | "native_import"
+  | "project_skill";
+
+export type CapabilityKind = "mcp" | "skill";
+
+export type CapabilityConflictAction = "update_legato" | "keep_current";
+
+export interface SkillScriptInfo {{
+  relative_path: string;
+  absolute_path: string;
+  kind: string;
+  size_bytes: number;
+  executable: boolean;
+}}
+
+export interface SkillFileEntry {{
+  relative_path: string;
+  absolute_path: string;
+  size_bytes: number;
+  is_script: boolean;
+  is_binary: boolean;
+}}
+
+export interface SkillValidationIssue {{
+  severity: string;
+  field?: string | null;
+  message: string;
+}}
+
+export interface SkillRevisionView {{
+  revision_id: string;
+  created_at: number;
+  note: string;
+  content_hash: string;
+  source_commit?: string | null;
+  size_bytes: number;
+}}
+
+export interface SkillReferenceWarning {{
+  workflow_id: string;
+  workflow_name: string;
+  matched_text: string;
+}}
+
+export interface SkillView {{
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  root_path: string;
+  skill_md_path: string;
+  source_kind: SkillSourceKind;
+  source_harness?: string | null;
+  source_path?: string | null;
+  git_url?: string | null;
+  git_ref?: string | null;
+  git_subdir?: string | null;
+  git_commit?: string | null;
+  content_hash: string;
+  scope: McpCapabilityScope;
+  workspace_ids: string[];
+  harnesses: string[];
+  enabled: boolean;
+  scripts: SkillScriptInfo[];
+  files_count: number;
+  revision_count: number;
+  sync_state: CapabilitySyncState;
+  source_diverged: boolean;
+  validation_warnings: string[];
+  created_at: number;
+  updated_at: number;
+}}
+
+export interface SkillDetectedNativeEntry {{
+  slug: string;
+  name: string;
+  description: string;
+  harness_id: string;
+  source_path: string;
+  is_project_level: boolean;
+  sync_state: CapabilitySyncState;
+  legato_skill_id: string | null;
+  content_hash: string;
+  scripts: SkillScriptInfo[];
+  validation_issues: SkillValidationIssue[];
+}}
+
 export interface RunDeltaEvent {{
   run_id: string;
   node_id: string;
@@ -936,7 +1029,8 @@ export type PushEvent =
   | {{ event: "terminal_block_updated"; data: TerminalBlock }}
   | {{ event: "mcp_state_changed"; data: McpServerView }}
   | {{ event: "mcp_oauth_updated"; data: McpOAuthSessionView }}
-  | {{ event: "mcp_bridge_notification"; data: McpBridgeNotificationEvent }};
+  | {{ event: "mcp_bridge_notification"; data: McpBridgeNotificationEvent }}
+  | {{ event: "skill_state_changed"; data: SkillView }};
 
 export interface RpcRequest<TParams = unknown> {{
   jsonrpc: "2.0";
@@ -1788,6 +1882,190 @@ export interface McpBridgeRpcResult {{
   response?: unknown;
 }}
 
+export interface SkillListParams {{
+  workspace_id?: string;
+  workspace_root?: string;
+}}
+
+export interface SkillListResult {{
+  skills: SkillView[];
+  strict_harnesses: string[];
+}}
+
+export interface SkillPreviewParams {{
+  source_kind: SkillSourceKind;
+  path?: string;
+  zip_path?: string;
+  git_url?: string;
+  git_ref?: string;
+  git_subdir?: string;
+  name?: string;
+  description?: string;
+  content_md?: string;
+}}
+
+export interface SkillPreviewResult {{
+  valid: boolean;
+  slug: string;
+  name: string;
+  description: string;
+  content_hash: string;
+  scripts: SkillScriptInfo[];
+  files: SkillFileEntry[];
+  issues: SkillValidationIssue[];
+}}
+
+export interface SkillInstallParams {{
+  source_kind: SkillSourceKind;
+  path?: string;
+  zip_path?: string;
+  git_url?: string;
+  git_ref?: string;
+  git_subdir?: string;
+  name?: string;
+  description?: string;
+  content_md?: string;
+  scope?: McpCapabilityScope;
+  workspace_id?: string;
+  harnesses?: string[];
+  enabled?: boolean;
+  source_harness?: string;
+  overwrite_skill_id?: string;
+}}
+
+export interface SkillInstallResult {{
+  skill: SkillView;
+  warnings: string[];
+}}
+
+export interface SkillReadParams {{
+  skill_id: string;
+  relative_path?: string;
+}}
+
+export interface SkillReadResult {{
+  skill: SkillView;
+  skill_md: string;
+  files: SkillFileEntry[];
+  file_path?: string | null;
+  file_content?: string | null;
+}}
+
+export interface SkillSaveParams {{
+  skill_id: string;
+  content_md: string;
+  relative_path?: string;
+  note?: string;
+}}
+
+export interface SkillSaveResult {{
+  skill: SkillView;
+  revision: SkillRevisionView;
+  validation_issues: SkillValidationIssue[];
+}}
+
+export interface SkillHistoryParams {{
+  skill_id: string;
+}}
+
+export interface SkillHistoryResult {{
+  skill_id: string;
+  revisions: SkillRevisionView[];
+}}
+
+export interface SkillRollbackParams {{
+  skill_id: string;
+  revision_id: string;
+}}
+
+export interface SkillUpdateParams {{
+  skill_id: string;
+}}
+
+export interface SkillUpdateResult {{
+  skill: SkillView;
+  updated: boolean;
+  previous_hash: string;
+  new_hash: string;
+  message: string;
+}}
+
+export interface SkillSetScopeParams {{
+  skill_id: string;
+  scope: McpCapabilityScope;
+  workspace_ids?: string[];
+  harnesses?: string[];
+  enabled?: boolean;
+}}
+
+export interface SkillDeleteParams {{
+  skill_id: string;
+  force?: boolean;
+}}
+
+export interface SkillDeleteResult {{
+  deleted: boolean;
+  warnings: SkillReferenceWarning[];
+  removed_revisions: number;
+}}
+
+export interface CapabilityScanParams {{
+  workspace_root?: string;
+}}
+
+export interface CapabilityScanResult {{
+  mcp_entries: McpDetectedNativeEntry[];
+  skill_entries: SkillDetectedNativeEntry[];
+  unimported_mcp_count: number;
+  unimported_skill_count: number;
+  diverged_mcp_count: number;
+  diverged_skill_count: number;
+}}
+
+export interface CapabilityMcpImportItem {{
+  name: string;
+  harness_id: string;
+  source_path: string;
+  is_project_level?: boolean;
+}}
+
+export interface CapabilitySkillImportItem {{
+  source_path: string;
+  harness_id: string;
+  is_project_level?: boolean;
+}}
+
+export interface CapabilityImportParams {{
+  mcp_items?: CapabilityMcpImportItem[];
+  skill_items?: CapabilitySkillImportItem[];
+  scope?: McpCapabilityScope;
+  workspace_id?: string;
+  confirm_stdio?: boolean;
+  conflict_action?: CapabilityConflictAction;
+}}
+
+export interface CapabilityImportResult {{
+  imported_mcps: McpServerView[];
+  imported_skills: SkillView[];
+  skipped: string[];
+  warnings: string[];
+}}
+
+export interface CapabilityScopeSetParams {{
+  kind: CapabilityKind;
+  id: string;
+  scope: McpCapabilityScope;
+  workspace_ids?: string[];
+  harnesses?: string[];
+  enabled?: boolean;
+}}
+
+export interface CapabilityScopeSetResult {{
+  kind: CapabilityKind;
+  mcp?: McpServerView | null;
+  skill?: SkillView | null;
+}}
+
 /** Strictly typed RPC method -> params & result map for Legato v2. */
 export interface RpcMethodMap {{
   "daemon.hello": {{ params: DaemonHelloParams; result: DaemonHelloResult }};
@@ -1889,6 +2167,19 @@ export interface RpcMethodMap {{
   "mcp.audit_list": {{ params: McpAuditListParams; result: McpAuditListResult }};
   "mcp.scan_native": {{ params: McpScanNativeParams; result: McpScanNativeResult }};
   "mcp.bridge_rpc": {{ params: McpBridgeRpcParams; result: McpBridgeRpcResult }};
+  "skill.list": {{ params: SkillListParams; result: SkillListResult }};
+  "skill.preview": {{ params: SkillPreviewParams; result: SkillPreviewResult }};
+  "skill.install": {{ params: SkillInstallParams; result: SkillInstallResult }};
+  "skill.read": {{ params: SkillReadParams; result: SkillReadResult }};
+  "skill.save": {{ params: SkillSaveParams; result: SkillSaveResult }};
+  "skill.history": {{ params: SkillHistoryParams; result: SkillHistoryResult }};
+  "skill.rollback": {{ params: SkillRollbackParams; result: SkillSaveResult }};
+  "skill.update": {{ params: SkillUpdateParams; result: SkillUpdateResult }};
+  "skill.set_scope": {{ params: SkillSetScopeParams; result: SkillView }};
+  "skill.delete": {{ params: SkillDeleteParams; result: SkillDeleteResult }};
+  "capability.scan": {{ params: CapabilityScanParams; result: CapabilityScanResult }};
+  "capability.import": {{ params: CapabilityImportParams; result: CapabilityImportResult }};
+  "capability.scope_set": {{ params: CapabilityScopeSetParams; result: CapabilityScopeSetResult }};
 }}
 
 export type RpcMethod = keyof RpcMethodMap;

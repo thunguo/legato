@@ -76,6 +76,9 @@ pub async fn run(
     if perm_mode == PermissionMode::ReadOnly {
         cmd.args(["--tools", "read,grep,find,ls"]);
     }
+    if req.mcp_injection.as_ref().is_some_and(|m| m.strict_mode) {
+        cmd.arg("--no-skills");
+    }
 
     let mut child = cmd.spawn().map_err(|err| {
         RpcError::new(

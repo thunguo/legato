@@ -227,6 +227,7 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "mcp_state_changed":
     case "mcp_oauth_updated":
     case "mcp_bridge_notification":
+    case "skill_state_changed":
       return state;
   }
 }

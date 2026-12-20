@@ -17,11 +17,14 @@ use legato_protocol::{
     AgentSetupResult, AttentionAskParams, AttentionDecisionAction, AttentionGetParams,
     AttentionKind, AttentionListParams, AttentionMarkReadParams, AttentionResolveParams,
     AttentionRetrySummaryParams, AttentionStatus, AutoRoutingGetResult, AutoRoutingPreviewParams,
-    AutoRoutingResetCooldownParams, AutoRoutingSetParams, DaemonHelloParams, DaemonHelloResult,
+    AutoRoutingResetCooldownParams, AutoRoutingSetParams, CapabilityConflictAction,
+    CapabilityImportParams, CapabilityImportResult, CapabilityKind, CapabilityScanParams,
+    CapabilityScanResult, CapabilityScopeSetParams, CapabilityScopeSetResult, CapabilitySyncState,
+    DaemonHelloParams, DaemonHelloResult,
     DaemonStatus, EntityReference, ErrorCode, EventsReplayParams, FailoverOfferEvent, FuseStrategy, GatewayStatus, GatewayWireProtocol, GitCommitParams,
     GitFetchForgeParams, GitGenerateCommitParams, GitPushParams, GitStageParams, GitStatusParams,
     IsolationMode, LocalEnginesResult, McpAuditListParams, McpBridgeRpcParams, McpBridgeRpcResult,
-    McpConfirmStdioParams, McpDeleteParams, McpImportJsonParams, McpListParams,
+    McpCapabilityScope, McpConfirmStdioParams, McpDeleteParams, McpImportJsonParams, McpListParams,
     McpOAuthRevokeParams, McpOAuthStartParams, McpParseJsonParams, McpScanNativeParams,
     McpSetScopeParams, McpSetStrictModeParams, McpSetToolPolicyParams, McpTestParams,
     McpToolsParams, McpUpsertParams, NoteDeliveryMode, PROTOCOL_VERSION, PatchApplyHunksParams,
@@ -37,7 +40,10 @@ use legato_protocol::{
     RunCrossDiscussParams, RunFuseParams, RunFuseResult, RunHandoffContinueParams,
     RunInviteAgentParams, RunShape, RunStartParams, SetupAction, SetupPtyAckResult,
     SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams, SetupPtyWriteParams,
-    ShutdownForUpgradeParams, ShutdownForUpgradeResult, SnapshotListParams, SnapshotListResult,
+    ShutdownForUpgradeParams, ShutdownForUpgradeResult, SkillDeleteParams, SkillHistoryParams,
+    SkillInstallParams, SkillListParams, SkillPreviewParams, SkillReadParams, SkillRollbackParams,
+    SkillSaveParams, SkillSetScopeParams, SkillSourceKind, SkillUpdateParams, SnapshotListParams,
+    SnapshotListResult,
     SnapshotRestoreParams, TerminalListParams, TerminalListResult, TerminalRunParams,
     TerminalTroubleshootParams, ThreadCreateParams, ThreadGetParams, ThreadListParams,
     ThreadListResult, ThreadSearchParams, ThreadSearchResult, ThreadSnapshot, WorkflowDef,
@@ -73,6 +79,7 @@ use crate::isolation::{
 };
 use crate::mcp_hub::McpHub;
 use crate::run_engine::RunEngine;
+use crate::skill_hub::SkillHub;
 use crate::sandbox::list_safe_workspace_files;
 use crate::small_model::SmallModel;
 use crate::terminal::{TerminalManager, redact_secrets};
@@ -93,6 +100,7 @@ pub struct DaemonState {
     pub gateway: Arc<GatewayRuntime>,
     pub publisher: EventPublisher,
     pub attention: Arc<AttentionBus>,
+    pub skill_hub: Arc<SkillHub>,
     pub mcp_hub: Arc<McpHub>,
     pub small_model: Arc<SmallModel>,
     pub auth_flow: Arc<AuthFlowManager>,
@@ -119,11 +127,23 @@ impl DaemonState {
         // Reconcile non-terminal blocking items after restart / hot upgrade before accepting RPCs.
         let _ = attention.reconcile_on_startup();
 
+        let skill_hub = SkillHub::new(
+            &runtime_info.home_dir,
+            store.clone(),
+            publisher.clone(),
+        )
+        .map_err(|err| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("failed to initialize SkillHub: {err}"),
+            )
+        })?;
         let mcp_hub = McpHub::open(
             &runtime_info.home_dir,
             store.clone(),
             Arc::clone(&gateway),
             Arc::clone(&attention),
+            Arc::clone(&skill_hub),
         )?;
 
         let run_engine = Arc::new(RunEngine::new(
@@ -148,6 +168,7 @@ impl DaemonState {
             gateway,
             publisher,
             attention,
+            skill_hub,
             mcp_hub,
             auth_flow,
             setup_pty,
@@ -1554,11 +1575,268 @@ impl DaemonState {
                     .await;
                 encode_result(McpBridgeRpcResult { response })
             }
+            "skill.list" => {
+                let p: SkillListParams = if params.is_null() {
+                    SkillListParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                let strict = self.mcp_hub.strict_harnesses();
+                encode_result(self.skill_hub.list(p, strict, None))
+            }
+            "skill.preview" => {
+                let p: SkillPreviewParams = decode_params(params)?;
+                let res = self.skill_hub.preview(p).await?;
+                encode_result(res)
+            }
+            "skill.install" => {
+                let p: SkillInstallParams = decode_params(params)?;
+                let res = self.skill_hub.install(p, None).await?;
+                encode_result(res)
+            }
+            "skill.read" => {
+                let p: SkillReadParams = decode_params(params)?;
+                let res = self.skill_hub.read(p, None)?;
+                encode_result(res)
+            }
+            "skill.save" => {
+                let p: SkillSaveParams = decode_params(params)?;
+                let res = self.skill_hub.save(p, None)?;
+                encode_result(res)
+            }
+            "skill.history" => {
+                let p: SkillHistoryParams = decode_params(params)?;
+                let res = self.skill_hub.history(p)?;
+                encode_result(res)
+            }
+            "skill.rollback" => {
+                let p: SkillRollbackParams = decode_params(params)?;
+                let res = self.skill_hub.rollback(p, None)?;
+                encode_result(res)
+            }
+            "skill.update" => {
+                let p: SkillUpdateParams = decode_params(params)?;
+                let res = self.skill_hub.update(p, None).await?;
+                encode_result(res)
+            }
+            "skill.set_scope" => {
+                let p: SkillSetScopeParams = decode_params(params)?;
+                let res = self.skill_hub.set_scope(p, None)?;
+                encode_result(res)
+            }
+            "skill.delete" => {
+                let p: SkillDeleteParams = decode_params(params)?;
+                let res = self.skill_hub.delete(p)?;
+                encode_result(res)
+            }
+            "capability.scan" => {
+                let p: CapabilityScanParams = if params.is_null() {
+                    CapabilityScanParams::default()
+                } else {
+                    decode_params(params)?
+                };
+                encode_result(self.scan_capabilities(p, None))
+            }
+            "capability.import" => {
+                let p: CapabilityImportParams = decode_params(params)?;
+                let res = self.import_capabilities(p, None).await?;
+                encode_result(res)
+            }
+            "capability.scope_set" => {
+                let p: CapabilityScopeSetParams = decode_params(params)?;
+                let res = match p.kind {
+                    CapabilityKind::Mcp => {
+                        let view = self
+                            .mcp_hub
+                            .set_scope(McpSetScopeParams {
+                                server_id: p.id,
+                                scope: p.scope,
+                                workspace_ids: p.workspace_ids,
+                                harnesses: p.harnesses,
+                                enabled: p.enabled,
+                                direct_mode: None,
+                                instance_policy: None,
+                            })
+                            .await?;
+                        CapabilityScopeSetResult {
+                            kind: CapabilityKind::Mcp,
+                            mcp: Some(view),
+                            skill: None,
+                        }
+                    }
+                    CapabilityKind::Skill => {
+                        let view = self.skill_hub.set_scope(
+                            SkillSetScopeParams {
+                                skill_id: p.id,
+                                scope: p.scope,
+                                workspace_ids: p.workspace_ids,
+                                harnesses: p.harnesses,
+                                enabled: p.enabled,
+                            },
+                            None,
+                        )?;
+                        CapabilityScopeSetResult {
+                            kind: CapabilityKind::Skill,
+                            mcp: None,
+                            skill: Some(view),
+                        }
+                    }
+                };
+                encode_result(res)
+            }
             _ => Err(RpcError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown RPC method '{method}'"),
             )),
         }
+    }
+
+    /// Unified read-only capability scan across all 7 Harnesses (global + project) for both MCPs and Skills.
+    pub fn scan_capabilities(
+        &self,
+        params: CapabilityScanParams,
+        user_home_override: Option<&std::path::Path>,
+    ) -> CapabilityScanResult {
+        let mcp_entries = self
+            .mcp_hub
+            .scan_native(
+                McpScanNativeParams {
+                    workspace_root: params.workspace_root.clone(),
+                },
+                user_home_override,
+            )
+            .entries;
+        let ws_path = params.workspace_root.as_deref().map(std::path::Path::new);
+        let skill_entries = self.skill_hub.scan_native(ws_path, user_home_override);
+
+        let unimported_mcp_count = mcp_entries
+            .iter()
+            .filter(|e| e.sync_state == CapabilitySyncState::NativeOnly)
+            .count();
+        let unimported_skill_count = skill_entries
+            .iter()
+            .filter(|e| e.sync_state == CapabilitySyncState::NativeOnly)
+            .count();
+        let diverged_mcp_count = mcp_entries
+            .iter()
+            .filter(|e| e.sync_state == CapabilitySyncState::BothDiverged)
+            .count();
+        let diverged_skill_count = skill_entries
+            .iter()
+            .filter(|e| e.sync_state == CapabilitySyncState::BothDiverged)
+            .count();
+
+        CapabilityScanResult {
+            mcp_entries,
+            skill_entries,
+            unimported_mcp_count,
+            unimported_skill_count,
+            diverged_mcp_count,
+            diverged_skill_count,
+        }
+    }
+
+    /// Unified batch import for selected native/project MCP servers and Skills.
+    pub async fn import_capabilities(
+        &self,
+        params: CapabilityImportParams,
+        user_home_override: Option<&std::path::Path>,
+    ) -> Result<CapabilityImportResult, RpcError> {
+        let mut imported_mcps = Vec::new();
+        let mut imported_skills = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+
+        for mcp_item in &params.mcp_items {
+            match self
+                .mcp_hub
+                .import_native_item(
+                    mcp_item,
+                    params.scope,
+                    params.workspace_id.clone(),
+                    params.confirm_stdio,
+                    params.conflict_action,
+                )
+                .await
+            {
+                Ok(Some(view)) => imported_mcps.push(view),
+                Ok(None) => skipped.push(format!("mcp:{}", mcp_item.name)),
+                Err(err) => warnings.push(format!("mcp:{}: {}", mcp_item.name, err.detail)),
+            }
+        }
+
+        for skill_item in &params.skill_items {
+            let src_path = std::path::Path::new(&skill_item.source_path);
+            let slug_hint = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("skill");
+            let existing = self
+                .skill_hub
+                .find_by_source_or_slug(&skill_item.source_path, slug_hint);
+
+            if let Some(ref prev) = existing
+                && let Ok(insp) = crate::skill_hub::store::inspect_skill_dir(src_path)
+                && (prev.content_hash == insp.content_hash
+                    || params.conflict_action == CapabilityConflictAction::KeepCurrent)
+            {
+                skipped.push(format!("skill:{}", prev.slug));
+                continue;
+            }
+
+            let target_scope = params.scope.unwrap_or(
+                if skill_item.is_project_level && params.workspace_id.is_some() {
+                    McpCapabilityScope::Workspace
+                } else {
+                    McpCapabilityScope::Global
+                },
+            );
+            let source_kind = if skill_item.is_project_level {
+                SkillSourceKind::ProjectSkill
+            } else {
+                SkillSourceKind::NativeImport
+            };
+
+            match self
+                .skill_hub
+                .install(
+                    SkillInstallParams {
+                        source_kind,
+                        path: Some(skill_item.source_path.clone()),
+                        zip_path: None,
+                        git_url: None,
+                        git_ref: None,
+                        git_subdir: None,
+                        name: None,
+                        description: None,
+                        content_md: None,
+                        scope: Some(target_scope),
+                        workspace_id: params.workspace_id.clone(),
+                        harnesses: None,
+                        enabled: Some(true),
+                        source_harness: Some(skill_item.harness_id.clone()),
+                        overwrite_skill_id: existing.map(|e| e.id),
+                    },
+                    user_home_override,
+                )
+                .await
+            {
+                Ok(res) => {
+                    for w in res.warnings {
+                        warnings.push(format!("skill:{}: {w}", res.skill.slug));
+                    }
+                    imported_skills.push(res.skill);
+                }
+                Err(err) => warnings.push(format!("skill:{}: {}", skill_item.source_path, err.detail)),
+            }
+        }
+
+        Ok(CapabilityImportResult {
+            imported_mcps,
+            imported_skills,
+            skipped,
+            warnings,
+        })
     }
 
     fn gateway_status(&self) -> GatewayStatus {

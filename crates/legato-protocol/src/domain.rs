@@ -1436,3 +1436,147 @@ pub struct McpBridgeNotificationEvent {
     pub run_token: String,
     pub notification: serde_json::Value,
 }
+
+// ---------------------------------------------------------------------------
+// Skill Capability Hub & Unified Capability Detection/Import Domain Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSourceKind {
+    #[default]
+    CreatedInLegato,
+    LocalDir,
+    LocalFile,
+    Zip,
+    Git,
+    NativeImport,
+    ProjectSkill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityKind {
+    Mcp,
+    Skill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityConflictAction {
+    #[default]
+    UpdateLegato,
+    KeepCurrent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillScriptInfo {
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFileEntry {
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub size_bytes: u64,
+    pub is_script: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillValidationIssue {
+    pub severity: String,
+    #[serde(default)]
+    pub field: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRevisionView {
+    pub revision_id: String,
+    pub created_at: i64,
+    pub note: String,
+    pub content_hash: String,
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReferenceWarning {
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub matched_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillView {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub root_path: String,
+    pub skill_md_path: String,
+    #[serde(default)]
+    pub source_kind: SkillSourceKind,
+    #[serde(default)]
+    pub source_harness: Option<String>,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    #[serde(default)]
+    pub git_subdir: Option<String>,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    pub content_hash: String,
+    #[serde(default)]
+    pub scope: McpCapabilityScope,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+    #[serde(default = "default_skill_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scripts: Vec<SkillScriptInfo>,
+    #[serde(default)]
+    pub files_count: usize,
+    #[serde(default)]
+    pub revision_count: usize,
+    #[serde(default)]
+    pub sync_state: CapabilitySyncState,
+    #[serde(default)]
+    pub source_diverged: bool,
+    #[serde(default)]
+    pub validation_warnings: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+const fn default_skill_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDetectedNativeEntry {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub harness_id: String,
+    pub source_path: String,
+    pub is_project_level: bool,
+    pub sync_state: CapabilitySyncState,
+    pub legato_skill_id: Option<String>,
+    pub content_hash: String,
+    #[serde(default)]
+    pub scripts: Vec<SkillScriptInfo>,
+    #[serde(default)]
+    pub validation_issues: Vec<SkillValidationIssue>,
+}

@@ -6,16 +6,18 @@ use serde_json::Value;
 use crate::domain::{
     AgentAuthEvent, AgentBinding, AgentInfo, AgentSelection, AttentionDecisionAction,
     AttentionItem, AttentionLane, AttentionMessage, AttentionStatus, AutoRoutingConfig,
-    DaemonStatus, DiffFile, EntityReference, ExecutionSlot, ExternalEditor, FailoverOfferEvent,
-    FilePatchPick, ForgeKind, FuseStrategy, GatewayStatus, GatewayWireProtocol, HandoffReceipt,
-    IsolationMode, LocalEngineInfo, McpApprovalPolicy, McpAuditLogEntry,
-    McpBridgeNotificationEvent, McpCapabilityScope, McpDetectedNativeEntry, McpInstancePolicy,
-    McpOAuthConfig, McpOAuthSessionView, McpParsedDraft, McpPromptInfo, McpReferenceWarning,
-    McpResourceInfo, McpServerView, McpSourceKind, McpToolInfo, McpTransportKind, Message,
-    MessageSearchHit, NodeStatus, Patch, PermissionMode, Project, ProviderConfigView,
-    ProviderHealthInfo, ProviderPresetInfo, ReviewComment, RoutingGroupInfo, RoutingMemberInfo,
-    RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run, RunNode, RunShape, RunStatus,
-    SetupAction, SetupEvent, SetupPtyOutputEvent, SlotCooldownInfo, SnapshotSummary, TerminalBlock,
+    CapabilityConflictAction, CapabilityKind, DaemonStatus, DiffFile, EntityReference,
+    ExecutionSlot, ExternalEditor, FailoverOfferEvent, FilePatchPick, ForgeKind, FuseStrategy,
+    GatewayStatus, GatewayWireProtocol, HandoffReceipt, IsolationMode, LocalEngineInfo,
+    McpApprovalPolicy, McpAuditLogEntry, McpBridgeNotificationEvent, McpCapabilityScope,
+    McpDetectedNativeEntry, McpInstancePolicy, McpOAuthConfig, McpOAuthSessionView, McpParsedDraft,
+    McpPromptInfo, McpReferenceWarning, McpResourceInfo, McpServerView, McpSourceKind, McpToolInfo,
+    McpTransportKind, Message, MessageSearchHit, NodeStatus, Patch, PermissionMode, Project,
+    ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, ReviewComment, RoutingGroupInfo,
+    RoutingMemberInfo, RoutingStrategy, RuleCategory, RuleMemory, RuleScope, Run, RunNode,
+    RunShape, RunStatus, SetupAction, SetupEvent, SetupPtyOutputEvent, SkillDetectedNativeEntry,
+    SkillFileEntry, SkillReferenceWarning, SkillRevisionView, SkillScriptInfo, SkillSourceKind,
+    SkillValidationIssue, SkillView, SlotCooldownInfo, SnapshotSummary, TerminalBlock,
     TerminalOutputEvent, Thread, WorkflowRecord, WorkflowTemplate, Workspace, WorkspaceMode,
 };
 use crate::error::RpcError;
@@ -105,6 +107,7 @@ pub enum PushEvent {
     McpStateChanged(McpServerView),
     McpOAuthUpdated(McpOAuthSessionView),
     McpBridgeNotification(McpBridgeNotificationEvent),
+    SkillStateChanged(SkillView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1268,4 +1271,265 @@ pub struct McpBridgeRpcParams {
 pub struct McpBridgeRpcResult {
     #[serde(default)]
     pub response: Option<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Skill Lifecycle & Unified Capability Scan / Import RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SkillListParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillListResult {
+    pub skills: Vec<SkillView>,
+    pub strict_harnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillPreviewParams {
+    pub source_kind: SkillSourceKind,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub zip_path: Option<String>,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    #[serde(default)]
+    pub git_subdir: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub content_md: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillPreviewResult {
+    pub valid: bool,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub content_hash: String,
+    pub scripts: Vec<SkillScriptInfo>,
+    pub files: Vec<SkillFileEntry>,
+    pub issues: Vec<SkillValidationIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInstallParams {
+    pub source_kind: SkillSourceKind,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub zip_path: Option<String>,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    #[serde(default)]
+    pub git_subdir: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub content_md: Option<String>,
+    #[serde(default)]
+    pub scope: Option<McpCapabilityScope>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub source_harness: Option<String>,
+    #[serde(default)]
+    pub overwrite_skill_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInstallResult {
+    pub skill: SkillView,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadParams {
+    pub skill_id: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadResult {
+    pub skill: SkillView,
+    pub skill_md: String,
+    pub files: Vec<SkillFileEntry>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSaveParams {
+    pub skill_id: String,
+    pub content_md: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSaveResult {
+    pub skill: SkillView,
+    pub revision: SkillRevisionView,
+    pub validation_issues: Vec<SkillValidationIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillHistoryParams {
+    pub skill_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillHistoryResult {
+    pub skill_id: String,
+    pub revisions: Vec<SkillRevisionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRollbackParams {
+    pub skill_id: String,
+    pub revision_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUpdateParams {
+    pub skill_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUpdateResult {
+    pub skill: SkillView,
+    pub updated: bool,
+    pub previous_hash: String,
+    pub new_hash: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetScopeParams {
+    pub skill_id: String,
+    pub scope: McpCapabilityScope,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDeleteParams {
+    pub skill_id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDeleteResult {
+    pub deleted: bool,
+    pub warnings: Vec<SkillReferenceWarning>,
+    pub removed_revisions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapabilityScanParams {
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityScanResult {
+    pub mcp_entries: Vec<McpDetectedNativeEntry>,
+    pub skill_entries: Vec<SkillDetectedNativeEntry>,
+    pub unimported_mcp_count: usize,
+    pub unimported_skill_count: usize,
+    pub diverged_mcp_count: usize,
+    pub diverged_skill_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityMcpImportItem {
+    pub name: String,
+    pub harness_id: String,
+    pub source_path: String,
+    #[serde(default)]
+    pub is_project_level: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitySkillImportItem {
+    pub source_path: String,
+    pub harness_id: String,
+    #[serde(default)]
+    pub is_project_level: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapabilityImportParams {
+    #[serde(default)]
+    pub mcp_items: Vec<CapabilityMcpImportItem>,
+    #[serde(default)]
+    pub skill_items: Vec<CapabilitySkillImportItem>,
+    #[serde(default)]
+    pub scope: Option<McpCapabilityScope>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub confirm_stdio: bool,
+    #[serde(default)]
+    pub conflict_action: CapabilityConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityImportResult {
+    pub imported_mcps: Vec<McpServerView>,
+    pub imported_skills: Vec<SkillView>,
+    pub skipped: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityScopeSetParams {
+    pub kind: CapabilityKind,
+    pub id: String,
+    pub scope: McpCapabilityScope,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityScopeSetResult {
+    pub kind: CapabilityKind,
+    #[serde(default)]
+    pub mcp: Option<McpServerView>,
+    #[serde(default)]
+    pub skill: Option<SkillView>,
 }

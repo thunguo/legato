@@ -39,6 +39,7 @@ tempfile = "3"
 thiserror = "2"
 toml_edit = "0.22"
 zeroize = "1.9"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 tokio = { version = "1", features = [
     "fs",
     "io-std",

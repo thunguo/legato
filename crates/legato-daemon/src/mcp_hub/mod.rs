@@ -35,7 +35,9 @@ use crate::attention_bus::AttentionBus;
 use crate::mcp_hub::oauth::{
     McpOAuthManager, get_valid_oauth_access_token, revoke_and_purge_oauth,
 };
-use crate::mcp_hub::scanner::{native_fingerprints_for_harness, scan_native_mcp_servers};
+use crate::mcp_hub::scanner::{
+    native_fingerprints_for_harness, read_native_mcp_spec_for_import, scan_native_mcp_servers,
+};
 use crate::mcp_hub::store::{
     McpConfigStore, McpServerRecord, McpServerRuntimeSnapshot, compute_mcp_content_hash,
     env_secret_key, extract_pinned_version, header_secret_key, is_secret_key_name,
@@ -43,6 +45,7 @@ use crate::mcp_hub::store::{
     suggest_instance_policy,
 };
 use crate::mcp_hub::transport::{McpClientCallbacks, McpUpstreamClient, build_http_client};
+use crate::skill_hub::{ActiveRunSkill, SkillHub};
 
 /// Shared thread/run-scoped `(server_id, tool_name)` approval grants carried across failover.
 pub type ToolGrantSet = Arc<Mutex<HashSet<(String, String)>>>;
@@ -73,6 +76,8 @@ pub struct McpRunInjection {
     pub direct_servers: Vec<DirectMcpSpec>,
     pub strict_mode: bool,
     pub deduped_native_names: Vec<String>,
+    /// Compact progressive-disclosure Skills system prompt (names + 1-line summaries ONLY).
+    pub skill_prompt_section: Option<String>,
 }
 
 /// Metadata passed by `RunEngine` when registering an active run with `McpHub`.
@@ -128,6 +133,7 @@ struct RunMcpSession {
     gateway_target_id: Option<String>,
     gateway_model: Option<String>,
     active_hub_server_ids: Vec<String>,
+    active_skills: Vec<ActiveRunSkill>,
     allow_similar_tools: ToolGrantSet,
 }
 
@@ -136,7 +142,8 @@ struct RunMcpSession {
 /// - Persists server configs in `~/.legato-v2/capabilities/mcp.json` and ALL secrets in `ProviderVault`.
 /// - Manages upstream connections across `stdio`, `Streamable HTTP`, and `SSE` with
 ///   `Global` / `Workspace` / `PerRun` instance pooling.
-/// - Aggregates tools, resources, prompts, roots, progress, cancellation, logging, and `list_changed`.
+/// - Aggregates tools, resources, prompts, roots, progress, cancellation, logging, and `list_changed`,
+///   plus progressive Skill disclosure tools (`skill_list`, `skill_read`, `skill_files`).
 /// - Routes tool approvals (`Ask`), reverse `elicitation/create`, and reverse `sampling/createMessage`
 ///   through `AttentionBus` and `GatewayRuntime`, logging every tool call into SQLite `mcp_audit_logs`.
 pub struct McpHub {
@@ -144,6 +151,7 @@ pub struct McpHub {
     db: Store,
     gateway: Arc<GatewayRuntime>,
     attention: Arc<AttentionBus>,
+    skill_hub: Arc<SkillHub>,
     oauth: Arc<McpOAuthManager>,
     instances: Mutex<HashMap<InstanceKey, Arc<McpUpstreamClient>>>,
     snapshots: RwLock<HashMap<String, McpServerRuntimeSnapshot>>,
@@ -164,6 +172,7 @@ impl McpHub {
         db: Store,
         gateway: Arc<GatewayRuntime>,
         attention: Arc<AttentionBus>,
+        skill_hub: Arc<SkillHub>,
     ) -> Result<Arc<Self>, RpcError> {
         let config_store = McpConfigStore::open(home_dir)?;
         Ok(Arc::new(Self {
@@ -171,11 +180,17 @@ impl McpHub {
             db,
             gateway,
             attention,
+            skill_hub,
             oauth: Arc::new(McpOAuthManager::default()),
             instances: Mutex::new(HashMap::new()),
             snapshots: RwLock::new(HashMap::new()),
             run_sessions: RwLock::new(HashMap::new()),
         }))
+    }
+
+    #[must_use]
+    pub fn strict_harnesses(&self) -> Vec<String> {
+        self.config_store.strict_harnesses()
     }
 
     #[must_use]
@@ -974,6 +989,96 @@ impl McpHub {
         McpScanNativeResult { entries }
     }
 
+    /// Import one detected native/project MCP entry into Legato (copying secrets into vault).
+    pub async fn import_native_item(
+        &self,
+        item: &legato_protocol::CapabilityMcpImportItem,
+        scope: Option<McpCapabilityScope>,
+        workspace_id: Option<String>,
+        confirm_stdio: bool,
+        conflict_action: legato_protocol::CapabilityConflictAction,
+    ) -> Result<Option<McpServerView>, RpcError> {
+        let path = Path::new(&item.source_path);
+        let Some((draft, secret_env, secret_headers)) =
+            read_native_mcp_spec_for_import(path, &item.name)
+        else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "native MCP server '{}' not found in '{}'",
+                    item.name, item.source_path
+                ),
+            ));
+        };
+
+        let existing = self
+            .config_store
+            .list_records()
+            .into_iter()
+            .find(|r| {
+                r.name.eq_ignore_ascii_case(&draft.name)
+                    || r.slug.eq_ignore_ascii_case(&draft.name)
+                    || r.content_hash == draft.content_hash
+            });
+
+        if let Some(ref prev) = existing
+            && (prev.content_hash == draft.content_hash
+                || conflict_action == legato_protocol::CapabilityConflictAction::KeepCurrent)
+        {
+            return Ok(None);
+        }
+
+        let target_scope = scope.unwrap_or(if item.is_project_level && workspace_id.is_some() {
+            McpCapabilityScope::Workspace
+        } else {
+            McpCapabilityScope::Global
+        });
+        let workspace_ids = if target_scope == McpCapabilityScope::Workspace {
+            workspace_id.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+
+        let view = self
+            .upsert(McpUpsertParams {
+                id: existing.map(|r| r.id),
+                name: draft.name,
+                description: None,
+                transport: draft.transport,
+                command: draft.command,
+                args: draft.args,
+                cwd: draft.cwd,
+                env: draft.env,
+                secret_env,
+                url: draft.url,
+                headers: draft.headers,
+                secret_headers,
+                oauth: None,
+                oauth_client_secret: None,
+                instance_policy: Some(draft.suggested_instance_policy),
+                direct_mode: Some(false),
+                scope: Some(target_scope),
+                workspace_ids: Some(workspace_ids),
+                harnesses: None,
+                enabled: Some(true),
+                timeout_ms: None,
+                source_kind: Some(if item.is_project_level {
+                    McpSourceKind::ProjectFile
+                } else {
+                    McpSourceKind::Imported
+                }),
+                source_harness: Some(item.harness_id.clone()),
+                source_path: Some(item.source_path.clone()),
+                stdio_confirmed: Some(confirm_stdio || draft.transport != McpTransportKind::Stdio),
+                pinned_version: draft.pinned_version,
+                default_tool_approval: None,
+                sampling_policy: None,
+            })
+            .await?;
+
+        Ok(Some(view))
+    }
+
     // -----------------------------------------------------------------------
     // Per-Run Registration, Dedup, Strict Mode & Failover Handoff Continuity
     // -----------------------------------------------------------------------
@@ -1053,6 +1158,15 @@ impl McpHub {
             }
         }
 
+        let active_skills = self.skill_hub.resolve_active_skills_for_run(
+            &reg.agent_id,
+            &reg.workspace_id,
+            &reg.workspace_root,
+            strict_mode,
+            reg.user_home_override.as_deref(),
+        );
+        let skill_prompt_section = SkillHub::build_progressive_disclosure_prompt(&active_skills);
+
         let run_token = format!("mcprun_{}", Uuid::new_v4().simple());
         let grants = reg
             .carry_over_grants
@@ -1073,6 +1187,7 @@ impl McpHub {
             gateway_target_id: reg.gateway_target_id,
             gateway_model: reg.gateway_model,
             active_hub_server_ids,
+            active_skills,
             allow_similar_tools: grants,
         };
         self.run_sessions
@@ -1097,6 +1212,7 @@ impl McpHub {
             direct_servers,
             strict_mode,
             deduped_native_names,
+            skill_prompt_section,
         }
     }
 
@@ -1117,6 +1233,16 @@ impl McpHub {
             .await
             .get(run_token)
             .map(|s| s.active_hub_server_ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// Active Skill slugs attached to a run token (useful for inspection & handoff continuity tests).
+    pub async fn active_skills_for_run(&self, run_token: &str) -> Vec<String> {
+        self.run_sessions
+            .read()
+            .await
+            .get(run_token)
+            .map(|s| s.active_skills.iter().map(|sk| sk.slug.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -1239,6 +1365,7 @@ impl McpHub {
         run_token: Option<&str>,
     ) -> Result<Value, (i32, String)> {
         let mut aggregated = builtin_legato_context_tools();
+        aggregated.extend(SkillHub::built_in_skill_tool_defs());
         let (sess, records) = self.resolve_active_records(run_token).await;
 
         for rec in records {
@@ -1297,6 +1424,18 @@ impl McpHub {
         // Built-in `legato_*` context tools.
         if let Some(builtin_res) = self.try_dispatch_builtin_tool(namespaced, &arguments) {
             return builtin_res;
+        }
+
+        // Built-in progressive Skill disclosure tools (`skill_list`, `skill_read`, `skill_files`).
+        if matches!(namespaced, "skill_list" | "skill_read" | "skill_files") {
+            let active_skills = if let Some(tok) = run_token
+                && let Some(sess) = self.run_sessions.read().await.get(tok).cloned()
+            {
+                sess.active_skills
+            } else {
+                self.skill_hub.global_active_skills()
+            };
+            return SkillHub::execute_skill_tool(namespaced, &arguments, &active_skills);
         }
 
         let (server_slug, raw_tool_name) = namespaced.split_once("__").ok_or_else(|| {

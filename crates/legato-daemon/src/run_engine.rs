@@ -1454,6 +1454,19 @@ impl RunEngine {
                     carry_over_mcp_grants = self.mcp_hub.grants_for_run(&mcp_inj.run_token).await;
                     let run_mcp_token = mcp_inj.run_token.clone();
 
+                    // Append progressive Skill disclosure summary (names + 1-line descriptions ONLY)
+                    // onto system context; full SKILL.md bodies are fetched on demand via `skill_read`.
+                    let effective_system_context = match (
+                        prepared.system_context,
+                        mcp_inj.skill_prompt_section.as_deref(),
+                    ) {
+                        (Some(base), Some(skill_sec)) if !base.trim().is_empty() => {
+                            Some(format!("{base}\n\n{skill_sec}"))
+                        }
+                        (_, Some(skill_sec)) => Some(skill_sec.to_owned()),
+                        (base, None) => base,
+                    };
+
                     let req = AdapterRunRequest {
                         agent_id: agent_id.clone(),
                         model: current_slot.model.clone().or_else(|| node.model.clone()),
@@ -1462,7 +1475,7 @@ impl RunEngine {
                             .input_text
                             .clone()
                             .unwrap_or_else(|| run.prompt.clone()),
-                        system_context: prepared.system_context,
+                        system_context: effective_system_context,
                         resume_session_id: prepared.resume_session_id,
                         isolation_mode: run.isolation_mode,
                         cwd: cwd.to_path_buf(),

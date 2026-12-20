@@ -2357,6 +2357,43 @@ impl Store {
         Ok(warnings)
     }
 
+    /// Find persisted workflows referencing a Skill by `$slug`, `skill:slug`, slug, or name.
+    pub fn find_workflows_referencing_skill(
+        &self,
+        slug: &str,
+        name: &str,
+    ) -> DbResult<Vec<legato_protocol::SkillReferenceWarning>> {
+        let workflows = self.list_workflows()?;
+        let mut warnings = Vec::new();
+        let needles = [
+            format!("${slug}"),
+            format!("skill:{slug}"),
+            format!("skill_read(\"{slug}\")"),
+            slug.to_owned(),
+            name.to_owned(),
+        ];
+        for wf in workflows {
+            let hay = format!("{}\n{}", wf.description, wf.yaml_source);
+            let lower = hay.to_ascii_lowercase();
+            let mut matched = None;
+            for needle in &needles {
+                let nl = needle.to_ascii_lowercase();
+                if nl.len() >= 2 && lower.contains(&nl) {
+                    matched = Some(needle.clone());
+                    break;
+                }
+            }
+            if let Some(matched_text) = matched {
+                warnings.push(legato_protocol::SkillReferenceWarning {
+                    workflow_id: wf.id,
+                    workflow_name: wf.name,
+                    matched_text,
+                });
+            }
+        }
+        Ok(warnings)
+    }
+
     // -----------------------------------------------------------------------
     // MCP Audit Logs
     // -----------------------------------------------------------------------

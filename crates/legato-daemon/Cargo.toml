@@ -28,6 +28,7 @@ legato-gateway.workspace = true
 legato-protocol.workspace = true
 rand.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
@@ -37,6 +38,7 @@ tokio-tungstenite.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
