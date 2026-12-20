@@ -36,6 +36,9 @@ use crate::resilience::{
 use crate::sse::SseParser;
 use crate::vault::{ProviderRecord, ProviderVault, extract_host};
 
+mod completion;
+pub use completion::CompletionError;
+
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 type GatewayBody = BoxBody<Bytes, Infallible>;
 

@@ -145,6 +145,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let provider_changes = gateway_rt.vault.subscribe_config_changes();
     let state = DaemonState::new(
         store,
         Arc::clone(&agents),
@@ -173,6 +174,9 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
     }
 
     let mut tasks = Vec::new();
+    tasks.push(tokio::spawn(
+        Arc::clone(&state.small_model).monitor(provider_changes, shutdown_rx.clone()),
+    ));
     {
         let st = Arc::clone(&state);
         let sock = config.socket_path.clone();

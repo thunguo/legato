@@ -16,6 +16,7 @@ pub mod router;
 pub mod run_engine;
 pub mod sandbox;
 pub mod server;
+pub mod small_model;
 pub mod terminal;
 pub mod transport;
 pub mod workflows;

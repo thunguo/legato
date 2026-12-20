@@ -23,3 +23,9 @@ Legato v2 distills multi-agent collaboration and software engineering into six c
 - **Safe Path & Secret Discipline**: Explicitly allows `.github/**`, `.gitignore`, `.eslintrc*`, `.prettierrc*`, `.cargo/**`, `.legato/**`, and `.env.example`, while strictly blocking `.git/**`, `.env*`, and private keys. Terminal troubleshooting automatically redacts API keys, Bearer tokens, and secret env vars in both commands and output.
 - **Automated Design & A11y Guardrails**: Enforced in CI via `tests/design_audit.test.mjs` — zero `setInterval` polling, zero raw hex colors in UI screens, locked 4px spacing grid / 5 font sizes / 3 font weights, zero hover-only traps, and mandatory `accessibilityLabel` on form controls.
 - **Native Bilingual i18n**: 100% key parity between `zh-CN` and `en-US` plus full backend `ErrorCode` translation coverage verified in CI.
+
+## SmallModel data and usage
+
+Internal text and JSON tasks can use enabled Gateway models across workspaces. A task may send the same instruction and input to multiple providers, including a different provider from the active chat. Each attempt may consume quota or incur charges, including attempts on larger models. Saving a provider updates the local candidate list without submitting a prompt.
+
+内部文本和 JSON 任务共用已启用的 Gateway 模型。任务会优先尝试轻量模型。遇到失败或结果无效时，同一份指令和输入可能发往多家供应商，包括当前对话以外的供应商。每次尝试都可能消耗额度或产生费用，也可能使用价格更高的大模型。保存供应商配置只会更新本地候选列表，不会触发推理。

@@ -9,6 +9,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use zeroize::Zeroize;
 
 use crate::ir::WireProtocol;
@@ -412,6 +413,7 @@ pub fn extract_host(base_url: &str) -> String {
 pub struct ProviderVault {
     home_dir: PathBuf,
     registry: RwLock<PersistedRegistry>,
+    config_changed: watch::Sender<()>,
     secrets: RwLock<HashMap<String, String>>,
     master_key: [u8; 32],
 }
@@ -426,9 +428,16 @@ impl ProviderVault {
         Ok(Self {
             home_dir,
             registry: RwLock::new(registry),
+            config_changed: watch::channel(()).0,
             secrets: RwLock::new(secrets),
             master_key,
         })
+    }
+
+    /// Subscribe before reading the initial provider list. Changes may coalesce.
+    /// Routing, bindings and health updates do not invalidate the model catalog.
+    pub fn subscribe_config_changes(&self) -> watch::Receiver<()> {
+        self.config_changed.subscribe()
     }
 
     #[must_use]
@@ -463,14 +472,9 @@ impl ProviderVault {
 
     #[must_use]
     pub fn get_provider(&self, id: &str) -> Option<(ProviderRecord, Option<String>)> {
-        let rec = self
-            .registry
-            .read()
-            .ok()?
-            .providers
-            .iter()
-            .find(|p| p.id == id)
-            .cloned()?;
+        // Read the endpoint and credential under the same registry guard.
+        let reg = self.registry.read().ok()?;
+        let rec = reg.providers.iter().find(|p| p.id == id).cloned()?;
         let key = self.secrets.read().ok()?.get(id).cloned();
         Some((rec, key))
     }
@@ -512,23 +516,25 @@ impl ProviderVault {
                 reg.providers.push(record);
             }
             save_registry(&self.home_dir.join("providers.json"), &reg)?;
-        }
 
-        if let Some(mut key_val) = api_key {
-            let trimmed = key_val.trim().to_owned();
-            key_val.zeroize();
-            let mut sec = self
-                .secrets
-                .write()
-                .map_err(|_| VaultError::Invalid("vault lock poisoned".to_owned()))?;
-            if trimmed.is_empty() {
-                sec.remove(&id);
-            } else {
-                sec.insert(id.clone(), trimmed);
+            if let Some(mut key_val) = api_key {
+                let trimmed = key_val.trim().to_owned();
+                key_val.zeroize();
+                let mut sec = self
+                    .secrets
+                    .write()
+                    .map_err(|_| VaultError::Invalid("vault lock poisoned".to_owned()))?;
+                if trimmed.is_empty() {
+                    sec.remove(&id);
+                } else {
+                    sec.insert(id.clone(), trimmed);
+                }
+                save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)?;
             }
-            save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)?;
         }
 
+        // Publish only after both configuration and credentials have been saved.
+        self.config_changed.send_replace(());
         self.list_providers()
             .into_iter()
             .find(|p| p.id == id)
@@ -552,13 +558,17 @@ impl ProviderVault {
             });
             prune_auto_routing_target(&mut reg.auto_routing, id);
             save_registry(&self.home_dir.join("providers.json"), &reg)?;
+            let mut sec = self
+                .secrets
+                .write()
+                .map_err(|_| VaultError::Invalid("vault lock poisoned".to_owned()))?;
+            if sec.remove(id).is_some() {
+                save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)?;
+            }
             reg.providers.len() < before
         };
-
-        if let Ok(mut sec) = self.secrets.write()
-            && sec.remove(id).is_some()
-        {
-            save_secrets(&self.home_dir.join("vault.bin"), &sec, &self.master_key)?;
+        if removed {
+            self.config_changed.send_replace(());
         }
         Ok(removed)
     }

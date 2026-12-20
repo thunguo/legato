@@ -6,14 +6,16 @@ Single Cargo workspace (`unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`
 
 ```text
 legato/
-├── Cargo.toml                         # Unified 5-crate workspace + strict lints
+├── Cargo.toml                         # Unified 6-crate workspace + strict lints
 ├── crates/
 │   ├── legato-protocol/               # 6 domain models, ErrorCode, 3-node DAG YAML, JSON-RPC 2.0 + TS generator
 │   ├── legato-db/                     # Clean 15-table SQLite WAL + FTS5 + SHA-256 blob_store
+│   ├── legato-gateway/                # Provider vault, protocol codecs, health and single-provider inference
 │   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`)
 │   │   ├── src/transport.rs           # Full-duplex UDS NDJSON + Bearer-authenticated loopback WS push
 │   │   ├── src/client.rs              # Multiplexed DaemonClient + automatic hot-upgrade handshake
 │   │   ├── src/router.rs              # 40+ typed RPC methods (zero untyped Value spaghetti)
+│   │   ├── src/small_model/           # Shared text/typed JSON inference and ordered model fallback
 │   │   ├── src/run_engine.rs          # Polymorphic Run engine (single/compare/discuss/parallel-layer DAG)
 │   │   ├── src/adapter.rs             # Real streaming CLI adapters (Claude/Codex/ACP) + Magpie probe & setup
 │   │   ├── src/context_spine.rs       # HotResume vs CrossAgentPacket handoff + AGENTS.md/CLAUDE.md discovery
@@ -78,3 +80,26 @@ NSH UI (6 Domain Stores + 32ms PushEventBatcher)
 13. `rules_memory` — 3-layer (`global | project | thread`) rules, preferences, decisions (`source_run_id`), and facts
 14. `native_bindings` — `thread_id × agent_id` to native CLI session IDs for `HotResume`
 15. `workflow_defs` — saved declarative workflows with validated 5-field cron schedules
+
+## SmallModel
+
+Each daemon shares one `state.small_model` across workspaces. Callers pass a task instruction and just the input required for that task. The daemon creates no thread, run, tool session or CLI process for these calls. Features choose their own fallback when inference fails.
+
+```rust
+let summary = state.small_model.generate("Summarize in one sentence", text).await?;
+
+#[derive(serde::Deserialize)]
+struct Intent {
+    category: String,
+}
+
+let intent = state.small_model
+    .generate_json::<Intent>("Return an object with a string field named category", text)
+    .await?;
+```
+
+The service subscribes to `ProviderVault` before reading the initial catalog. Successful provider saves and deletions signal a private `watch<()>` channel. The existing client broadcast continues independently. The first reader after a change rebuilds the ordered list. A background task persists it atomically to `small-model.json` in the daemon home. Only provider IDs, model IDs and tiers are cached. Startup reconstructs the list from Gateway, using any valid cache to preserve same-tier order.
+
+The ranking rules and runtime limits live in `crates/legato-daemon/src/small_model/config.rs`. Exact IDs take precedence over name tokens. Unknown models come last. Each request holds one of three permits through the entire chain. Every attempt targets a single configured provider and model through Gateway, with five seconds for the upstream response including its body. The request ends on success, invalid input, cancellation or exhaustion. A typed JSON call advances when a response fails deserialization. Gateway manages provider health. Model cooldowns expire in memory without changing the saved order.
+
+Run `cargo test -p legato-daemon --lib small_model` to exercise the service against local HTTP fixtures.

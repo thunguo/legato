@@ -74,6 +74,7 @@ use crate::isolation::{
 use crate::mcp_hub::McpHub;
 use crate::run_engine::RunEngine;
 use crate::sandbox::list_safe_workspace_files;
+use crate::small_model::SmallModel;
 use crate::terminal::{TerminalManager, redact_secrets};
 use crate::workflows::{list_workflow_templates, next_cron_run_ms, save_repo_workflow};
 
@@ -93,6 +94,7 @@ pub struct DaemonState {
     pub publisher: EventPublisher,
     pub attention: Arc<AttentionBus>,
     pub mcp_hub: Arc<McpHub>,
+    pub small_model: Arc<SmallModel>,
     pub auth_flow: Arc<AuthFlowManager>,
     pub setup_pty: Arc<SetupPtyManager>,
     pub run_engine: Arc<RunEngine>,
@@ -139,6 +141,10 @@ impl DaemonState {
         Ok(Arc::new(Self {
             store,
             agents,
+            small_model: Arc::new(SmallModel::new(
+                Arc::clone(&gateway),
+                runtime_info.home_dir.clone(),
+            )),
             gateway,
             publisher,
             attention,
