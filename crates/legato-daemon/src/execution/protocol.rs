@@ -13,7 +13,8 @@ use legato_db::NewAttentionItem;
 use legato_gateway::GatewayRuntime;
 use legato_protocol::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionSummaryState, ErrorCode,
-    IsolationMode, NodeStatus, NoteDeliveryMode, PermissionMode, PushEvent, RpcError, RunStatus,
+    IsolationMode, NodeStatus, NoteDeliveryMode, PermissionMode, PushEvent, RpcError,
+    RunActivityEvent, RunActivityKind, RunStatus,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -451,6 +452,54 @@ pub async fn request_attention_decision(
     }
 
     outcome
+}
+
+/// Emit a normalized structured live activity event (`PushEvent::RunActivity`) from any
+/// bidirectional protocol bridge (`claude`, `codex`, `acp`, `pi`) or demo adapter.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_activity(
+    ctx: &BridgeAttentionContext,
+    kind: RunActivityKind,
+    label: impl Into<String>,
+    detail: Option<String>,
+    path: Option<String>,
+    command: Option<String>,
+    status: Option<String>,
+    duration_ms: Option<u64>,
+    additions: Option<u32>,
+    deletions: Option<u32>,
+) {
+    ctx.attention
+        .publisher()
+        .emit(PushEvent::RunActivity(RunActivityEvent {
+            id: format!("act_{}", Uuid::new_v4().simple()),
+            run_id: ctx.run_id.clone(),
+            node_id: ctx.node_id.clone(),
+            thread_id: ctx.thread_id.clone(),
+            agent_id: Some(ctx.agent_id.clone()),
+            kind,
+            label: label.into(),
+            detail,
+            path,
+            command,
+            status,
+            duration_ms,
+            additions,
+            deletions,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        }));
+}
+
+/// Wait for a mid-run live steering instruction if a steer channel is attached; otherwise pend forever.
+pub(crate) async fn recv_steer(ctx: &BridgeAttentionContext) -> Option<String> {
+    let Some(ref rx_arc) = ctx.steer_rx else {
+        return std::future::pending::<Option<String>>().await;
+    };
+    let mut guard = rx_arc.lock().await;
+    match guard.recv().await {
+        Some(text) => Some(text),
+        None => std::future::pending::<Option<String>>().await,
+    }
 }
 
 /// Wait until a `watch::Receiver<bool>` becomes `true` (returns immediately if already `true`).

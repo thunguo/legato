@@ -3,7 +3,7 @@ use std::process::Stdio;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
-    PermissionMode, RpcError,
+    PermissionMode, RpcError, RunActivityKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
-    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, request_attention_decision,
-    wait_for_cancel,
+    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity,
+    request_attention_decision, wait_for_cancel,
 };
 
 /// Unified Agent Client Protocol (ACP) stdio JSON-RPC bridge serving 4 Harnesses:
@@ -345,17 +345,89 @@ pub async fn run(
                 .or_else(|| update.get("session_update"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if kind == "agent_message_chunk" {
-                let text_opt = update
-                    .pointer("/content/text")
-                    .and_then(Value::as_str)
-                    .or_else(|| update.get("content").and_then(Value::as_str));
-                if let Some(t) = text_opt
-                    && !t.is_empty()
-                {
-                    full_text.push_str(t);
-                    let _ = chunks.send(t.to_owned());
+            match kind {
+                "agent_message_chunk" => {
+                    let text_opt = update
+                        .pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .or_else(|| update.get("content").and_then(Value::as_str));
+                    if let Some(t) = text_opt
+                        && !t.is_empty()
+                    {
+                        full_text.push_str(t);
+                        let _ = chunks.send(t.to_owned());
+                    }
                 }
+                "agent_thought_chunk" => {
+                    let text_opt = update
+                        .pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .or_else(|| update.get("content").and_then(Value::as_str));
+                    if let Some(t) = text_opt
+                        && !t.is_empty()
+                    {
+                        emit_activity(
+                            ctx,
+                            RunActivityKind::ThinkingDelta,
+                            "Thinking",
+                            Some(t.chars().take(240).collect()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                "tool_call" => {
+                    let title = update
+                        .get("title")
+                        .or_else(|| update.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let path = update
+                        .pointer("/locations/0/path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ToolStarted,
+                        title,
+                        None,
+                        path,
+                        None,
+                        Some("running".to_owned()),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                "tool_call_update" => {
+                    let status = update
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if matches!(status, "completed" | "failed" | "cancelled") {
+                        let title = update
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        emit_activity(
+                            ctx,
+                            RunActivityKind::ToolFinished,
+                            title,
+                            None,
+                            None,
+                            None,
+                            Some(status.to_owned()),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                _ => {}
             }
         }
     }

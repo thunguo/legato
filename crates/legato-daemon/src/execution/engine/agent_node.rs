@@ -263,6 +263,14 @@ impl RunEngine {
                         (base, None) => base,
                     };
 
+                    let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
+                    if run.shape == RunShape::Single {
+                        self.active_steers
+                            .lock()
+                            .await
+                            .insert(run.id.clone(), (agent_id.clone(), steer_tx));
+                    }
+
                     let req = AdapterRunRequest {
                         agent_id: agent_id.clone(),
                         model: current_slot.model.clone().or_else(|| node.model.clone()),
@@ -291,11 +299,15 @@ impl RunEngine {
                             original_input: run.prompt.clone(),
                             permission_mode: perm_mode,
                             cancel_rx: cancel_rx.clone(),
+                            steer_rx: Some(Arc::new(tokio::sync::Mutex::new(steer_rx))),
                         }),
                         mcp_injection: Some(mcp_inj),
                     };
 
                     let run_res = adapter.run_streaming(req, chunk_tx).await;
+                    if run.shape == RunShape::Single {
+                        self.active_steers.lock().await.remove(&run.id);
+                    }
                     self.mcp_hub.release_run_session(&run_mcp_token).await;
                     let _ = forwarder.await;
 
@@ -581,18 +593,30 @@ impl RunEngine {
             "all failover slots exhausted",
         ))
     }
+}
 
-    pub(super) async fn execute_command_node(
+#[derive(Debug, Clone)]
+pub(super) struct CommandNodeOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub combined: String,
+    pub success: bool,
+}
+
+impl RunEngine {
+    pub(super) async fn execute_command_node_detailed(
         &self,
         run: &Run,
         node: &RunNode,
         cwd: &Path,
-    ) -> Result<String, RpcError> {
+        repo_root: &Path,
+    ) -> Result<CommandNodeOutcome, RpcError> {
         let cmd_str = node.input_text.as_deref().unwrap_or("").trim();
         if cmd_str.is_empty() {
             return Err(RpcError::new(
                 ErrorCode::WorkflowInvalid,
-                "command node has empty command",
+                "command node missing command",
             ));
         }
 
@@ -621,14 +645,16 @@ impl RunEngine {
         } else {
             PathBuf::from(".")
         };
+        let env_pairs = crate::execution::isolation::shared_worktree_env(repo_root);
         let output = tokio::time::timeout(
             Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
-                std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(cmd_owned)
-                    .current_dir(run_dir)
-                    .output()
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(cmd_owned).current_dir(run_dir);
+                for (k, v) in env_pairs {
+                    cmd.env(k, v);
+                }
+                cmd.output()
             }),
         )
         .await
@@ -636,14 +662,15 @@ impl RunEngine {
         .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let combined = if stderr.is_empty() {
-            stdout.into_owned()
+            stdout.clone()
         } else {
             format!("{stdout}\n{stderr}")
         };
         let exit_code = output.status.code().unwrap_or(-1);
+        let success = output.status.success();
 
         self.emit(PushEvent::RunDelta(RunDeltaEvent {
             run_id: run.id.clone(),
@@ -654,51 +681,38 @@ impl RunEngine {
             done: true,
         }));
 
-        if output.status.success() {
-            let nid_done = node.id.clone();
-            let combined_db = combined.clone();
-            if let Ok(done_node) = self
-                .store
-                .run_write(move |s| {
-                    s.update_run_node(
-                        &nid_done,
-                        NodeStatus::Succeeded,
-                        Some(&combined_db),
-                        Some(exit_code),
-                        None,
-                        None,
-                        None,
-                    )
-                })
-                .await
-            {
-                self.emit(PushEvent::RunNodeUpdated(done_node));
-            }
-            Ok(combined)
+        let nid_done = node.id.clone();
+        let combined_db = combined.clone();
+        let status = if success {
+            NodeStatus::Succeeded
         } else {
-            let nid_fail = node.id.clone();
-            let combined_db = combined.clone();
-            if let Ok(failed_node) = self
-                .store
-                .run_write(move |s| {
-                    s.update_run_node(
-                        &nid_fail,
-                        NodeStatus::Failed,
-                        Some(&combined_db),
-                        Some(exit_code),
-                        None,
-                        None,
-                        Some("AGENT_EXECUTION_FAILED"),
-                    )
-                })
-                .await
-            {
-                self.emit(PushEvent::RunNodeUpdated(failed_node));
-            }
-            Err(RpcError::new(
-                ErrorCode::AgentExecutionFailed,
-                format!("command exited with status {exit_code}"),
-            ))
+            NodeStatus::Failed
+        };
+        let err_code = (!success).then_some("AGENT_EXECUTION_FAILED");
+        if let Ok(done_node) = self
+            .store
+            .run_write(move |s| {
+                s.update_run_node(
+                    &nid_done,
+                    status,
+                    Some(&combined_db),
+                    Some(exit_code),
+                    None,
+                    None,
+                    err_code,
+                )
+            })
+            .await
+        {
+            self.emit(PushEvent::RunNodeUpdated(done_node));
         }
+
+        Ok(CommandNodeOutcome {
+            exit_code,
+            stdout,
+            stderr,
+            combined,
+            success,
+        })
     }
 }

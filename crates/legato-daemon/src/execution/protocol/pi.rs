@@ -3,7 +3,7 @@ use std::process::Stdio;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
-    PermissionMode, RpcError,
+    PermissionMode, RpcError, RunActivityKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
-    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, request_attention_decision,
-    wait_for_cancel,
+    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
+    request_attention_decision, wait_for_cancel,
 };
 
 /// Bidirectional Pi (`pi --mode rpc`) JSONL protocol bridge.
@@ -126,9 +126,35 @@ pub async fn run(
     let mut tokens_out: u64 = 0;
     let mut rpc_error: Option<String> = None;
 
+    let mut steer_idx: u64 = 0;
     loop {
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            Some(steer_text) = recv_steer(ctx) => {
+                steer_idx += 1;
+                let _ = send_jsonl(
+                    &mut stdin,
+                    &json!({
+                        "id": format!("steer-{steer_idx}"),
+                        "type": "steer",
+                        "message": steer_text
+                    }),
+                )
+                .await;
+                emit_activity(
+                    ctx,
+                    RunActivityKind::ToolStarted,
+                    "已实时注入中途引导",
+                    Some(steer_text.chars().take(120).collect()),
+                    None,
+                    None,
+                    Some("steered".to_owned()),
+                    None,
+                    None,
+                    None,
+                );
+                continue;
+            }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 let _ = send_jsonl(&mut stdin, &json!({ "id": "abort-1", "type": "abort" })).await;
                 let _ = child.kill().await;
@@ -206,6 +232,74 @@ pub async fn run(
                         tokens_out = tokens_out.saturating_add(o);
                     }
                 }
+            }
+            Some("tool_execution_start") => {
+                let tool = val
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let path = val
+                    .pointer("/args/path")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let cmd = val
+                    .pointer("/args/command")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                emit_activity(
+                    ctx,
+                    RunActivityKind::ToolStarted,
+                    tool,
+                    None,
+                    path,
+                    cmd,
+                    Some("running".to_owned()),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Some("tool_execution_update") => {
+                if let Some(partial) = val
+                    .pointer("/partialResult/content/0/text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ToolOutputDelta,
+                        val.get("toolName").and_then(Value::as_str).unwrap_or("tool"),
+                        Some(partial.chars().take(240).collect()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            Some("tool_execution_end") => {
+                let tool = val
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let is_err = val
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                emit_activity(
+                    ctx,
+                    RunActivityKind::ToolFinished,
+                    tool,
+                    None,
+                    None,
+                    None,
+                    Some(if is_err { "failed" } else { "ok" }.to_owned()),
+                    None,
+                    None,
+                    None,
+                );
             }
             Some("extension_ui_request") => {
                 handle_pi_extension_ui(&val, ctx, &mut stdin).await?;

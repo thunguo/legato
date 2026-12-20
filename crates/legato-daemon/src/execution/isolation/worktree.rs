@@ -283,7 +283,6 @@ pub fn prepare_isolated_slot(
 
 /// G1 (`Single -> Compare` baseline snapshot lift): create a dependency-ready worktree restored
 /// byte-for-byte to `base_snapshot_id` so challenger candidates NEVER see candidate A's edits.
-#[allow(dead_code)]
 pub fn prepare_worktree_from_snapshot(
     home_dir: &Path,
     workspace_root: &Path,

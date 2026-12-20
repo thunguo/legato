@@ -66,7 +66,7 @@ impl RunEngine {
                     .await
             }
             RunShape::Discuss => {
-                self.execute_discuss_run(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                self.execute_discussion_room(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
                     .await
             }
             RunShape::Dag => {
@@ -302,11 +302,13 @@ impl RunEngine {
             self.emit(PushEvent::ThreadUpdated(thread));
         }
         self.active_cancels.lock().await.remove(&run.id);
+        self.active_steers.lock().await.remove(&run.id);
         self.run_permissions.lock().await.remove(&run.id);
 
-        // Drain any queued follow-up asks and supplementary notes now that the primary run has settled.
+        // Drain any queued follow-up asks, supplementary notes, and silent-queued user messages (D7).
         self.drain_queued_asks_for_thread(&run.thread_id).await;
         self.drain_queued_notes_for_thread(&run.thread_id).await;
+        self.drain_queued_thread_messages(&run.thread_id).await;
     }
 
     pub(super) async fn prepare_execution_workspace(
@@ -377,6 +379,8 @@ impl RunEngine {
                 let mut slot_lease = None;
                 let mut before_manifest = None;
 
+                let mut lease_id_opt: Option<String> = None;
+                let mut lease_repo_root = slot_ctx.cwd.clone();
                 if isolate_each {
                     let slot_id = format!("{}_{}", run_c.id, node_c.node_key);
                     let home = engine.home_dir.clone();
@@ -402,6 +406,7 @@ impl RunEngine {
 
                     if let Some((lease, manifest)) = prepared {
                         exec_dir = lease.worktree_path.clone();
+                        lease_repo_root = lease.repo_root.clone();
                         let nid_wt = node_c.id.clone();
                         let wt_path_str = exec_dir.display().to_string();
                         let tid_l = run_c.thread_id.clone();
@@ -426,6 +431,7 @@ impl RunEngine {
                             })
                             .await
                         {
+                            lease_id_opt = Some(wt_rec.id.clone());
                             engine.emit(PushEvent::RunNodeUpdated(updated_node));
                             engine.emit(PushEvent::WorktreeLeaseUpdated(wt_rec));
                         }
@@ -441,6 +447,8 @@ impl RunEngine {
                     .await?;
 
                 // Persist per-candidate Patch if this candidate modified files in its isolated slot.
+                let mut saved_patch_id: Option<String> = None;
+                let mut saved_diff_text = String::new();
                 if let Some(before) = before_manifest {
                     let store_diff = engine.store.clone();
                     let dir_diff = exec_dir.clone();
@@ -453,6 +461,7 @@ impl RunEngine {
                     if let Some(computed) = computed_opt
                         && !computed.files_changed.is_empty()
                     {
+                        saved_diff_text = computed.diff_text.clone();
                         let wt_str = slot_lease
                             .as_ref()
                             .map(|l| l.worktree_path.display().to_string());
@@ -486,37 +495,40 @@ impl RunEngine {
                             })
                             .await
                         {
+                            saved_patch_id = Some(patch.id.clone());
                             engine.emit(PushEvent::PatchUpdated(patch));
                         }
                     }
                 }
 
-                // Mark candidate worktree lease as awaiting_decision (keeps worktree alive for G2 / D12).
-                if slot_lease.is_some() {
-                    let rid_lease = run_c.id.clone();
-                    let nid_lease = node_c.id.clone();
-                    if let Ok(updated_leases) = engine
+                // D8 Auto-verify candidate slot (<= 30s) + generate 1-line strategy summary,
+                // then mark lease as awaiting_decision (keeps worktree alive for G2 / D12).
+                if let Some(ref lid) = lease_id_opt {
+                    engine
+                        .finalize_candidate_verification(
+                            lid,
+                            saved_patch_id.as_deref(),
+                            &exec_dir,
+                            &lease_repo_root,
+                            slot_ctx.auto_verify,
+                            slot_ctx.verify_command.as_deref(),
+                            &node_c.label,
+                            &output,
+                            &saved_diff_text,
+                        )
+                        .await;
+                    let lid_u = lid.clone();
+                    if let Ok(updated_lease) = engine
                         .store
                         .run_write(move |s| {
-                            let leases = s.list_worktree_leases_for_run(&rid_lease)?;
-                            let mut out = Vec::new();
-                            for l in leases {
-                                if l.node_id.as_deref() == Some(nid_lease.as_str())
-                                    && l.status == WorktreeLeaseStatus::Running
-                                {
-                                    out.push(s.update_worktree_lease_status(
-                                        &l.id,
-                                        WorktreeLeaseStatus::AwaitingDecision,
-                                    )?);
-                                }
-                            }
-                            Ok(out)
+                            s.update_worktree_lease_status(
+                                &lid_u,
+                                WorktreeLeaseStatus::AwaitingDecision,
+                            )
                         })
                         .await
                     {
-                        for l in updated_leases {
-                            engine.emit(PushEvent::WorktreeLeaseUpdated(l));
-                        }
+                        engine.emit(PushEvent::WorktreeLeaseUpdated(updated_lease));
                     }
                 }
 
@@ -532,39 +544,5 @@ impl RunEngine {
             sections.push(text);
         }
         Ok(sections.join("\n---\n\n"))
-    }
-
-    async fn execute_discuss_run(
-        self: &Arc<Self>,
-        run: &Run,
-        nodes: &[RunNode],
-        ctx: &super::RunExecutionContext,
-        pre_snapshot: Option<&SnapshotManifest>,
-    ) -> Result<String, RpcError> {
-        let (perspectives, synth_opt) = match nodes.split_last() {
-            Some((last, rest)) if last.node_key == "synthesis" => (rest, Some(last)),
-            _ => (nodes, None),
-        };
-
-        let round_one = self
-            .execute_parallel_nodes(run, perspectives, ctx, pre_snapshot)
-            .await?;
-
-        if let Some(synth) = synth_opt {
-            let mut synth_node = synth.clone();
-            synth_node.input_text = Some(format!(
-                "Synthesize the following team perspectives into one unified recommendation:\n\n{round_one}"
-            ));
-            self.execute_agent_node(
-                run,
-                &synth_node,
-                ctx,
-                pre_snapshot,
-                "Cross-Discussion Synthesis",
-            )
-            .await
-        } else {
-            Ok(round_one)
-        }
     }
 }

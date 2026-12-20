@@ -317,7 +317,12 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
         .pointer("/result/tools")
         .and_then(|v| v.as_array())
         .ok_or("missing tools array")?;
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("legato_read_artifact"))
+    );
     assert!(
         tools
             .iter()

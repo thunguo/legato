@@ -228,6 +228,11 @@ fn unified_diff_file(
         format!("b/{rel_path}")
     };
     out.push_str(&format!("diff --git a/{rel_path} b/{rel_path}\n"));
+    if status == "added" {
+        out.push_str("new file mode 100644\n");
+    } else if status == "deleted" {
+        out.push_str("deleted file mode 100644\n");
+    }
     out.push_str(&format!("--- {old_header}\n"));
     out.push_str(&format!("+++ {new_header}\n"));
 

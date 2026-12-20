@@ -1,19 +1,34 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+//! M2.4 Workflow / DAG Execution Engine:
+//! - Structured `NodeArtifact` persistence on every completed node + automatic Upstream→Downstream injection
+//! - Topology-aware Worktree isolation (serial chain shares workflow worktree; parallel write branches run in child worktrees and elastically merge back)
+//! - Bounded `on_fail` self-healing loop (default max 2 retries, real `stderr` injection into `target_node_key`, automatic Inbox escalation when exhausted)
+//! - Polymorphic nodes (`Agent`, `Command`, `Gate`, `Discuss`, `Compare`)
+//! - Checkpoint Resume (`workflow.resume_from_node`) preserving upstream `NodeArtifact`s
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use legato_db::NewAttentionItem;
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, AttentionSummaryState, ErrorCode,
-    IsolationMode, MessageRole, NodeKind, NodeStatus, NoteDeliveryMode, PermissionMode, PushEvent,
-    RpcError, Run, RunNode, RunStatus,
+    IsolationMode, MessageRole, NodeArtifact, NodeKind, NodeStatus, NodeVerdict, NoteDeliveryMode,
+    PermissionMode, PushEvent, RpcError, Run, RunNode, RunShape, RunStartResult, RunStatus,
+    WorkflowDef, WorkflowNode, WorkflowResumeParams,
 };
 use tokio::sync::watch;
 
 use super::RunEngine;
-use crate::execution::isolation::SnapshotManifest;
+use crate::execution::isolation::{
+    SnapshotManifest, apply_raw_diff_elastic, capture_snapshot, cleanup_worktree_path,
+    diff_workspace_against_manifest, prepare_isolated_slot,
+};
+use crate::execution::ledger::advance_thread_ledger;
+
+const MAX_ARTIFACT_TAIL_CHARS: usize = 3_000;
 
 impl RunEngine {
+    /// Resume a workflow gate node that was reattached after daemon restart
     /// (when the original in-memory task & `oneshot` waiter are no longer present).
     pub async fn resume_reattached_dag_gate(
         self: &Arc<Self>,
@@ -74,11 +89,34 @@ impl RunEngine {
         if let Some(updated_node) = updated_node {
             self.emit(PushEvent::RunNodeUpdated(updated_node));
         }
+
+        // Persist Gate artifact for downstream nodes.
+        self.persist_node_artifact(
+            &run.id,
+            &node.id,
+            &node.node_key,
+            1,
+            if approved {
+                NodeVerdict::Pass
+            } else {
+                NodeVerdict::Fail
+            },
+            if approved { "Gate approved" } else { "Gate rejected" },
+            None,
+            &[],
+            "",
+            "",
+            Some(if approved { 0 } else { 1 }),
+            None,
+        )
+        .await;
+
         let workspace = self
             .store
             .get_workspace(&thread.workspace_id)
             .map_err(RpcError::from)?;
         let cwd = PathBuf::from(&workspace.root_path);
+        let dag_def = self.resolve_dag_def(&run).await;
 
         if let Ok(resumed_run) =
             self.store
@@ -107,14 +145,15 @@ impl RunEngine {
         let ws_label = workspace.name.clone();
         let ws_id = thread.workspace_id.clone();
         tokio::spawn(async move {
-            let mut completed_keys: std::collections::HashSet<String> = all_nodes
+            let mut completed_keys: HashSet<String> = all_nodes
                 .iter()
                 .filter(|n| matches!(n.status, NodeStatus::Succeeded | NodeStatus::Skipped))
                 .map(|n| n.node_key.clone())
                 .collect();
             let remaining: Vec<RunNode> = all_nodes
-                .into_iter()
+                .iter()
                 .filter(|n| n.status == NodeStatus::Pending)
+                .cloned()
                 .collect();
 
             let outcome = if !approved {
@@ -154,12 +193,13 @@ impl RunEngine {
                     sandbox_auto_allow: true,
                     auto_verify: true,
                     verify_command: None,
+                    dag_def,
                     cancel_rx: cancel_rx.clone(),
                 };
                 engine
                     .execute_dag_nodes_with_completed(
                         &run_clone,
-                        &remaining,
+                        &all_nodes,
                         completed_keys,
                         &resume_ctx,
                         None,
@@ -167,102 +207,288 @@ impl RunEngine {
                     .await
             };
 
-            let (terminal_kind, terminal_output, terminal_error, final_run) = match outcome {
-                Ok(summary) => {
-                    let tid = run_clone.thread_id.clone();
-                    let rid = run_clone.id.clone();
-                    let primary = run_clone.primary_agent_id.clone();
-                    let summary_db = summary.clone();
-                    let (msg_opt, res) = engine
-                        .store
-                        .run_write(move |s| {
-                            let msg_opt = s
-                                .append_message(
-                                    &tid,
-                                    Some(&rid),
-                                    None,
-                                    MessageRole::Assistant,
-                                    primary.as_deref(),
-                                    &summary_db,
-                                )
-                                .ok();
-                            let updated = s.update_run_status(
-                                &rid,
-                                RunStatus::Succeeded,
-                                Some(&summary_db),
-                                None,
-                                None,
-                            )?;
-                            Ok((msg_opt, updated))
-                        })
-                        .await
-                        .map(|(m, u)| (m, Ok(u)))
-                        .unwrap_or_else(|e| (None, Err(e)));
-                    if let Some(msg) = msg_opt {
-                        engine.emit(PushEvent::MessageCreated(msg));
-                    }
-                    (Some(AttentionKind::RunCompleted), summary, None, res)
-                }
-                Err(err) => {
-                    let rid = run_clone.id.clone();
-                    let detail = err.detail.clone();
-                    let res = engine
-                        .store
-                        .run_write(move |s| {
-                            s.update_run_status(
-                                &rid,
-                                RunStatus::Failed,
-                                None,
-                                Some("AGENT_EXECUTION_FAILED"),
-                                Some(&detail),
-                            )
-                        })
-                        .await;
-                    (
-                        Some(AttentionKind::RunFailed),
-                        String::new(),
-                        Some(err.detail),
-                        res,
-                    )
-                }
-            };
-            if let Ok(updated) = final_run {
-                engine.emit(PushEvent::RunUpdated(updated.clone()));
-                if let Some(kind) = terminal_kind {
-                    engine.raise_terminal_activity_and_summarize(
-                        super::summary::TerminalActivityInput {
-                            run: &updated,
-                            kind,
-                            primary_agent: updated.primary_agent_id.clone(),
-                            primary_binding: None,
-                            cwd: &cwd,
-                            output_text: terminal_output,
-                            changed_files: Vec::new(),
-                            error_detail: terminal_error,
-                        },
-                    );
-                }
-            }
-            let tid_clear = run_clone.thread_id.clone();
-            if let Ok(t) = engine
-                .store
-                .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
-                .await
-            {
-                engine.emit(PushEvent::ThreadUpdated(t));
-            }
-            engine.active_cancels.lock().await.remove(&run_clone.id);
             engine
-                .drain_queued_asks_for_thread(&run_clone.thread_id)
-                .await;
-            engine
-                .drain_queued_notes_for_thread(&run_clone.thread_id)
+                .finalize_resumed_dag_run(&run_clone, &cwd, outcome)
                 .await;
         });
         Ok(())
     }
 
-    /// Execute a DAG workflow's nodes in topological dependency order.
+    /// M2.4 Checkpoint Resume (`workflow.resume_from_node`):
+    /// Reuses completed upstream nodes and their persisted `NodeArtifact`s, resets `from_node_key`
+    /// and its transitive dependents back to `Pending` (with optional `override_prompt`), and resumes
+    /// execution in the workflow's checkpoint directory!
+    pub async fn resume_workflow_from_node(
+        self: &Arc<Self>,
+        params: WorkflowResumeParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let rid = params.run_id.clone();
+        let (run, all_nodes, thread, workspace) = self
+            .store
+            .run_read(move |s| {
+                let run = s.get_run(&rid)?;
+                let nodes = s.list_run_nodes_for_run(&rid)?;
+                let thread = s.get_thread(&run.thread_id)?;
+                let ws = s.get_workspace(&thread.workspace_id)?;
+                Ok((run, nodes, thread, ws))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        if run.shape != RunShape::Dag {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "workflow.resume_from_node requires a DAG workflow run",
+            ));
+        }
+
+        if !all_nodes.iter().any(|n| n.node_key == params.from_node_key) {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "node '{}' not found in workflow run '{}'",
+                    params.from_node_key, run.id
+                ),
+            ));
+        }
+
+        // Compute transitive dependents of `from_node_key` so only the target and downstream steps re-run.
+        let mut to_rerun: HashSet<String> = HashSet::new();
+        to_rerun.insert(params.from_node_key.clone());
+        loop {
+            let mut added = false;
+            for n in &all_nodes {
+                if !to_rerun.contains(&n.node_key) && n.deps.iter().any(|d| to_rerun.contains(d)) {
+                    to_rerun.insert(n.node_key.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let from_key = params.from_node_key.clone();
+        let override_prompt = params.override_prompt.clone();
+        let rid_w = run.id.clone();
+        let tid_w = run.thread_id.clone();
+        let rerun_set = to_rerun.clone();
+
+        let (updated_run, updated_nodes) = self
+            .store
+            .run_write(move |s| {
+                let mut refreshed = Vec::with_capacity(all_nodes.len());
+                for node in &all_nodes {
+                    if rerun_set.contains(&node.node_key) {
+                        let ov = if node.node_key == from_key {
+                            override_prompt.as_deref()
+                        } else {
+                            None
+                        };
+                        refreshed.push(s.reset_run_node_for_resume(&node.id, ov)?);
+                    } else {
+                        refreshed.push(node.clone());
+                    }
+                }
+                let r = s.update_run_status(&rid_w, RunStatus::Running, None, None, None)?;
+                let _ = s.set_thread_active_run(&tid_w, Some(&rid_w));
+                Ok((r, refreshed))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        self.emit(PushEvent::RunUpdated(updated_run.clone()));
+        for n in &updated_nodes {
+            self.emit(PushEvent::RunNodeUpdated(n.clone()));
+        }
+
+        let completed_keys: HashSet<String> = updated_nodes
+            .iter()
+            .filter(|n| !to_rerun.contains(&n.node_key) && n.status == NodeStatus::Succeeded)
+            .map(|n| n.node_key.clone())
+            .collect();
+
+        // Reuse existing workflow worktree if one is still on disk; otherwise run in workspace root.
+        let existing_wt = updated_nodes
+            .iter()
+            .filter_map(|n| n.worktree_path.as_deref())
+            .map(PathBuf::from)
+            .find(|p| p.is_dir());
+        let exec_cwd = existing_wt.unwrap_or_else(|| PathBuf::from(&workspace.root_path));
+        let orig_cwd = PathBuf::from(&workspace.root_path);
+        let dag_def = self.resolve_dag_def(&updated_run).await;
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .await
+            .insert(updated_run.id.clone(), cancel_tx);
+
+        let engine = Arc::clone(self);
+        let run_bg = updated_run.clone();
+        let nodes_bg = updated_nodes.clone();
+        let ws_label = workspace.name.clone();
+        let ws_id = thread.workspace_id.clone();
+
+        tokio::spawn(async move {
+            let ctx = super::RunExecutionContext {
+                cwd: exec_cwd.clone(),
+                workspace_label: ws_label,
+                workspace_id: ws_id,
+                references: Vec::new(),
+                excluded_memory_ids: Vec::new(),
+                reasoning_map: HashMap::new(),
+                binding_map: HashMap::new(),
+                sandbox_auto_allow: true,
+                auto_verify: true,
+                verify_command: None,
+                dag_def,
+                cancel_rx,
+            };
+            let outcome = engine
+                .execute_dag_nodes_with_completed(&run_bg, &nodes_bg, completed_keys, &ctx, None)
+                .await;
+            engine
+                .finalize_resumed_dag_run(&run_bg, &orig_cwd, outcome)
+                .await;
+        });
+
+        Ok(RunStartResult {
+            run: updated_run,
+            nodes: updated_nodes,
+        })
+    }
+
+    async fn finalize_resumed_dag_run(
+        self: &Arc<Self>,
+        run_clone: &Run,
+        orig_cwd: &Path,
+        outcome: Result<String, RpcError>,
+    ) {
+        let (terminal_kind, terminal_output, terminal_error, final_run) = match outcome {
+            Ok(summary) => {
+                let tid = run_clone.thread_id.clone();
+                let rid = run_clone.id.clone();
+                let primary = run_clone.primary_agent_id.clone();
+                let summary_db = summary.clone();
+                let (msg_opt, res) = self
+                    .store
+                    .run_write(move |s| {
+                        let msg_opt = s
+                            .append_message(
+                                &tid,
+                                Some(&rid),
+                                None,
+                                MessageRole::Assistant,
+                                primary.as_deref(),
+                                &summary_db,
+                            )
+                            .ok();
+                        let updated = s.update_run_status(
+                            &rid,
+                            RunStatus::Succeeded,
+                            Some(&summary_db),
+                            None,
+                            None,
+                        )?;
+                        Ok((msg_opt, updated))
+                    })
+                    .await
+                    .map(|(m, u)| (m, Ok(u)))
+                    .unwrap_or_else(|e| (None, Err(e)));
+                if let Some(msg) = msg_opt {
+                    self.emit(PushEvent::MessageCreated(msg));
+                }
+                if let Some(ledger) = advance_thread_ledger(
+                    &self.store,
+                    Some(&self.small_model),
+                    &run_clone.thread_id,
+                    &run_clone.id,
+                    RunShape::Dag,
+                    &run_clone.prompt,
+                    &summary,
+                    &[],
+                    orig_cwd,
+                )
+                .await
+                {
+                    self.emit(PushEvent::ThreadLedgerUpdated(ledger));
+                }
+                (Some(AttentionKind::RunCompleted), summary, None, res)
+            }
+            Err(err) => {
+                let rid = run_clone.id.clone();
+                let detail = err.detail.clone();
+                let res = self
+                    .store
+                    .run_write(move |s| {
+                        s.update_run_status(
+                            &rid,
+                            RunStatus::Failed,
+                            None,
+                            Some("AGENT_EXECUTION_FAILED"),
+                            Some(&detail),
+                        )
+                    })
+                    .await;
+                (
+                    Some(AttentionKind::RunFailed),
+                    String::new(),
+                    Some(err.detail),
+                    res,
+                )
+            }
+        };
+        if let Ok(updated) = final_run {
+            self.emit(PushEvent::RunUpdated(updated.clone()));
+            if let Some(kind) = terminal_kind {
+                self.raise_terminal_activity_and_summarize(super::summary::TerminalActivityInput {
+                    run: &updated,
+                    kind,
+                    primary_agent: updated.primary_agent_id.clone(),
+                    primary_binding: None,
+                    cwd: orig_cwd,
+                    output_text: terminal_output,
+                    changed_files: Vec::new(),
+                    error_detail: terminal_error,
+                });
+            }
+        }
+        let tid_clear = run_clone.thread_id.clone();
+        if let Ok(t) = self
+            .store
+            .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
+            .await
+        {
+            self.emit(PushEvent::ThreadUpdated(t));
+        }
+        self.active_cancels.lock().await.remove(&run_clone.id);
+        self.drain_queued_asks_for_thread(&run_clone.thread_id)
+            .await;
+        self.drain_queued_notes_for_thread(&run_clone.thread_id)
+            .await;
+        self.drain_queued_thread_messages(&run_clone.thread_id)
+            .await;
+    }
+
+    async fn resolve_dag_def(&self, run: &Run) -> Option<WorkflowDef> {
+        if let Some(def) = self.dag_defs.lock().await.get(&run.id).cloned() {
+            return Some(def);
+        }
+        if let Some(wf_id) = run.workflow_def_id.clone() {
+            let rec = self
+                .store
+                .run_read(move |s| s.get_workflow(&wf_id))
+                .await
+                .ok()?;
+            return WorkflowDef::from_yaml(&rec.yaml_source).ok();
+        }
+        None
+    }
+
+    /// Execute a DAG workflow's nodes in topological dependency order with real `NodeArtifact`
+    /// data flow, topology-aware worktree isolation, bounded `on_fail` self-healing loops,
+    /// and polymorphic `Discuss`/`Compare` nodes!
     pub(super) async fn execute_dag_nodes(
         self: &Arc<Self>,
         run: &Run,
@@ -270,134 +496,852 @@ impl RunEngine {
         ctx: &super::RunExecutionContext,
         pre_snapshot: Option<&SnapshotManifest>,
     ) -> Result<String, RpcError> {
-        self.execute_dag_nodes_with_completed(
-            run,
-            nodes,
-            std::collections::HashSet::new(),
-            ctx,
-            pre_snapshot,
-        )
-        .await
+        self.execute_dag_nodes_with_completed(run, nodes, HashSet::new(), ctx, pre_snapshot)
+            .await
     }
 
     async fn execute_dag_nodes_with_completed(
         self: &Arc<Self>,
         run: &Run,
-        nodes: &[RunNode],
-        mut completed: std::collections::HashSet<String>,
+        all_nodes: &[RunNode],
+        mut completed: HashSet<String>,
         ctx: &super::RunExecutionContext,
         pre_snapshot: Option<&SnapshotManifest>,
     ) -> Result<String, RpcError> {
-        let mut outputs: Vec<String> = Vec::new();
-        let mut remaining: Vec<RunNode> = nodes.to_vec();
-        let mut rejected_gate = false;
+        let wf_nodes_by_key: HashMap<String, WorkflowNode> = ctx
+            .dag_def
+            .as_ref()
+            .map(|def| {
+                def.nodes
+                    .iter()
+                    .map(|wn| (wn.id.clone(), wn.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        while !remaining.is_empty() {
+        let nodes_by_key: HashMap<String, RunNode> = all_nodes
+            .iter()
+            .map(|n| (n.node_key.clone(), n.clone()))
+            .collect();
+
+        let mut outputs: Vec<String> = Vec::new();
+        let mut remaining_keys: Vec<String> = all_nodes
+            .iter()
+            .filter(|n| !completed.contains(&n.node_key))
+            .map(|n| n.node_key.clone())
+            .collect();
+        let mut rejected_gate = false;
+        let mut retry_counts: HashMap<String, u32> = HashMap::new();
+        let mut attempt_counts: HashMap<String, u32> = HashMap::new();
+        let mut retry_feedback: HashMap<String, String> = HashMap::new();
+
+        // Persist workflow worktree anchor on nodes so checkpoint resume can reuse it.
+        if ctx.cwd.is_dir() && run.isolation_mode == IsolationMode::WorktreeCow {
+            let wt_str = ctx.cwd.display().to_string();
+            for n in all_nodes {
+                let nid = n.id.clone();
+                let wt = wt_str.clone();
+                let _ = self
+                    .store
+                    .run_write(move |s| s.update_run_node_worktree(&nid, &wt))
+                    .await;
+            }
+        }
+
+        while !remaining_keys.is_empty() {
             if *ctx.cancel_rx.borrow() || rejected_gate {
-                for node in remaining.drain(..) {
-                    let nid = node.id.clone();
-                    if let Ok(skipped) = self
-                        .store
-                        .run_write(move |s| {
-                            s.update_run_node(
-                                &nid,
-                                NodeStatus::Skipped,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                            )
-                        })
-                        .await
-                    {
-                        self.emit(PushEvent::RunNodeUpdated(skipped));
+                for key in remaining_keys.drain(..) {
+                    if let Some(node) = nodes_by_key.get(&key) {
+                        let nid = node.id.clone();
+                        if let Ok(skipped) = self
+                            .store
+                            .run_write(move |s| {
+                                s.update_run_node(
+                                    &nid,
+                                    NodeStatus::Skipped,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            })
+                            .await
+                        {
+                            self.emit(PushEvent::RunNodeUpdated(skipped));
+                        }
                     }
                 }
                 break;
             }
 
-            // Select all nodes whose dependencies are satisfied — execute this layer in parallel!
-            let (ready, pending): (Vec<RunNode>, Vec<RunNode>) = remaining
-                .into_iter()
-                .partition(|n| n.deps.iter().all(|d| completed.contains(d)));
-            remaining = pending;
+            // Select all nodes whose dependencies are satisfied.
+            let (ready_keys, pending_keys): (Vec<String>, Vec<String>) =
+                remaining_keys.into_iter().partition(|k| {
+                    nodes_by_key
+                        .get(k)
+                        .is_some_and(|n| n.deps.iter().all(|d| completed.contains(d)))
+                });
+            remaining_keys = pending_keys;
 
-            if ready.is_empty() {
+            if ready_keys.is_empty() {
                 return Err(RpcError::new(
                     ErrorCode::WorkflowCycleDetected,
                     "DAG execution stalled on unresolved dependencies",
                 ));
             }
 
-            let mut handles = Vec::with_capacity(ready.len());
-            for node in ready {
+            // Topology-aware Worktree Isolation:
+            // - Serial node (`ready_keys.len() == 1`): directly shares workflow worktree `ctx.cwd`
+            //   so downstream steps see upstream edits with zero cloning overhead!
+            // - Parallel write fan-out (`>= 2` write-capable Agent nodes ready together):
+            //   each branch gets an isolated child worktree and elastically merges back at join!
+            let parallel_agent_count = ready_keys
+                .iter()
+                .filter(|k| {
+                    nodes_by_key
+                        .get(*k)
+                        .is_some_and(|n| n.kind == NodeKind::Agent)
+                })
+                .count();
+            let isolate_parallel_writes =
+                parallel_agent_count >= 2 && run.isolation_mode == IsolationMode::WorktreeCow && ctx.cwd.is_dir();
+
+            let mut handles = Vec::with_capacity(ready_keys.len());
+            for key in ready_keys {
+                let Some(mut node) = nodes_by_key.get(&key).cloned() else {
+                    continue;
+                };
+                let attempt = {
+                    let c = attempt_counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                let extra_feedback = retry_feedback.remove(&key);
+                let wf_node = wf_nodes_by_key.get(&key).cloned();
+
                 let engine = Arc::clone(self);
                 let run_c = run.clone();
                 let ctx_c = ctx.clone();
                 let snap_c = pre_snapshot.cloned();
 
                 handles.push(tokio::spawn(async move {
-                    let key = node.node_key.clone();
+                    // Load latest upstream NodeArtifacts for every `dep` in `node.deps`!
+                    let upstream_context = engine
+                        .build_upstream_artifacts_prompt(&run_c.id, &node.deps)
+                        .await;
+                    let base_input = node.input_text.clone().unwrap_or_default();
+                    let mut enriched_input = base_input.clone();
+                    if !upstream_context.is_empty() && node.kind != NodeKind::Command {
+                        enriched_input = format!("{enriched_input}\n\n{upstream_context}");
+                    }
+                    if let Some(fb) = extra_feedback
+                        && node.kind != NodeKind::Command
+                    {
+                        enriched_input = format!("{enriched_input}\n\n{fb}");
+                    }
+                    node.input_text = Some(enriched_input);
+
+                    // Capture per-node pre-snapshot so we compute exact `changed_files` & `patch_id` for NodeArtifact!
+                    let mut branch_ctx = ctx_c.clone();
+                    let mut child_wt_path: Option<PathBuf> = None;
+                    let mut node_pre_snap: Option<SnapshotManifest> = None;
+
+                    if isolate_parallel_writes && node.kind == NodeKind::Agent {
+                        let slot_id = format!("dag_{}_{}_{attempt}", run_c.id, node.node_key);
+                        let home = engine.home_dir.clone();
+                        let base_dir = ctx_c.cwd.clone();
+                        let s_c = engine.store.clone();
+                        let tid_c = run_c.thread_id.clone();
+                        let rid_c = run_c.id.clone();
+                        if let Some((wt_path, manifest)) = tokio::task::spawn_blocking(move || {
+                            let lease = prepare_isolated_slot(&home, &base_dir, &slot_id).ok()?;
+                            let (_sid, man) = capture_snapshot(
+                                &s_c,
+                                &lease.worktree_path,
+                                &tid_c,
+                                Some(&rid_c),
+                                "pre_dag_branch",
+                            )
+                            .ok()?;
+                            Some((lease.worktree_path, man))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        {
+                            branch_ctx.cwd = wt_path.clone();
+                            child_wt_path = Some(wt_path);
+                            node_pre_snap = Some(manifest);
+                        }
+                    } else if branch_ctx.cwd.is_dir() && node.kind == NodeKind::Agent {
+                        let s_c = engine.store.clone();
+                        let dir_c = branch_ctx.cwd.clone();
+                        let tid_c = run_c.thread_id.clone();
+                        let rid_c = run_c.id.clone();
+                        node_pre_snap = tokio::task::spawn_blocking(move || {
+                            capture_snapshot(&s_c, &dir_c, &tid_c, Some(&rid_c), "pre_dag_node")
+                                .ok()
+                                .map(|(_, m)| m)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    }
+
                     match node.kind {
-                        NodeKind::Agent | NodeKind::Discuss | NodeKind::Compare => {
+                        NodeKind::Agent => {
+                            let eff_snap = node_pre_snap.as_ref().or(snap_c.as_ref());
                             let out = engine
                                 .execute_agent_node(
                                     &run_c,
                                     &node,
-                                    &ctx_c,
-                                    snap_c.as_ref(),
+                                    &branch_ctx,
+                                    eff_snap,
                                     &node.label,
                                 )
                                 .await?;
-                            Ok::<_, RpcError>((key, format!("## {}\n\n{out}", node.label), false))
+
+                            let mut changed_files = Vec::new();
+                            let mut patch_id = None;
+                            let mut branch_diff_text: Option<String> = None;
+
+                            if let Some(before) = node_pre_snap {
+                                let s_d = engine.store.clone();
+                                let dir_d = branch_ctx.cwd.clone();
+                                if let Some(computed) = tokio::task::spawn_blocking(move || {
+                                    diff_workspace_against_manifest(&s_d, &dir_d, &before).ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                    && !computed.files_changed.is_empty()
+                                {
+                                    changed_files = computed
+                                        .files_changed
+                                        .iter()
+                                        .map(|f| f.path.clone())
+                                        .collect();
+                                    branch_diff_text = Some(computed.diff_text.clone());
+                                    let rid = run_c.id.clone();
+                                    let nid = node.id.clone();
+                                    let tid = run_c.thread_id.clone();
+                                    let label = node.label.clone();
+                                    let summary = format!(
+                                        "{} (attempt {attempt}) · {} file(s)",
+                                        node.label,
+                                        computed.files_changed.len()
+                                    );
+                                    let dtxt = computed.diff_text;
+                                    let fchg = computed.files_changed;
+                                    if let Ok(p) = engine
+                                        .store
+                                        .run_write(move |s| {
+                                            s.create_patch(
+                                                &rid,
+                                                Some(&nid),
+                                                &tid,
+                                                &label,
+                                                &summary,
+                                                None,
+                                                None,
+                                                None,
+                                                &dtxt,
+                                                &fchg,
+                                            )
+                                        })
+                                        .await
+                                    {
+                                        patch_id = Some(p.id.clone());
+                                        engine.emit(PushEvent::PatchUpdated(p));
+                                    }
+                                }
+                            }
+
+                            engine
+                                .persist_node_artifact(
+                                    &run_c.id,
+                                    &node.id,
+                                    &node.node_key,
+                                    attempt,
+                                    NodeVerdict::Pass,
+                                    &out,
+                                    patch_id.as_deref(),
+                                    &changed_files,
+                                    "",
+                                    "",
+                                    Some(0),
+                                    None,
+                                )
+                                .await;
+
+                            Ok::<_, RpcError>(DagNodeStepOutcome {
+                                key,
+                                section: format!("## {}\n\n{out}", node.label),
+                                gate_rejected: false,
+                                failed_command: None,
+                                child_wt_path,
+                                branch_diff_text,
+                            })
                         }
                         NodeKind::Command => {
-                            let out = engine
-                                .execute_command_node(&run_c, &node, &ctx_c.cwd)
+                            let cmd_out = engine
+                                .execute_command_node_detailed(
+                                    &run_c,
+                                    &node,
+                                    &branch_ctx.cwd,
+                                    &ctx_c.cwd,
+                                )
                                 .await?;
-                            Ok((
-                                key,
-                                format!("## {} (Command)\n\n```\n{out}\n```", node.label),
-                                false,
-                            ))
+                            let verdict = if cmd_out.success {
+                                NodeVerdict::Pass
+                            } else {
+                                NodeVerdict::Fail
+                            };
+                            let artifact = engine
+                                .persist_node_artifact(
+                                    &run_c.id,
+                                    &node.id,
+                                    &node.node_key,
+                                    attempt,
+                                    verdict,
+                                    &format!(
+                                        "Command `{}` exited with status {}",
+                                        base_input.trim(),
+                                        cmd_out.exit_code
+                                    ),
+                                    None,
+                                    &[],
+                                    &tail_chars(&cmd_out.stdout, MAX_ARTIFACT_TAIL_CHARS),
+                                    &tail_chars(&cmd_out.stderr, MAX_ARTIFACT_TAIL_CHARS),
+                                    Some(cmd_out.exit_code),
+                                    None,
+                                )
+                                .await;
+
+                            if cmd_out.success {
+                                Ok(DagNodeStepOutcome {
+                                    key,
+                                    section: format!(
+                                        "## {} (Command)\n\n```\n{}\n```",
+                                        node.label, cmd_out.combined
+                                    ),
+                                    gate_rejected: false,
+                                    failed_command: None,
+                                    child_wt_path: None,
+                                    branch_diff_text: None,
+                                })
+                            } else {
+                                Ok(DagNodeStepOutcome {
+                                    key,
+                                    section: format!(
+                                        "## {} (Command Failed · exit {})\n\n```\n{}\n```",
+                                        node.label, cmd_out.exit_code, cmd_out.combined
+                                    ),
+                                    gate_rejected: false,
+                                    failed_command: Some(FailedCommandInfo {
+                                        node: node.clone(),
+                                        command: base_input,
+                                        exit_code: cmd_out.exit_code,
+                                        stdout_tail: tail_chars(
+                                            &cmd_out.stdout,
+                                            MAX_ARTIFACT_TAIL_CHARS,
+                                        ),
+                                        stderr_tail: tail_chars(
+                                            &cmd_out.stderr,
+                                            MAX_ARTIFACT_TAIL_CHARS,
+                                        ),
+                                        artifact_id: artifact.map(|a| a.id),
+                                        retry_policy: wf_node.and_then(|wn| wn.on_fail),
+                                    }),
+                                    child_wt_path: None,
+                                    branch_diff_text: None,
+                                })
+                            }
                         }
                         NodeKind::Gate => {
                             let approved = engine
                                 .execute_gate_node(
                                     &run_c,
                                     &node,
-                                    &ctx_c.workspace_label,
-                                    ctx_c.cancel_rx.clone(),
+                                    &branch_ctx.workspace_label,
+                                    branch_ctx.cancel_rx.clone(),
                                 )
                                 .await?;
+                            engine
+                                .persist_node_artifact(
+                                    &run_c.id,
+                                    &node.id,
+                                    &node.node_key,
+                                    attempt,
+                                    if approved {
+                                        NodeVerdict::Pass
+                                    } else {
+                                        NodeVerdict::Fail
+                                    },
+                                    if approved {
+                                        "Approved by reviewer."
+                                    } else {
+                                        "Rejected by reviewer."
+                                    },
+                                    None,
+                                    &[],
+                                    "",
+                                    "",
+                                    Some(if approved { 0 } else { 1 }),
+                                    None,
+                                )
+                                .await;
                             if approved {
-                                Ok((key, format!("## {} (Gate)\n\nApproved.", node.label), false))
-                            } else {
-                                Ok((
+                                Ok(DagNodeStepOutcome {
                                     key,
-                                    format!("## {} (Gate)\n\nRejected by reviewer.", node.label),
-                                    true,
-                                ))
+                                    section: format!("## {} (Gate)\n\nApproved.", node.label),
+                                    gate_rejected: false,
+                                    failed_command: None,
+                                    child_wt_path: None,
+                                    branch_diff_text: None,
+                                })
+                            } else {
+                                Ok(DagNodeStepOutcome {
+                                    key,
+                                    section: format!(
+                                        "## {} (Gate)\n\nRejected by reviewer.",
+                                        node.label
+                                    ),
+                                    gate_rejected: true,
+                                    failed_command: None,
+                                    child_wt_path: None,
+                                    branch_diff_text: None,
+                                })
                             }
+                        }
+                        NodeKind::Discuss => {
+                            // Polymorphic Discuss node inside DAG: runs real DiscussionRoomEngine!
+                            let participant_ids = wf_node
+                                .as_ref()
+                                .map(|wn| wn.participants.clone())
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or_else(|| {
+                                    let primary = node
+                                        .agent_id
+                                        .clone()
+                                        .or_else(|| run_c.primary_agent_id.clone())
+                                        .unwrap_or_else(|| "claude".to_owned());
+                                    let avail = engine.available_agent_ids();
+                                    let second = avail
+                                        .into_iter()
+                                        .find(|a| a != &primary)
+                                        .unwrap_or_else(|| primary.clone());
+                                    if second == primary {
+                                        vec![primary]
+                                    } else {
+                                        vec![primary, second]
+                                    }
+                                });
+                            let synthetic_nodes: Vec<RunNode> = participant_ids
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, aid)| {
+                                    let mut sn = node.clone();
+                                    sn.node_key = format!("{}_p{}", node.node_key, idx + 1);
+                                    sn.agent_id = Some(aid.clone());
+                                    sn
+                                })
+                                .collect();
+                            let mut sub_run = run_c.clone();
+                            sub_run.prompt = node.input_text.clone().unwrap_or_else(|| run_c.prompt.clone());
+                            let summary = engine
+                                .execute_discussion_room(
+                                    &sub_run,
+                                    &synthetic_nodes,
+                                    &branch_ctx,
+                                    snap_c.as_ref(),
+                                )
+                                .await?;
+                            let nid_d = node.id.clone();
+                            let sum_db = summary.clone();
+                            if let Ok(done) = engine
+                                .store
+                                .run_write(move |s| {
+                                    s.update_run_node(
+                                        &nid_d,
+                                        NodeStatus::Succeeded,
+                                        Some(&sum_db),
+                                        Some(0),
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                })
+                                .await
+                            {
+                                engine.emit(PushEvent::RunNodeUpdated(done));
+                            }
+                            engine
+                                .persist_node_artifact(
+                                    &run_c.id,
+                                    &node.id,
+                                    &node.node_key,
+                                    attempt,
+                                    NodeVerdict::Pass,
+                                    &summary,
+                                    None,
+                                    &[],
+                                    "",
+                                    "",
+                                    Some(0),
+                                    None,
+                                )
+                                .await;
+                            Ok(DagNodeStepOutcome {
+                                key,
+                                section: format!("## {} (Discuss)\n\n{summary}", node.label),
+                                gate_rejected: false,
+                                failed_command: None,
+                                child_wt_path: None,
+                                branch_diff_text: None,
+                            })
+                        }
+                        NodeKind::Compare => {
+                            // Polymorphic Compare node inside DAG: runs participant candidates in parallel & summarizes!
+                            let participant_ids = wf_node
+                                .as_ref()
+                                .map(|wn| wn.participants.clone())
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or_else(|| {
+                                    vec![
+                                        node.agent_id
+                                            .clone()
+                                            .or_else(|| run_c.primary_agent_id.clone())
+                                            .unwrap_or_else(|| "claude".to_owned()),
+                                    ]
+                                });
+                            let mut cand_outputs = Vec::new();
+                            for (idx, aid) in participant_ids.iter().enumerate() {
+                                let mut cand_node = node.clone();
+                                cand_node.agent_id = Some(aid.clone());
+                                cand_node.label = format!("{} · Candidate {}", node.label, idx + 1);
+                                let out = engine
+                                    .execute_agent_node(
+                                        &run_c,
+                                        &cand_node,
+                                        &branch_ctx,
+                                        snap_c.as_ref(),
+                                        &cand_node.label,
+                                    )
+                                    .await?;
+                                cand_outputs.push(format!("### {}\n{out}", cand_node.label));
+                            }
+                            let combined = cand_outputs.join("\n\n---\n\n");
+                            engine
+                                .persist_node_artifact(
+                                    &run_c.id,
+                                    &node.id,
+                                    &node.node_key,
+                                    attempt,
+                                    NodeVerdict::Pass,
+                                    &combined,
+                                    None,
+                                    &[],
+                                    "",
+                                    "",
+                                    Some(0),
+                                    None,
+                                )
+                                .await;
+                            Ok(DagNodeStepOutcome {
+                                key,
+                                section: format!("## {} (Compare)\n\n{combined}", node.label),
+                                gate_rejected: false,
+                                failed_command: None,
+                                child_wt_path: None,
+                                branch_diff_text: None,
+                            })
                         }
                     }
                 }));
             }
 
+            let mut layer_results = Vec::with_capacity(handles.len());
             for handle in handles {
-                let (key, section, gate_rejected) = handle
+                let res = handle
                     .await
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
-                completed.insert(key);
-                outputs.push(section);
-                if gate_rejected {
+                layer_results.push(res);
+            }
+
+            // Merge parallel branch diffs back into the shared workflow worktree cleanly.
+            for res in &layer_results {
+                if let Some(ref diff_text) = res.branch_diff_text
+                    && res.child_wt_path.is_some()
+                    && !diff_text.trim().is_empty()
+                {
+                    let base = ctx.cwd.clone();
+                    let diff_owned = diff_text.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        apply_raw_diff_elastic("dag_branch_merge", diff_owned.as_bytes(), &base)
+                    })
+                    .await;
+                }
+                if let Some(ref wt_path) = res.child_wt_path {
+                    let repo = ctx.cwd.clone();
+                    let wt = wt_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || cleanup_worktree_path(&repo, &wt))
+                        .await;
+                }
+            }
+
+            // Process results and handle bounded `on_fail` self-healing loops!
+            for res in layer_results {
+                if let Some(failed) = res.failed_command {
+                    let Some(policy) = failed.retry_policy.clone() else {
+                        self.escalate_command_failure_to_inbox(run, &failed, 0, 0)
+                            .await;
+                        return Err(RpcError::new(
+                            ErrorCode::AgentExecutionFailed,
+                            format!(
+                                "command node '{}' exited with status {}",
+                                failed.node.node_key, failed.exit_code
+                            ),
+                        ));
+                    };
+
+                    let used = retry_counts
+                        .get(&failed.node.node_key)
+                        .copied()
+                        .unwrap_or(0);
+                    let max_retries = policy.max_retries.clamp(1, 5);
+                    if used >= max_retries || !nodes_by_key.contains_key(&policy.target_node_key) {
+                        self.escalate_command_failure_to_inbox(run, &failed, used, max_retries)
+                            .await;
+                        return Err(RpcError::new(
+                            ErrorCode::AgentExecutionFailed,
+                            format!(
+                                "command node '{}' still failing after {used}/{max_retries} self-heal retries (exit {})",
+                                failed.node.node_key, failed.exit_code
+                            ),
+                        ));
+                    }
+
+                    // Trigger bounded self-healing loop!
+                    let next_retry = used + 1;
+                    retry_counts.insert(failed.node.node_key.clone(), next_retry);
+                    outputs.push(format!(
+                        "{}\n\n> Auto self-heal ({next_retry}/{max_retries}): routing real stderr back to `{}`.",
+                        res.section, policy.target_node_key
+                    ));
+
+                    let feedback_block = format!(
+                        "## Self-Heal Feedback (Attempt {next_retry}/{max_retries} from `{}`)\n\
+                         Command: `{}`\n\
+                         Exit code: {}\n\
+                         Artifact ID: `{}`\n\
+                         ### Real stderr\n```\n{}\n```\n\
+                         ### Real stdout\n```\n{}\n```\n\
+                         Fix the root cause directly in the workspace so `{}` passes on re-verification.",
+                        failed.node.node_key,
+                        failed.command.trim(),
+                        failed.exit_code,
+                        failed.artifact_id.as_deref().unwrap_or("none"),
+                        failed.stderr_tail,
+                        failed.stdout_tail,
+                        failed.node.node_key
+                    );
+                    retry_feedback.insert(policy.target_node_key.clone(), feedback_block);
+
+                    // Re-queue `target_node_key` AND `failed.node.node_key` (plus any nodes in between).
+                    let mut reopen: HashSet<String> = HashSet::new();
+                    reopen.insert(policy.target_node_key.clone());
+                    reopen.insert(failed.node.node_key.clone());
+                    for k in &reopen {
+                        completed.remove(k);
+                        if !remaining_keys.contains(k) {
+                            remaining_keys.push(k.clone());
+                        }
+                        if let Some(rn) = nodes_by_key.get(k) {
+                            let rn_id = rn.id.clone();
+                            if let Ok(reset) = self
+                                .store
+                                .run_write(move |s| s.reset_run_node_for_resume(&rn_id, None))
+                                .await
+                            {
+                                self.emit(PushEvent::RunNodeUpdated(reset));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                completed.insert(res.key);
+                outputs.push(res.section);
+                if res.gate_rejected {
                     rejected_gate = true;
                 }
             }
         }
 
         Ok(outputs.join("\n\n"))
+    }
+
+    async fn build_upstream_artifacts_prompt(&self, run_id: &str, deps: &[String]) -> String {
+        if deps.is_empty() {
+            return String::new();
+        }
+        let mut sections = Vec::new();
+        for dep in deps {
+            let rid = run_id.to_owned();
+            let key = dep.clone();
+            if let Ok(Some(art)) = self
+                .store
+                .run_read(move |s| s.latest_node_artifact_by_key(&rid, &key))
+                .await
+            {
+                let mut block = format!(
+                    "### Upstream Node `{}` (artifact_id=`{}`, attempt={}, verdict={:?})\n",
+                    art.node_key, art.id, art.attempt, art.verdict
+                );
+                if let Some(code) = art.exit_code {
+                    block.push_str(&format!("- exit_code: {code}\n"));
+                }
+                if let Some(ref pid) = art.patch_id {
+                    block.push_str(&format!("- patch_id: `{pid}`\n"));
+                }
+                if !art.changed_files.is_empty() {
+                    block.push_str(&format!(
+                        "- changed_files: {}\n",
+                        art.changed_files.join(", ")
+                    ));
+                }
+                if !art.summary_md.trim().is_empty() {
+                    let excerpt: String = art.summary_md.chars().take(1200).collect();
+                    block.push_str(&format!("- summary:\n{excerpt}\n"));
+                }
+                if !art.stdout_tail.trim().is_empty() {
+                    block.push_str(&format!(
+                        "- stdout_tail:\n```\n{}\n```\n",
+                        tail_chars(&art.stdout_tail, 800)
+                    ));
+                }
+                if !art.stderr_tail.trim().is_empty() {
+                    block.push_str(&format!(
+                        "- stderr_tail:\n```\n{}\n```\n",
+                        tail_chars(&art.stderr_tail, 800)
+                    ));
+                }
+                sections.push(block);
+            }
+        }
+        if sections.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "## Upstream Node Artifacts (Structured Data Flow — call `legato_read_artifact` if you need full output)\n\n{}",
+                sections.join("\n")
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_node_artifact(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        node_key: &str,
+        attempt: u32,
+        verdict: NodeVerdict,
+        summary_md: &str,
+        patch_id: Option<&str>,
+        changed_files: &[String],
+        stdout_tail: &str,
+        stderr_tail: &str,
+        exit_code: Option<i32>,
+        structured_json: Option<&str>,
+    ) -> Option<NodeArtifact> {
+        let rid = run_id.to_owned();
+        let nid = node_id.to_owned();
+        let nkey = node_key.to_owned();
+        let sum = summary_md.to_owned();
+        let pid = patch_id.map(str::to_owned);
+        let files = changed_files.to_vec();
+        let out_t = stdout_tail.to_owned();
+        let err_t = stderr_tail.to_owned();
+        let sjson = structured_json.map(str::to_owned);
+        if let Ok(art) = self
+            .store
+            .run_write(move |s| {
+                s.create_node_artifact(
+                    &rid,
+                    &nid,
+                    &nkey,
+                    attempt,
+                    verdict,
+                    &sum,
+                    pid.as_deref(),
+                    None,
+                    &files,
+                    &out_t,
+                    &err_t,
+                    exit_code,
+                    sjson.as_deref(),
+                )
+            })
+            .await
+        {
+            self.emit(PushEvent::NodeArtifactCreated(art.clone()));
+            Some(art)
+        } else {
+            None
+        }
+    }
+
+    async fn escalate_command_failure_to_inbox(
+        &self,
+        run: &Run,
+        failed: &FailedCommandInfo,
+        used: u32,
+        max_retries: u32,
+    ) {
+        let (ws_id, ws_name, thr_title) = self.thread_context_meta(&run.thread_id);
+        let _ = self.attention.raise(NewAttentionItem {
+            kind: AttentionKind::Question,
+            workspace_id: ws_id,
+            workspace_name: ws_name,
+            thread_id: run.thread_id.clone(),
+            thread_title: thr_title,
+            run_id: Some(run.id.clone()),
+            node_id: Some(failed.node.id.clone()),
+            agent_id: run.primary_agent_id.clone(),
+            slot_key: None,
+            slot_label: None,
+            group_key: Some(run.id.clone()),
+            title: format!("工作流验证步骤「{}」需要介入", failed.node.label),
+            question: format!(
+                "命令 `{}` 在自愈重试 {used}/{max_retries} 次后仍失败（exit {}），请在原会话查看错误并从断点续跑。",
+                failed.command.trim(),
+                failed.exit_code
+            ),
+            consequence: "你可以修复问题后点击该步骤的「从此处断点续跑」，无需重跑上游已完成节点。".to_owned(),
+            evidence_json: serde_json::json!({
+                "kind": "workflow_retry_exhausted",
+                "node_key": failed.node.node_key,
+                "command": failed.command,
+                "exit_code": failed.exit_code,
+                "stderr_tail": failed.stderr_tail,
+                "artifact_id": failed.artifact_id,
+            })
+            .to_string(),
+            options: vec![AttentionOption {
+                id: "ack".to_owned(),
+                label: "知道了，回会话处理".to_owned(),
+                description: Some("跳回工作流对应步骤查看错误与产物".to_owned()),
+                action: Some("allow".to_owned()),
+                high_impact: false,
+            }],
+            original_input: run.prompt.clone(),
+            summary: None,
+            summary_state: AttentionSummaryState::None,
+            resolver_ref: Some(failed.node.id.clone()),
+        });
     }
 
     pub(super) async fn execute_gate_node(
@@ -573,5 +1517,33 @@ impl RunEngine {
         }
 
         Ok(approved)
+    }
+}
+
+struct FailedCommandInfo {
+    node: RunNode,
+    command: String,
+    exit_code: i32,
+    stdout_tail: String,
+    stderr_tail: String,
+    artifact_id: Option<String>,
+    retry_policy: Option<legato_protocol::WorkflowRetryPolicy>,
+}
+
+struct DagNodeStepOutcome {
+    key: String,
+    section: String,
+    gate_rejected: bool,
+    failed_command: Option<FailedCommandInfo>,
+    child_wt_path: Option<PathBuf>,
+    branch_diff_text: Option<String>,
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        s.to_owned()
+    } else {
+        s.chars().skip(total - max_chars).collect()
     }
 }

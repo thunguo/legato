@@ -117,6 +117,79 @@ impl AgentAdapter for LocalStreamingAdapter {
                 });
             }
 
+            if req.role_label == "DiscussionStance" {
+                // Ground stance in a real workspace file if one exists so evidence anchor validation passes!
+                let sample_ref = first_workspace_file_anchor(&req.cwd);
+                let stance = serde_json::json!({
+                    "position": format!("{display_name} recommends keeping locking boundaries minimal and explicit."),
+                    "key_concern": format!("Avoid blocking async tasks across shared state ({agent_id} perspective)."),
+                    "evidence_refs": sample_ref.into_iter().collect::<Vec<_>>(),
+                })
+                .to_string();
+                let _ = chunks.send(stance.clone());
+                return Ok(AdapterRunOutput {
+                    full_text: stance,
+                    native_session_id: Some(format!("room_sess_{agent_id}")),
+                    tokens_in: 36,
+                    tokens_out: 44,
+                    stderr_diagnostics: None,
+                });
+            }
+
+            if req.role_label == "DiscussionConflictGate" {
+                // Deterministic conflict gate: interject ONLY when seeing a new initial claim or human constraint
+                // for the first time; return silent `pass` once rebuttal/consensus exists (zero fluff!).
+                let has_rebuttal = req.prompt.contains("Rebuttal") || req.prompt.contains("verified");
+                let has_human_preempt = req.prompt.contains("[human]:");
+                let should_interject =
+                    has_human_preempt || (!has_rebuttal && agent_id == "codex");
+                let vote = if should_interject {
+                    serde_json::json!({
+                        "action": "interject",
+                        "urgency": 3,
+                        "conflict_type": "code_fact",
+                        "summary": if has_human_preempt {
+                            "Addressing newly injected human constraint with concrete file evidence"
+                        } else {
+                            "Potential concurrency/edge-case mismatch in current proposal"
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "action": "pass",
+                        "urgency": 1,
+                        "conflict_type": "edge_case",
+                        "summary": "No material contradiction; aligned with verified evidence"
+                    })
+                }
+                .to_string();
+                let _ = chunks.send(vote.clone());
+                return Ok(AdapterRunOutput {
+                    full_text: vote,
+                    native_session_id: Some(format!("room_sess_{agent_id}")),
+                    tokens_in: 24,
+                    tokens_out: 28,
+                    stderr_diagnostics: None,
+                });
+            }
+
+            if req.role_label == "DiscussionRebuttal" {
+                let anchor_str = first_workspace_file_anchor(&req.cwd)
+                    .map(|r| format!(" Verified at `{r}`."))
+                    .unwrap_or_default();
+                let rebuttal = format!(
+                    "Rebuttal ({display_name}): checked repository code directly.{anchor_str} Recommend isolating shared state mutations behind explicit non-blocking boundaries."
+                );
+                let _ = chunks.send(rebuttal.clone());
+                return Ok(AdapterRunOutput {
+                    full_text: rebuttal,
+                    native_session_id: Some(format!("room_sess_{agent_id}")),
+                    tokens_in: 42,
+                    tokens_out: 56,
+                    stderr_diagnostics: None,
+                });
+            }
+
             if req.role_label == "LegatoBypassAsk" {
                 let answer = format!(
                     "（{display_name} 只读旁路回答）已检查当前请求上下文：可安全回滚并在确认后继续执行。"
@@ -131,6 +204,34 @@ impl AgentAdapter for LocalStreamingAdapter {
                 });
             }
 
+            // Emit structured RunActivity events so UI activity timelines activate cleanly even in demo/mock mode.
+            if let Some(ref att) = req.attention_ctx {
+                crate::execution::protocol::emit_activity(
+                    att,
+                    legato_protocol::RunActivityKind::ThinkingDelta,
+                    "Analyzing workspace",
+                    Some(format!("Inspecting `{}`", req.cwd.display())),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                crate::execution::protocol::emit_activity(
+                    att,
+                    legato_protocol::RunActivityKind::ToolStarted,
+                    "Read",
+                    None,
+                    Some(req.cwd.display().to_string()),
+                    None,
+                    Some("running".to_owned()),
+                    None,
+                    None,
+                    None,
+                );
+            }
+
             let prompt_preview: String = req.prompt.chars().take(120).collect();
             let mode_note = if let Some(sid) = &req.resume_session_id {
                 format!("Hot-resumed native session `{sid}`.")
@@ -140,7 +241,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                 "Fresh session.".to_owned()
             };
 
-            let segments = vec![
+            let mut segments = vec![
                 format!("### {display_name} (`{model}`)\n\n"),
                 format!("**Role**: {} · {mode_note}\n\n", req.role_label),
                 format!(
@@ -153,12 +254,37 @@ impl AgentAdapter for LocalStreamingAdapter {
             ];
 
             let mut full_text = String::new();
-            for segment in segments {
+            for segment in segments.drain(..) {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+                if let Some(ref att) = req.attention_ctx
+                    && let Some(ref rx_arc) = att.steer_rx
+                    && let Ok(mut guard) = rx_arc.try_lock()
+                {
+                    while let Ok(steer) = guard.try_recv() {
+                        let note = format!("\n> [Steered] Adjusted focus: {steer}\n");
+                        full_text.push_str(&note);
+                        let _ = chunks.send(note);
+                    }
+                }
                 full_text.push_str(&segment);
                 let _ = chunks.send(segment);
+            }
+
+            if let Some(ref att) = req.attention_ctx {
+                crate::execution::protocol::emit_activity(
+                    att,
+                    legato_protocol::RunActivityKind::ToolFinished,
+                    "Read",
+                    None,
+                    Some(req.cwd.display().to_string()),
+                    None,
+                    Some("ok".to_owned()),
+                    Some(12),
+                    None,
+                    None,
+                );
             }
 
             let tokens_in = i64::try_from(req.prompt.len() / 4 + 16).unwrap_or(16);
@@ -252,4 +378,29 @@ impl AgentAdapter for CliStreamingAdapter {
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
         })
     }
+}
+
+fn first_workspace_file_anchor(cwd: &std::path::Path) -> Option<String> {
+    let entries = std::fs::read_dir(cwd).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if path.is_file() {
+            return Some(format!("{name}:1"));
+        }
+        if path.is_dir()
+            && let Ok(sub) = std::fs::read_dir(&path)
+        {
+            for sub_entry in sub.flatten() {
+                if sub_entry.path().is_file() {
+                    let sub_name = sub_entry.file_name().to_string_lossy().to_string();
+                    return Some(format!("{name}/{sub_name}:1"));
+                }
+            }
+        }
+    }
+    None
 }

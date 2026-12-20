@@ -3,7 +3,7 @@ use std::process::Stdio;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
-    PermissionMode, RpcError,
+    PermissionMode, RpcError, RunActivityKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
-    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, request_attention_decision,
-    wait_for_cancel,
+    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
+    request_attention_decision, wait_for_cancel,
 };
 
 /// Bidirectional Codex `app-server` JSON-RPC bridge.
@@ -123,9 +123,50 @@ pub async fn run(
         .map(str::to_owned);
     let mut turn_error: Option<String> = None;
 
+    let mut steer_seq: i64 = 500;
     loop {
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            Some(steer_text) = recv_steer(ctx) => {
+                if let Some(ref tid) = thread_id {
+                    steer_seq += 1;
+                    let params = if let Some(ref turn) = turn_id {
+                        json!({
+                            "threadId": tid,
+                            "expectedTurnId": turn,
+                            "input": [{ "type": "text", "text": steer_text }]
+                        })
+                    } else {
+                        json!({
+                            "threadId": tid,
+                            "input": [{ "type": "text", "text": steer_text }]
+                        })
+                    };
+                    let _ = send_rpc(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": steer_seq,
+                            "method": "turn/steer",
+                            "params": params
+                        }),
+                    )
+                    .await;
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ToolStarted,
+                        "已实时注入中途引导",
+                        Some(steer_text.chars().take(120).collect()),
+                        None,
+                        None,
+                        Some("steered".to_owned()),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                continue;
+            }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 if let (Some(tid), Some(turn)) = (&thread_id, &turn_id) {
                     let _ = send_rpc(
@@ -275,6 +316,153 @@ pub async fn run(
                 {
                     full_text.push_str(delta);
                     let _ = chunks.send(delta.to_owned());
+                }
+            }
+            Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta") => {
+                if let Some(delta) = msg
+                    .pointer("/params/delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ThinkingDelta,
+                        "Reasoning",
+                        Some(delta.chars().take(240).collect()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            Some("item/started") => {
+                let item = msg.pointer("/params/item").unwrap_or(&Value::Null);
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "commandExecution" => {
+                        let cmd = item
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        emit_activity(
+                            ctx,
+                            RunActivityKind::ToolStarted,
+                            "Shell",
+                            None,
+                            None,
+                            cmd,
+                            Some("running".to_owned()),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    "fileChange" => {
+                        let path = item
+                            .pointer("/changes/0/path")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        emit_activity(
+                            ctx,
+                            RunActivityKind::ToolStarted,
+                            "Edit",
+                            None,
+                            path,
+                            None,
+                            Some("running".to_owned()),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    "mcpToolCall" => {
+                        let tool = item
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp_tool");
+                        emit_activity(
+                            ctx,
+                            RunActivityKind::ToolStarted,
+                            tool,
+                            None,
+                            None,
+                            None,
+                            Some("running".to_owned()),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Some("item/commandExecution/outputDelta") => {
+                if let Some(delta) = msg
+                    .pointer("/params/delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ToolOutputDelta,
+                        "Shell output",
+                        Some(delta.chars().take(240).collect()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            Some("item/completed") => {
+                let item = msg.pointer("/params/item").unwrap_or(&Value::Null);
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
+                    let status = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ok")
+                        .to_owned();
+                    let duration_ms = item.get("durationMs").and_then(Value::as_u64);
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ToolFinished,
+                        kind,
+                        None,
+                        item.pointer("/changes/0/path")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        item.get("command").and_then(Value::as_str).map(str::to_owned),
+                        Some(status),
+                        duration_ms,
+                        None,
+                        None,
+                    );
+                    if kind == "fileChange"
+                        && let Some(changes) = item.get("changes").and_then(Value::as_array)
+                    {
+                        for ch in changes {
+                            if let Some(p) = ch.get("path").and_then(Value::as_str) {
+                                emit_activity(
+                                    ctx,
+                                    RunActivityKind::FileChanged,
+                                    format!("Modified {p}"),
+                                    None,
+                                    Some(p.to_owned()),
+                                    None,
+                                    Some("changed".to_owned()),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Some("thread/tokenUsage/updated") => {

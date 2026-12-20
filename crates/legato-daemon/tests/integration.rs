@@ -3,6 +3,7 @@ mod integration {
     pub mod common;
     mod core_runs;
     mod flow_foundation;
+    mod four_shapes;
     mod lifecycle_perf;
     mod memory_rules;
     mod patch_workflow;

@@ -74,7 +74,21 @@ pub(super) async fn handle(
         }
         "thread.queue_update" => {
             let p: ThreadQueueUpdateParams = decode_params(params)?;
-            encode_result(state.thread_service.queue_update(p).await?)
+            let promote = p.promote_to_steer;
+            let updated = state.thread_service.queue_update(p).await?;
+            if promote
+                && let Ok(snap) = state.thread_service.get_snapshot(&updated.thread_id).await
+                && let Some(active_run_id) = snap.thread.active_run_id
+            {
+                let _ = state
+                    .run_service
+                    .steer(legato_protocol::RunSteerParams {
+                        run_id: active_run_id,
+                        text: updated.prompt.clone(),
+                    })
+                    .await;
+            }
+            encode_result(updated)
         }
         "thread.queue_delete" => {
             let p: ThreadQueueDeleteParams = decode_params(params)?;

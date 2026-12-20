@@ -3,7 +3,7 @@ use std::process::Stdio;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
-    PermissionMode, RpcError,
+    PermissionMode, RpcError, RunActivityKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
-    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, request_attention_decision,
-    wait_for_cancel,
+    BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
+    request_attention_decision, wait_for_cancel,
 };
 
 /// Bidirectional Claude Code `stream-json` host protocol bridge.
@@ -148,6 +148,29 @@ pub async fn run(
     loop {
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            Some(steer_text) = recv_steer(ctx) => {
+                let steer_frame = json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": format!("[Live Mid-Run Steering from User]\n{steer_text}")
+                    }
+                });
+                let _ = write_jsonl(&mut stdin, &steer_frame).await;
+                emit_activity(
+                    ctx,
+                    RunActivityKind::ToolStarted,
+                    "已实时注入中途引导",
+                    Some(steer_text.chars().take(120).collect()),
+                    None,
+                    None,
+                    Some("steered".to_owned()),
+                    None,
+                    None,
+                    None,
+                );
+                continue;
+            }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 let interrupt = json!({
                     "type": "control_request",
@@ -199,19 +222,127 @@ pub async fn run(
                     saw_stream_deltas = true;
                     full_text.push_str(delta);
                     let _ = chunks.send(delta.to_owned());
+                } else if let Some(thinking) = val
+                    .pointer("/event/delta/thinking")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ThinkingDelta,
+                        "Thinking",
+                        Some(thinking.chars().take(240).collect()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                } else if val.pointer("/event/type").and_then(Value::as_str)
+                    == Some("content_block_start")
+                    && val.pointer("/event/content_block/type").and_then(Value::as_str)
+                        == Some("tool_use")
+                {
+                    let name = val
+                        .pointer("/event/content_block/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    emit_activity(
+                        ctx,
+                        RunActivityKind::ToolStarted,
+                        name,
+                        None,
+                        None,
+                        None,
+                        Some("running".to_owned()),
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
             Some("assistant") => {
-                if !saw_stream_deltas
-                    && let Some(content) = val.pointer("/message/content").and_then(Value::as_array)
-                {
+                if let Some(content) = val.pointer("/message/content").and_then(Value::as_array) {
                     for block in content {
-                        if block.get("type").and_then(Value::as_str) == Some("text")
-                            && let Some(t) = block.get("text").and_then(Value::as_str)
-                            && !t.is_empty()
-                        {
-                            full_text.push_str(t);
-                            let _ = chunks.send(t.to_owned());
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") if !saw_stream_deltas => {
+                                if let Some(t) = block.get("text").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    full_text.push_str(t);
+                                    let _ = chunks.send(t.to_owned());
+                                }
+                            }
+                            Some("tool_use") => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                let input = block.get("input").unwrap_or(&Value::Null);
+                                let path = input
+                                    .get("file_path")
+                                    .or_else(|| input.get("path"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                let command = input
+                                    .get("command")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                emit_activity(
+                                    ctx,
+                                    RunActivityKind::ToolStarted,
+                                    name,
+                                    None,
+                                    path.clone(),
+                                    command,
+                                    Some("running".to_owned()),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                if matches!(name, "Edit" | "Write" | "MultiEdit")
+                                    && let Some(p) = path
+                                {
+                                    emit_activity(
+                                        ctx,
+                                        RunActivityKind::FileChanged,
+                                        format!("Modified {p}"),
+                                        None,
+                                        Some(p),
+                                        None,
+                                        Some("changed".to_owned()),
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some("user") => {
+                if let Some(content) = val.pointer("/message/content").and_then(Value::as_array) {
+                    for block in content {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let is_err = block
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            emit_activity(
+                                ctx,
+                                RunActivityKind::ToolFinished,
+                                "Tool completed",
+                                None,
+                                None,
+                                None,
+                                Some(if is_err { "failed" } else { "ok" }.to_owned()),
+                                None,
+                                None,
+                                None,
+                            );
                         }
                     }
                 }

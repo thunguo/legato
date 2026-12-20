@@ -1,7 +1,10 @@
 mod agent_node;
 mod dag_gate;
+mod discussion;
 mod dispatch;
 mod followup;
+mod fusion;
+pub mod planner;
 mod summary;
 
 use std::collections::HashMap;
@@ -13,9 +16,9 @@ use legato_db::Store;
 use legato_protocol::{
     AgentBinding, AgentSelection, ErrorCode, IsolationMode, MessageRole, NodeKind, PermissionMode,
     PushEvent, RpcError, Run, RunHandoffContinueParams, RunNode, RunShape, RunStartParams,
-    RunStartResult, RunStatus, WorkflowDef, WorkflowNode,
+    RunStartResult, RunStatus, RunSteerResult, ThreadQueueEvent, WorkflowDef, WorkflowNode,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::execution::AgentRegistry;
 use crate::execution::routing::resolve_auto_route;
@@ -40,10 +43,9 @@ pub(super) struct RunExecutionContext {
     pub reasoning_map: HashMap<String, Option<String>>,
     pub binding_map: HashMap<String, Option<AgentBinding>>,
     pub sandbox_auto_allow: bool,
-    #[allow(dead_code)]
     pub auto_verify: bool,
-    #[allow(dead_code)]
     pub verify_command: Option<String>,
+    pub dag_def: Option<WorkflowDef>,
     pub cancel_rx: watch::Receiver<bool>,
 }
 
@@ -58,6 +60,9 @@ pub struct RunEngine {
     pub(super) attention: Arc<AttentionBus>,
     pub(super) mcp_hub: Arc<dyn RunCapabilityBridge>,
     pub(super) active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pub(super) active_steers: Mutex<HashMap<String, (String, mpsc::UnboundedSender<String>)>>,
+    active_rooms: Mutex<HashMap<String, discussion::ActiveRoomHandle>>,
+    dag_defs: Mutex<HashMap<String, WorkflowDef>>,
     pending_notes: Mutex<HashMap<String, Vec<QueuedSupplementaryNote>>>,
     pub(super) run_permissions: Mutex<HashMap<String, PermissionMode>>,
 }
@@ -85,6 +90,9 @@ impl RunEngine {
             attention,
             mcp_hub,
             active_cancels: Mutex::new(HashMap::new()),
+            active_steers: Mutex::new(HashMap::new()),
+            active_rooms: Mutex::new(HashMap::new()),
+            dag_defs: Mutex::new(HashMap::new()),
             pending_notes: Mutex::new(HashMap::new()),
             run_permissions: Mutex::new(HashMap::new()),
         }
@@ -93,6 +101,11 @@ impl RunEngine {
     #[must_use]
     pub fn home_dir(&self) -> &std::path::Path {
         &self.home_dir
+    }
+
+    #[must_use]
+    pub fn available_agent_ids(&self) -> Vec<String> {
+        self.agents.list().into_iter().map(|a| a.id).collect()
     }
 
     #[must_use]
@@ -242,6 +255,122 @@ impl RunEngine {
         }
     }
 
+    /// Deliver a mid-run steering instruction (Cmd/Ctrl+Enter, D7):
+    /// - If the active Harness protocol supports live hot steering (`claude`, `codex`, `pi`, or demo),
+    ///   injects directly over stdio into the running process.
+    /// - Otherwise (e.g. ACP CLIs without mid-turn hot steer), honestly reports deferred injection
+    ///   and enqueues as the immediate next step when the active turn settles.
+    pub async fn steer_run(
+        self: &Arc<Self>,
+        run_id: &str,
+        text: &str,
+    ) -> Result<RunSteerResult, RpcError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "steer text cannot be empty",
+            ));
+        }
+
+        let live_entry = self.active_steers.lock().await.get(run_id).cloned();
+        if let Some((agent_id, tx)) = live_entry {
+            let supports_live = matches!(
+                agent_id.as_str(),
+                "claude" | "codex" | "pi" | "legato-demo"
+            );
+            if supports_live && tx.send(trimmed.to_owned()).is_ok() {
+                return Ok(RunSteerResult {
+                    run_id: run_id.to_owned(),
+                    delivered_live: true,
+                    mode_label: "已实时注入运行中进程".to_owned(),
+                });
+            }
+        }
+
+        // Fallback: enqueue honestly on the thread's silent queue for immediate execution after the active turn.
+        let rid = run_id.to_owned();
+        let run = self
+            .store
+            .run_read(move |s| s.get_run(&rid))
+            .await
+            .map_err(RpcError::from)?;
+        let tid = run.thread_id.clone();
+        let prompt_q = trimmed.to_owned();
+        let _ = self
+            .store
+            .run_write(move |s| s.enqueue_thread_message(&tid, &prompt_q, &[], &[]))
+            .await;
+        let tid_list = run.thread_id.clone();
+        if let Ok(items) = self
+            .store
+            .run_read(move |s| s.list_queued_thread_messages(&tid_list))
+            .await
+        {
+            self.emit(PushEvent::ThreadQueueUpdated(ThreadQueueEvent {
+                thread_id: run.thread_id.clone(),
+                items,
+            }));
+        }
+        // If run already finished, drain immediately!
+        if !self.active_cancels.lock().await.contains_key(run_id) {
+            self.drain_queued_thread_messages(&run.thread_id).await;
+        }
+        Ok(RunSteerResult {
+            run_id: run_id.to_owned(),
+            delivered_live: false,
+            mode_label: "将在当前步骤完成后自动注入".to_owned(),
+        })
+    }
+
+    fn dispatch_queued_thread_message(
+        self: &Arc<Self>,
+        thread_id: String,
+        next_msg: legato_protocol::QueuedThreadMessage,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let engine = Arc::clone(self);
+        Box::pin(async move {
+            let _ = engine
+                .start_run(RunStartParams {
+                    thread_id,
+                    prompt: next_msg.prompt,
+                    shape: RunShape::Single,
+                    agents: next_msg.agents,
+                    isolation_mode: IsolationMode::DirectSnapshot,
+                    references: next_msg.references,
+                    ..Default::default()
+                })
+                .await;
+        })
+    }
+
+    /// Drain the oldest silent-queued message (D7) once a thread becomes idle.
+    pub(super) async fn drain_queued_thread_messages(self: &Arc<Self>, thread_id: &str) {
+        let tid = thread_id.to_owned();
+        let popped = self
+            .store
+            .run_write(move |s| s.pop_next_queued_thread_message(&tid))
+            .await
+            .ok()
+            .flatten();
+        let Some(next_msg) = popped else {
+            return;
+        };
+        let tid_list = thread_id.to_owned();
+        if let Ok(remaining) = self
+            .store
+            .run_read(move |s| s.list_queued_thread_messages(&tid_list))
+            .await
+        {
+            self.emit(PushEvent::ThreadQueueUpdated(ThreadQueueEvent {
+                thread_id: thread_id.to_owned(),
+                items: remaining,
+            }));
+        }
+        let fut = self.dispatch_queued_thread_message(thread_id.to_owned(), next_msg);
+        tokio::spawn(fut);
+    }
+
     /// Cancel an active run if it is still running.
     pub async fn cancel_run(&self, run_id: &str) -> Result<RunStatus, RpcError> {
         let cancel_tx = self.active_cancels.lock().await.get(run_id).cloned();
@@ -334,6 +463,7 @@ impl RunEngine {
         let isolation_for_db = params.isolation_mode;
         let workflow_def_id_for_db = params.workflow_def_id.clone();
         let selections_for_db = selections.clone();
+        let dag_def = parsed_dag.as_ref().map(|(def, _)| def.clone());
         let (user_msg, run, updated_thread, nodes) = self
             .store
             .run_write(move |s| {
@@ -404,6 +534,13 @@ impl RunEngine {
             .map(|s| (s.agent_id.clone(), s.binding_override.clone()))
             .collect();
 
+        if let Some(ref def) = dag_def {
+            self.dag_defs
+                .lock()
+                .await
+                .insert(run.id.clone(), def.clone());
+        }
+
         let ctx = RunExecutionContext {
             cwd,
             workspace_label,
@@ -415,6 +552,7 @@ impl RunEngine {
             sandbox_auto_allow: params.sandbox_auto_allow.unwrap_or(true),
             auto_verify: params.auto_verify.unwrap_or(true),
             verify_command: params.verify_command,
+            dag_def,
             cancel_rx,
         };
         tokio::spawn(async move {

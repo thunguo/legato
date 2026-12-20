@@ -61,6 +61,17 @@ impl McpHub {
                             .map_err(|e| McpRpcError::Internal(e.to_string()))
                     })
             }
+            "legato_read_artifact" => {
+                let Some(aid) = args.get("artifact_id").and_then(Value::as_str) else {
+                    return Some(Err(McpRpcError::InvalidParams(
+                        "missing artifact_id".to_owned(),
+                    )));
+                };
+                self.threads
+                    .read_artifact_detail(aid)
+                    .await
+                    .map_err(McpRpcError::from)
+            }
             "legato_remember" => {
                 let content = args
                     .get("content")
@@ -245,6 +256,17 @@ pub(super) fn builtin_legato_context_tools() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 },
                 "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "legato_read_artifact",
+            "description": "Read a persisted Legato artifact (Discussion Room transcript, Workflow NodeArtifact, or Thread Ledger) by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string" }
+                },
+                "required": ["artifact_id"]
             }
         }),
         json!({

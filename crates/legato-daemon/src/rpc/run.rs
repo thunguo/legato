@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
 use legato_protocol::{
-    ErrorCode, RpcError, RunCancelParams, RunCrossDiscussParams, RunDiscardCompareParams,
-    RunFuseParams, RunHandoffContinueParams, RunInviteAgentParams, RunStartParams,
-    WorkflowDeleteParams, WorkflowPlanParams, WorkflowRenderYamlParams, WorkflowSaveParams,
-    WorkflowSaveRepoParams, WorkflowTemplatesParams, WorkflowValidateParams,
+    DiscussionAddParticipantParams, DiscussionConvergeParams, DiscussionDecideTradeoffParams,
+    DiscussionGetParams, DiscussionInterjectParams, ErrorCode, RpcError, RunCancelParams,
+    RunCrossDiscussParams, RunDiscardCompareParams, RunEscalateCompareParams, RunFuseParams,
+    RunHandoffContinueParams, RunInviteAgentParams, RunReverifyCompareParams, RunStartParams,
+    RunSteerParams, WorkflowDeleteParams, WorkflowPlanParams, WorkflowRenderYamlParams,
+    WorkflowResumeParams, WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowTemplatesParams,
+    WorkflowValidateParams,
 };
 use serde_json::Value;
 
@@ -23,6 +26,10 @@ pub(super) async fn handle(
         "run.cancel" => {
             let p: RunCancelParams = decode_params(params)?;
             encode_result(state.run_service.cancel(p.run_id).await?)
+        }
+        "run.steer" => {
+            let p: RunSteerParams = decode_params(params)?;
+            encode_result(state.run_service.steer(p).await?)
         }
         "run.handoff_continue" => {
             let p: RunHandoffContinueParams = decode_params(params)?;
@@ -43,6 +50,14 @@ pub(super) async fn handle(
         "run.discard_compare" => {
             let p: RunDiscardCompareParams = decode_params(params)?;
             encode_result(state.run_service.discard_compare(p).await?)
+        }
+        "run.escalate_compare" => {
+            let p: RunEscalateCompareParams = decode_params(params)?;
+            encode_result(state.run_service.escalate_compare(p).await?)
+        }
+        "run.reverify_compare" => {
+            let p: RunReverifyCompareParams = decode_params(params)?;
+            encode_result(state.run_service.reverify_compare(p).await?)
         }
         "workflow.validate" => {
             let p: WorkflowValidateParams = decode_params(params)?;
@@ -72,6 +87,30 @@ pub(super) async fn handle(
         "workflow.delete" => {
             let p: WorkflowDeleteParams = decode_params(params)?;
             encode_result(state.run_service.workflow_delete(p).await?)
+        }
+        "workflow.resume_from_node" => {
+            let p: WorkflowResumeParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_resume_from_node(p).await?)
+        }
+        "discussion.get" => {
+            let p: DiscussionGetParams = decode_params(params)?;
+            encode_result(state.run_service.discussion_get(&p.room_id).await?)
+        }
+        "discussion.interject" => {
+            let p: DiscussionInterjectParams = decode_params(params)?;
+            encode_result(state.run_service.discussion_interject(p).await?)
+        }
+        "discussion.converge" => {
+            let p: DiscussionConvergeParams = decode_params(params)?;
+            encode_result(state.run_service.discussion_converge(p).await?)
+        }
+        "discussion.decide_tradeoff" => {
+            let p: DiscussionDecideTradeoffParams = decode_params(params)?;
+            encode_result(state.run_service.discussion_decide_tradeoff(p).await?)
+        }
+        "discussion.add_participant" => {
+            let p: DiscussionAddParticipantParams = decode_params(params)?;
+            encode_result(state.run_service.discussion_add_participant(p).await?)
         }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

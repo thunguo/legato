@@ -2987,6 +2987,7 @@ async fn live_all_seven_clis_mcp_hub_injection_probe() -> Result<(), Box<dyn std
             original_input: "Call live_probe__echo".to_owned(),
             permission_mode: PermissionMode::Auto,
             cancel_rx,
+            steer_rx: None,
         };
         let req = crate::execution::AdapterRunRequest {
             agent_id: agent_id.to_owned(),

@@ -29,6 +29,7 @@ pub struct BridgeAttentionContext {
     pub original_input: String,
     pub permission_mode: PermissionMode,
     pub cancel_rx: watch::Receiver<bool>,
+    pub steer_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
 }
 
 #[derive(Debug, Clone)]

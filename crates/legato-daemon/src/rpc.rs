@@ -44,7 +44,7 @@ async fn dispatch_inner(
         "workspace" | "project" | "thread" | "snapshot" | "terminal" => {
             thread::handle(state, method, params).await
         }
-        "run" | "workflow" => run::handle(state, method, params).await,
+        "run" | "workflow" | "discussion" => run::handle(state, method, params).await,
         "patch" | "git" => patch_git::handle(state, method, params).await,
         "attention" => attention::handle(state, method, params).await,
         "rule" | "memory" => memory::handle(state, method, params).await,

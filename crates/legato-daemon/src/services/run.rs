@@ -3,15 +3,19 @@ use std::sync::Arc;
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentSelection, EntityReference, ErrorCode, FuseStrategy, IsolationMode, LivingPlanDraft,
-    LivingPlanStep, MessageRole, NodeKind, PushEvent, ReferenceKind, RpcError, RunCancelResult,
-    RunCrossDiscussParams, RunDiscardCompareParams, RunDiscardCompareResult, RunFuseParams,
-    RunFuseResult, RunHandoffContinueParams, RunInviteAgentParams, RunShape, RunStartParams,
-    RunStartResult, WorkflowDef, WorkflowDeleteParams, WorkflowDeleteResult, WorkflowIssue,
-    WorkflowListResult, WorkflowNode, WorkflowPlanParams, WorkflowRecord,
-    WorkflowRenderYamlParams, WorkflowRenderYamlResult, WorkflowSaveParams, WorkflowSaveRepoParams,
-    WorkflowSaveRepoResult, WorkflowTemplatesParams, WorkflowTemplatesResult,
-    WorkflowValidateParams, WorkflowValidateResult, WorkflowValidation, WorktreeLeaseStatus,
+    AgentSelection, DiscussionAddParticipantParams, DiscussionConvergeParams,
+    DiscussionDecideTradeoffParams, DiscussionDetailResult, DiscussionInterjectParams,
+    DiscussionRoom, EntityReference, ErrorCode, FuseStrategy, IsolationMode, LivingPlanDraft,
+    MessageRole, PushEvent, ReferenceKind, RoomMessage, RpcError, RunCancelResult,
+    RunCrossDiscussParams, RunDiscardCompareParams, RunDiscardCompareResult,
+    RunEscalateCompareParams, RunFuseParams, RunFuseResult, RunHandoffContinueParams,
+    RunInviteAgentParams, RunReverifyCompareParams, RunShape, RunStartParams, RunStartResult,
+    RunSteerParams, RunSteerResult, WorkflowDef, WorkflowDeleteParams, WorkflowDeleteResult,
+    WorkflowIssue, WorkflowListResult, WorkflowPlanParams, WorkflowRecord,
+    WorkflowRenderYamlParams, WorkflowRenderYamlResult, WorkflowResumeParams, WorkflowSaveParams,
+    WorkflowSaveRepoParams, WorkflowSaveRepoResult, WorkflowTemplatesParams,
+    WorkflowTemplatesResult, WorkflowValidateParams, WorkflowValidateResult, WorkflowValidation,
+    WorktreeLeaseRecord, WorktreeLeaseStatus,
 };
 
 use crate::execution::diff_hunks::{
@@ -53,6 +57,56 @@ impl RunService {
     pub async fn cancel(&self, run_id: String) -> Result<RunCancelResult, RpcError> {
         let status = self.run_engine.cancel_run(&run_id).await?;
         Ok(RunCancelResult { run_id, status })
+    }
+
+    pub async fn steer(&self, params: RunSteerParams) -> Result<RunSteerResult, RpcError> {
+        self.run_engine.steer_run(&params.run_id, &params.text).await
+    }
+
+    pub async fn discussion_get(&self, room_id: &str) -> Result<DiscussionDetailResult, RpcError> {
+        self.run_engine.get_discussion_detail(room_id).await
+    }
+
+    pub async fn discussion_interject(
+        &self,
+        params: DiscussionInterjectParams,
+    ) -> Result<RoomMessage, RpcError> {
+        self.run_engine.interject_discussion(params).await
+    }
+
+    pub async fn discussion_converge(
+        &self,
+        params: DiscussionConvergeParams,
+    ) -> Result<DiscussionRoom, RpcError> {
+        self.run_engine.converge_discussion(params).await
+    }
+
+    pub async fn discussion_decide_tradeoff(
+        &self,
+        params: DiscussionDecideTradeoffParams,
+    ) -> Result<DiscussionRoom, RpcError> {
+        self.run_engine.decide_discussion_tradeoff(params).await
+    }
+
+    pub async fn discussion_add_participant(
+        &self,
+        params: DiscussionAddParticipantParams,
+    ) -> Result<DiscussionRoom, RpcError> {
+        self.run_engine.add_discussion_participant(params).await
+    }
+
+    pub async fn escalate_compare(
+        &self,
+        params: RunEscalateCompareParams,
+    ) -> Result<RunStartResult, RpcError> {
+        self.run_engine.escalate_single_to_compare(params).await
+    }
+
+    pub async fn reverify_compare(
+        &self,
+        params: RunReverifyCompareParams,
+    ) -> Result<WorktreeLeaseRecord, RpcError> {
+        self.run_engine.reverify_compare_lease(params).await
     }
 
     pub async fn handoff_continue(
@@ -564,72 +618,8 @@ impl RunService {
                 })
             }
             FuseStrategy::AgentSynthesize => {
-                let synthesizer = params.synthesizer.ok_or_else(|| {
-                    RpcError::new(
-                        ErrorCode::InvalidParams,
-                        "agent_synthesize requires a synthesizer agent",
-                    )
-                })?;
-                let run_id = params.source_run_id.clone();
-                let (nodes, patches) = self
-                    .store
-                    .run_read(move |s| {
-                        let nodes = s.list_run_nodes_for_run(&run_id)?;
-                        let patches = s.list_patches_for_run(&run_id)?;
-                        Ok((nodes, patches))
-                    })
-                    .await
-                    .map_err(RpcError::from)?;
-
-                let mut prompt = String::new();
-                prompt.push_str("Synthesize the strongest unified solution from these candidate outputs, worktrees, and full diffs.\n\n");
-                if let Some(inst) = &params.instructions
-                    && !inst.trim().is_empty()
-                {
-                    prompt.push_str(&format!("Synthesis instructions: {}\n\n", inst.trim()));
-                }
-                for node in &nodes {
-                    let wt_note = node
-                        .worktree_path
-                        .as_deref()
-                        .map(|p| format!(" (read-only worktree: `{p}`)"))
-                        .unwrap_or_default();
-                    prompt.push_str(&format!("### {}{wt_note}\n{}\n\n", node.label, node.output_md));
-                }
-                let refs: Vec<EntityReference> = patches
-                    .iter()
-                    .map(|patch| EntityReference {
-                        kind: ReferenceKind::Patch,
-                        id: patch.id.clone(),
-                        label: patch.title.clone(),
-                    })
-                    .collect();
-
-                let started = self
-                    .run_engine
-                    .start_run(RunStartParams {
-                        thread_id: source_run.thread_id,
-                        prompt,
-                        shape: RunShape::Single,
-                        agents: vec![synthesizer],
-                        isolation_mode: IsolationMode::WorktreeCow,
-                        workflow_yaml: None,
-                        workflow_def_id: None,
-                        permission_mode: None,
-                        references: refs,
-                        excluded_memory_ids: Vec::new(),
-                        sandbox_auto_allow: Some(true),
-                        auto_verify: Some(true),
-                        verify_command: None,
-                    })
-                    .await?;
-                Ok(RunFuseResult {
-                    strategy: FuseStrategy::AgentSynthesize,
-                    patch: None,
-                    run: Some(started),
-                    apply_mode: None,
-                    verify_log: None,
-                })
+                // D9: Zero-truncation verification-guided semantic fusion inside an independent Fusion Worktree.
+                self.run_engine.execute_verified_fusion(params).await
             }
         }
     }
@@ -735,114 +725,47 @@ impl RunService {
         Ok(WorkflowDeleteResult { deleted })
     }
 
-    /// Generate or revise a concise 3-5 step Living Plan draft from natural language (replaces broken `op: "auto"`).
+    /// Generate or revise a concise 3-5 step Living Plan draft from natural language (D10),
+    /// adapted to project verification commands and personal `orchestration_pref` habits.
     pub async fn workflow_plan_from_prompt(
         &self,
         params: WorkflowPlanParams,
     ) -> Result<LivingPlanDraft, RpcError> {
-        let prompt = params.prompt.trim().to_owned();
-        if prompt.is_empty() {
-            return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                "workflow planning prompt cannot be empty",
-            ));
-        }
-        let title: String = prompt.chars().take(48).collect();
-        let steps = vec![
-            LivingPlanStep {
-                id: "implement".to_owned(),
-                label: "实现改动".to_owned(),
-                kind: NodeKind::Agent,
-                agent_id: Some("claude".to_owned()),
-                deps: Vec::new(),
-                prompt: Some(prompt.clone()),
-                command: None,
-                gate_prompt: None,
-                read_only: false,
-                on_fail_target: None,
-            },
-            LivingPlanStep {
-                id: "verify".to_owned(),
-                label: "运行检查与测试".to_owned(),
-                kind: NodeKind::Command,
-                agent_id: None,
-                deps: vec!["implement".to_owned()],
-                prompt: None,
-                command: Some("git status --short".to_owned()),
-                gate_prompt: None,
-                read_only: false,
-                on_fail_target: Some("implement".to_owned()),
-            },
-            LivingPlanStep {
-                id: "review".to_owned(),
-                label: "交叉代码审查".to_owned(),
-                kind: NodeKind::Agent,
-                agent_id: Some("codex".to_owned()),
-                deps: vec!["verify".to_owned()],
-                prompt: Some(
-                    "Review the implementation diff and verification results for correctness and edge cases."
-                        .to_owned(),
-                ),
-                command: None,
-                gate_prompt: None,
-                read_only: true,
-                on_fail_target: None,
-            },
-            LivingPlanStep {
-                id: "gate".to_owned(),
-                label: "人工确认合入".to_owned(),
-                kind: NodeKind::Gate,
-                agent_id: None,
-                deps: vec!["review".to_owned()],
-                prompt: None,
-                command: None,
-                gate_prompt: Some("确认合入本次工作流产物到主工作区".to_owned()),
-                read_only: true,
-                on_fail_target: None,
-            },
-        ];
+        let tid = params.thread_id.clone();
+        let (ws_root, habits) = self
+            .store
+            .run_read(move |s| {
+                let ws_root = s
+                    .get_thread(&tid)
+                    .ok()
+                    .and_then(|t| s.get_workspace(&t.workspace_id).ok())
+                    .map(|w| PathBuf::from(w.root_path));
+                let memories = s.list_orchestration_preferences().unwrap_or_default();
+                let habits: Vec<String> = memories
+                    .into_iter()
+                    .map(|m| m.content_md)
+                    .collect();
+                Ok((ws_root, habits))
+            })
+            .await
+            .map_err(RpcError::from)?;
 
-        let def = WorkflowDef {
-            name: title.clone(),
-            description: prompt,
-            isolation: IsolationMode::WorktreeCow,
-            nodes: steps
-                .iter()
-                .map(|s| WorkflowNode {
-                    id: s.id.clone(),
-                    kind: s.kind,
-                    label: Some(s.label.clone()),
-                    deps: s.deps.clone(),
-                    agent: s.agent_id.clone(),
-                    model: None,
-                    prompt: s.prompt.clone(),
-                    command: s.command.clone(),
-                    gate_prompt: s.gate_prompt.clone(),
-                    participants: Vec::new(),
-                    on_fail: s.on_fail_target.as_ref().map(|target| {
-                        legato_protocol::WorkflowRetryPolicy {
-                            target_node_key: target.clone(),
-                            max_retries: 2,
-                            inject: vec!["stderr".to_owned(), "failing_tests".to_owned()],
-                        }
-                    }),
-                })
-                .collect(),
-        };
-        let yaml_source = def.to_yaml()?;
+        let available_agents = self.run_engine.available_agent_ids();
+        crate::execution::engine::planner::generate_living_plan_draft(
+            self.run_engine.small_model(),
+            &params,
+            ws_root.as_deref(),
+            &available_agents,
+            &habits,
+        )
+        .await
+    }
 
-        Ok(LivingPlanDraft {
-            id: params
-                .existing_plan_id
-                .unwrap_or_else(|| format!("plan_{}", chrono::Utc::now().timestamp_millis())),
-            thread_id: params.thread_id,
-            title,
-            description: def.description,
-            steps,
-            yaml_source,
-            based_on_habit: None,
-            created_at: chrono::Utc::now().timestamp_millis(),
-        })
+    pub async fn workflow_resume_from_node(
+        &self,
+        params: WorkflowResumeParams,
+    ) -> Result<RunStartResult, RpcError> {
+        self.run_engine.resume_workflow_from_node(params).await
     }
 
     pub fn workflow_validate(&self, params: WorkflowValidateParams) -> WorkflowValidateResult {

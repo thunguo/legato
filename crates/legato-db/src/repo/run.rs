@@ -314,6 +314,29 @@ impl Store {
         self.get_run_node(node_id)
     }
 
+    pub fn reset_run_node_for_resume(
+        &self,
+        node_id: &str,
+        override_input: Option<&str>,
+    ) -> DbResult<RunNode> {
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE run_nodes
+                 SET status = ?1,
+                     input_text = COALESCE(?2, input_text),
+                     error_code = NULL,
+                     finished_at = NULL
+                 WHERE id = ?3",
+                params![enum_to_str(&NodeStatus::Pending)?, override_input, node_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("run_node {node_id}")));
+            }
+            Ok(())
+        })?;
+        self.get_run_node(node_id)
+    }
+
     pub fn update_run_base_snapshot(&self, run_id: &str, snapshot_id: &str) -> DbResult<()> {
         self.with_write(|conn| {
             conn.execute(

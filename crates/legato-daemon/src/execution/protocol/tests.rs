@@ -102,6 +102,7 @@ impl TestBridgeHarness {
                 original_input: "Write file with permission".to_owned(),
                 permission_mode: perm,
                 cancel_rx,
+                steer_rx: None,
             },
             cancel_tx,
         )

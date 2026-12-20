@@ -292,7 +292,6 @@ pub async fn advance_thread_ledger(
 /// Commit a Discuss room's structured `DecisionPacket` cleanly into `ThreadLedger` (G3):
 /// preserves ONLY consensus decisions, rejected pitfalls (negative constraints), verified anchors,
 /// and open trade-offs — zero conversational chatter.
-#[allow(dead_code)]
 pub async fn commit_decision_packet_to_ledger(
     store: &Store,
     thread_id: &str,
