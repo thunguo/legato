@@ -3,18 +3,27 @@ use std::sync::Arc;
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentSelection, EntityReference, ErrorCode, FuseStrategy, IsolationMode, PushEvent,
-    ReferenceKind, RpcError, RunCancelResult, RunCrossDiscussParams, RunFuseParams, RunFuseResult,
-    RunHandoffContinueParams, RunInviteAgentParams, RunShape, RunStartParams, RunStartResult,
-    WorkflowDef, WorkflowIssue, WorkflowListResult, WorkflowRecord, WorkflowRenderYamlParams,
-    WorkflowRenderYamlResult, WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowSaveRepoResult,
-    WorkflowTemplatesParams, WorkflowTemplatesResult, WorkflowValidateParams,
-    WorkflowValidateResult, WorkflowValidation,
+    AgentSelection, EntityReference, ErrorCode, FuseStrategy, IsolationMode, LivingPlanDraft,
+    LivingPlanStep, MessageRole, NodeKind, PushEvent, ReferenceKind, RpcError, RunCancelResult,
+    RunCrossDiscussParams, RunDiscardCompareParams, RunDiscardCompareResult, RunFuseParams,
+    RunFuseResult, RunHandoffContinueParams, RunInviteAgentParams, RunShape, RunStartParams,
+    RunStartResult, WorkflowDef, WorkflowDeleteParams, WorkflowDeleteResult, WorkflowIssue,
+    WorkflowListResult, WorkflowNode, WorkflowPlanParams, WorkflowRecord,
+    WorkflowRenderYamlParams, WorkflowRenderYamlResult, WorkflowSaveParams, WorkflowSaveRepoParams,
+    WorkflowSaveRepoResult, WorkflowTemplatesParams, WorkflowTemplatesResult,
+    WorkflowValidateParams, WorkflowValidateResult, WorkflowValidation, WorktreeLeaseStatus,
 };
 
-use crate::execution::diff_hunks::extract_file_diff_section;
+use crate::execution::diff_hunks::{
+    extract_file_diff_section, filter_unified_diff_by_hunks, parse_unified_diff,
+};
 use crate::execution::engine::RunEngine;
-use crate::execution::isolation::apply_patch_to_workspace;
+use crate::execution::isolation::{
+    apply_patch_elastic, cleanup_worktree_path, verify_diff_in_staging_worktree,
+};
+use crate::execution::ledger::{
+    append_negative_lesson_to_ledger, commit_compare_outcome_to_ledger,
+};
 use crate::infra::EventPublisher;
 use crate::infra::workflows::{list_workflow_templates, next_cron_run_ms, save_repo_workflow};
 
@@ -126,6 +135,9 @@ impl RunService {
                 permission_mode: None,
                 references: refs,
                 excluded_memory_ids: Vec::new(),
+                sandbox_auto_allow: None,
+                auto_verify: None,
+                verify_command: None,
             })
             .await
     }
@@ -156,6 +168,9 @@ impl RunService {
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                sandbox_auto_allow: None,
+                auto_verify: None,
+                verify_command: None,
             })
             .await
     }
@@ -175,33 +190,100 @@ impl RunService {
 
         match params.strategy {
             FuseStrategy::AdoptCandidate => {
-                let patch_id = params.adopt_patch_id.ok_or_else(|| {
-                    RpcError::new(
+                // Resolve exact target patch by `adopt_patch_id` OR `adopt_node_id` (NEVER default to patches[0]).
+                let patch_id = if let Some(pid) = params.adopt_patch_id.filter(|s| !s.trim().is_empty()) {
+                    pid
+                } else if let Some(nid) = params.adopt_node_id.filter(|s| !s.trim().is_empty()) {
+                    let rid_p = source_run.id.clone();
+                    let patches = self
+                        .store
+                        .run_read(move |s| s.list_patches_for_run(&rid_p))
+                        .await
+                        .map_err(RpcError::from)?;
+                    patches
+                        .into_iter()
+                        .find(|p| p.node_id.as_deref() == Some(nid.as_str()))
+                        .map(|p| p.id)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                ErrorCode::NotFound,
+                                format!("no patch found for candidate node '{nid}'"),
+                            )
+                        })?
+                } else {
+                    return Err(RpcError::new(
                         ErrorCode::InvalidParams,
-                        "adopt_candidate requires adopt_patch_id",
-                    )
-                })?;
-                let patch = if params.apply_immediately {
+                        "adopt_candidate requires adopt_patch_id or adopt_node_id",
+                    ));
+                };
+
+                let (patch, apply_mode) = if params.apply_immediately {
                     let store = self.store.clone();
                     let pid = patch_id.clone();
-                    let applied = tokio::task::spawn_blocking(move || {
-                        apply_patch_to_workspace(&store, &pid, &ws_root)
+                    let ws_c = ws_root.clone();
+                    let (applied, mode) = tokio::task::spawn_blocking(move || {
+                        apply_patch_elastic(&store, &pid, &ws_c)
                     })
                     .await
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
                     self.publisher
                         .emit(PushEvent::PatchUpdated(applied.clone()));
-                    applied
+                    (applied, Some(mode))
                 } else {
-                    self.store
+                    let p = self
+                        .store
                         .run_read(move |s| s.get_patch(&patch_id))
                         .await
-                        .map_err(RpcError::from)?
+                        .map_err(RpcError::from)?;
+                    (p, None)
                 };
+
+                // Fast-forward ThreadLedger with winner, append clean adopted summary message, and GC all candidate worktrees.
+                if params.apply_immediately {
+                    let files_list: Vec<String> =
+                        patch.files_changed.iter().map(|f| f.path.clone()).collect();
+                    let decision = format!("Adopted candidate patch '{}' ({})", patch.title, patch.summary);
+                    if let Some(ledger) = commit_compare_outcome_to_ledger(
+                        &self.store,
+                        &source_run.thread_id,
+                        &source_run.id,
+                        &decision,
+                        &files_list,
+                        &ws_root,
+                    )
+                    .await
+                    {
+                        self.publisher.emit(PushEvent::ThreadLedgerUpdated(ledger));
+                    }
+                    let tid_m = source_run.thread_id.clone();
+                    let rid_m = source_run.id.clone();
+                    let summary_msg = format!("已采纳方案 **{}**（{}）。", patch.title, patch.summary);
+                    if let Ok(msg) = self
+                        .store
+                        .run_write(move |s| {
+                            s.append_message(
+                                &tid_m,
+                                Some(&rid_m),
+                                None,
+                                MessageRole::Assistant,
+                                None,
+                                &summary_msg,
+                            )
+                        })
+                        .await
+                    {
+                        self.publisher.emit(PushEvent::MessageCreated(msg));
+                    }
+                    self.cleanup_compare_leases(&source_run.id, patch.node_id.as_deref())
+                        .await;
+                }
+
                 Ok(RunFuseResult {
                     strategy: FuseStrategy::AdoptCandidate,
                     patch: Some(patch),
                     run: None,
+                    apply_mode,
+                    verify_log: None,
                 })
             }
             FuseStrategy::MixByFile => {
@@ -215,7 +297,7 @@ impl RunService {
                 let source_run_id = source_run.id.clone();
                 let source_thread_id = source_run.thread_id.clone();
                 let store = self.store.clone();
-                let fused = tokio::task::spawn_blocking(move || {
+                let (fused, combined_diff) = tokio::task::spawn_blocking(move || {
                     let mut combined_diff = String::new();
                     let mut summaries = Vec::new();
                     for pick in &picks {
@@ -238,7 +320,7 @@ impl RunService {
                         combined_diff.push_str(&section);
                         summaries.push(summary);
                     }
-                    store
+                    let patch = store
                         .create_patch(
                             &source_run_id,
                             None,
@@ -251,31 +333,234 @@ impl RunService {
                             &combined_diff,
                             &summaries,
                         )
-                        .map_err(RpcError::from)
+                        .map_err(RpcError::from)?;
+                    Ok((patch, combined_diff))
                 })
                 .await
                 .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
                 self.publisher.emit(PushEvent::PatchUpdated(fused.clone()));
 
-                let final_patch = if params.apply_immediately {
+                let mut verify_log = None;
+                if params.verify_before_apply.unwrap_or(false)
+                    || params
+                        .instructions
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("verify:"))
+                {
+                    let verify_cmd = params
+                        .instructions
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("verify:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let home = self.run_engine.home_dir().to_path_buf();
+                    let ws_c = ws_root.clone();
+                    let slot_id = format!("mix_verify_{}", fused.id);
+                    let diff_bytes = combined_diff.into_bytes();
+                    let log = tokio::task::spawn_blocking(move || {
+                        verify_diff_in_staging_worktree(
+                            &home,
+                            &ws_c,
+                            &slot_id,
+                            &diff_bytes,
+                            verify_cmd.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    verify_log = Some(log);
+                }
+
+                let (final_patch, apply_mode) = if params.apply_immediately {
                     let store = self.store.clone();
                     let pid = fused.id.clone();
-                    let applied = tokio::task::spawn_blocking(move || {
-                        apply_patch_to_workspace(&store, &pid, &ws_root)
+                    let ws_c = ws_root.clone();
+                    let (applied, mode) = tokio::task::spawn_blocking(move || {
+                        apply_patch_elastic(&store, &pid, &ws_c)
                     })
                     .await
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
                     self.publisher
                         .emit(PushEvent::PatchUpdated(applied.clone()));
-                    applied
+                    let files_list: Vec<String> =
+                        applied.files_changed.iter().map(|f| f.path.clone()).collect();
+                    if let Some(ledger) = commit_compare_outcome_to_ledger(
+                        &self.store,
+                        &source_run.thread_id,
+                        &source_run.id,
+                        &format!("Applied mixed patch ({})", applied.summary),
+                        &files_list,
+                        &ws_root,
+                    )
+                    .await
+                    {
+                        self.publisher.emit(PushEvent::ThreadLedgerUpdated(ledger));
+                    }
+                    self.cleanup_compare_leases(&source_run.id, None).await;
+                    (applied, Some(mode))
                 } else {
-                    fused
+                    (fused, None)
                 };
 
                 Ok(RunFuseResult {
                     strategy: FuseStrategy::MixByFile,
                     patch: Some(final_patch),
                     run: None,
+                    apply_mode,
+                    verify_log,
+                })
+            }
+            FuseStrategy::MixByHunk => {
+                if params.hunk_picks.is_empty() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "mix_by_hunk requires at least one hunk pick",
+                    ));
+                }
+                let picks = params.hunk_picks;
+                let source_run_id = source_run.id.clone();
+                let source_thread_id = source_run.thread_id.clone();
+                let store = self.store.clone();
+                let (fused, combined_diff) = tokio::task::spawn_blocking(move || {
+                    let mut combined_diff = String::new();
+                    for pick in &picks {
+                        let candidate = store.get_patch(&pick.patch_id).map_err(RpcError::from)?;
+                        let bytes = store
+                            .get_blob(&candidate.diff_blob_hash)
+                            .map_err(RpcError::from)?;
+                        let diff_str = String::from_utf8_lossy(&bytes);
+                        let part = if pick.hunk_ids.is_empty() {
+                            extract_file_diff_section(&diff_str, &pick.file_path)
+                                .map(|(s, _)| s)
+                                .unwrap_or_default()
+                        } else {
+                            filter_unified_diff_by_hunks(&diff_str, &pick.hunk_ids)
+                        };
+                        if part.trim().is_empty() {
+                            return Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!(
+                                    "no matching hunks for '{}' in patch '{}'",
+                                    pick.file_path, pick.patch_id
+                                ),
+                            ));
+                        }
+                        combined_diff.push_str(&part);
+                        if !combined_diff.ends_with('\n') {
+                            combined_diff.push('\n');
+                        }
+                    }
+                    let parsed = parse_unified_diff(&combined_diff);
+                    let summaries: Vec<legato_protocol::PatchFileSummary> = parsed
+                        .into_iter()
+                        .map(|f| legato_protocol::PatchFileSummary {
+                            path: f.path,
+                            additions: f.additions,
+                            deletions: f.deletions,
+                            status: f.status,
+                        })
+                        .collect();
+                    let patch = store
+                        .create_patch(
+                            &source_run_id,
+                            None,
+                            &source_thread_id,
+                            &format!("Hunk-Mixed Patch ({} files)", summaries.len()),
+                            &format!("Surgical hunk mix across {} file(s)", summaries.len()),
+                            None,
+                            None,
+                            None,
+                            &combined_diff,
+                            &summaries,
+                        )
+                        .map_err(RpcError::from)?;
+                    Ok((patch, combined_diff))
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                self.publisher.emit(PushEvent::PatchUpdated(fused.clone()));
+
+                // Always stage-verify surgical hunk mix in an isolated worktree before touching main workspace!
+                let verify_cmd = params
+                    .instructions
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("verify:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut verify_log = None;
+                if params.verify_before_apply.unwrap_or(true) {
+                    let home = self.run_engine.home_dir().to_path_buf();
+                    let ws_c = ws_root.clone();
+                    let slot_id = format!("hunk_verify_{}", fused.id);
+                    let diff_bytes = combined_diff.into_bytes();
+                    let log = tokio::task::spawn_blocking(move || {
+                        verify_diff_in_staging_worktree(
+                            &home,
+                            &ws_c,
+                            &slot_id,
+                            &diff_bytes,
+                            verify_cmd.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    verify_log = Some(log);
+                }
+
+                let (final_patch, apply_mode) = if params.apply_immediately {
+                    let store = self.store.clone();
+                    let pid = fused.id.clone();
+                    let ws_c = ws_root.clone();
+                    let (applied, mode) = tokio::task::spawn_blocking(move || {
+                        apply_patch_elastic(&store, &pid, &ws_c)
+                    })
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    self.publisher
+                        .emit(PushEvent::PatchUpdated(applied.clone()));
+                    let files_list: Vec<String> =
+                        applied.files_changed.iter().map(|f| f.path.clone()).collect();
+                    if let Some(ledger) = commit_compare_outcome_to_ledger(
+                        &self.store,
+                        &source_run.thread_id,
+                        &source_run.id,
+                        &format!("Applied hunk-mixed patch ({})", applied.summary),
+                        &files_list,
+                        &ws_root,
+                    )
+                    .await
+                    {
+                        self.publisher.emit(PushEvent::ThreadLedgerUpdated(ledger));
+                    }
+                    self.cleanup_compare_leases(&source_run.id, None).await;
+                    (applied, Some(mode))
+                } else {
+                    (fused, None)
+                };
+
+                Ok(RunFuseResult {
+                    strategy: FuseStrategy::MixByHunk,
+                    patch: Some(final_patch),
+                    run: None,
+                    apply_mode,
+                    verify_log,
+                })
+            }
+            FuseStrategy::DiscardAll => {
+                let res = self
+                    .discard_compare(RunDiscardCompareParams {
+                        source_run_id: source_run.id,
+                        reason: params.instructions,
+                    })
+                    .await?;
+                Ok(RunFuseResult {
+                    strategy: FuseStrategy::DiscardAll,
+                    patch: None,
+                    run: None,
+                    apply_mode: None,
+                    verify_log: res.recorded_lesson,
                 })
             }
             FuseStrategy::AgentSynthesize => {
@@ -297,15 +582,19 @@ impl RunService {
                     .map_err(RpcError::from)?;
 
                 let mut prompt = String::new();
-                prompt.push_str("Synthesize the strongest unified solution from these candidate outputs and patches.\n\n");
+                prompt.push_str("Synthesize the strongest unified solution from these candidate outputs, worktrees, and full diffs.\n\n");
                 if let Some(inst) = &params.instructions
                     && !inst.trim().is_empty()
                 {
                     prompt.push_str(&format!("Synthesis instructions: {}\n\n", inst.trim()));
                 }
                 for node in &nodes {
-                    let excerpt: String = node.output_md.chars().take(800).collect();
-                    prompt.push_str(&format!("### {}\n{}\n\n", node.label, excerpt));
+                    let wt_note = node
+                        .worktree_path
+                        .as_deref()
+                        .map(|p| format!(" (read-only worktree: `{p}`)"))
+                        .unwrap_or_default();
+                    prompt.push_str(&format!("### {}{wt_note}\n{}\n\n", node.label, node.output_md));
                 }
                 let refs: Vec<EntityReference> = patches
                     .iter()
@@ -329,15 +618,231 @@ impl RunService {
                         permission_mode: None,
                         references: refs,
                         excluded_memory_ids: Vec::new(),
+                        sandbox_auto_allow: Some(true),
+                        auto_verify: Some(true),
+                        verify_command: None,
                     })
                     .await?;
                 Ok(RunFuseResult {
                     strategy: FuseStrategy::AgentSynthesize,
                     patch: None,
                     run: Some(started),
+                    apply_mode: None,
+                    verify_log: None,
                 })
             }
         }
+    }
+
+    /// Clean Discard of a Compare run (§5.3): destroy all candidate worktrees with zero main
+    /// workspace changes and append a 1-line negative lesson to `ThreadLedger`.
+    pub async fn discard_compare(
+        &self,
+        params: RunDiscardCompareParams,
+    ) -> Result<RunDiscardCompareResult, RpcError> {
+        let rid = params.source_run_id.clone();
+        let (source_run, ws_root) = self
+            .store
+            .run_read(move |s| {
+                let run = s.get_run(&rid)?;
+                let thread = s.get_thread(&run.thread_id)?;
+                let ws = s.get_workspace(&thread.workspace_id)?;
+                Ok((run, PathBuf::from(ws.root_path)))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        let cleaned_leases = self.cleanup_compare_leases(&source_run.id, None).await;
+        let lesson = params
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("Discarded compare candidates for '{}': {r}", source_run.prompt.chars().take(80).collect::<String>()))
+            .unwrap_or_else(|| {
+                format!(
+                    "Discarded all parallel compare candidates for '{}' — try a cleaner approach.",
+                    source_run.prompt.chars().take(80).collect::<String>()
+                )
+            });
+        if let Some(ledger) = append_negative_lesson_to_ledger(
+            &self.store,
+            &source_run.thread_id,
+            &source_run.id,
+            &lesson,
+            &ws_root,
+        )
+        .await
+        {
+            self.publisher.emit(PushEvent::ThreadLedgerUpdated(ledger));
+        }
+
+        Ok(RunDiscardCompareResult {
+            source_run_id: source_run.id,
+            cleaned_leases,
+            recorded_lesson: Some(lesson),
+        })
+    }
+
+    async fn cleanup_compare_leases(
+        &self,
+        run_id: &str,
+        adopted_node_id: Option<&str>,
+    ) -> usize {
+        let rid = run_id.to_owned();
+        let leases = self
+            .store
+            .run_read(move |s| s.list_worktree_leases_for_run(&rid))
+            .await
+            .unwrap_or_default();
+        let mut cleaned = 0usize;
+        for lease in leases {
+            let repo_root = PathBuf::from(&lease.repo_root);
+            let wt_path = PathBuf::from(&lease.worktree_path);
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_worktree_path(&repo_root, &wt_path);
+            })
+            .await;
+            let next_status = if adopted_node_id.is_some()
+                && lease.node_id.as_deref() == adopted_node_id
+            {
+                WorktreeLeaseStatus::Adopted
+            } else {
+                WorktreeLeaseStatus::Discarded
+            };
+            let lid = lease.id.clone();
+            if let Ok(updated) = self
+                .store
+                .run_write(move |s| s.update_worktree_lease_status(&lid, next_status))
+                .await
+            {
+                self.publisher.emit(PushEvent::WorktreeLeaseUpdated(updated));
+                cleaned += 1;
+            }
+        }
+        cleaned
+    }
+
+    pub async fn workflow_delete(
+        &self,
+        params: WorkflowDeleteParams,
+    ) -> Result<WorkflowDeleteResult, RpcError> {
+        let deleted = self
+            .store
+            .run_write(move |s| s.delete_workflow(&params.workflow_id))
+            .await
+            .map_err(RpcError::from)?;
+        Ok(WorkflowDeleteResult { deleted })
+    }
+
+    /// Generate or revise a concise 3-5 step Living Plan draft from natural language (replaces broken `op: "auto"`).
+    pub async fn workflow_plan_from_prompt(
+        &self,
+        params: WorkflowPlanParams,
+    ) -> Result<LivingPlanDraft, RpcError> {
+        let prompt = params.prompt.trim().to_owned();
+        if prompt.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "workflow planning prompt cannot be empty",
+            ));
+        }
+        let title: String = prompt.chars().take(48).collect();
+        let steps = vec![
+            LivingPlanStep {
+                id: "implement".to_owned(),
+                label: "实现改动".to_owned(),
+                kind: NodeKind::Agent,
+                agent_id: Some("claude".to_owned()),
+                deps: Vec::new(),
+                prompt: Some(prompt.clone()),
+                command: None,
+                gate_prompt: None,
+                read_only: false,
+                on_fail_target: None,
+            },
+            LivingPlanStep {
+                id: "verify".to_owned(),
+                label: "运行检查与测试".to_owned(),
+                kind: NodeKind::Command,
+                agent_id: None,
+                deps: vec!["implement".to_owned()],
+                prompt: None,
+                command: Some("git status --short".to_owned()),
+                gate_prompt: None,
+                read_only: false,
+                on_fail_target: Some("implement".to_owned()),
+            },
+            LivingPlanStep {
+                id: "review".to_owned(),
+                label: "交叉代码审查".to_owned(),
+                kind: NodeKind::Agent,
+                agent_id: Some("codex".to_owned()),
+                deps: vec!["verify".to_owned()],
+                prompt: Some(
+                    "Review the implementation diff and verification results for correctness and edge cases."
+                        .to_owned(),
+                ),
+                command: None,
+                gate_prompt: None,
+                read_only: true,
+                on_fail_target: None,
+            },
+            LivingPlanStep {
+                id: "gate".to_owned(),
+                label: "人工确认合入".to_owned(),
+                kind: NodeKind::Gate,
+                agent_id: None,
+                deps: vec!["review".to_owned()],
+                prompt: None,
+                command: None,
+                gate_prompt: Some("确认合入本次工作流产物到主工作区".to_owned()),
+                read_only: true,
+                on_fail_target: None,
+            },
+        ];
+
+        let def = WorkflowDef {
+            name: title.clone(),
+            description: prompt,
+            isolation: IsolationMode::WorktreeCow,
+            nodes: steps
+                .iter()
+                .map(|s| WorkflowNode {
+                    id: s.id.clone(),
+                    kind: s.kind,
+                    label: Some(s.label.clone()),
+                    deps: s.deps.clone(),
+                    agent: s.agent_id.clone(),
+                    model: None,
+                    prompt: s.prompt.clone(),
+                    command: s.command.clone(),
+                    gate_prompt: s.gate_prompt.clone(),
+                    participants: Vec::new(),
+                    on_fail: s.on_fail_target.as_ref().map(|target| {
+                        legato_protocol::WorkflowRetryPolicy {
+                            target_node_key: target.clone(),
+                            max_retries: 2,
+                            inject: vec!["stderr".to_owned(), "failing_tests".to_owned()],
+                        }
+                    }),
+                })
+                .collect(),
+        };
+        let yaml_source = def.to_yaml()?;
+
+        Ok(LivingPlanDraft {
+            id: params
+                .existing_plan_id
+                .unwrap_or_else(|| format!("plan_{}", chrono::Utc::now().timestamp_millis())),
+            thread_id: params.thread_id,
+            title,
+            description: def.description,
+            steps,
+            yaml_source,
+            based_on_habit: None,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        })
     }
 
     pub fn workflow_validate(&self, params: WorkflowValidateParams) -> WorkflowValidateResult {

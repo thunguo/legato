@@ -1,4 +1,6 @@
-use legato_protocol::{IsolationMode, NodeKind, NodeStatus, Run, RunNode, RunShape, RunStatus};
+use legato_protocol::{
+    BindingScopeKind, IsolationMode, NodeKind, NodeStatus, Run, RunNode, RunShape, RunStatus,
+};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
@@ -330,21 +332,52 @@ impl Store {
         cwd: &str,
         metadata_json: &str,
     ) -> DbResult<()> {
+        self.upsert_scoped_native_binding(
+            thread_id,
+            BindingScopeKind::Main,
+            "",
+            agent_id,
+            native_session_id,
+            cwd,
+            0,
+            metadata_json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_scoped_native_binding(
+        &self,
+        thread_id: &str,
+        scope_kind: BindingScopeKind,
+        scope_id: &str,
+        agent_id: &str,
+        native_session_id: &str,
+        cwd: &str,
+        ledger_rev: i64,
+        metadata_json: &str,
+    ) -> DbResult<()> {
+        let scope_str = enum_to_str(&scope_kind)?;
         self.with_write(|conn| {
             conn.execute(
-                "INSERT INTO native_bindings (id, thread_id, agent_id, native_session_id, cwd, metadata_json, last_used_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(thread_id, agent_id) DO UPDATE SET
+                "INSERT INTO native_bindings (
+                    id, thread_id, scope_kind, scope_id, agent_id,
+                    native_session_id, cwd, ledger_rev, metadata_json, last_used_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(thread_id, scope_kind, scope_id, agent_id) DO UPDATE SET
                     native_session_id = excluded.native_session_id,
                     cwd = excluded.cwd,
+                    ledger_rev = CASE WHEN excluded.ledger_rev > 0 THEN excluded.ledger_rev ELSE native_bindings.ledger_rev END,
                     metadata_json = excluded.metadata_json,
                     last_used_at = excluded.last_used_at",
                 params![
                     new_id("bind"),
                     thread_id,
+                    scope_str,
+                    scope_id,
                     agent_id,
                     native_session_id,
                     cwd,
+                    ledger_rev,
                     metadata_json,
                     now_ms(),
                 ],
@@ -368,15 +401,118 @@ impl Store {
         thread_id: &str,
         agent_id: &str,
     ) -> DbResult<Option<(String, String)>> {
+        Ok(self
+            .get_scoped_native_binding(thread_id, BindingScopeKind::Main, "", agent_id)?
+            .map(|(sid, meta, _rev)| (sid, meta)))
+    }
+
+    /// Returns `(native_session_id, metadata_json, ledger_rev)` for an exact `(thread, scope_kind, scope_id, agent)`.
+    pub fn get_scoped_native_binding(
+        &self,
+        thread_id: &str,
+        scope_kind: BindingScopeKind,
+        scope_id: &str,
+        agent_id: &str,
+    ) -> DbResult<Option<(String, String, i64)>> {
+        let scope_str = enum_to_str(&scope_kind)?;
         self.with_read(|conn| {
             let binding = conn
                 .query_row(
-                    "SELECT native_session_id, metadata_json FROM native_bindings WHERE thread_id = ?1 AND agent_id = ?2",
-                    params![thread_id, agent_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    "SELECT native_session_id, metadata_json, ledger_rev
+                     FROM native_bindings
+                     WHERE thread_id = ?1 AND scope_kind = ?2 AND scope_id = ?3 AND agent_id = ?4",
+                    params![thread_id, scope_str, scope_id, agent_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
                 )
                 .optional()?;
             Ok(binding)
+        })
+    }
+
+    /// Invalidate `main` native bindings whose `ledger_rev > keep_ledger_rev` or `last_used_at >= since_ts`
+    /// so HotResume NEVER resurrects rolled-back turns (D13 / G9).
+    pub fn invalidate_native_bindings_after(
+        &self,
+        thread_id: &str,
+        keep_ledger_rev: i64,
+        since_ts: i64,
+    ) -> DbResult<usize> {
+        self.with_write(|conn| {
+            let removed = conn.execute(
+                "DELETE FROM native_bindings
+                 WHERE thread_id = ?1
+                   AND scope_kind = 'main'
+                   AND (ledger_rev > ?2 OR last_used_at >= ?3)",
+                params![thread_id, keep_ledger_rev, since_ts],
+            )?;
+            Ok(removed)
+        })
+    }
+
+    /// Startup reconciliation (G12): mark any `queued`/`running` runs left over from a prior
+    /// daemon process as `cancelled` and clear stale `threads.active_run_id`.
+    pub fn reconcile_interrupted_runs(&self) -> DbResult<Vec<Run>> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM runs WHERE status IN ('queued', 'running')",
+                )?;
+                let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            };
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            conn.execute(
+                "UPDATE runs
+                 SET status = 'cancelled',
+                     error_code = COALESCE(error_code, 'DAEMON_RESTARTED'),
+                     error_detail = COALESCE(error_detail, 'interrupted by daemon restart; safe to resume'),
+                     finished_at = COALESCE(finished_at, ?1),
+                     updated_at = ?1
+                 WHERE status IN ('queued', 'running')",
+                params![now],
+            )?;
+            conn.execute(
+                "UPDATE run_nodes
+                 SET status = 'cancelled', finished_at = COALESCE(finished_at, ?1)
+                 WHERE status = 'running'",
+                params![now],
+            )?;
+            conn.execute(
+                "UPDATE threads
+                 SET active_run_id = NULL, updated_at = ?1
+                 WHERE active_run_id IS NOT NULL
+                   AND active_run_id NOT IN (
+                       SELECT id FROM runs WHERE status IN ('queued', 'running', 'waiting_approval')
+                   )",
+                params![now],
+            )?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(run) = conn
+                    .query_row(
+                        "SELECT id, thread_id, shape, status, isolation_mode, prompt,
+                                primary_agent_id, workflow_def_id, base_snapshot_id,
+                                summary_md, error_code, error_detail,
+                                started_at, finished_at, created_at, updated_at
+                         FROM runs WHERE id = ?1",
+                        params![id],
+                        map_run,
+                    )
+                    .optional()?
+                {
+                    out.push(run);
+                }
+            }
+            Ok(out)
         })
     }
 }

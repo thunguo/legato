@@ -229,7 +229,16 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "mcp_bridge_notification":
     case "skill_state_changed":
     case "memory_suggested":
+    case "memory_auto_saved":
     case "memory_updated":
+    case "memory_dreaming_completed":
+    case "run_activity":
+    case "thread_ledger_updated":
+    case "discussion_updated":
+    case "room_message_created":
+    case "worktree_lease_updated":
+    case "node_artifact_created":
+    case "thread_queue_updated":
       return state;
   }
 }

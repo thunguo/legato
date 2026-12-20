@@ -6,6 +6,7 @@ pub mod engine;
 pub mod git_ops;
 pub mod harness;
 pub mod isolation;
+pub mod ledger;
 pub mod protocol;
 pub mod pty;
 pub mod routing;

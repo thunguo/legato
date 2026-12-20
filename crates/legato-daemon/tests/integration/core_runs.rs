@@ -80,6 +80,7 @@ async fn uds_handshake_streaming_single_compare_discuss_and_search()
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -216,6 +217,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
                     label: ".github/workflows/ci.yml".to_owned(),
                 }],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -246,6 +248,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -276,6 +279,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -482,6 +486,7 @@ nodes:
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -631,6 +636,7 @@ async fn discuss_run_synthesizes_multiple_perspectives() -> Result<(), Box<dyn s
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;

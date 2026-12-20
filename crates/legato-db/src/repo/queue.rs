@@ -1,0 +1,176 @@
+use legato_protocol::{
+    AgentSelection, EntityReference, QueuedMessageStatus, QueuedThreadMessage,
+};
+use rusqlite::{OptionalExtension, Row, params};
+
+use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
+use crate::error::{DbError, DbResult};
+use crate::pool::Store;
+
+impl Store {
+    pub fn enqueue_thread_message(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+        agents: &[AgentSelection],
+        references: &[EntityReference],
+    ) -> DbResult<QueuedThreadMessage> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Invalid("queued message cannot be empty".into()));
+        }
+        let now = now_ms();
+        let item = QueuedThreadMessage {
+            id: new_id("qmsg"),
+            thread_id: thread_id.to_owned(),
+            prompt: trimmed.to_owned(),
+            agents: agents.to_vec(),
+            references: references.to_vec(),
+            status: QueuedMessageStatus::Queued,
+            created_at: now,
+            updated_at: now,
+        };
+        let agents_json = serde_json::to_string(&item.agents)?;
+        let refs_json = serde_json::to_string(&item.references)?;
+        self.with_write(|conn| {
+            conn.execute(
+                "INSERT INTO thread_message_queue (
+                    id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    item.id,
+                    item.thread_id,
+                    item.prompt,
+                    agents_json,
+                    refs_json,
+                    enum_to_str(&item.status)?,
+                    item.created_at,
+                ],
+            )?;
+            Ok(item)
+        })
+    }
+
+    pub fn get_queued_thread_message(&self, id: &str) -> DbResult<QueuedThreadMessage> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                 FROM thread_message_queue WHERE id = ?1",
+                params![id],
+                map_queued_message,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("queued_thread_message {id}")))
+        })
+    }
+
+    pub fn list_queued_thread_messages(
+        &self,
+        thread_id: &str,
+    ) -> DbResult<Vec<QueuedThreadMessage>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                 FROM thread_message_queue
+                 WHERE thread_id = ?1 AND status = 'queued'
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![thread_id], map_queued_message)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn update_queued_thread_message(
+        &self,
+        id: &str,
+        prompt: Option<&str>,
+        status: Option<QueuedMessageStatus>,
+    ) -> DbResult<QueuedThreadMessage> {
+        let now = now_ms();
+        let status_str = status.map(|s| enum_to_str(&s)).transpose()?;
+        let clean_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE thread_message_queue
+                 SET prompt = COALESCE(?1, prompt),
+                     status = COALESCE(?2, status),
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![clean_prompt, status_str, now, id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("queued_thread_message {id}")));
+            }
+            Ok(())
+        })?;
+        self.get_queued_thread_message(id)
+    }
+
+    pub fn delete_queued_thread_message(&self, id: &str) -> DbResult<Option<String>> {
+        self.with_write(|conn| {
+            let thread_id: Option<String> = conn
+                .query_row(
+                    "SELECT thread_id FROM thread_message_queue WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if thread_id.is_some() {
+                conn.execute("DELETE FROM thread_message_queue WHERE id = ?1", params![id])?;
+            }
+            Ok(thread_id)
+        })
+    }
+
+    /// Atomically pop the oldest queued message for a thread and mark it `dispatched`.
+    pub fn pop_next_queued_thread_message(
+        &self,
+        thread_id: &str,
+    ) -> DbResult<Option<QueuedThreadMessage>> {
+        self.with_write(|conn| {
+            let next = conn
+                .query_row(
+                    "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                     FROM thread_message_queue
+                     WHERE thread_id = ?1 AND status = 'queued'
+                     ORDER BY created_at ASC
+                     LIMIT 1",
+                    params![thread_id],
+                    map_queued_message,
+                )
+                .optional()?;
+            let Some(mut item) = next else {
+                return Ok(None);
+            };
+            let now = now_ms();
+            conn.execute(
+                "UPDATE thread_message_queue SET status = 'dispatched', updated_at = ?1 WHERE id = ?2",
+                params![now, item.id],
+            )?;
+            item.status = QueuedMessageStatus::Dispatched;
+            item.updated_at = now;
+            Ok(Some(item))
+        })
+    }
+}
+
+fn map_queued_message(row: &Row<'_>) -> rusqlite::Result<QueuedThreadMessage> {
+    let agents_json: String = row.get(3)?;
+    let refs_json: String = row.get(4)?;
+    let status_str: String = row.get(5)?;
+    let agents: Vec<AgentSelection> = serde_json::from_str(&agents_json).unwrap_or_default();
+    let references: Vec<EntityReference> = serde_json::from_str(&refs_json).unwrap_or_default();
+
+    Ok(QueuedThreadMessage {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        prompt: row.get(2)?,
+        agents,
+        references,
+        status: str_to_enum(&status_str)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}

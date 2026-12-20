@@ -48,6 +48,8 @@ fn workflow_detects_cycles_and_missing_deps() {
                 prompt: Some("step a".to_owned()),
                 command: None,
                 gate_prompt: None,
+                participants: Vec::new(),
+                on_fail: None,
             },
             WorkflowNode {
                 id: "b".to_owned(),
@@ -59,6 +61,8 @@ fn workflow_detects_cycles_and_missing_deps() {
                 prompt: None,
                 command: Some("echo ok".to_owned()),
                 gate_prompt: None,
+                participants: Vec::new(),
+                on_fail: None,
             },
         ],
     };

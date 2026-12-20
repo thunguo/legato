@@ -142,6 +142,7 @@ async fn m2_compare_cross_discuss_mix_by_file_hunk_apply_and_safe_edit()
                 permission_mode: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -271,6 +272,7 @@ diff --git a/tests.rs b/tests.rs
                 synthesizer: None,
                 instructions: None,
                 apply_immediately: false,
+                ..Default::default()
             },
         )
         .await?;
@@ -486,6 +488,8 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                             prompt: None,
                             command: Some("echo ok-a".to_owned()),
                             gate_prompt: None,
+                            participants: vec![],
+                            on_fail: None,
                         },
                         WorkflowNode {
                             id: "check_b".to_owned(),
@@ -497,6 +501,8 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                             prompt: None,
                             command: Some("echo ok-b".to_owned()),
                             gate_prompt: None,
+                            participants: vec![],
+                            on_fail: None,
                         },
                         WorkflowNode {
                             id: "summary".to_owned(),
@@ -508,6 +514,8 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                             prompt: Some("Summarize parallel checks".to_owned()),
                             command: None,
                             gate_prompt: None,
+                            participants: vec![],
+                            on_fail: None,
                         },
                     ],
                 },
@@ -560,6 +568,7 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                 workflow_def_id: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;

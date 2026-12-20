@@ -30,13 +30,15 @@ pub enum RunStatus {
     Cancelled,
 }
 
-/// The three and only three node kinds in Legato v2's declarative DAG model.
+/// Polymorphic node kinds in Legato v2's declarative DAG model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Agent,
     Command,
     Gate,
+    Discuss,
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
@@ -215,7 +217,9 @@ pub struct WorkflowTemplate {
 pub enum FuseStrategy {
     AdoptCandidate,
     MixByFile,
+    MixByHunk,
     AgentSynthesize,
+    DiscardAll,
 }
 
 /// Agent + optional model, reasoning effort, discussion role tag, and optional per-run binding override.

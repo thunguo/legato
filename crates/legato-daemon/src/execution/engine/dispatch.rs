@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use legato_protocol::{
     AttentionKind, ErrorCode, IsolationMode, MessageRole, PushEvent, RpcError, Run, RunNode,
-    RunShape, RunStatus,
+    RunShape, RunStatus, WorktreeLeaseStatus,
 };
 
 use super::RunEngine;
@@ -11,6 +11,7 @@ use crate::execution::isolation::{
     SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
     prepare_isolated_slot,
 };
+use crate::execution::ledger::advance_thread_ledger;
 
 impl RunEngine {
     pub(super) async fn execute_run_task(
@@ -145,19 +146,40 @@ impl RunEngine {
                 let tid = run.thread_id.clone();
                 let rid = run.id.clone();
                 let primary_agent = run.primary_agent_id.clone();
+                let run_shape = run.shape;
+                let node_count = nodes.len();
                 let (msg_opt, updated_run) = self
                     .store
                     .run_write(move |s| {
                         let msg_opt = if status == RunStatus::Succeeded {
-                            s.append_message(
-                                &tid,
-                                Some(&rid),
-                                None,
-                                MessageRole::Assistant,
-                                primary_agent.as_deref(),
-                                &summary,
-                            )
-                            .ok()
+                            if run_shape == RunShape::Compare {
+                                // Never dump raw unchosen Compare candidate bodies into main `messages`
+                                // (prevents context pollution when candidates are discarded).
+                                // Emit a clean tagged placeholder anchor instead.
+                                let placeholder = format!(
+                                    "已完成 {node_count} 个并行候选方案，请在对比矩阵中验货、采纳、混选或融合。"
+                                );
+                                s.append_tagged_message(
+                                    &tid,
+                                    Some(&rid),
+                                    None,
+                                    MessageRole::Assistant,
+                                    None,
+                                    &placeholder,
+                                    Some("compare_pending"),
+                                )
+                                .ok()
+                            } else {
+                                s.append_message(
+                                    &tid,
+                                    Some(&rid),
+                                    None,
+                                    MessageRole::Assistant,
+                                    primary_agent.as_deref(),
+                                    &summary,
+                                )
+                                .ok()
+                            }
                         } else {
                             None
                         };
@@ -170,6 +192,55 @@ impl RunEngine {
                     .unwrap_or_else(|e| (None, Err(e)));
                 if let Some(msg) = msg_opt {
                     self.emit(PushEvent::MessageCreated(msg));
+                }
+                // Advance Layer 1 ThreadLedger cleanly for Single & Workflow commits
+                // (Compare advances ONLY on Adopt/Fuse/Discard; Discuss commits DecisionPacket).
+                if status == RunStatus::Succeeded
+                    && matches!(run.shape, RunShape::Single | RunShape::Dag)
+                    && let Some(ledger) = advance_thread_ledger(
+                        &self.store,
+                        Some(&self.small_model),
+                        &run.thread_id,
+                        &run.id,
+                        run.shape,
+                        &run.prompt,
+                        &terminal_output,
+                        &changed_files_summary,
+                        &orig_cwd,
+                    )
+                    .await
+                {
+                    // Sync main binding's ledger_rev for the primary agent so A->A doesn't self-delta,
+                    // while A->B->A accurately sees the ledger advance!
+                    if let Some(aid) = run.primary_agent_id.as_deref() {
+                        let tid_b = run.thread_id.clone();
+                        let aid_b = aid.to_owned();
+                        let new_rev = ledger.rev;
+                        let _ = self
+                            .store
+                            .run_write(move |s| {
+                                if let Some((sid, meta, _)) = s.get_scoped_native_binding(
+                                    &tid_b,
+                                    legato_protocol::BindingScopeKind::Main,
+                                    "",
+                                    &aid_b,
+                                )? {
+                                    s.upsert_scoped_native_binding(
+                                        &tid_b,
+                                        legato_protocol::BindingScopeKind::Main,
+                                        "",
+                                        &aid_b,
+                                        &sid,
+                                        "",
+                                        new_rev,
+                                        &meta,
+                                    )?;
+                                }
+                                Ok(())
+                            })
+                            .await;
+                    }
+                    self.emit(PushEvent::ThreadLedgerUpdated(ledger));
                 }
                 updated_run
             }
@@ -333,12 +404,30 @@ impl RunEngine {
                         exec_dir = lease.worktree_path.clone();
                         let nid_wt = node_c.id.clone();
                         let wt_path_str = exec_dir.display().to_string();
-                        if let Ok(updated_node) = engine
+                        let tid_l = run_c.thread_id.clone();
+                        let rid_l = run_c.id.clone();
+                        let repo_str = lease.repo_root.display().to_string();
+                        let base_ref_l = lease.base_ref.clone();
+                        let base_snap_l = run_c.base_snapshot_id.clone();
+                        if let Ok((updated_node, wt_rec)) = engine
                             .store
-                            .run_write(move |s| s.update_run_node_worktree(&nid_wt, &wt_path_str))
+                            .run_write(move |s| {
+                                let updated = s.update_run_node_worktree(&nid_wt, &wt_path_str)?;
+                                let rec = s.create_worktree_lease(
+                                    &tid_l,
+                                    &rid_l,
+                                    Some(&updated.id),
+                                    &repo_str,
+                                    &wt_path_str,
+                                    base_ref_l.as_deref(),
+                                    base_snap_l.as_deref(),
+                                )?;
+                                Ok((updated, rec))
+                            })
                             .await
                         {
                             engine.emit(PushEvent::RunNodeUpdated(updated_node));
+                            engine.emit(PushEvent::WorktreeLeaseUpdated(wt_rec));
                         }
                         slot_lease = Some(lease);
                         before_manifest = Some(manifest);
@@ -398,6 +487,35 @@ impl RunEngine {
                             .await
                         {
                             engine.emit(PushEvent::PatchUpdated(patch));
+                        }
+                    }
+                }
+
+                // Mark candidate worktree lease as awaiting_decision (keeps worktree alive for G2 / D12).
+                if slot_lease.is_some() {
+                    let rid_lease = run_c.id.clone();
+                    let nid_lease = node_c.id.clone();
+                    if let Ok(updated_leases) = engine
+                        .store
+                        .run_write(move |s| {
+                            let leases = s.list_worktree_leases_for_run(&rid_lease)?;
+                            let mut out = Vec::new();
+                            for l in leases {
+                                if l.node_id.as_deref() == Some(nid_lease.as_str())
+                                    && l.status == WorktreeLeaseStatus::Running
+                                {
+                                    out.push(s.update_worktree_lease_status(
+                                        &l.id,
+                                        WorktreeLeaseStatus::AwaitingDecision,
+                                    )?);
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .await
+                    {
+                        for l in updated_leases {
+                            engine.emit(PushEvent::WorktreeLeaseUpdated(l));
                         }
                     }
                 }

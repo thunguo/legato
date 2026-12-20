@@ -1,8 +1,8 @@
 use legato_protocol::{McpReferenceWarning, WorkflowRecord};
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use crate::codec::{new_id, now_ms};
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use crate::pool::Store;
 
 impl Store {
@@ -66,6 +66,30 @@ impl Store {
                 .query_map([], map_workflow)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
+        })
+    }
+
+    pub fn get_workflow(&self, workflow_id: &str) -> DbResult<WorkflowRecord> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, workspace_id, name, description, yaml_source,
+                        schedule_cron, schedule_enabled, next_run_at, created_at, updated_at
+                 FROM workflow_defs WHERE id = ?1",
+                params![workflow_id],
+                map_workflow,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("workflow {workflow_id}")))
+        })
+    }
+
+    pub fn delete_workflow(&self, workflow_id: &str) -> DbResult<bool> {
+        self.with_write(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM workflow_defs WHERE id = ?1",
+                params![workflow_id],
+            )?;
+            Ok(deleted > 0)
         })
     }
 

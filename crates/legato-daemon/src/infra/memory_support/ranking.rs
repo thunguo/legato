@@ -234,7 +234,6 @@ mod tests {
         for idx in 0..55 {
             store.upsert_memory_item(
                 &MemoryUpsertParams {
-                    id: None,
                     scope: MemoryScope::Workspace,
                     workspace_id: Some(ws_a.id.clone()),
                     kind: MemoryKind::Memory,
@@ -242,21 +241,20 @@ mod tests {
                     content_md: format!(
                         "Unrelated architecture note #{idx} about legacy billing tables and CSS themes"
                     ),
-                    source: None,
+                    ..Default::default()
                 },
                 "user",
             )?;
         }
         let target_mem = store.upsert_memory_item(
             &MemoryUpsertParams {
-                id: None,
                 scope: MemoryScope::Workspace,
                 workspace_id: Some(ws_a.id.clone()),
                 kind: MemoryKind::Memory,
                 storage: Some(MemoryStorage::Local),
                 content_md: "前端打包命令使用 pnpm build，测试命令是 cargo test -p legato-daemon"
                     .to_owned(),
-                source: None,
+                ..Default::default()
             },
             "user",
         )?;

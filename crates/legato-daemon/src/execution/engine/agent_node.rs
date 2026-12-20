@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use legato_db::NewAttentionItem;
 use legato_protocol::{
-    AgentBinding, AttentionKind, AttentionOption, AttentionSummaryState, ErrorCode,
-    FailoverOfferEvent, FailoverPolicyMode, HandoffMode, IsolationMode, NodeStatus, PushEvent,
-    RpcError, Run, RunDeltaEvent, RunNode,
+    AgentBinding, AttentionKind, AttentionOption, AttentionSummaryState, BindingScopeKind,
+    ErrorCode, FailoverOfferEvent, FailoverPolicyMode, HandoffMode, IsolationMode, NodeStatus,
+    PermissionMode, PushEvent, RpcError, Run, RunActivityEvent, RunActivityKind, RunDeltaEvent,
+    RunNode, RunShape,
 };
 use tokio::sync::mpsc;
 
@@ -74,6 +75,15 @@ impl RunEngine {
             tried_keys.push(slot_key.clone());
             let agent_id = current_slot.agent_id.clone();
 
+            // G6: Scope native CLI session bindings so Discuss / Compare / Workflow branches
+            // NEVER clobber the thread's `main` native CLI session binding.
+            let (binding_scope_kind, binding_scope_id) = match run.shape {
+                RunShape::Single => (BindingScopeKind::Main, String::new()),
+                RunShape::Discuss => (BindingScopeKind::Discuss, run.id.clone()),
+                RunShape::Compare => (BindingScopeKind::Compare, node.id.clone()),
+                RunShape::Dag => (BindingScopeKind::Workflow, node.id.clone()),
+            };
+
             // Live Context Spine: decide HotResume vs CrossAgentPacket vs Fresh and push receipt.
             let effective_prompt = node.input_text.as_deref().unwrap_or(&run.prompt).to_owned();
             let store_ctx = self.store.clone();
@@ -82,6 +92,7 @@ impl RunEngine {
             let wid_ctx = workspace_id.to_owned();
             let aid_ctx = agent_id.clone();
             let slot_ctx = slot_key.clone();
+            let scope_id_ctx = binding_scope_id.clone();
             let cwd_ctx = cwd.to_path_buf();
             let refs_ctx = references.to_vec();
             let excl_ctx = excluded_memory_ids.to_vec();
@@ -94,6 +105,8 @@ impl RunEngine {
                         workspace_id: &wid_ctx,
                         target_agent_id: &aid_ctx,
                         target_slot_key: Some(&slot_ctx),
+                        binding_scope_kind,
+                        binding_scope_id: &scope_id_ctx,
                         cwd: &cwd_ctx,
                         prompt: &effective_prompt,
                         references: &refs_ctx,
@@ -104,6 +117,7 @@ impl RunEngine {
             .await
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
             let prepared_memory_rev = prepared.injected_memory_rev;
+            let prepared_ledger_rev = prepared.injected_ledger_rev;
             let effective_resume_sid = prepared.resume_session_id.clone();
             if let Some((from_label, summary_line)) = failover_banner.take() {
                 prepared.receipt.mode = HandoffMode::CrossAgentPacket;
@@ -166,9 +180,38 @@ impl RunEngine {
                     });
 
                     let (ws_id, ws_name, thr_title) = self.thread_context_meta(&run.thread_id);
-                    let perm_mode = self
+                    let mut perm_mode = self
                         .permission_mode_for_run(&run.id, run.isolation_mode)
                         .await;
+                    // D11 / G10: Inside an isolated Worktree sandbox, routine file read/write and
+                    // local tests default to transparent `SandboxAutoAllowed` (user can opt back
+                    // into strict `Ask` via `sandbox_auto_allow = false`).
+                    if run.isolation_mode == IsolationMode::WorktreeCow
+                        && ctx.sandbox_auto_allow
+                        && perm_mode == PermissionMode::Ask
+                    {
+                        perm_mode = PermissionMode::Auto;
+                        self.emit(PushEvent::RunActivity(RunActivityEvent {
+                            id: format!("act_{}_{}", node.id, chrono::Utc::now().timestamp_millis()),
+                            run_id: run.id.clone(),
+                            node_id: node.id.clone(),
+                            thread_id: run.thread_id.clone(),
+                            agent_id: Some(agent_id.clone()),
+                            kind: RunActivityKind::SandboxAutoAllowed,
+                            label: "沙盒自动放行".to_owned(),
+                            detail: Some(
+                                "Isolated Worktree auto-allows in-sandbox file edits & local tests; main-workspace apply still requires explicit approval."
+                                    .to_owned(),
+                            ),
+                            path: Some(cwd.display().to_string()),
+                            command: None,
+                            status: Some("active".to_owned()),
+                            duration_ms: None,
+                            additions: None,
+                            deletions: None,
+                            created_at: chrono::Utc::now().timestamp_millis(),
+                        }));
+                    }
                     let slot_label = current_slot.label.clone().unwrap_or_else(|| {
                         format_slot_label(&self.agents, &agent_id, &current_slot.binding)
                     });
@@ -319,8 +362,15 @@ impl RunEngine {
                         .store
                         .run_write(move |s| {
                             if let Some(native_sid) = native_sid_opt.as_deref() {
-                                let _ = s.upsert_native_binding(
-                                    &tid_s, &aid_s, native_sid, &cwd_str, &meta_json,
+                                let _ = s.upsert_scoped_native_binding(
+                                    &tid_s,
+                                    binding_scope_kind,
+                                    &binding_scope_id,
+                                    &aid_s,
+                                    native_sid,
+                                    &cwd_str,
+                                    prepared_ledger_rev,
+                                    &meta_json,
                                 );
                             }
                             s.update_run_node(

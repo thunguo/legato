@@ -1,12 +1,18 @@
 use legato_protocol::{
-    MemoryItem, MemoryKind, MemoryListParams, MemoryScope, MemorySource, MemoryState,
-    MemoryStorage, MemoryUpsertParams,
+    ClaudeNativeMemoryMode, MemoryAutoMode, MemoryAutoSettings, MemoryCategory,
+    MemoryFreshnessState, MemoryItem, MemoryKind, MemoryListParams, MemoryScope, MemorySource,
+    MemoryState, MemoryStorage, MemoryUpsertParams,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
 use crate::error::{DbError, DbResult};
 use crate::pool::Store;
+
+const MEMORY_SELECT_COLS: &str = "id, scope, workspace_id, kind, storage, state,
+        content_md, source_json, category, path_globs_json, anchor_files_json,
+        freshness_state, auto_mode, confidence, supersedes_memory_id, tags_text,
+        last_used_at, use_count, rev, created_at, updated_at";
 
 impl Store {
     pub fn current_memory_rev(&self) -> DbResult<i64> {
@@ -35,10 +41,8 @@ impl Store {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_id, kind, storage, state,
-                        content_md, source_json, last_used_at, use_count, rev,
-                        created_at, updated_at
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS}
                  FROM memory_items
                  WHERE (?1 IS NULL OR scope = ?1)
                    AND (?2 IS NULL OR (scope = 'personal' AND ?1 IS NULL) OR workspace_id = ?2)
@@ -50,8 +54,9 @@ impl Store {
                  ORDER BY
                    CASE state WHEN 'suggested' THEN 0 ELSE 1 END ASC,
                    CASE kind WHEN 'rule' THEN 0 ELSE 1 END ASC,
-                   updated_at DESC",
-            )?;
+                   updated_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mut items = stmt
                 .query_map(
                     params![scope_str, ws_id, kind_str, state_str],
@@ -59,13 +64,14 @@ impl Store {
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            // If searching by query, keep items matching either FTS5 or case-insensitive substring.
+            // If searching by query, keep items matching either FTS5 (content + bilingual tags) or substring.
             if let Some(q) = p.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let fts_ids = search_memory_fts_ids(conn, q);
                 let q_lower = q.to_lowercase();
                 items.retain(|item| {
                     fts_ids.contains_key(&item.id)
                         || item.content_md.to_lowercase().contains(&q_lower)
+                        || item.tags.iter().any(|t| t.to_lowercase().contains(&q_lower))
                 });
                 items.sort_by(|a, b| {
                     let sa = fts_ids.get(&a.id).copied().unwrap_or(0.0);
@@ -115,12 +121,30 @@ impl Store {
             let scope_str = enum_to_str(&p.scope)?;
             let kind_str = enum_to_str(&p.kind)?;
             let storage_str = enum_to_str(&storage)?;
+            let default_cat = if p.kind == MemoryKind::Rule {
+                MemoryCategory::Rule
+            } else {
+                MemoryCategory::General
+            };
 
             crate::tx::tx_immediate(conn, |conn| {
                 if let Some(existing_id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     && let Ok(existing) = get_memory_item_conn(conn, existing_id)
                 {
                     let next_rev = existing.rev + 1;
+                    let category = p.category.unwrap_or(existing.category);
+                    let path_globs = p.path_globs.as_ref().unwrap_or(&existing.path_globs);
+                    let anchor_files = p.anchor_files.as_ref().unwrap_or(&existing.anchor_files);
+                    let auto_mode = p.auto_mode.unwrap_or(existing.auto_mode);
+                    let confidence = p.confidence.or(existing.confidence);
+                    let supersedes = p
+                        .supersedes_memory_id
+                        .as_deref()
+                        .or(existing.supersedes_memory_id.as_deref());
+                    let tags = p.tags.as_ref().unwrap_or(&existing.tags);
+                    let tags_text = tags.join(" ");
+                    let globs_json = serde_json::to_string(path_globs)?;
+                    let anchors_json = serde_json::to_string(anchor_files)?;
                     conn.execute(
                         "UPDATE memory_items
                          SET scope = ?1,
@@ -129,15 +153,30 @@ impl Store {
                              storage = ?4,
                              state = 'active',
                              content_md = ?5,
-                             rev = ?6,
-                             updated_at = ?7
-                         WHERE id = ?8",
+                             category = ?6,
+                             path_globs_json = ?7,
+                             anchor_files_json = ?8,
+                             auto_mode = ?9,
+                             confidence = ?10,
+                             supersedes_memory_id = ?11,
+                             tags_text = ?12,
+                             freshness_state = 'fresh',
+                             rev = ?13,
+                             updated_at = ?14
+                         WHERE id = ?15",
                         params![
                             scope_str,
                             workspace_id,
                             kind_str,
                             storage_str,
                             content,
+                            enum_to_str(&category)?,
+                            globs_json,
+                            anchors_json,
+                            enum_to_str(&auto_mode)?,
+                            confidence,
+                            supersedes,
+                            tags_text,
                             i64::from(next_rev),
                             now,
                             existing_id,
@@ -160,27 +199,51 @@ impl Store {
                     .unwrap_or_else(|| new_id("mem"));
                 let source = p.source.clone().unwrap_or(MemorySource::Manual);
                 let source_json = serde_json::to_string(&source)?;
+                let category = p.category.unwrap_or(default_cat);
+                let globs_json = serde_json::to_string(p.path_globs.as_deref().unwrap_or(&[]))?;
+                let anchors_json =
+                    serde_json::to_string(p.anchor_files.as_deref().unwrap_or(&[]))?;
+                let auto_mode = p.auto_mode.unwrap_or(MemoryAutoMode::Manual);
+                let tags_text = p
+                    .tags
+                    .as_ref()
+                    .map(|t| t.join(" "))
+                    .unwrap_or_default();
+                let initial_state = if auto_mode == MemoryAutoMode::PendingConfirm {
+                    "suggested"
+                } else {
+                    "active"
+                };
                 conn.execute(
                     "INSERT INTO memory_items (
                         id, scope, workspace_id, kind, storage, state,
-                        content_md, source_json, last_used_at, use_count, rev,
-                        created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, NULL, 0, 1, ?8, ?8)",
+                        content_md, source_json, category, path_globs_json, anchor_files_json,
+                        freshness_state, auto_mode, confidence, supersedes_memory_id, tags_text,
+                        last_used_at, use_count, rev, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'fresh', ?12, ?13, ?14, ?15, NULL, 0, 1, ?16, ?16)",
                     params![
                         id,
                         scope_str,
                         workspace_id,
                         kind_str,
                         storage_str,
+                        initial_state,
                         content,
                         source_json,
+                        enum_to_str(&category)?,
+                        globs_json,
+                        anchors_json,
+                        enum_to_str(&auto_mode)?,
+                        p.confidence,
+                        p.supersedes_memory_id,
+                        tags_text,
                         now,
                     ],
                 )?;
                 conn.execute(
                     "INSERT INTO memory_revisions (memory_id, rev, content_md, state, changed_by, created_at)
-                     VALUES (?1, 1, ?2, 'active', ?3, ?4)",
-                    params![id, content, changed_by, now],
+                     VALUES (?1, 1, ?2, ?3, ?4, ?5)",
+                    params![id, content, initial_state, changed_by, now],
                 )?;
                 get_memory_item_conn(conn, &id)
             })
@@ -223,18 +286,18 @@ impl Store {
         excluded_ids: &[String],
     ) -> DbResult<Vec<MemoryItem>> {
         self.with_read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_id, kind, storage, state,
-                        content_md, source_json, last_used_at, use_count, rev,
-                        created_at, updated_at
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS}
                  FROM memory_items
                  WHERE state = 'active'
                    AND kind = 'rule'
+                   AND freshness_state != 'decayed_archived'
                    AND (scope = 'personal' OR (scope = 'workspace' AND workspace_id = ?1))
                  ORDER BY
                    CASE scope WHEN 'personal' THEN 0 ELSE 1 END ASC,
-                   created_at ASC",
-            )?;
+                   created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mut items = stmt
                 .query_map(params![workspace_id], map_memory_item)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -255,8 +318,10 @@ impl Store {
         self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.scope, m.workspace_id, m.kind, m.storage, m.state,
-                        m.content_md, m.source_json, m.last_used_at, m.use_count, m.rev,
-                        m.created_at, m.updated_at,
+                        m.content_md, m.source_json, m.category, m.path_globs_json,
+                        m.anchor_files_json, m.freshness_state, m.auto_mode, m.confidence,
+                        m.supersedes_memory_id, m.tags_text,
+                        m.last_used_at, m.use_count, m.rev, m.created_at, m.updated_at,
                         MAX(r.seq) AS max_seq
                  FROM memory_items m
                  JOIN memory_revisions r ON r.memory_id = m.id
@@ -317,18 +382,17 @@ impl Store {
             .collect();
         self.with_write(|conn| {
             let existing: Vec<MemoryItem> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id, scope, workspace_id, kind, storage, state,
-                            content_md, source_json, last_used_at, use_count, rev,
-                            created_at, updated_at
+                let sql = format!(
+                    "SELECT {MEMORY_SELECT_COLS}
                      FROM memory_items
                      WHERE scope = 'workspace'
                        AND workspace_id = ?1
                        AND kind = 'rule'
                        AND storage = 'shared_agents_md'
                        AND state = 'active'
-                     ORDER BY created_at ASC",
-                )?;
+                     ORDER BY created_at ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 let mapped = stmt.query_map(params![workspace_id], map_memory_item)?;
                 mapped.collect::<Result<Vec<_>, _>>()?
             };
@@ -389,18 +453,17 @@ impl Store {
     /// List active `SharedAgentsMd` rules for a workspace in deterministic order (used when writing AGENTS.md).
     pub fn list_shared_agents_md_rules(&self, workspace_id: &str) -> DbResult<Vec<MemoryItem>> {
         self.with_read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_id, kind, storage, state,
-                        content_md, source_json, last_used_at, use_count, rev,
-                        created_at, updated_at
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS}
                  FROM memory_items
                  WHERE scope = 'workspace'
                    AND workspace_id = ?1
                    AND kind = 'rule'
                    AND storage = 'shared_agents_md'
                    AND state = 'active'
-                 ORDER BY created_at ASC",
-            )?;
+                 ORDER BY created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map(params![workspace_id], map_memory_item)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -417,16 +480,16 @@ impl Store {
         raw_query: &str,
     ) -> DbResult<(Vec<MemoryItem>, std::collections::HashMap<String, f64>)> {
         self.with_read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_id, kind, storage, state,
-                        content_md, source_json, last_used_at, use_count, rev,
-                        created_at, updated_at
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS}
                  FROM memory_items
                  WHERE state = 'active'
                    AND kind = 'memory'
+                   AND freshness_state != 'decayed_archived'
                    AND (scope = 'personal' OR (scope = 'workspace' AND workspace_id = ?1))
-                 ORDER BY updated_at DESC",
-            )?;
+                 ORDER BY updated_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mut candidates = stmt
                 .query_map(params![workspace_id], map_memory_item)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -442,19 +505,107 @@ impl Store {
             Ok((candidates, fts_scores))
         })
     }
+
+    /// List active `orchestration_pref` personal memories for intent perception (D1).
+    pub fn list_orchestration_preferences(&self) -> DbResult<Vec<MemoryItem>> {
+        self.with_read(|conn| {
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS}
+                 FROM memory_items
+                 WHERE state = 'active'
+                   AND category = 'orchestration_pref'
+                   AND freshness_state != 'decayed_archived'
+                 ORDER BY use_count DESC, updated_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], map_memory_item)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Update freshness state (used by async Dreaming: `stale_suspect`, `decayed_archived`, `fresh`).
+    pub fn update_memory_freshness(
+        &self,
+        memory_id: &str,
+        freshness: MemoryFreshnessState,
+    ) -> DbResult<MemoryItem> {
+        let now = now_ms();
+        let f_str = enum_to_str(&freshness)?;
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE memory_items SET freshness_state = ?1, updated_at = ?2 WHERE id = ?3",
+                params![f_str, now, memory_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("memory_item {memory_id}")));
+            }
+            get_memory_item_conn(conn, memory_id)
+        })
+    }
+
+    pub fn get_memory_auto_settings(&self) -> DbResult<MemoryAutoSettings> {
+        self.with_read(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT auto_extract_enabled, strict_confirm_all, claude_native_mode, dreaming_enabled
+                     FROM memory_auto_settings WHERE id = 1",
+                    [],
+                    |row| {
+                        let auto_extract: i64 = row.get(0)?;
+                        let strict_confirm: i64 = row.get(1)?;
+                        let mode_str: String = row.get(2)?;
+                        let dreaming: i64 = row.get(3)?;
+                        Ok(MemoryAutoSettings {
+                            auto_extract_enabled: auto_extract != 0,
+                            strict_confirm_all: strict_confirm != 0,
+                            claude_native_mode: str_to_enum(&mode_str)
+                                .unwrap_or(ClaudeNativeMemoryMode::CoexistDedup),
+                            dreaming_enabled: dreaming != 0,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row.unwrap_or_default())
+        })
+    }
+
+    pub fn set_memory_auto_settings(
+        &self,
+        settings: &MemoryAutoSettings,
+    ) -> DbResult<MemoryAutoSettings> {
+        let now = now_ms();
+        let mode_str = enum_to_str(&settings.claude_native_mode)?;
+        self.with_write(|conn| {
+            conn.execute(
+                "INSERT INTO memory_auto_settings (
+                    id, auto_extract_enabled, strict_confirm_all, claude_native_mode, dreaming_enabled, updated_at
+                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    auto_extract_enabled = excluded.auto_extract_enabled,
+                    strict_confirm_all = excluded.strict_confirm_all,
+                    claude_native_mode = excluded.claude_native_mode,
+                    dreaming_enabled = excluded.dreaming_enabled,
+                    updated_at = excluded.updated_at",
+                params![
+                    i64::from(settings.auto_extract_enabled),
+                    i64::from(settings.strict_confirm_all),
+                    mode_str,
+                    i64::from(settings.dreaming_enabled),
+                    now,
+                ],
+            )?;
+            Ok(settings.clone())
+        })
+    }
 }
 
 pub(super) fn get_memory_item_conn(conn: &Connection, id: &str) -> DbResult<MemoryItem> {
-    conn.query_row(
-        "SELECT id, scope, workspace_id, kind, storage, state,
-                content_md, source_json, last_used_at, use_count, rev,
-                created_at, updated_at
-         FROM memory_items WHERE id = ?1",
-        params![id],
-        map_memory_item,
-    )
-    .optional()?
-    .ok_or_else(|| DbError::NotFound(format!("memory_item {id}")))
+    let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memory_items WHERE id = ?1");
+    conn.query_row(&sql, params![id], map_memory_item)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("memory_item {id}")))
 }
 
 pub(super) fn map_memory_item(row: &Row<'_>) -> rusqlite::Result<MemoryItem> {
@@ -463,9 +614,23 @@ pub(super) fn map_memory_item(row: &Row<'_>) -> rusqlite::Result<MemoryItem> {
     let storage: String = row.get(4)?;
     let state: String = row.get(5)?;
     let source_json: String = row.get(7)?;
-    let use_count: i64 = row.get(9)?;
-    let rev: i64 = row.get(10)?;
+    let category_str: String = row.get(8)?;
+    let path_globs_json: String = row.get(9)?;
+    let anchor_files_json: String = row.get(10)?;
+    let freshness_str: String = row.get(11)?;
+    let auto_mode_str: String = row.get(12)?;
+    let confidence: Option<f64> = row.get(13)?;
+    let supersedes_memory_id: Option<String> = row.get(14)?;
+    let tags_text: String = row.get(15)?;
+    let use_count: i64 = row.get(17)?;
+    let rev: i64 = row.get(18)?;
     let source: MemorySource = serde_json::from_str(&source_json).unwrap_or(MemorySource::Manual);
+    let path_globs: Vec<String> = serde_json::from_str(&path_globs_json).unwrap_or_default();
+    let anchor_files: Vec<String> = serde_json::from_str(&anchor_files_json).unwrap_or_default();
+    let tags: Vec<String> = tags_text
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
     Ok(MemoryItem {
         id: row.get(0)?,
         scope: str_to_enum(&scope)?,
@@ -475,11 +640,19 @@ pub(super) fn map_memory_item(row: &Row<'_>) -> rusqlite::Result<MemoryItem> {
         state: str_to_enum(&state)?,
         content_md: row.get(6)?,
         source,
-        last_used_at: row.get(8)?,
+        category: str_to_enum(&category_str).unwrap_or(MemoryCategory::General),
+        path_globs,
+        anchor_files,
+        freshness_state: str_to_enum(&freshness_str).unwrap_or(MemoryFreshnessState::Fresh),
+        auto_mode: str_to_enum(&auto_mode_str).unwrap_or(MemoryAutoMode::Manual),
+        confidence,
+        supersedes_memory_id,
+        tags,
+        last_used_at: row.get(16)?,
         use_count: u32::try_from(use_count).unwrap_or(0),
         rev: u32::try_from(rev).unwrap_or(1),
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
     })
 }
 

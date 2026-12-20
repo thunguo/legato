@@ -70,8 +70,37 @@ impl DaemonState {
         let (events_tx, _) = broadcast::channel(1024);
         let publisher = EventPublisher::new(store.clone(), events_tx.clone());
         let attention = Arc::new(AttentionBus::new(store.clone(), publisher.clone()));
-        // Reconcile non-terminal blocking items after restart / hot upgrade before accepting RPCs.
+        // Reconcile non-terminal blocking items, interrupted runs, discussions, worktree leases,
+        // and orphan worktree directories after restart / hot upgrade before accepting RPCs (G12).
         let _ = attention.reconcile_on_startup();
+        let _ = store.reconcile_interrupted_runs();
+        let _ = store.reconcile_interrupted_discussions();
+        let _ = store.reconcile_interrupted_worktree_leases();
+        if let Ok(all_leases) = store.list_all_worktree_leases() {
+            let retained: std::collections::HashSet<PathBuf> = all_leases
+                .into_iter()
+                .filter(|l| {
+                    matches!(
+                        l.status,
+                        legato_protocol::WorktreeLeaseStatus::AwaitingDecision
+                            | legato_protocol::WorktreeLeaseStatus::ParkedInDiscuss
+                            | legato_protocol::WorktreeLeaseStatus::Running
+                            | legato_protocol::WorktreeLeaseStatus::Fusing
+                    )
+                })
+                .map(|l| PathBuf::from(l.worktree_path))
+                .collect();
+            let _ = crate::execution::isolation::reconcile_orphan_worktree_dirs(
+                &runtime_info.home_dir,
+                &retained,
+            );
+        }
+
+        // L0 SmallModel initialized before L1/L2 so RunEngine & services receive it strictly downwards.
+        let small_model = Arc::new(SmallModel::new(
+            Arc::clone(&gateway),
+            runtime_info.home_dir.clone(),
+        ));
 
         // Construct core domain services first so McpHub's built-in tools reuse the exact same
         // service facades without any circular dependency.
@@ -102,6 +131,7 @@ impl DaemonState {
         let run_engine = Arc::new(RunEngine::new(
             store.clone(),
             Arc::clone(&agents),
+            Arc::clone(&small_model),
             runtime_info.home_dir.clone(),
             runtime_info.socket_path.clone(),
             publisher.clone(),
@@ -141,10 +171,7 @@ impl DaemonState {
         Ok(Arc::new(Self {
             store,
             agents,
-            small_model: Arc::new(SmallModel::new(
-                Arc::clone(&gateway),
-                runtime_info.home_dir.clone(),
-            )),
+            small_model,
             gateway,
             orchestration,
             publisher,

@@ -151,6 +151,9 @@ impl RunEngine {
                     excluded_memory_ids: Vec::new(),
                     reasoning_map: HashMap::new(),
                     binding_map: HashMap::new(),
+                    sandbox_auto_allow: true,
+                    auto_verify: true,
+                    verify_command: None,
                     cancel_rx: cancel_rx.clone(),
                 };
                 engine
@@ -337,7 +340,7 @@ impl RunEngine {
                 handles.push(tokio::spawn(async move {
                     let key = node.node_key.clone();
                     match node.kind {
-                        NodeKind::Agent => {
+                        NodeKind::Agent | NodeKind::Discuss | NodeKind::Compare => {
                             let out = engine
                                 .execute_agent_node(
                                     &run_c,

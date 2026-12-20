@@ -166,3 +166,84 @@ fn worktree_isolation_and_patch_apply_revert_cycle() -> Result<(), Box<dyn std::
     cleanup_worktree(&lease);
     Ok(())
 }
+
+#[test]
+fn dependency_ready_worktree_hydrates_deps_and_g1_snapshot_lift_hides_post_single_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(repo.join("node_modules/pkg"))?;
+    std::fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n")?;
+    std::fs::write(repo.join(".env"), "LOCAL_PORT=8787\n")?;
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")?;
+    std::fs::write(repo.join("app.rs"), "pub const V: u32 = 1;\n")?;
+
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@legato.local"],
+        vec!["config", "user.name", "Legato Test"],
+        vec!["add", "Cargo.toml", "app.rs"],
+        vec!["commit", "-q", "-m", "initial"],
+    ] {
+        let st = Command::new("git").args(&args).current_dir(&repo).status()?;
+        assert!(st.success(), "git {:?} failed", args);
+    }
+
+    let store = Store::open_in_memory()?;
+    let ws = store.create_workspace(
+        "DepRepo",
+        &repo.display().to_string(),
+        legato_protocol::WorkspaceMode::Engineering,
+        legato_protocol::IsolationMode::WorktreeCow,
+    )?;
+    let thread = store.create_thread(
+        &ws.id,
+        None,
+        "Dep test",
+        legato_protocol::WorkspaceMode::Engineering,
+    )?;
+
+    // Capture pre-Single snapshot BEFORE candidate A writes dirty edits to repo!
+    let (pre_snap_id, _) = capture_snapshot(&store, &repo, &thread.id, None, "pre_single")?;
+
+    // Candidate A edits app.rs and adds extra_a.rs on main repo.
+    std::fs::write(repo.join("app.rs"), "pub const V: u32 = 999;\n")?;
+    std::fs::write(repo.join("extra_a.rs"), "// written by single A\n")?;
+
+    // Dependency-ready worktree from live repo hydrates node_modules symlink, .env, CARGO_TARGET_DIR.
+    let wt_live = prepare_worktree(&home, &repo, "live_slot")?;
+    assert!(wt_live.worktree_path.join("node_modules/pkg/index.js").is_file());
+    assert_eq!(
+        std::fs::read_to_string(wt_live.worktree_path.join(".env"))?,
+        "LOCAL_PORT=8787\n"
+    );
+    let shared_env = shared_worktree_env(&repo);
+    assert!(shared_env.iter().any(|(k, v)| k == "CARGO_TARGET_DIR" && v.ends_with("/target")));
+    cleanup_worktree(&wt_live);
+
+    // G1 Baseline Lift: candidate B built from `pre_snap_id` MUST see V = 1 and MUST NOT see extra_a.rs!
+    let wt_b = prepare_worktree_from_snapshot(&home, &repo, &store, &pre_snap_id, "cand_b")?;
+    assert_eq!(
+        std::fs::read_to_string(wt_b.worktree_path.join("app.rs"))?,
+        "pub const V: u32 = 1;\n"
+    );
+    assert!(!wt_b.worktree_path.join("extra_a.rs").exists());
+    assert!(wt_b.worktree_path.join("node_modules/pkg/index.js").is_file());
+    cleanup_worktree(&wt_b);
+
+    // G8 External workspace drift detection completes fast and catches disk edits.
+    let fp1 = crate::execution::ledger::compute_workspace_fingerprint(&repo);
+    assert!(
+        crate::execution::ledger::detect_external_workspace_drift(Some(&fp1), &fp1, &repo)
+            .is_none()
+    );
+    std::fs::write(repo.join("app.rs"), "pub const V: u32 = 1000;\n")?;
+    let t0 = std::time::Instant::now();
+    let fp2 = crate::execution::ledger::compute_workspace_fingerprint(&repo);
+    let drift = crate::execution::ledger::detect_external_workspace_drift(Some(&fp1), &fp2, &repo);
+    assert!(t0.elapsed().as_millis() < 250);
+    assert!(drift.is_some_and(|d| d.contains("app.rs")));
+
+    Ok(())
+}

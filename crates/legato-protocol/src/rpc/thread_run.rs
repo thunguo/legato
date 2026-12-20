@@ -2,9 +2,11 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgentSelection, AttentionItem, EntityReference, ExecutionSlot, FilePatchPick, FuseStrategy,
-    IsolationMode, Message, MessageSearchHit, NodeStatus, Patch, PermissionMode, Run, RunNode,
-    RunShape, RunStatus, Thread, WorkflowRecord, WorkflowTemplate, WorkspaceMode,
+    AgentSelection, AttentionItem, DiscussionRoom, EntityReference, ExecutionSlot, FilePatchPick,
+    FuseStrategy, HunkMixPick, IntentSuggestion, IsolationMode, Message, MessageSearchHit,
+    NodeArtifact, NodeStatus, Patch, PatchApplyMode, PermissionMode, QueuedThreadMessage,
+    RollbackMode, RoomMessage, Run, RunNode, RunShape, RunStatus, Thread, ThreadLedger,
+    WorkflowRecord, WorkflowTemplate, WorkspaceMode, WorktreeLeaseRecord,
 };
 use crate::workflow::{WorkflowDef, WorkflowValidation};
 
@@ -44,6 +46,16 @@ pub struct ThreadSnapshot {
     pub nodes: Vec<RunNode>,
     pub patches: Vec<Patch>,
     pub attention_items: Vec<AttentionItem>,
+    #[serde(default)]
+    pub ledger: Option<ThreadLedger>,
+    #[serde(default)]
+    pub discussions: Vec<DiscussionRoom>,
+    #[serde(default)]
+    pub worktree_leases: Vec<WorktreeLeaseRecord>,
+    #[serde(default)]
+    pub queued_messages: Vec<QueuedThreadMessage>,
+    #[serde(default)]
+    pub node_artifacts: Vec<NodeArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -58,7 +70,7 @@ pub struct ThreadSearchResult {
     pub hits: Vec<MessageSearchHit>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
 pub struct RunStartParams {
     pub thread_id: String,
     pub prompt: String,
@@ -77,6 +89,12 @@ pub struct RunStartParams {
     pub references: Vec<EntityReference>,
     #[serde(default)]
     pub excluded_memory_ids: Vec<String>,
+    #[serde(default)]
+    pub sandbox_auto_allow: Option<bool>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub verify_command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
@@ -184,13 +202,36 @@ pub struct RunFuseParams {
     #[serde(default)]
     pub adopt_patch_id: Option<String>,
     #[serde(default)]
+    pub adopt_node_id: Option<String>,
+    #[serde(default)]
     pub file_picks: Vec<FilePatchPick>,
+    #[serde(default)]
+    pub hunk_picks: Vec<HunkMixPick>,
+    #[serde(default)]
+    pub verify_before_apply: Option<bool>,
     #[serde(default)]
     pub synthesizer: Option<AgentSelection>,
     #[serde(default)]
     pub instructions: Option<String>,
     #[serde(default)]
     pub apply_immediately: bool,
+}
+
+impl Default for RunFuseParams {
+    fn default() -> Self {
+        Self {
+            source_run_id: String::new(),
+            strategy: FuseStrategy::AdoptCandidate,
+            adopt_patch_id: None,
+            adopt_node_id: None,
+            file_picks: Vec::new(),
+            hunk_picks: Vec::new(),
+            verify_before_apply: None,
+            synthesizer: None,
+            instructions: None,
+            apply_immediately: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
@@ -200,6 +241,10 @@ pub struct RunFuseResult {
     pub patch: Option<Patch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunStartResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_mode: Option<PatchApplyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_log: Option<String>,
 }
 
 /// Summary of a node status change (used in tests and lightweight clients).
@@ -213,4 +258,204 @@ pub struct NodeStatusSummary {
 pub struct RunHandoffContinueParams {
     pub run_id: String,
     pub target_slot: ExecutionSlot,
+}
+
+// ---------------------------------------------------------------------------
+// Single Flow: Steer, Silent Queue, 3-State Rollback & Thread Ledger RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSteerParams {
+    pub run_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSteerResult {
+    pub run_id: String,
+    pub delivered_live: bool,
+    pub mode_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadQueueMessageParams {
+    pub thread_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub agents: Vec<AgentSelection>,
+    #[serde(default)]
+    pub references: Vec<EntityReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadQueueUpdateParams {
+    pub id: String,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub promote_to_steer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadQueueDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadQueueDeleteResult {
+    pub deleted: bool,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadRollbackParams {
+    pub thread_id: String,
+    pub target_run_id: String,
+    pub mode: RollbackMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadRollbackResult {
+    pub mode: RollbackMode,
+    pub thread_id: String,
+    #[serde(default)]
+    pub forked_thread_id: Option<String>,
+    pub restored_files: usize,
+    pub removed_files: usize,
+    pub invalidated_bindings: usize,
+    #[serde(default)]
+    pub ledger_rev: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadLedgerGetParams {
+    pub thread_id: String,
+    #[serde(default)]
+    pub rev: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadLedgerGetResult {
+    pub ledger: Option<ThreadLedger>,
+}
+
+// ---------------------------------------------------------------------------
+// Discuss Room RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiscussionGetParams {
+    pub room_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiscussionDetailResult {
+    pub room: DiscussionRoom,
+    pub messages: Vec<RoomMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiscussionInterjectParams {
+    pub room_id: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiscussionConvergeParams {
+    pub room_id: String,
+    #[serde(default)]
+    pub extra_rounds: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiscussionDecideTradeoffParams {
+    pub room_id: String,
+    pub tradeoff_id: String,
+    pub option_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiscussionAddParticipantParams {
+    pub room_id: String,
+    pub agent: AgentSelection,
+}
+
+// ---------------------------------------------------------------------------
+// Compare Escalation (G1), Discard, Reverify & Staging Rebase RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunEscalateCompareParams {
+    pub source_run_id: String,
+    pub challenger_agents: Vec<AgentSelection>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub verify_command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunDiscardCompareParams {
+    pub source_run_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunDiscardCompareResult {
+    pub source_run_id: String,
+    pub cleaned_leases: usize,
+    pub recorded_lesson: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunReverifyCompareParams {
+    pub lease_id: String,
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Workflow Living Plan, Resume, Delete & Intent Analysis RPCs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowPlanParams {
+    pub thread_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub existing_yaml: Option<String>,
+    #[serde(default)]
+    pub existing_plan_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowResumeParams {
+    pub run_id: String,
+    pub from_node_key: String,
+    #[serde(default)]
+    pub override_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowDeleteParams {
+    pub workflow_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct IntentAnalyzeParams {
+    pub thread_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub current_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
+pub struct IntentAnalyzeResult {
+    pub suggestion: Option<IntentSuggestion>,
 }

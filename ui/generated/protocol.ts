@@ -48,7 +48,13 @@ export type RunStatus =
   | "cancelled"
 ;
 
-export type NodeKind = "agent" | "command" | "gate";
+export type NodeKind =
+  | "agent"
+  | "command"
+  | "gate"
+  | "discuss"
+  | "compare"
+;
 
 export type NodeStatus =
   | "pending"
@@ -133,9 +139,33 @@ export type MemoryStorage = "local" | "shared_agents_md";
 
 export type MemoryState = "active" | "suggested" | "archived";
 
+export type MemoryCategory = "general" | "rule" | "orchestration_pref";
+
+export type MemoryFreshnessState = "fresh" | "stale_suspect" | "decayed_archived";
+
+export type MemoryAutoMode = "manual" | "auto_active" | "pending_confirm";
+
+export type ClaudeNativeMemoryMode = "coexist_dedup" | "strict_disable";
+
+export interface MemoryAutoSettings {
+  auto_extract_enabled: boolean;
+  strict_confirm_all: boolean;
+  claude_native_mode: ClaudeNativeMemoryMode;
+  dreaming_enabled: boolean;
+}
+
+export interface DreamingReport {
+  merged_count: number;
+  stale_flagged_count: number;
+  decayed_archived_count: number;
+  pending_confirm_count: number;
+  ran_at: number;
+}
+
 export type MemorySource =
   | { kind: "manual" }
   | { kind: "agent_suggested"; agent_id: string; run_id: string; thread_id: string }
+  | { kind: "auto_extracted"; run_id: string; thread_id: string; shape: string }
   | { kind: "imported"; path: string }
   | { kind: "correction"; thread_id: string }
 ;
@@ -149,6 +179,14 @@ export interface MemoryItem {
   state: MemoryState;
   content_md: string;
   source: MemorySource;
+  category: MemoryCategory;
+  path_globs: string[];
+  anchor_files: string[];
+  freshness_state: MemoryFreshnessState;
+  auto_mode: MemoryAutoMode;
+  confidence?: number | null;
+  supersedes_memory_id?: string | null;
+  tags: string[];
   last_used_at: number | null;
   use_count: number;
   rev: number;
@@ -434,6 +472,12 @@ export interface WorkflowDef {
   nodes: WorkflowNode[];
 }
 
+export interface WorkflowRetryPolicy {
+  target_node_key: string;
+  max_retries: number;
+  inject: string[];
+}
+
 export interface WorkflowNode {
   id: string;
   kind: NodeKind;
@@ -444,6 +488,8 @@ export interface WorkflowNode {
   prompt?: string;
   command?: string;
   gate_prompt?: string;
+  participants?: string[];
+  on_fail?: WorkflowRetryPolicy;
 }
 
 export interface WorkflowValidation {
@@ -456,6 +502,272 @@ export interface WorkflowIssue {
   code: ErrorCode;
   node_id: string | null;
   detail: string;
+}
+
+export type BindingScopeKind = "main" | "discuss" | "compare" | "workflow";
+
+export interface LedgerDecision {
+  id: string;
+  title: string;
+  rationale: string;
+  source_run_id?: string;
+  created_at: number;
+}
+
+export interface LedgerConstraint {
+  id: string;
+  rule: string;
+  negative_lesson: boolean;
+  source_run_id?: string;
+  created_at: number;
+}
+
+export interface LedgerAnchor {
+  path: string;
+  line?: number;
+  symbol?: string;
+  note: string;
+}
+
+export interface WorkspaceFingerprint {
+  git_head?: string | null;
+  dirty_hash: string;
+  dirty_files: string[];
+}
+
+export interface ThreadLedger {
+  thread_id: string;
+  rev: number;
+  parent_rev?: number | null;
+  source_run_id?: string | null;
+  source_shape?: RunShape | null;
+  goal_md: string;
+  decisions: LedgerDecision[];
+  constraints: LedgerConstraint[];
+  verified_anchors: LedgerAnchor[];
+  changes_digest: string[];
+  open_questions: string[];
+  workspace_fingerprint?: WorkspaceFingerprint | null;
+  created_at: number;
+}
+
+export type RunActivityKind =
+  | "thinking_delta"
+  | "tool_started"
+  | "tool_output_delta"
+  | "tool_finished"
+  | "file_changed"
+  | "sandbox_auto_allowed"
+;
+
+export interface RunActivityEvent {
+  id: string;
+  run_id: string;
+  node_id: string;
+  thread_id: string;
+  agent_id?: string | null;
+  kind: RunActivityKind;
+  label: string;
+  detail?: string | null;
+  path?: string | null;
+  command?: string | null;
+  status?: string | null;
+  duration_ms?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  created_at: number;
+}
+
+export type QueuedMessageStatus = "queued" | "promoted_to_steer" | "dispatched" | "cancelled";
+
+export interface QueuedThreadMessage {
+  id: string;
+  thread_id: string;
+  prompt: string;
+  agents: AgentSelection[];
+  references: EntityReference[];
+  status: QueuedMessageStatus;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ThreadQueueEvent {
+  thread_id: string;
+  items: QueuedThreadMessage[];
+}
+
+export type RollbackMode = "code_and_chat" | "code_only_keep_memory" | "fork_thread";
+
+export type DiscussionRoomStatus = "running" | "awaiting_decision" | "settled" | "cancelled";
+
+export type RoomSenderKind = "moderator" | "participant" | "human" | "system";
+
+export type RoomReactionKind =
+  | "open"
+  | "interject"
+  | "rebuttal"
+  | "evidence"
+  | "converge"
+  | "human_preempt"
+  | "pass_badge"
+;
+
+export type ClaimStatus = "consensus" | "active_dispute" | "refuted";
+
+export interface ClaimEntry {
+  id: string;
+  text: string;
+  status: ClaimStatus;
+  proponent_agent_id?: string | null;
+  evidence_refs: string[];
+  round_count: number;
+}
+
+export interface ClaimsBoard {
+  entries: ClaimEntry[];
+}
+
+export interface TradeoffOption {
+  id: string;
+  label: string;
+  agent_id?: string | null;
+  evidence: string;
+  cost: string;
+}
+
+export interface OpenTradeoff {
+  id: string;
+  question: string;
+  options: TradeoffOption[];
+  chosen_option_id?: string | null;
+}
+
+export interface DecisionPacket {
+  summary_md: string;
+  consensus: string[];
+  open_tradeoffs: OpenTradeoff[];
+  rejected_pitfalls: string[];
+  evidence_anchors: string[];
+  recommended_next_action: string;
+}
+
+export interface DiscussionRoom {
+  id: string;
+  thread_id: string;
+  run_id: string;
+  moderator_agent_id: string;
+  participants: string[];
+  topic: string;
+  source_patch_id?: string | null;
+  parked_compare_run_id?: string | null;
+  claims_board: ClaimsBoard;
+  decision_packet?: DecisionPacket | null;
+  status: DiscussionRoomStatus;
+  round_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RoomMessage {
+  id: string;
+  room_id: string;
+  seq: number;
+  sender_kind: RoomSenderKind;
+  agent_id?: string | null;
+  reply_to_msg_id?: string | null;
+  evidence_refs: string[];
+  reaction_kind: RoomReactionKind;
+  content_md: string;
+  created_at: number;
+}
+
+export type WorktreeLeaseStatus =
+  | "running"
+  | "awaiting_decision"
+  | "parked_in_discuss"
+  | "fusing"
+  | "adopted"
+  | "discarded"
+  | "cleaned"
+;
+
+export interface WorktreeLeaseRecord {
+  id: string;
+  thread_id: string;
+  run_id: string;
+  node_id?: string | null;
+  repo_root: string;
+  worktree_path: string;
+  base_ref?: string | null;
+  base_snapshot_id?: string | null;
+  status: WorktreeLeaseStatus;
+  verify_status: VerificationStatus;
+  verify_command?: string | null;
+  verify_log?: string | null;
+  strategy_summary?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface HunkMixPick {
+  patch_id: string;
+  file_path: string;
+  hunk_ids: string[];
+}
+
+export type PatchApplyMode = "clean" | "three_way" | "staging_rebase";
+
+export type NodeVerdict = "pass" | "fail" | "needs_human";
+
+export interface NodeArtifact {
+  id: string;
+  run_id: string;
+  node_id: string;
+  node_key: string;
+  attempt: number;
+  verdict: NodeVerdict;
+  summary_md: string;
+  patch_id?: string | null;
+  worktree_commit_sha?: string | null;
+  changed_files: string[];
+  stdout_tail: string;
+  stderr_tail: string;
+  exit_code?: number | null;
+  structured_json?: string | null;
+  created_at: number;
+}
+
+export interface LivingPlanStep {
+  id: string;
+  label: string;
+  kind: NodeKind;
+  agent_id?: string | null;
+  deps: string[];
+  prompt?: string | null;
+  command?: string | null;
+  gate_prompt?: string | null;
+  read_only: boolean;
+  on_fail_target?: string | null;
+}
+
+export interface LivingPlanDraft {
+  id: string;
+  thread_id: string;
+  title: string;
+  description: string;
+  steps: LivingPlanStep[];
+  yaml_source: string;
+  based_on_habit?: string | null;
+  created_at: number;
+}
+
+export interface IntentSuggestion {
+  suggested_shape: RunShape;
+  confidence: number;
+  reason: string;
+  agents: AgentSelection[];
+  habit_memory_id?: string | null;
+  plan_draft?: LivingPlanDraft | null;
 }
 
 export interface AgentCapabilities {
@@ -707,7 +1019,13 @@ export interface ForgeContextItem {
 
 export type ExternalEditor = "cursor" | "vscode" | "zed" | "finder";
 
-export type FuseStrategy = "adopt_candidate" | "mix_by_file" | "agent_synthesize";
+export type FuseStrategy =
+  | "adopt_candidate"
+  | "mix_by_file"
+  | "mix_by_hunk"
+  | "agent_synthesize"
+  | "discard_all"
+;
 
 export interface DiffHunk {
   hunk_id: string;
@@ -1139,6 +1457,13 @@ export type PushEvent =
   | { event: "run_updated"; data: Run }
   | { event: "run_node_updated"; data: RunNode }
   | { event: "run_delta"; data: RunDeltaEvent }
+  | { event: "run_activity"; data: RunActivityEvent }
+  | { event: "thread_ledger_updated"; data: ThreadLedger }
+  | { event: "discussion_updated"; data: DiscussionRoom }
+  | { event: "room_message_created"; data: RoomMessage }
+  | { event: "worktree_lease_updated"; data: WorktreeLeaseRecord }
+  | { event: "node_artifact_created"; data: NodeArtifact }
+  | { event: "thread_queue_updated"; data: ThreadQueueEvent }
   | { event: "handoff_prepared"; data: HandoffReceipt }
   | { event: "patch_updated"; data: Patch }
   | { event: "attention_changed"; data: AttentionItem }
@@ -1156,7 +1481,9 @@ export type PushEvent =
   | { event: "mcp_bridge_notification"; data: McpBridgeNotificationEvent }
   | { event: "skill_state_changed"; data: SkillView }
   | { event: "memory_suggested"; data: MemoryItem }
+  | { event: "memory_auto_saved"; data: MemoryItem }
   | { event: "memory_updated"; data: MemoryUpdatedEvent }
+  | { event: "memory_dreaming_completed"; data: DreamingReport }
 ;
 
 export type WireFrame =
@@ -1315,6 +1642,11 @@ export interface ThreadSnapshot {
   nodes: RunNode[];
   patches: Patch[];
   attention_items: AttentionItem[];
+  ledger?: ThreadLedger | null;
+  discussions: DiscussionRoom[];
+  worktree_leases: WorktreeLeaseRecord[];
+  queued_messages: QueuedThreadMessage[];
+  node_artifacts: NodeArtifact[];
 }
 
 export interface ThreadSearchParams {
@@ -1337,6 +1669,9 @@ export interface RunStartParams {
   workflow_def_id?: string | null;
   references?: EntityReference[];
   excluded_memory_ids?: string[];
+  sandbox_auto_allow?: boolean | null;
+  auto_verify?: boolean | null;
+  verify_command?: string | null;
 }
 
 export interface RunStartResult {
@@ -1374,7 +1709,10 @@ export interface RunFuseParams {
   source_run_id: string;
   strategy: FuseStrategy;
   adopt_patch_id?: string | null;
+  adopt_node_id?: string | null;
   file_picks?: FilePatchPick[];
+  hunk_picks?: HunkMixPick[];
+  verify_before_apply?: boolean | null;
   synthesizer?: AgentSelection | null;
   instructions?: string | null;
   apply_immediately?: boolean;
@@ -1384,6 +1722,119 @@ export interface RunFuseResult {
   strategy: FuseStrategy;
   patch?: Patch;
   run?: RunStartResult;
+  apply_mode?: PatchApplyMode;
+  verify_log?: string;
+}
+
+export interface RunSteerParams {
+  run_id: string;
+  text: string;
+}
+
+export interface RunSteerResult {
+  run_id: string;
+  delivered_live: boolean;
+  mode_label: string;
+}
+
+export interface ThreadQueueMessageParams {
+  thread_id: string;
+  prompt: string;
+  agents?: AgentSelection[];
+  references?: EntityReference[];
+}
+
+export interface ThreadQueueUpdateParams {
+  id: string;
+  prompt?: string | null;
+  promote_to_steer?: boolean;
+}
+
+export interface ThreadQueueDeleteParams {
+  id: string;
+}
+
+export interface ThreadQueueDeleteResult {
+  deleted: boolean;
+  thread_id: string;
+}
+
+export interface ThreadRollbackParams {
+  thread_id: string;
+  target_run_id: string;
+  mode: RollbackMode;
+}
+
+export interface ThreadRollbackResult {
+  mode: RollbackMode;
+  thread_id: string;
+  forked_thread_id?: string | null;
+  restored_files: number;
+  removed_files: number;
+  invalidated_bindings: number;
+  ledger_rev?: number | null;
+}
+
+export interface ThreadLedgerGetParams {
+  thread_id: string;
+  rev?: number | null;
+}
+
+export interface ThreadLedgerGetResult {
+  ledger: ThreadLedger | null;
+}
+
+export interface DiscussionGetParams {
+  room_id: string;
+}
+
+export interface DiscussionDetailResult {
+  room: DiscussionRoom;
+  messages: RoomMessage[];
+}
+
+export interface DiscussionInterjectParams {
+  room_id: string;
+  content: string;
+}
+
+export interface DiscussionConvergeParams {
+  room_id: string;
+  extra_rounds?: number | null;
+}
+
+export interface DiscussionDecideTradeoffParams {
+  room_id: string;
+  tradeoff_id: string;
+  option_id: string;
+}
+
+export interface DiscussionAddParticipantParams {
+  room_id: string;
+  agent: AgentSelection;
+}
+
+export interface RunEscalateCompareParams {
+  source_run_id: string;
+  challenger_agents: AgentSelection[];
+  auto_verify?: boolean | null;
+  verify_command?: string | null;
+}
+
+export interface RunDiscardCompareParams {
+  source_run_id: string;
+  reason?: string | null;
+}
+
+export interface RunDiscardCompareResult {
+  source_run_id: string;
+  cleaned_leases: number;
+  recorded_lesson: string | null;
+}
+
+export interface RunReverifyCompareParams {
+  lease_id: string;
+  command?: string | null;
 }
 
 export interface WorkflowValidateParams {
@@ -1433,6 +1884,37 @@ export interface WorkflowSaveRepoParams {
 export interface WorkflowSaveRepoResult {
   rel_path: string;
   workflow: WorkflowDef;
+}
+
+export interface WorkflowPlanParams {
+  thread_id: string;
+  prompt: string;
+  existing_yaml?: string | null;
+  existing_plan_id?: string | null;
+}
+
+export interface WorkflowResumeParams {
+  run_id: string;
+  from_node_key: string;
+  override_prompt?: string | null;
+}
+
+export interface WorkflowDeleteParams {
+  workflow_id: string;
+}
+
+export interface WorkflowDeleteResult {
+  deleted: boolean;
+}
+
+export interface IntentAnalyzeParams {
+  thread_id: string;
+  prompt: string;
+  current_agent_id?: string | null;
+}
+
+export interface IntentAnalyzeResult {
+  suggestion: IntentSuggestion | null;
 }
 
 export interface AttentionListParams {
@@ -1558,6 +2040,13 @@ export interface MemoryUpsertParams {
   storage?: MemoryStorage | null;
   content_md: string;
   source?: MemorySource | null;
+  category?: MemoryCategory | null;
+  path_globs?: string[] | null;
+  anchor_files?: string[] | null;
+  auto_mode?: MemoryAutoMode | null;
+  confidence?: number | null;
+  supersedes_memory_id?: string | null;
+  tags?: string[] | null;
 }
 
 export interface MemoryDeleteParams {
@@ -1652,6 +2141,10 @@ export interface MemoryExportToCliResult {
   target_path: string;
   backup_path: string | null;
   exported_count: number;
+}
+
+export interface MemoryRunDreamingParams {
+  workspace_id?: string | null;
 }
 
 export interface TerminalRunParams {
@@ -2316,12 +2809,27 @@ export interface RpcMethodMap {
   "thread.create": { params: ThreadCreateParams; result: Thread };
   "thread.get": { params: ThreadGetParams; result: ThreadSnapshot };
   "thread.search": { params: ThreadSearchParams; result: ThreadSearchResult };
+  "thread.rollback": { params: ThreadRollbackParams; result: ThreadRollbackResult };
+  "thread.queue_message": { params: ThreadQueueMessageParams; result: QueuedThreadMessage };
+  "thread.queue_update": { params: ThreadQueueUpdateParams; result: QueuedThreadMessage };
+  "thread.queue_delete": { params: ThreadQueueDeleteParams; result: ThreadQueueDeleteResult };
+  "thread.ledger_get": { params: ThreadLedgerGetParams; result: ThreadLedgerGetResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
+  "run.steer": { params: RunSteerParams; result: RunSteerResult };
   "run.handoff_continue": { params: RunHandoffContinueParams; result: RunStartResult };
   "run.cross_discuss": { params: RunCrossDiscussParams; result: RunStartResult };
   "run.invite_agent": { params: RunInviteAgentParams; result: RunStartResult };
   "run.fuse": { params: RunFuseParams; result: RunFuseResult };
+  "run.escalate_compare": { params: RunEscalateCompareParams; result: RunStartResult };
+  "run.discard_compare": { params: RunDiscardCompareParams; result: RunDiscardCompareResult };
+  "run.reverify_compare": { params: RunReverifyCompareParams; result: WorktreeLeaseRecord };
+  "discussion.get": { params: DiscussionGetParams; result: DiscussionDetailResult };
+  "discussion.interject": { params: DiscussionInterjectParams; result: RoomMessage };
+  "discussion.converge": { params: DiscussionConvergeParams; result: DiscussionRoom };
+  "discussion.decide_tradeoff": { params: DiscussionDecideTradeoffParams; result: DiscussionRoom };
+  "discussion.add_participant": { params: DiscussionAddParticipantParams; result: DiscussionRoom };
+  "intent.analyze": { params: IntentAnalyzeParams; result: IntentAnalyzeResult };
   "attention.list": { params: AttentionListParams; result: AttentionListResult };
   "attention.get": { params: AttentionGetParams; result: AttentionItem };
   "attention.resolve": { params: AttentionResolveParams; result: AttentionResolveResult };
@@ -2343,12 +2851,18 @@ export interface RpcMethodMap {
   "memory.import_scan": { params: MemoryImportScanParams; result: MemoryImportScanResult };
   "memory.import_apply": { params: MemoryImportApplyParams; result: MemoryImportApplyResult };
   "memory.export_to_cli": { params: MemoryExportToCliParams; result: MemoryExportToCliResult };
+  "memory.settings_get": { params: Record<string, never>; result: MemoryAutoSettings };
+  "memory.settings_set": { params: MemoryAutoSettings; result: MemoryAutoSettings };
+  "memory.run_dreaming": { params: MemoryRunDreamingParams; result: DreamingReport };
   "workflow.validate": { params: WorkflowValidateParams; result: WorkflowValidateResult };
   "workflow.render_yaml": { params: WorkflowRenderYamlParams; result: WorkflowRenderYamlResult };
   "workflow.templates": { params: WorkflowTemplatesParams; result: WorkflowTemplatesResult };
   "workflow.save_repo": { params: WorkflowSaveRepoParams; result: WorkflowSaveRepoResult };
   "workflow.save": { params: WorkflowSaveParams; result: WorkflowRecord };
   "workflow.list": { params: Record<string, never>; result: WorkflowListResult };
+  "workflow.plan_from_prompt": { params: WorkflowPlanParams; result: LivingPlanDraft };
+  "workflow.resume_from_node": { params: WorkflowResumeParams; result: RunStartResult };
+  "workflow.delete": { params: WorkflowDeleteParams; result: WorkflowDeleteResult };
   "terminal.run": { params: TerminalRunParams; result: TerminalBlock };
   "terminal.list": { params: TerminalListParams; result: TerminalListResult };
   "terminal.troubleshoot": { params: TerminalTroubleshootParams; result: RunStartResult };

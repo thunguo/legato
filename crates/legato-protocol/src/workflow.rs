@@ -19,6 +19,20 @@ pub struct WorkflowDef {
     pub nodes: Vec<WorkflowNode>,
 }
 
+/// Bounded self-healing retry loop when a command/verification node fails (§5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowRetryPolicy {
+    pub target_node_key: String,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub inject: Vec<String>,
+}
+
+fn default_max_retries() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowNode {
     pub id: String,
@@ -41,6 +55,13 @@ pub struct WorkflowNode {
     /// Used when `kind == NodeKind::Gate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_prompt: Option<String>,
+    /// Used when `kind == NodeKind::Discuss | NodeKind::Compare`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional)]
+    pub participants: Vec<String>,
+    /// Optional bounded retry loop back to an upstream implementation node on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fail: Option<WorkflowRetryPolicy>,
 }
 
 /// Result of validating a DAG workflow definition.
@@ -132,6 +153,37 @@ impl WorkflowDef {
                     }
                 }
                 NodeKind::Gate => {}
+                NodeKind::Discuss | NodeKind::Compare => {
+                    if node.prompt.as_deref().unwrap_or("").trim().is_empty() {
+                        issues.push(WorkflowIssue {
+                            code: ErrorCode::WorkflowInvalid,
+                            node_id: Some(node.id.clone()),
+                            detail: "discuss/compare node requires a non-empty prompt".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Validate optional `on_fail` bounded retry target exists and is not self.
+        for node in &self.nodes {
+            if let Some(retry) = &node.on_fail {
+                if retry.target_node_key == node.id {
+                    issues.push(WorkflowIssue {
+                        code: ErrorCode::WorkflowInvalid,
+                        node_id: Some(node.id.clone()),
+                        detail: format!("node '{}' on_fail cannot target itself", node.id),
+                    });
+                } else if !seen.contains(retry.target_node_key.as_str()) {
+                    issues.push(WorkflowIssue {
+                        code: ErrorCode::WorkflowInvalid,
+                        node_id: Some(node.id.clone()),
+                        detail: format!(
+                            "node '{}' on_fail targets unknown node '{}'",
+                            node.id, retry.target_node_key
+                        ),
+                    });
+                }
             }
         }
 

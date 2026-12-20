@@ -4,13 +4,14 @@ use std::path::PathBuf;
 
 use legato_db::Store;
 use legato_protocol::{
-    ErrorCode, MemoryDeleteResult, MemoryExportToCliParams, MemoryExportToCliResult,
-    MemoryImportApplyParams, MemoryImportApplyResult, MemoryImportScanParams,
-    MemoryImportScanResult, MemoryItem, MemoryKind, MemoryListParams, MemoryListResult,
-    MemoryPreviewInjectionParams, MemoryPreviewInjectionResult, MemoryResolveSuggestionParams,
-    MemoryRevisionsResult, MemoryScope, MemorySource, MemoryState, MemoryStorage, MemoryUndoResult,
-    MemoryUpdatedEvent, MemoryUpsertParams, PushEvent, RpcError, RuleCategory, RuleDeleteResult,
-    RuleListParams, RuleListResult, RuleMemory, RulePromoteFromRunParams, RuleUpsertParams,
+    ErrorCode, MemoryAutoSettings, MemoryDeleteResult, MemoryExportToCliParams,
+    MemoryExportToCliResult, MemoryImportApplyParams, MemoryImportApplyResult,
+    MemoryImportScanParams, MemoryImportScanResult, MemoryItem, MemoryKind, MemoryListParams,
+    MemoryListResult, MemoryPreviewInjectionParams, MemoryPreviewInjectionResult,
+    MemoryResolveSuggestionParams, MemoryRevisionsResult, MemoryScope, MemorySource, MemoryState,
+    MemoryStorage, MemoryUndoResult, MemoryUpdatedEvent, MemoryUpsertParams, PushEvent, RpcError,
+    RuleCategory, RuleDeleteResult, RuleListParams, RuleListResult, RuleMemory,
+    RulePromoteFromRunParams, RuleUpsertParams,
 };
 
 use crate::execution::context_spine::{RULES_TOKEN_WARNING_THRESHOLD, preview_memory_injection};
@@ -40,6 +41,23 @@ impl MemoryService {
     #[must_use]
     pub fn new(store: Store, publisher: EventPublisher) -> Self {
         Self { store, publisher }
+    }
+
+    pub async fn settings_get(&self) -> Result<MemoryAutoSettings, RpcError> {
+        self.store
+            .run_read(Store::get_memory_auto_settings)
+            .await
+            .map_err(RpcError::from)
+    }
+
+    pub async fn settings_set(
+        &self,
+        settings: MemoryAutoSettings,
+    ) -> Result<MemoryAutoSettings, RpcError> {
+        self.store
+            .run_write(move |s| s.set_memory_auto_settings(&settings))
+            .await
+            .map_err(RpcError::from)
     }
 
     // -----------------------------------------------------------------------
@@ -221,6 +239,7 @@ impl MemoryService {
                                     storage: Some(prev.storage),
                                     content_md: prev.content_md.clone(),
                                     source: Some(prev.source.clone()),
+                                    ..Default::default()
                                 },
                                 "rollback_agents_md_error",
                             );
@@ -484,6 +503,7 @@ impl MemoryService {
                             source: Some(MemorySource::Imported {
                                 path: item.source_path,
                             }),
+                            ..Default::default()
                         },
                         "import",
                     ) {

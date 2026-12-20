@@ -63,6 +63,8 @@ import {
   type McpToolsParams,
   type McpToolsResult,
   type McpUpsertParams,
+  type LivingPlanDraft,
+  type MemoryAutoSettings,
   type MemoryDeleteResult,
   type MemoryExportToCliParams,
   type MemoryExportToCliResult,
@@ -91,6 +93,8 @@ import {
   type ProviderTestResult,
   type ProviderUpsertParams,
   type PushEvent,
+  type QueuedThreadMessage,
+  type RollbackMode,
   type RoutingGroupInfo,
   type RoutingUpsertParams,
   type Run,
@@ -120,6 +124,10 @@ import {
   type SlotCooldownInfo,
   type TerminalBlock,
   type Thread,
+  type ThreadLedgerGetResult,
+  type ThreadRollbackResult,
+  type WorkflowPlanParams,
+  type WorkflowRecord,
   type WorkflowTemplate,
   type Workspace,
 } from "./generated/protocol.ts";
@@ -158,7 +166,9 @@ const patchUuidToNum = new Map<string, number>();
 const patchNumToUuid = new Map<number, string>();
 const flowIdToNum = new Map<string, number>();
 const flowNumToTemplate = new Map<number, WorkflowTemplate>();
-const savedCustomFlows = new Map<number, Flow>();
+const flowNumToSavedWorkflow = new Map<number, WorkflowRecord>();
+const pendingAutoProposals = new Map<number, { state: string; draft?: unknown; error?: string }>();
+let nextAutoProposalTurn = 900_000;
 
 function sessionNum(uuid: string): number {
   let n = threadUuidToNum.get(uuid);
@@ -413,6 +423,7 @@ let cachedWorkspaces: Workspace[] = [];
 let cachedAgents: AgentInfo[] = [];
 let cachedStatus: DaemonStatus | null = null;
 let cachedTemplates: WorkflowTemplate[] = [];
+let cachedSavedWorkflows: WorkflowRecord[] = [];
 let cachedPatchesByRun = new Map<string, Patch[]>();
 const archivedThreadIds = new Set<string>();
 const renamedTitles = new Map<string, string>();
@@ -1564,15 +1575,37 @@ function graphToWorkflowYaml(graph: Graph): string {
   return lines.join("\n");
 }
 
+function savedWorkflowToFlow(rec: WorkflowRecord, session: number): Flow {
+  let fid = flowIdToNum.get(rec.id);
+  if (fid === undefined) {
+    fid = nextFlowNum++;
+    flowIdToNum.set(rec.id, fid);
+  }
+  flowNumToSavedWorkflow.set(fid, rec);
+  const parsed = templateToFlow(
+    {
+      id: rec.id,
+      name: rec.name,
+      description: rec.description,
+      source: "saved",
+      rel_path: null,
+      yaml_source: rec.yaml_source,
+    },
+    session,
+  );
+  return { ...parsed, id: fid };
+}
+
 async function buildSnapshot(args: Record<string, unknown>) {
   await ensureBootstrapped();
 
-  const [status, wsRes, agentRes, attnRes, tplRes] = await Promise.all([
+  const [status, wsRes, agentRes, attnRes, tplRes, savedWfRes] = await Promise.all([
     transport.call("daemon.status", {}),
     transport.call("workspace.list", {}),
     transport.call("agent.list", {}),
     transport.call("attention.list", { include_resolved: true }),
     transport.call("workflow.templates", { workspace_id: activeWorkspaceId ?? undefined }),
+    transport.call("workflow.list", {}).catch(() => ({ workflows: [] as WorkflowRecord[] })),
   ]);
 
   cachedStatus = status;
@@ -1590,6 +1623,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
   if (wsRes.workspaces.length > 0) cachedWorkspaces = wsRes.workspaces;
   recordAgents(agentRes.agents);
   cachedTemplates = tplRes.templates;
+  cachedSavedWorkflows = Array.isArray(savedWfRes?.workflows) ? savedWfRes.workflows : [];
 
   const activeWs =
     cachedWorkspaces.find((w) => w.id === activeWorkspaceId) ??
@@ -1903,11 +1937,12 @@ async function buildSnapshot(args: Record<string, unknown>) {
   const templateFlows = cachedTemplates.map((tpl) =>
     templateToFlow(tpl, requestedSession),
   );
+  const savedFlows = cachedSavedWorkflows.map((rec) =>
+    savedWorkflowToFlow(rec, requestedSession),
+  );
   const work: Work = {
     ...emptyWork,
-    items: [...savedCustomFlows.values()].filter(
-      (f) => !requestedSession || f.session === requestedSession || f.session === 0,
-    ),
+    items: savedFlows,
     templates: templateFlows.map((f) => ({
       id: f.id,
       title: f.title,
@@ -2437,19 +2472,174 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
           source_run_id: runUuid,
           agent: { agent_id: daemonAgentId(args.harness) },
         });
-      } else if (action === "adopt" || action === "fuse") {
+      } else if (action === "adopt") {
         const patches = cachedPatchesByRun.get(runUuid) ?? [];
+        const requestedPatchId =
+          typeof args.patchId === "string" && args.patchId.trim() ? args.patchId.trim() : undefined;
+        const requestedNodeId =
+          typeof args.nodeId === "string" && args.nodeId.trim() ? args.nodeId.trim() : undefined;
+        const requestedHarness =
+          typeof args.harness === "string" && args.harness.trim()
+            ? daemonAgentId(args.harness.trim())
+            : undefined;
+        const targetPatch =
+          (requestedPatchId ? patches.find((p) => p.id === requestedPatchId) : undefined) ??
+          (requestedNodeId ? patches.find((p) => p.node_id === requestedNodeId) : undefined) ??
+          (requestedHarness
+            ? patches.find((p) => p.title.toLowerCase().includes(requestedHarness.toLowerCase()))
+            : undefined) ??
+          (patches.length === 1 ? patches[0] : undefined);
+        if (!targetPatch && !requestedNodeId) {
+          throw new Error("请明确指定要采纳的候选方案");
+        }
         await transport.call("run.fuse", {
           source_run_id: runUuid,
-          strategy: action === "adopt" && patches[0] ? "adopt_candidate" : "agent_synthesize",
-          adopt_patch_id: action === "adopt" ? patches[0]?.id : undefined,
-          apply_immediately: action === "adopt",
+          strategy: "adopt_candidate",
+          adopt_patch_id: targetPatch?.id,
+          adopt_node_id: requestedNodeId,
+          apply_immediately: true,
         });
-      } else if (action === "mix" || action === "mixPreview") {
-        return { files: [], conflicts: [] } as unknown as T;
+        emitPush("structural");
+      } else if (action === "fuse") {
+        const synthHarness =
+          typeof args.harness === "string" && args.harness.trim()
+            ? daemonAgentId(args.harness.trim())
+            : "claude";
+        await transport.call("run.fuse", {
+          source_run_id: runUuid,
+          strategy: "agent_synthesize",
+          synthesizer: { agent_id: synthHarness },
+          instructions: typeof args.instructions === "string" ? args.instructions : undefined,
+          apply_immediately: false,
+        });
+        emitPush("structural");
+      } else if (action === "discard") {
+        await transport.call("run.discard_compare", {
+          source_run_id: runUuid,
+          reason: typeof args.reason === "string" ? args.reason : undefined,
+        });
+        emitPush("structural");
+      } else if (action === "mixPreview") {
+        const patches = cachedPatchesByRun.get(runUuid) ?? [];
+        const files: Array<{
+          path: string;
+          candidates: Array<{ patchId: string; title: string; additions: number; deletions: number; hunkIds: string[] }>;
+        }> = [];
+        const byPath = new Map<
+          string,
+          Array<{ patchId: string; title: string; additions: number; deletions: number; hunkIds: string[] }>
+        >();
+        for (const p of patches) {
+          try {
+            const detail = await transport.call("patch.get_diff", { patch_id: p.id });
+            for (const f of detail.files) {
+              const list = byPath.get(f.path) ?? [];
+              list.push({
+                patchId: p.id,
+                title: p.title,
+                additions: f.additions,
+                deletions: f.deletions,
+                hunkIds: f.hunks.map((h) => h.hunk_id),
+              });
+              byPath.set(f.path, list);
+            }
+          } catch {
+            // Skip unreadable candidate diff.
+          }
+        }
+        for (const [path, candidates] of byPath.entries()) {
+          files.push({ path, candidates });
+        }
+        const conflicts = files.filter((f) => f.candidates.length > 1).map((f) => f.path);
+        return { files, conflicts } as unknown as T;
+      } else if (action === "mix") {
+        const hunkPicks = Array.isArray(args.hunkPicks)
+          ? (args.hunkPicks as Array<{ patch_id: string; file_path: string; hunk_ids: string[] }>)
+          : [];
+        const filePicks = Array.isArray(args.filePicks)
+          ? (args.filePicks as Array<{ file_path: string; patch_id: string }>)
+          : [];
+        const res = await transport.call("run.fuse", {
+          source_run_id: runUuid,
+          strategy: hunkPicks.length > 0 ? "mix_by_hunk" : "mix_by_file",
+          hunk_picks: hunkPicks,
+          file_picks: filePicks,
+          verify_before_apply: true,
+          apply_immediately: args.apply !== false,
+        });
+        emitPush("structural");
+        return res as unknown as T;
       }
     }
     return { ok: true } as unknown as T;
+  }
+
+  if (op === "auto") {
+    await ensureBootstrapped();
+    const action = String(args.action ?? "");
+    if (action === "compose") {
+      const prompt = String(args.text ?? "").trim();
+      const ws = await resolveWorkspaceByPathOrCreate(
+        typeof args.cwd === "string" ? args.cwd : null,
+      );
+      const reqSession = Number(args.session || 0);
+      let threadUuid = reqSession ? threadNumToUuid.get(reqSession) : undefined;
+      if (!threadUuid) {
+        const created = await transport.call("thread.create", {
+          workspace_id: ws.id,
+          title: prompt.slice(0, 48) || "新工作流",
+          mode: "engineering",
+        });
+        threadUuid = created.id;
+        sessionNum(created.id);
+      }
+      const proposalTurn = nextAutoProposalTurn++;
+      try {
+        const draft = await transport.call("workflow.plan_from_prompt", {
+          thread_id: threadUuid,
+          prompt,
+        });
+        const graph: Graph = {
+          title: draft.title,
+          nodes: draft.steps.map((s, idx) => ({
+            id: s.id,
+            title: s.label,
+            kind:
+              s.kind === "command"
+                ? "check"
+                : s.kind === "gate"
+                  ? "human"
+                  : ("write" as StepKind),
+            prompt: s.prompt ?? "",
+            deps: s.deps,
+            harness: uiHarnessId(s.agent_id ?? "claude"),
+            command: s.command ?? undefined,
+            x: 40 + idx * 240,
+            y: 80,
+          })),
+        };
+        pendingAutoProposals.set(proposalTurn, {
+          state: "done",
+          draft: { kind: "workflow", graph },
+        });
+      } catch (err) {
+        pendingAutoProposals.set(proposalTurn, {
+          state: "error",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return { turn: proposalTurn } as unknown as T;
+    }
+    if (action === "proposal") {
+      const t = Number(args.turn || 0);
+      const hit = pendingAutoProposals.get(t);
+      if (hit) {
+        pendingAutoProposals.delete(t);
+        return hit as unknown as T;
+      }
+      return { state: "error", error: "拟定草稿已过期，请重试" } as unknown as T;
+    }
+    return { state: "error", error: "未知拟定动作" } as unknown as T;
   }
 
   if (op === "changes") {
@@ -2498,44 +2688,39 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
         });
         session = sessionNum(created.id);
       }
-      const existing = fid ? savedCustomFlows.get(fid) : undefined;
-      const id = existing ? existing.id : nextFlowNum++;
-      const nextFlow: Flow = existing
-        ? {
-            ...existing,
-            rev: existing.rev + 1,
-            title: graph.title || existing.title,
-            versions: [...existing.versions, graph],
-          }
-        : {
-            session,
-            after: 0,
-            id,
-            rev: 1,
-            title: graph.title || "新工作流",
-            requests: [],
-            versions: [graph],
-            runs: [],
-            events: [],
-          };
-      savedCustomFlows.set(id, nextFlow);
+      const existingRec = fid ? flowNumToSavedWorkflow.get(fid) : undefined;
+      const yamlSource = graphToWorkflowYaml(graph);
+      const saved = await transport.call("workflow.save", {
+        id: existingRec?.id,
+        workspace_id: ws.id,
+        yaml_source: yamlSource,
+        schedule_enabled: existingRec?.schedule_enabled ?? false,
+      });
+      cachedSavedWorkflows = [
+        saved,
+        ...cachedSavedWorkflows.filter((w) => w.id !== saved.id),
+      ];
+      const flowView = savedWorkflowToFlow(saved, session);
       emitPush("structural");
-      return { ok: true, flow: id, session } as unknown as T;
+      return { ok: true, flow: flowView.id, session } as unknown as T;
     }
 
     if (action === "delete" && fid) {
-      savedCustomFlows.delete(fid);
+      const existingRec = flowNumToSavedWorkflow.get(fid);
+      if (existingRec) {
+        await transport.call("workflow.delete", { workflow_id: existingRec.id });
+        cachedSavedWorkflows = cachedSavedWorkflows.filter((w) => w.id !== existingRec.id);
+        flowNumToSavedWorkflow.delete(fid);
+      }
       emitPush("structural");
       return { ok: true } as unknown as T;
     }
 
     if (action === "run" || action === "restart") {
-      const custom = fid ? savedCustomFlows.get(fid) : undefined;
+      const savedRec = fid ? flowNumToSavedWorkflow.get(fid) : undefined;
       const tpl = fid ? flowNumToTemplate.get(fid) : undefined;
-      const yaml = custom
-        ? graphToWorkflowYaml(custom.versions[custom.versions.length - 1] ?? { title: custom.title, nodes: [] })
-        : tpl?.yaml_source;
-      const title = custom?.title ?? tpl?.name ?? "Workflow";
+      const yaml = savedRec?.yaml_source ?? tpl?.yaml_source;
+      const title = savedRec?.name ?? tpl?.name ?? "Workflow";
       if (yaml) {
         let threadUuid = reqSession ? threadNumToUuid.get(reqSession) : undefined;
         if (!threadUuid) {
@@ -2993,4 +3178,61 @@ export async function v2MemoryExportToCli(
 ): Promise<MemoryExportToCliResult> {
   await ensureBootstrapped();
   return transport.call("memory.export_to_cli", params);
+}
+
+export async function v2MemorySettingsGet(): Promise<MemoryAutoSettings> {
+  await ensureBootstrapped();
+  return transport.call("memory.settings_get", {});
+}
+
+export async function v2MemorySettingsSet(
+  settings: MemoryAutoSettings,
+): Promise<MemoryAutoSettings> {
+  await ensureBootstrapped();
+  const updated = await transport.call("memory.settings_set", settings);
+  emitPush("structural");
+  return updated;
+}
+
+export async function v2ThreadRollback(
+  threadId: string,
+  targetRunId: string,
+  mode: RollbackMode,
+): Promise<ThreadRollbackResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.rollback", {
+    thread_id: threadId,
+    target_run_id: targetRunId,
+    mode,
+  });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2ThreadQueueMessage(
+  threadId: string,
+  prompt: string,
+): Promise<QueuedThreadMessage> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.queue_message", {
+    thread_id: threadId,
+    prompt,
+  });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2ThreadLedgerGet(
+  threadId: string,
+  rev?: number,
+): Promise<ThreadLedgerGetResult> {
+  await ensureBootstrapped();
+  return transport.call("thread.ledger_get", { thread_id: threadId, rev });
+}
+
+export async function v2WorkflowPlanFromPrompt(
+  params: WorkflowPlanParams,
+): Promise<LivingPlanDraft> {
+  await ensureBootstrapped();
+  return transport.call("workflow.plan_from_prompt", params);
 }

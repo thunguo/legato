@@ -2,10 +2,12 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgentAuthEvent, AgentInfo, AttentionItem, AttentionMessage, DaemonStatus, FailoverOfferEvent,
-    GatewayStatus, HandoffReceipt, McpBridgeNotificationEvent, McpOAuthSessionView, McpServerView,
-    MemoryItem, MemoryUpdatedEvent, Message, Patch, Run, RunNode, SetupEvent, SetupPtyOutputEvent,
-    SkillView, TerminalBlock, TerminalOutputEvent, Thread,
+    AgentAuthEvent, AgentInfo, AttentionItem, AttentionMessage, DaemonStatus, DiscussionRoom,
+    DreamingReport, FailoverOfferEvent, GatewayStatus, HandoffReceipt, McpBridgeNotificationEvent,
+    McpOAuthSessionView, McpServerView, MemoryItem, MemoryUpdatedEvent, Message, NodeArtifact,
+    Patch, RoomMessage, Run, RunActivityEvent, RunNode, SetupEvent, SetupPtyOutputEvent, SkillView,
+    TerminalBlock, TerminalOutputEvent, Thread, ThreadLedger, ThreadQueueEvent,
+    WorktreeLeaseRecord,
 };
 
 /// Unidirectional server -> client real-time push event (zero polling).
@@ -19,6 +21,13 @@ pub enum PushEvent {
     RunUpdated(Run),
     RunNodeUpdated(RunNode),
     RunDelta(RunDeltaEvent),
+    RunActivity(RunActivityEvent),
+    ThreadLedgerUpdated(ThreadLedger),
+    DiscussionUpdated(DiscussionRoom),
+    RoomMessageCreated(RoomMessage),
+    WorktreeLeaseUpdated(WorktreeLeaseRecord),
+    NodeArtifactCreated(NodeArtifact),
+    ThreadQueueUpdated(ThreadQueueEvent),
     HandoffPrepared(HandoffReceipt),
     PatchUpdated(Patch),
     AttentionChanged(AttentionItem),
@@ -37,7 +46,9 @@ pub enum PushEvent {
     McpBridgeNotification(McpBridgeNotificationEvent),
     SkillStateChanged(SkillView),
     MemorySuggested(MemoryItem),
+    MemoryAutoSaved(MemoryItem),
     MemoryUpdated(MemoryUpdatedEvent),
+    MemoryDreamingCompleted(DreamingReport),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

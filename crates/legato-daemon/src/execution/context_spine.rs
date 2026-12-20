@@ -3,12 +3,16 @@ use std::path::Path;
 use chrono::Utc;
 use legato_db::Store;
 use legato_protocol::{
-    EntityReference, HandoffMode, HandoffReceipt, MemoryItem, MemoryKind,
+    BindingScopeKind, EntityReference, HandoffMode, HandoffReceipt, MemoryItem, MemoryKind,
     MemoryPreviewInjectionResult, MemoryScope, MemoryState, MemoryStorage, MessageRole,
     ReferenceKind, RpcError,
 };
 
 use crate::execution::isolation::git_diff_stat;
+use crate::execution::ledger::{
+    compute_workspace_fingerprint, detect_external_workspace_drift, format_away_delta_markdown,
+    format_ledger_markdown,
+};
 use crate::infra::harness_specs::find_harness;
 use crate::infra::memory_support::agents_md::{strip_managed_block, sync_workspace_from_agents_md};
 use crate::infra::memory_support::ranking::{
@@ -30,6 +34,9 @@ pub struct PreparedContext {
     pub system_context: Option<String>,
     pub receipt: HandoffReceipt,
     pub injected_memory_rev: i64,
+    pub injected_ledger_rev: i64,
+    #[allow(dead_code)]
+    pub external_drift_summary: Option<String>,
 }
 
 /// Harnesses that automatically read `<workspace>/AGENTS.md` from disk on startup.
@@ -106,6 +113,8 @@ pub struct ContextSpineInput<'a> {
     pub workspace_id: &'a str,
     pub target_agent_id: &'a str,
     pub target_slot_key: Option<&'a str>,
+    pub binding_scope_kind: BindingScopeKind,
+    pub binding_scope_id: &'a str,
     pub cwd: &'a Path,
     pub prompt: &'a str,
     pub references: &'a [EntityReference],
@@ -122,6 +131,8 @@ pub fn prepare_agent_context(
         workspace_id,
         target_agent_id,
         target_slot_key,
+        binding_scope_kind,
+        binding_scope_id,
         cwd,
         prompt,
         references,
@@ -131,22 +142,28 @@ pub fn prepare_agent_context(
         .last_assistant_agent(thread_id)
         .map_err(RpcError::from)?;
     let binding_row = store
-        .get_native_binding(thread_id, target_agent_id)
+        .get_scoped_native_binding(
+            thread_id,
+            binding_scope_kind,
+            binding_scope_id,
+            target_agent_id,
+        )
         .map_err(RpcError::from)?;
-    let (stored_session_id, stored_slot_key, stored_memory_rev) = match binding_row {
-        Some((sid, meta_json)) => {
-            let meta = serde_json::from_str::<serde_json::Value>(&meta_json).ok();
-            let slot = meta
-                .as_ref()
-                .and_then(|v| v.get("slot_key").and_then(|s| s.as_str()))
-                .map(str::to_owned);
-            let mem_rev = meta
-                .as_ref()
-                .and_then(|v| v.get("last_injected_memory_rev").and_then(|n| n.as_i64()));
-            (Some(sid), slot, mem_rev)
-        }
-        None => (None, None, None),
-    };
+    let (stored_session_id, stored_slot_key, stored_memory_rev, stored_ledger_rev) =
+        match binding_row {
+            Some((sid, meta_json, ledger_rev)) => {
+                let meta = serde_json::from_str::<serde_json::Value>(&meta_json).ok();
+                let slot = meta
+                    .as_ref()
+                    .and_then(|v| v.get("slot_key").and_then(|s| s.as_str()))
+                    .map(str::to_owned);
+                let mem_rev = meta
+                    .as_ref()
+                    .and_then(|v| v.get("last_injected_memory_rev").and_then(|n| n.as_i64()));
+                (Some(sid), slot, mem_rev, ledger_rev)
+            }
+            None => (None, None, None, 0),
+        };
 
     // Never reuse a native CLI session across different compute sources (e.g. Official <-> Gateway
     // or Provider A <-> Provider B); cross-source native session resumption is unreliable.
@@ -167,6 +184,17 @@ pub fn prepare_agent_context(
 
     let _ = sync_workspace_from_agents_md(store, workspace_id, cwd);
     let current_memory_rev = store.current_memory_rev().map_err(RpcError::from)?;
+    let latest_ledger = store
+        .get_latest_thread_ledger(thread_id)
+        .map_err(RpcError::from)?;
+    let current_ledger_rev = latest_ledger.as_ref().map_or(0, |l| l.rev);
+
+    // G8: <10ms pre-turn disk fingerprint check to catch external human edits or branch switches.
+    let current_fp = compute_workspace_fingerprint(cwd);
+    let external_drift = latest_ledger.as_ref().and_then(|l| {
+        detect_external_workspace_drift(l.workspace_fingerprint.as_ref(), &current_fp, cwd)
+    });
+
     let rules = store
         .list_active_rules_for_workspace(workspace_id, excluded_memory_ids)
         .map_err(RpcError::from)?;
@@ -187,12 +215,18 @@ pub fn prepare_agent_context(
         .map(|item| item.id.clone())
         .collect();
 
-    // 1. Hot resume when continuing with the exact same agent AND compute source and no new explicit @ chips.
-    if !source_switched
-        && from_agent_id.as_deref() == Some(target_agent_id)
+    // 1. Hot resume (same agent & compute source, OR A -> B -> A returning to A's warm native session
+    //    with compact Away-Delta injected when `stored_ledger_rev < current_ledger_rev`).
+    let can_hot_resume = !source_switched
         && native_session.is_some()
         && references.is_empty()
-    {
+        && binding_scope_kind == BindingScopeKind::Main
+        && (from_agent_id.as_deref() == Some(target_agent_id)
+            || latest_ledger
+                .as_ref()
+                .is_some_and(|l| l.rev > stored_ledger_rev && stored_ledger_rev > 0));
+
+    if can_hot_resume {
         let baseline_rev = stored_memory_rev.unwrap_or(0);
         let mut deltas = if current_memory_rev > baseline_rev {
             store
@@ -205,13 +239,43 @@ pub fn prepare_agent_context(
             deltas.retain(|(item, _)| !excluded_memory_ids.iter().any(|e| e == &item.id));
         }
 
-        let delta_ctx = build_hot_resume_delta_context(&deltas, excluded_memory_ids, store);
+        let mut combined_delta = String::new();
+        // A -> B -> A Away-Delta injection when other agents/shapes advanced the Thread Ledger!
+        let mut has_away_delta = false;
+        if let Some(ref ledger) = latest_ledger
+            && ledger.rev > stored_ledger_rev
+            && let Some(away_md) =
+                format_away_delta_markdown(store, thread_id, stored_ledger_rev, ledger)
+        {
+            combined_delta.push_str(&away_md);
+            has_away_delta = true;
+        }
+        if let Some(ref drift) = external_drift {
+            combined_delta.push_str("## External Workspace Changes (Edited Outside Legato)\n");
+            combined_delta.push_str(drift);
+            combined_delta.push_str("\n\n");
+        }
+        if let Some(mem_delta) =
+            build_hot_resume_delta_context(&deltas, excluded_memory_ids, store)
+        {
+            combined_delta.push_str(&mem_delta);
+        }
+
+        let delta_ctx = if combined_delta.trim().is_empty() {
+            None
+        } else {
+            Some(combined_delta)
+        };
         let _ = store.record_memory_usage(&active_memory_ids);
 
-        let summary_preview = if delta_ctx.is_some() {
+        let summary_preview = if has_away_delta {
             format!(
-                "Resumed native {target_agent_id} session (+{} updated memory items)",
-                deltas.len()
+                "Resumed native {target_agent_id} session (+Away-Delta rev {stored_ledger_rev} -> {current_ledger_rev})"
+            )
+        } else if delta_ctx.is_some() {
+            format!(
+                "Resumed native {target_agent_id} session (+{} updated context items)",
+                deltas.len() + usize::from(external_drift.is_some())
             )
         } else {
             format!("Resumed native {target_agent_id} session")
@@ -234,10 +298,12 @@ pub fn prepare_agent_context(
             system_context: delta_ctx,
             receipt,
             injected_memory_rev: current_memory_rev,
+            injected_ledger_rev: current_ledger_rev,
+            external_drift_summary: external_drift,
         });
     }
 
-    // 2. Cross-agent / cross-source handoff or fresh turn with rules/memories/repo docs/references.
+    // 2. Cross-agent / cross-source handoff or fresh turn with rules/memories/repo docs/ledger/references.
     let is_cross_agent = from_agent_id
         .as_deref()
         .is_some_and(|prev| prev != target_agent_id);
@@ -249,7 +315,10 @@ pub fn prepare_agent_context(
     };
 
     let mut packet = String::new();
-    packet.push_str("# Legato Live Context Spine\n\n");
+    packet.push_str("# Legato Live Context Spine\n");
+    packet.push_str(
+        "Truth Priority: Current Disk Code > Project Hard Rules (AGENTS.md / CLAUDE.md) > Thread Ledger > Workspace Memory > Personal Memory.\n\n",
+    );
 
     if source_switched {
         packet.push_str(&format!(
@@ -312,13 +381,31 @@ pub fn prepare_agent_context(
         }
     }
 
-    // Include incremental recent conversation turns for cross-agent or cross-source continuity.
+    // Layer 1: Inject structured Thread Ledger on handoff (or whenever a ledger exists) instead
+    // of blindly truncating 6x500 raw chat turns.
+    if let Some(ref ledger) = latest_ledger {
+        packet.push_str(&format_ledger_markdown(ledger));
+    }
+
+    if let Some(ref drift) = external_drift {
+        packet.push_str("## External Workspace Changes (Edited Outside Legato)\n");
+        packet.push_str(drift);
+        packet.push_str("\n\n");
+    }
+
+    // Include concise recent main-line turns (excluding unchosen Compare placeholders).
     if is_handoff {
         let messages = store.list_messages(thread_id).map_err(RpcError::from)?;
+        let turn_cap = if latest_ledger.is_some() {
+            2
+        } else {
+            MAX_RECENT_TURNS
+        };
         let recent: Vec<_> = messages
             .iter()
+            .filter(|m| m.tag.as_deref() != Some("compare_pending"))
             .rev()
-            .take(MAX_RECENT_TURNS)
+            .take(turn_cap)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -425,6 +512,8 @@ pub fn prepare_agent_context(
         system_context: Some(packet),
         receipt,
         injected_memory_rev: current_memory_rev,
+        injected_ledger_rev: current_ledger_rev,
+        external_drift_summary: external_drift,
     })
 }
 

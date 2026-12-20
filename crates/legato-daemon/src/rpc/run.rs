@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use legato_protocol::{
-    ErrorCode, RpcError, RunCancelParams, RunCrossDiscussParams, RunFuseParams,
-    RunHandoffContinueParams, RunInviteAgentParams, RunStartParams, WorkflowRenderYamlParams,
-    WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowTemplatesParams, WorkflowValidateParams,
+    ErrorCode, RpcError, RunCancelParams, RunCrossDiscussParams, RunDiscardCompareParams,
+    RunFuseParams, RunHandoffContinueParams, RunInviteAgentParams, RunStartParams,
+    WorkflowDeleteParams, WorkflowPlanParams, WorkflowRenderYamlParams, WorkflowSaveParams,
+    WorkflowSaveRepoParams, WorkflowTemplatesParams, WorkflowValidateParams,
 };
 use serde_json::Value;
 
@@ -39,6 +40,10 @@ pub(super) async fn handle(
             let p: RunFuseParams = decode_params(params)?;
             encode_result(state.run_service.fuse(p).await?)
         }
+        "run.discard_compare" => {
+            let p: RunDiscardCompareParams = decode_params(params)?;
+            encode_result(state.run_service.discard_compare(p).await?)
+        }
         "workflow.validate" => {
             let p: WorkflowValidateParams = decode_params(params)?;
             encode_result(state.run_service.workflow_validate(p))
@@ -60,6 +65,14 @@ pub(super) async fn handle(
             encode_result(state.run_service.workflow_save_repo(p).await?)
         }
         "workflow.list" => encode_result(state.run_service.workflow_list().await?),
+        "workflow.plan_from_prompt" => {
+            let p: WorkflowPlanParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_plan_from_prompt(p).await?)
+        }
+        "workflow.delete" => {
+            let p: WorkflowDeleteParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_delete(p).await?)
+        }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("unknown RPC method '{method}'"),

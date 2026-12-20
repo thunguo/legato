@@ -1,4 +1,4 @@
--- Legato v2 Clean-Slate Schema: 19 strongly-typed core tables + FTS5 message & memory indexes.
+-- Legato v2 Clean-Slate Schema: 26 strongly-typed core tables + FTS5 message & memory indexes.
 -- Requires SQLite WAL mode and PRAGMA foreign_keys = ON.
 
 -- 1. Workspaces (top-level Calm Studio or Engineering ADE space)
@@ -268,21 +268,29 @@ CREATE TABLE IF NOT EXISTS attention_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_attention_outbox_status ON attention_outbox(status, created_at ASC);
 
--- 15. Memory Items (Personal / Workspace × Rule / Memory with FTS5 search & revision history)
+-- 15. Memory Items (Personal / Workspace × Rule / Memory with path/glob scope, anchors, freshness, tags & FTS5)
 CREATE TABLE IF NOT EXISTS memory_items (
-    id           TEXT PRIMARY KEY NOT NULL,
-    scope        TEXT NOT NULL,
-    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
-    kind         TEXT NOT NULL,
-    storage      TEXT NOT NULL DEFAULT 'local',
-    state        TEXT NOT NULL DEFAULT 'active',
-    content_md   TEXT NOT NULL,
-    source_json  TEXT NOT NULL DEFAULT '{"kind":"manual"}',
-    last_used_at INTEGER,
-    use_count    INTEGER NOT NULL DEFAULT 0,
-    rev          INTEGER NOT NULL DEFAULT 1,
-    created_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL
+    id                   TEXT PRIMARY KEY NOT NULL,
+    scope                TEXT NOT NULL,
+    workspace_id         TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    kind                 TEXT NOT NULL,
+    storage              TEXT NOT NULL DEFAULT 'local',
+    state                TEXT NOT NULL DEFAULT 'active',
+    content_md           TEXT NOT NULL,
+    source_json          TEXT NOT NULL DEFAULT '{"kind":"manual"}',
+    category             TEXT NOT NULL DEFAULT 'general',
+    path_globs_json      TEXT NOT NULL DEFAULT '[]',
+    anchor_files_json    TEXT NOT NULL DEFAULT '[]',
+    freshness_state      TEXT NOT NULL DEFAULT 'fresh',
+    auto_mode            TEXT NOT NULL DEFAULT 'manual',
+    confidence           REAL,
+    supersedes_memory_id TEXT,
+    tags_text            TEXT NOT NULL DEFAULT '',
+    last_used_at         INTEGER,
+    use_count            INTEGER NOT NULL DEFAULT 0,
+    rev                  INTEGER NOT NULL DEFAULT 1,
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_items_scope_ws_state
     ON memory_items(scope, workspace_id, state, kind, updated_at DESC);
@@ -292,22 +300,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
     scope UNINDEXED,
     workspace_id UNINDEXED,
     content_md,
+    tags_text,
     tokenize = 'unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS memory_items_ai AFTER INSERT ON memory_items BEGIN
-    INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md)
-    VALUES (new.id, new.scope, COALESCE(new.workspace_id, ''), new.content_md);
+    INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md, tags_text)
+    VALUES (new.id, new.scope, COALESCE(new.workspace_id, ''), new.content_md, COALESCE(new.tags_text, ''));
 END;
 
 CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
     DELETE FROM memory_items_fts WHERE memory_id = old.id;
 END;
 
-CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE OF content_md, scope, workspace_id ON memory_items BEGIN
+CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE OF content_md, tags_text, scope, workspace_id ON memory_items BEGIN
     DELETE FROM memory_items_fts WHERE memory_id = old.id;
-    INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md)
-    VALUES (new.id, new.scope, COALESCE(new.workspace_id, ''), new.content_md);
+    INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md, tags_text)
+    VALUES (new.id, new.scope, COALESCE(new.workspace_id, ''), new.content_md, COALESCE(new.tags_text, ''));
 END;
 
 -- 16. Memory Revisions (ordered revision log for real Undo, rollback, and hot-resume delta tracking)
@@ -322,17 +331,22 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_revisions_item ON memory_revisions(memory_id, seq DESC);
 
--- 14. Native Bindings (maps Legato thread + agent to native CLI session IDs)
+-- 17. Native Bindings (scoped per thread x scope_kind x scope_id x agent_id so branches never clobber main)
 CREATE TABLE IF NOT EXISTS native_bindings (
     id                TEXT PRIMARY KEY NOT NULL,
     thread_id         TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    scope_kind        TEXT NOT NULL DEFAULT 'main',
+    scope_id          TEXT NOT NULL DEFAULT '',
     agent_id          TEXT NOT NULL,
     native_session_id TEXT NOT NULL,
     cwd               TEXT NOT NULL,
+    ledger_rev        INTEGER NOT NULL DEFAULT 0,
     metadata_json     TEXT NOT NULL DEFAULT '{}',
     last_used_at      INTEGER NOT NULL,
-    UNIQUE(thread_id, agent_id)
+    UNIQUE(thread_id, scope_kind, scope_id, agent_id)
 );
+CREATE INDEX IF NOT EXISTS idx_native_bindings_thread_scope
+    ON native_bindings(thread_id, scope_kind, scope_id);
 
 -- 15. Workflow Definitions (declarative YAML DAGs with optional cron schedules)
 CREATE TABLE IF NOT EXISTS workflow_defs (
@@ -373,3 +387,121 @@ CREATE TABLE IF NOT EXISTS mcp_audit_logs (
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_server_created ON mcp_audit_logs(server_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_workspace_created ON mcp_audit_logs(workspace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_run_created ON mcp_audit_logs(run_id, created_at DESC);
+
+-- 20. Thread Ledgers (Layer 1 versioned working memory with Git Fork/FF/Merge/Rollback semantics)
+CREATE TABLE IF NOT EXISTS thread_ledgers (
+    thread_id                TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    rev                      INTEGER NOT NULL,
+    parent_rev               INTEGER,
+    source_run_id            TEXT,
+    source_shape             TEXT,
+    goal_md                  TEXT NOT NULL DEFAULT '',
+    decisions_json           TEXT NOT NULL DEFAULT '[]',
+    constraints_json         TEXT NOT NULL DEFAULT '[]',
+    verified_anchors_json    TEXT NOT NULL DEFAULT '[]',
+    changes_digest_json      TEXT NOT NULL DEFAULT '[]',
+    open_questions_json      TEXT NOT NULL DEFAULT '[]',
+    workspace_fingerprint_json TEXT,
+    created_at               INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, rev)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_ledgers_thread_rev ON thread_ledgers(thread_id, rev DESC);
+
+-- 21. Discussion Rooms (Shared Room Bus + Claims Board + DecisionPacket persistence)
+CREATE TABLE IF NOT EXISTS discussion_rooms (
+    id                    TEXT PRIMARY KEY NOT NULL,
+    thread_id             TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id                TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    moderator_agent_id    TEXT NOT NULL,
+    participants_json     TEXT NOT NULL DEFAULT '[]',
+    topic                 TEXT NOT NULL,
+    source_patch_id       TEXT,
+    parked_compare_run_id TEXT,
+    claims_board_json     TEXT NOT NULL DEFAULT '{"entries":[]}',
+    decision_packet_json  TEXT,
+    status                TEXT NOT NULL DEFAULT 'running',
+    round_count           INTEGER NOT NULL DEFAULT 0,
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_discussion_rooms_thread ON discussion_rooms(thread_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_discussion_rooms_run ON discussion_rooms(run_id);
+
+-- 22. Room Messages (ordered event-sourced utterances inside a Discussion Room)
+CREATE TABLE IF NOT EXISTS room_messages (
+    id                 TEXT PRIMARY KEY NOT NULL,
+    room_id            TEXT NOT NULL REFERENCES discussion_rooms(id) ON DELETE CASCADE,
+    seq                INTEGER NOT NULL,
+    sender_kind        TEXT NOT NULL,
+    agent_id           TEXT,
+    reply_to_msg_id    TEXT,
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    reaction_kind      TEXT NOT NULL,
+    content_md         TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_room_messages_room_seq ON room_messages(room_id, seq ASC);
+
+-- 23. Worktree Leases (isolated Compare / Fusion / Workflow worktree lifecycle & restart reconciliation)
+CREATE TABLE IF NOT EXISTS worktree_leases (
+    id               TEXT PRIMARY KEY NOT NULL,
+    thread_id        TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id           TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id          TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    repo_root        TEXT NOT NULL,
+    worktree_path    TEXT NOT NULL,
+    base_ref         TEXT,
+    base_snapshot_id TEXT,
+    status           TEXT NOT NULL DEFAULT 'running',
+    verify_status    TEXT NOT NULL DEFAULT 'pending',
+    verify_command   TEXT,
+    verify_log       TEXT,
+    strategy_summary TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worktree_leases_thread ON worktree_leases(thread_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_worktree_leases_run ON worktree_leases(run_id);
+
+-- 24. Node Artifacts (typed upstream -> downstream Workflow DAG artifacts & resume checkpoints)
+CREATE TABLE IF NOT EXISTS node_artifacts (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    run_id              TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id             TEXT NOT NULL REFERENCES run_nodes(id) ON DELETE CASCADE,
+    node_key            TEXT NOT NULL,
+    attempt             INTEGER NOT NULL DEFAULT 1,
+    verdict             TEXT NOT NULL DEFAULT 'pass',
+    summary_md          TEXT NOT NULL DEFAULT '',
+    patch_id            TEXT,
+    worktree_commit_sha TEXT,
+    changed_files_json  TEXT NOT NULL DEFAULT '[]',
+    stdout_tail         TEXT NOT NULL DEFAULT '',
+    stderr_tail         TEXT NOT NULL DEFAULT '',
+    exit_code           INTEGER,
+    structured_json     TEXT,
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_node_artifacts_run ON node_artifacts(run_id, created_at ASC);
+
+-- 25. Thread Message Queue (Enter silent queue while Single is running, D7)
+CREATE TABLE IF NOT EXISTS thread_message_queue (
+    id              TEXT PRIMARY KEY NOT NULL,
+    thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    prompt          TEXT NOT NULL,
+    agents_json     TEXT NOT NULL DEFAULT '[]',
+    references_json TEXT NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL DEFAULT 'queued',
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_queue_thread ON thread_message_queue(thread_id, created_at ASC);
+
+-- 26. Memory Auto Settings (global singleton row id = 1 for D14 background extraction & Dreaming)
+CREATE TABLE IF NOT EXISTS memory_auto_settings (
+    id                   INTEGER PRIMARY KEY CHECK (id = 1),
+    auto_extract_enabled INTEGER NOT NULL DEFAULT 1,
+    strict_confirm_all   INTEGER NOT NULL DEFAULT 0,
+    claude_native_mode   TEXT NOT NULL DEFAULT 'coexist_dedup',
+    dreaming_enabled     INTEGER NOT NULL DEFAULT 1,
+    updated_at           INTEGER NOT NULL
+);

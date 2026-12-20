@@ -235,11 +235,13 @@ impl Store {
                     }
                 };
 
-                if let Some(replace_id) = p
+                let effective_replace_id = p
                     .replace_memory_id
                     .as_deref()
+                    .or(current.supersedes_memory_id.as_deref())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != current.id)
+                    .filter(|s| !s.is_empty() && *s != current.id);
+                if let Some(replace_id) = effective_replace_id
                     && let Ok(old_item) = get_memory_item_conn(conn, replace_id)
                 {
                     let old_next_rev = old_item.rev + 1;
@@ -261,6 +263,8 @@ impl Store {
                          kind = ?3,
                          storage = ?4,
                          state = 'active',
+                         auto_mode = CASE WHEN auto_mode = 'pending_confirm' THEN 'auto_active' ELSE auto_mode END,
+                         freshness_state = 'fresh',
                          content_md = ?5,
                          rev = ?6,
                          updated_at = ?7
@@ -356,6 +360,13 @@ impl Store {
                 storage: Some(MemoryStorage::Local),
                 content_md: body,
                 source: Some(source),
+                category: None,
+                path_globs: None,
+                anchor_files: None,
+                auto_mode: None,
+                confidence: None,
+                supersedes_memory_id: None,
+                tags: None,
             },
             "legacy_rule_rpc",
         )?;

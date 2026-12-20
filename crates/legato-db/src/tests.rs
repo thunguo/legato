@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 19, "tables: {tables:?}");
+    assert_eq!(tables.len(), 26, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -20,21 +20,28 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "attention_messages",
             "attention_outbox",
             "blob_store",
+            "discussion_rooms",
             "events",
             "mcp_audit_logs",
+            "memory_auto_settings",
             "memory_items",
             "memory_revisions",
             "messages",
             "native_bindings",
+            "node_artifacts",
             "patches",
             "projects",
             "review_comments",
+            "room_messages",
             "run_nodes",
             "runs",
             "snapshots",
+            "thread_ledgers",
+            "thread_message_queue",
             "threads",
             "workflow_defs",
             "workspaces",
+            "worktree_leases",
         ]
     );
     Ok(())
@@ -541,37 +548,33 @@ fn memory_isolation_undo_suggestions_and_fts_budget() -> DbResult<()> {
     // Personal rule + Workspace A rule + Workspace B rule
     let p_rule = store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Personal,
-            workspace_id: None,
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Always respond concisely in Chinese".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
     let a_rule = store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Workspace,
             workspace_id: Some(ws_a.id.clone()),
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Alpha uses pnpm, never npm".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
     let _b_rule = store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Workspace,
             workspace_id: Some(ws_b.id.clone()),
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Beta uses cargo nextest".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -597,7 +600,7 @@ fn memory_isolation_undo_suggestions_and_fts_budget() -> DbResult<()> {
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Alpha uses bun".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -676,7 +679,6 @@ fn memory_isolation_undo_suggestions_and_fts_budget() -> DbResult<()> {
     for idx in 0..55 {
         store.upsert_memory_item(
             &MemoryUpsertParams {
-                id: None,
                 scope: MemoryScope::Workspace,
                 workspace_id: Some(ws_a.id.clone()),
                 kind: MemoryKind::Memory,
@@ -684,21 +686,20 @@ fn memory_isolation_undo_suggestions_and_fts_budget() -> DbResult<()> {
                 content_md: format!(
                     "Unrelated architecture note #{idx} about legacy billing tables and CSS themes"
                 ),
-                source: None,
+                ..Default::default()
             },
             "user",
         )?;
     }
     let target_mem = store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Workspace,
             workspace_id: Some(ws_a.id.clone()),
             kind: MemoryKind::Memory,
             storage: Some(MemoryStorage::Local),
             content_md: "前端打包命令使用 pnpm build，测试命令是 cargo test -p legato-daemon"
                 .to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -725,13 +726,12 @@ fn memory_isolation_undo_suggestions_and_fts_budget() -> DbResult<()> {
     // New change after rev_before appears in list_memory_changes_since for ws_a only
     let added = store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Workspace,
             workspace_id: Some(ws_a.id.clone()),
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Never run git push without confirmation".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -792,5 +792,279 @@ async fn concurrent_wal_read_pool_and_writers_have_zero_busy_errors() -> DbResul
     }
     let all = store.list_messages(&thread.id)?;
     assert_eq!(all.len(), 80);
+    Ok(())
+}
+
+#[test]
+fn scoped_bindings_ledgers_rooms_leases_artifacts_and_queue_work_end_to_end() -> DbResult<()> {
+    let store = Store::open_in_memory()?;
+    let ws = store.create_workspace(
+        "FlowWS",
+        "/tmp/flow-ws",
+        WorkspaceMode::Engineering,
+        IsolationMode::WorktreeCow,
+    )?;
+    let thread = store.create_thread(&ws.id, None, "Flow Thread", WorkspaceMode::Engineering)?;
+    let run = store.create_run(
+        &thread.id,
+        RunShape::Compare,
+        IsolationMode::WorktreeCow,
+        "Compare two designs",
+        Some("claude"),
+        None,
+    )?;
+    let node = store.create_run_node(
+        &run.id,
+        "cand_a",
+        NodeKind::Agent,
+        "Claude",
+        Some("claude"),
+        None,
+        &[],
+        None,
+    )?;
+
+    // G6: scoped native bindings never clobber main binding.
+    store.upsert_scoped_native_binding(
+        &thread.id,
+        legato_protocol::BindingScopeKind::Main,
+        "",
+        "claude",
+        "sid-main-1",
+        "/tmp/flow-ws",
+        1,
+        r#"{"slot_key":"claude::native_official"}"#,
+    )?;
+    store.upsert_scoped_native_binding(
+        &thread.id,
+        legato_protocol::BindingScopeKind::Compare,
+        &node.id,
+        "claude",
+        "sid-compare-branch",
+        "/tmp/wt-cand-a",
+        1,
+        "{}",
+    )?;
+    store.upsert_scoped_native_binding(
+        &thread.id,
+        legato_protocol::BindingScopeKind::Discuss,
+        "room-1",
+        "claude",
+        "sid-discuss-1",
+        "/tmp/flow-ws",
+        1,
+        "{}",
+    )?;
+    let main_binding = store.get_scoped_native_binding(
+        &thread.id,
+        legato_protocol::BindingScopeKind::Main,
+        "",
+        "claude",
+    )?;
+    assert_eq!(
+        main_binding.as_ref().map(|(s, _, r)| (s.as_str(), *r)),
+        Some(("sid-main-1", 1))
+    );
+    let cmp_binding = store.get_scoped_native_binding(
+        &thread.id,
+        legato_protocol::BindingScopeKind::Compare,
+        &node.id,
+        "claude",
+    )?;
+    assert_eq!(
+        cmp_binding.as_ref().map(|(s, _, _)| s.as_str()),
+        Some("sid-compare-branch")
+    );
+
+    // Layer 1: ThreadLedger versioning & rollback truncation.
+    let l1 = store.insert_thread_ledger(&legato_protocol::ThreadLedger {
+        thread_id: thread.id.clone(),
+        rev: 0,
+        parent_rev: None,
+        source_run_id: Some(run.id.clone()),
+        source_shape: Some(RunShape::Single),
+        goal_md: "Refactor auth middleware".to_owned(),
+        decisions: vec![],
+        constraints: vec![],
+        verified_anchors: vec![],
+        changes_digest: vec!["auth.rs (+10/-2)".to_owned()],
+        open_questions: vec![],
+        workspace_fingerprint: None,
+        created_at: 0,
+    })?;
+    assert_eq!(l1.rev, 1);
+    let mut l2 = l1.clone();
+    l2.rev = 0;
+    l2.parent_rev = Some(1);
+    l2.goal_md = "Updated goal".to_owned();
+    let l2 = store.insert_thread_ledger(&l2)?;
+    assert_eq!(l2.rev, 2);
+    assert_eq!(store.truncate_thread_ledgers_after_rev(&thread.id, 1)?, 1);
+    assert_eq!(
+        store.get_latest_thread_ledger(&thread.id)?.map(|l| l.rev),
+        Some(1)
+    );
+
+    // Discussion rooms + messages + restart reconciliation.
+    let room = store.create_discussion_room(
+        &thread.id,
+        &run.id,
+        "claude",
+        &["claude".to_owned(), "codex".to_owned()],
+        "Architecture trade-off",
+        None,
+        Some(&run.id),
+    )?;
+    let rmsg = store.append_room_message(
+        &room.id,
+        legato_protocol::RoomSenderKind::Participant,
+        Some("codex"),
+        None,
+        &["src/lib.rs:42".to_owned()],
+        legato_protocol::RoomReactionKind::Rebuttal,
+        "Mutex lock held across await",
+    )?;
+    assert_eq!(rmsg.seq, 1);
+    let reconciled_rooms = store.reconcile_interrupted_discussions()?;
+    assert_eq!(reconciled_rooms.len(), 1);
+    assert_eq!(
+        reconciled_rooms[0].status,
+        legato_protocol::DiscussionRoomStatus::AwaitingDecision
+    );
+
+    // Worktree leases + NodeArtifact + Thread Queue + Bilingual FTS5 tags + Auto settings.
+    let lease = store.create_worktree_lease(
+        &thread.id,
+        &run.id,
+        Some(&node.id),
+        "/tmp/flow-ws",
+        "/tmp/nonexistent-wt",
+        Some("abc1234"),
+        None,
+    )?;
+    let reconciled_leases = store.reconcile_interrupted_worktree_leases()?;
+    assert_eq!(reconciled_leases.len(), 1);
+    assert_eq!(reconciled_leases[0].id, lease.id);
+    assert_eq!(
+        reconciled_leases[0].status,
+        legato_protocol::WorktreeLeaseStatus::Cleaned
+    );
+
+    let art = store.create_node_artifact(
+        &run.id,
+        &node.id,
+        "cand_a",
+        1,
+        legato_protocol::NodeVerdict::Pass,
+        "Implemented clean retry",
+        None,
+        Some("deadbeef"),
+        &["src/lib.rs".to_owned()],
+        "ok",
+        "",
+        Some(0),
+        None,
+    )?;
+    assert_eq!(
+        store.latest_node_artifact_by_key(&run.id, "cand_a")?.map(|a| a.id),
+        Some(art.id)
+    );
+
+    let qm = store.enqueue_thread_message(&thread.id, "Follow-up task", &[], &[])?;
+    assert_eq!(store.list_queued_thread_messages(&thread.id)?.len(), 1);
+    let popped = store.pop_next_queued_thread_message(&thread.id)?;
+    assert_eq!(popped.map(|m| m.id), Some(qm.id));
+    assert!(store.list_queued_thread_messages(&thread.id)?.is_empty());
+
+    // Bilingual tags FTS5 match: Chinese content + English tag recalled by English query.
+    let tagged = store.upsert_memory_item(
+        &legato_protocol::MemoryUpsertParams {
+            scope: legato_protocol::MemoryScope::Workspace,
+            workspace_id: Some(ws.id.clone()),
+            kind: legato_protocol::MemoryKind::Memory,
+            content_md: "构建前必须清理缓存目录".to_owned(),
+            tags: Some(vec!["cache".to_owned(), "build".to_owned()]),
+            ..Default::default()
+        },
+        "user",
+    )?;
+    let (_, fts) = store.query_active_memory_candidates(&ws.id, &[], "cache build")?;
+    assert!(fts.contains_key(&tagged.id));
+
+    let settings = store.get_memory_auto_settings()?;
+    assert!(settings.auto_extract_enabled);
+    assert!(!settings.strict_confirm_all);
+    let mut updated_settings = settings;
+    updated_settings.strict_confirm_all = true;
+    store.set_memory_auto_settings(&updated_settings)?;
+    assert!(store.get_memory_auto_settings()?.strict_confirm_all);
+
+    Ok(())
+}
+
+#[test]
+fn migrates_legacy_native_bindings_and_memory_items_online() -> DbResult<()> {
+    let dir = tempfile::tempdir().map_err(|e| DbError::Invalid(e.to_string()))?;
+    let db_path = dir.path().join("legacy_v2_pre_flow.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE workspaces (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+                mode TEXT NOT NULL DEFAULT 'calm', default_isolation TEXT NOT NULL DEFAULT 'direct_snapshot',
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE threads (
+                id TEXT PRIMARY KEY NOT NULL, workspace_id TEXT NOT NULL, project_id TEXT,
+                title TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'calm', pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0, active_run_id TEXT,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE native_bindings (
+                id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+                native_session_id TEXT NOT NULL, cwd TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}',
+                last_used_at INTEGER NOT NULL, UNIQUE(thread_id, agent_id)
+             );
+             CREATE TABLE memory_items (
+                id TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL, workspace_id TEXT,
+                kind TEXT NOT NULL, storage TEXT NOT NULL DEFAULT 'local', state TEXT NOT NULL DEFAULT 'active',
+                content_md TEXT NOT NULL, source_json TEXT NOT NULL DEFAULT '{\"kind\":\"manual\"}',
+                last_used_at INTEGER, use_count INTEGER NOT NULL DEFAULT 0, rev INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE VIRTUAL TABLE memory_items_fts USING fts5(
+                memory_id UNINDEXED, scope UNINDEXED, workspace_id UNINDEXED, content_md, tokenize = 'unicode61'
+             );
+             INSERT INTO workspaces VALUES ('ws-1', 'Legacy', '/tmp/legacy', 'engineering', 'direct_snapshot', 1, 1);
+             INSERT INTO threads VALUES ('thr-1', 'ws-1', NULL, 'Old', 'engineering', 0, 0, NULL, 1, 1);
+             INSERT INTO native_bindings VALUES ('b-1', 'thr-1', 'claude', 'sid-legacy', '/tmp/legacy', '{}', 100);
+             INSERT INTO memory_items VALUES ('m-1', 'personal', NULL, 'memory', 'local', 'active', 'Keep replies short', '{\"kind\":\"manual\"}', NULL, 0, 1, 10, 10);",
+        )?;
+    }
+
+    let store = Store::open(&db_path)?;
+    // Legacy binding preserved as Main scope, and a Compare binding can coexist without conflict.
+    assert_eq!(
+        store.get_native_session_id("thr-1", "claude")?,
+        Some("sid-legacy".to_owned())
+    );
+    store.upsert_scoped_native_binding(
+        "thr-1",
+        legato_protocol::BindingScopeKind::Compare,
+        "node-1",
+        "claude",
+        "sid-compare",
+        "/tmp/wt",
+        1,
+        "{}",
+    )?;
+    assert_eq!(
+        store.get_native_session_id("thr-1", "claude")?,
+        Some("sid-legacy".to_owned())
+    );
+    // Legacy memory item preserved with default new columns and searchable.
+    let mem = store.get_memory_item("m-1")?;
+    assert_eq!(mem.content_md, "Keep replies short");
+    assert_eq!(mem.freshness_state, legato_protocol::MemoryFreshnessState::Fresh);
     Ok(())
 }

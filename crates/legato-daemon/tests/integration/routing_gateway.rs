@@ -416,6 +416,7 @@ async fn unified_auto_routing_and_smart_tiered_cross_subscription_failover()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -498,6 +499,7 @@ async fn unified_auto_routing_and_smart_tiered_cross_subscription_failover()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -613,6 +615,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -643,6 +646,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -677,6 +681,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -713,6 +718,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -746,6 +752,7 @@ async fn cross_source_switch_isolates_native_session_for_same_agent()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;

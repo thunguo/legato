@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, watch};
 use crate::execution::AgentRegistry;
 use crate::execution::routing::resolve_auto_route;
 use crate::infra::runtime_contracts::RunCapabilityBridge;
-use crate::infra::{AttentionBus, EventPublisher};
+use crate::infra::{AttentionBus, EventPublisher, SmallModel};
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuedSupplementaryNote {
@@ -39,6 +39,11 @@ pub(super) struct RunExecutionContext {
     pub excluded_memory_ids: Vec<String>,
     pub reasoning_map: HashMap<String, Option<String>>,
     pub binding_map: HashMap<String, Option<AgentBinding>>,
+    pub sandbox_auto_allow: bool,
+    #[allow(dead_code)]
+    pub auto_verify: bool,
+    #[allow(dead_code)]
+    pub verify_command: Option<String>,
     pub cancel_rx: watch::Receiver<bool>,
 }
 
@@ -46,6 +51,7 @@ pub(super) struct RunExecutionContext {
 pub struct RunEngine {
     pub(super) store: Store,
     pub(super) agents: Arc<AgentRegistry>,
+    pub(super) small_model: Arc<SmallModel>,
     pub(super) home_dir: PathBuf,
     pub(super) socket_path: PathBuf,
     pub(super) publisher: EventPublisher,
@@ -57,10 +63,12 @@ pub struct RunEngine {
 }
 
 impl RunEngine {
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         store: Store,
         agents: Arc<AgentRegistry>,
+        small_model: Arc<SmallModel>,
         home_dir: PathBuf,
         socket_path: PathBuf,
         publisher: EventPublisher,
@@ -70,6 +78,7 @@ impl RunEngine {
         Self {
             store,
             agents,
+            small_model,
             home_dir,
             socket_path,
             publisher,
@@ -79,6 +88,16 @@ impl RunEngine {
             pending_notes: Mutex::new(HashMap::new()),
             run_permissions: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[must_use]
+    pub fn home_dir(&self) -> &std::path::Path {
+        &self.home_dir
+    }
+
+    #[must_use]
+    pub fn small_model(&self) -> &Arc<SmallModel> {
+        &self.small_model
     }
 
     pub(super) async fn permission_mode_for_run(
@@ -167,6 +186,9 @@ impl RunEngine {
                     workflow_def_id: None,
                     references: Vec::new(),
                     excluded_memory_ids: Vec::new(),
+                    sandbox_auto_allow: None,
+                    auto_verify: None,
+                    verify_command: None,
                 })
                 .await;
         })
@@ -390,6 +412,9 @@ impl RunEngine {
             excluded_memory_ids,
             reasoning_map,
             binding_map,
+            sandbox_auto_allow: params.sandbox_auto_allow.unwrap_or(true),
+            auto_verify: params.auto_verify.unwrap_or(true),
+            verify_command: params.verify_command,
             cancel_rx,
         };
         tokio::spawn(async move {
@@ -433,6 +458,9 @@ impl RunEngine {
             workflow_def_id: None,
             references: Vec::new(),
             excluded_memory_ids: Vec::new(),
+            sandbox_auto_allow: None,
+            auto_verify: None,
+            verify_command: None,
         })
         .await
     }
@@ -525,7 +553,9 @@ fn materialize_nodes(
                     if let Some(wf_node) = by_id.get(node_id.as_str()) {
                         let label = wf_node.label.clone().unwrap_or_else(|| wf_node.id.clone());
                         let input_text = match wf_node.kind {
-                            NodeKind::Agent => wf_node.prompt.as_deref(),
+                            NodeKind::Agent | NodeKind::Discuss | NodeKind::Compare => {
+                                wf_node.prompt.as_deref()
+                            }
                             NodeKind::Command => wf_node.command.as_deref(),
                             NodeKind::Gate => wf_node.gate_prompt.as_deref(),
                         };

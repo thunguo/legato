@@ -274,6 +274,85 @@ impl Store {
         })
     }
 
+    /// Remove messages created at or after `target_run_id`'s creation timestamp (for `CodeAndChat` rollback).
+    pub fn delete_messages_from_run(&self, thread_id: &str, target_run_id: &str) -> DbResult<usize> {
+        self.with_write(|conn| {
+            let run_created: Option<i64> = conn
+                .query_row(
+                    "SELECT created_at FROM runs WHERE id = ?1 AND thread_id = ?2",
+                    params![target_run_id, thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(ts) = run_created else {
+                return Err(DbError::NotFound(format!("run {target_run_id}")));
+            };
+            let removed = conn.execute(
+                "DELETE FROM messages
+                 WHERE thread_id = ?1
+                   AND (run_id = ?2 OR created_at >= ?3)",
+                params![thread_id, target_run_id, ts],
+            )?;
+            Ok(removed)
+        })
+    }
+
+    /// Fork a new thread copying messages and the latest `ThreadLedger` up to (inclusive of) `target_run_id` (D13).
+    pub fn fork_thread_up_to_run(
+        &self,
+        source_thread_id: &str,
+        target_run_id: &str,
+        new_title: Option<&str>,
+    ) -> DbResult<Thread> {
+        let source = self.get_thread(source_thread_id)?;
+        let title = new_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} (Fork)", source.title));
+        let forked = self.create_thread(
+            &source.workspace_id,
+            source.project_id.as_deref(),
+            &title,
+            source.mode,
+        )?;
+        let cutoff_ts: i64 = self.with_read(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(finished_at, updated_at, created_at) FROM runs WHERE id = ?1 AND thread_id = ?2",
+                params![target_run_id, source_thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("run {target_run_id}")))
+        })?;
+        let msgs = self.list_messages(source_thread_id)?;
+        for m in msgs {
+            if m.created_at <= cutoff_ts || m.run_id.as_deref() == Some(target_run_id) {
+                let _ = self.append_tagged_message(
+                    &forked.id,
+                    None,
+                    None,
+                    m.role,
+                    m.agent_id.as_deref(),
+                    &m.content_md,
+                    m.tag.as_deref(),
+                );
+            }
+        }
+        // Copy ledger up to this run as rev 1 on the forked thread.
+        let ledgers = self.list_thread_ledgers(source_thread_id)?;
+        if let Some(mut snap) = ledgers
+            .into_iter()
+            .rfind(|l| l.created_at <= cutoff_ts || l.source_run_id.as_deref() == Some(target_run_id))
+        {
+            snap.thread_id = forked.id.clone();
+            snap.rev = 1;
+            snap.parent_rev = None;
+            let _ = self.insert_thread_ledger(&snap);
+        }
+        Ok(forked)
+    }
+
     // -----------------------------------------------------------------------
     // Runs, Run Nodes, Events & Snapshots
     // -----------------------------------------------------------------------

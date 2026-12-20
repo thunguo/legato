@@ -60,13 +60,12 @@ fn external_edit_to_agents_md_syncs_back_to_store() -> Result<(), Box<dyn std::e
     )?;
     store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Workspace,
             workspace_id: Some(ws.id.clone()),
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::SharedAgentsMd),
             content_md: "Initial shared rule".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -122,13 +121,12 @@ fn first_run_import_scan_reads_all_sources_without_mutating_files()
     )?;
     store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Workspace,
             workspace_id: Some(ws.id.clone()),
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Use pnpm workspaces".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -204,25 +202,21 @@ fn export_memory_to_cli_backs_up_existing_file_preserves_outside_bytes_and_is_id
     let store = Store::open_in_memory()?;
     store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Personal,
-            workspace_id: None,
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "始终使用中文回复".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
     store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Personal,
-            workspace_id: None,
             kind: MemoryKind::Memory,
             storage: Some(MemoryStorage::Local),
             content_md: "偏好简洁分点输出".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;
@@ -283,13 +277,11 @@ fn export_memory_to_cli_covers_all_seven_harnesses_inside_temp_home()
     let store = Store::open_in_memory()?;
     store.upsert_memory_item(
         &MemoryUpsertParams {
-            id: None,
             scope: MemoryScope::Personal,
-            workspace_id: None,
             kind: MemoryKind::Rule,
             storage: Some(MemoryStorage::Local),
             content_md: "Never leak secrets".to_owned(),
-            source: None,
+            ..Default::default()
         },
         "user",
     )?;

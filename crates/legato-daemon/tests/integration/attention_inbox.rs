@@ -401,6 +401,7 @@ nodes:
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -615,6 +616,7 @@ async fn attention_bus_followup_ask_bypass_zero_pollution_and_queued_drain()
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -880,6 +882,7 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -1009,6 +1012,7 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
                 permission_mode: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -1592,6 +1596,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                     workflow_def_id: None,
                     references: Vec::new(),
                     excluded_memory_ids: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await?;

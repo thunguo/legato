@@ -1,11 +1,17 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use legato_db::Store;
-use legato_protocol::{ErrorCode, Patch, PatchApplyStatus, RpcError, VerificationStatus};
+use legato_protocol::{
+    ErrorCode, Patch, PatchApplyMode, PatchApplyStatus, RpcError, VerificationStatus,
+};
 
 use super::snapshot::restore_snapshot;
-use crate::execution::diff_hunks::filter_unified_diff_by_hunks;
+use super::worktree::{
+    cleanup_worktree, git_head_sha, prepare_isolated_slot, shared_worktree_env,
+};
+use crate::execution::diff_hunks::{filter_unified_diff_by_hunks, parse_unified_diff};
 
 pub fn apply_patch_hunks_to_workspace(
     store: &Store,
@@ -26,113 +32,237 @@ pub fn apply_patch_hunks_to_workspace(
         ));
     }
 
-    apply_raw_diff_to_workspace(patch_id, filtered.as_bytes(), workspace_root)?;
+    let _mode = apply_raw_diff_elastic(patch_id, filtered.as_bytes(), workspace_root)?;
     store
         .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
         .map_err(RpcError::from)
 }
 
-fn apply_raw_diff_to_workspace(
+/// 3-Tier Elastic Patch Apply Pipeline (G7):
+/// - Tier 1 (`Clean`): `git apply --check` + `git apply`
+/// - Tier 2 (`ThreeWay`): when external edits caused line offsets, safely back up touched files
+///   in memory, run `git apply --3way`, verify zero conflict markers (`<<<<<<<`), and atomically
+///   restore touched files if a genuine semantic conflict occurred so the main workspace is NEVER
+///   left dirty!
+/// - Tier 3 (`StagingRebase`): returns `ErrorCode::PatchApplyConflict` with actionable conflict
+///   details so caller/UI can trigger 1-click Staging Worktree AI conflict resolution.
+pub fn apply_raw_diff_elastic(
     patch_id: &str,
     diff_bytes: &[u8],
     workspace_root: &Path,
-) -> Result<(), RpcError> {
-    let tmp_patch = std::env::temp_dir().join(format!("legato_hunk_{patch_id}.patch"));
+) -> Result<PatchApplyMode, RpcError> {
+    if diff_bytes.is_empty() {
+        return Ok(PatchApplyMode::Clean);
+    }
+
+    let tmp_patch = std::env::temp_dir().join(format!("legato_elastic_{patch_id}.patch"));
     std::fs::write(&tmp_patch, diff_bytes)
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
+    // Tier 1: Strict clean `git apply --check` + `git apply`.
     let check = Command::new("git")
         .args(["apply", "--check"])
         .arg(&tmp_patch)
         .current_dir(workspace_root)
         .output();
 
-    let res = match check {
-        Ok(out) if out.status.success() => {
-            let applied = Command::new("git")
-                .args(["apply"])
-                .arg(&tmp_patch)
-                .current_dir(workspace_root)
-                .output();
-            match applied {
-                Ok(a) if a.status.success() => Ok(()),
-                Ok(a) => Err(RpcError::new(
-                    ErrorCode::PatchApplyConflict,
-                    String::from_utf8_lossy(&a.stderr).into_owned(),
-                )),
-                Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
-            }
+    if let Ok(out) = &check
+        && out.status.success()
+    {
+        let applied = Command::new("git")
+            .args(["apply"])
+            .arg(&tmp_patch)
+            .current_dir(workspace_root)
+            .output();
+        let _ = std::fs::remove_file(&tmp_patch);
+        return match applied {
+            Ok(a) if a.status.success() => Ok(PatchApplyMode::Clean),
+            Ok(a) => Err(RpcError::new(
+                ErrorCode::PatchApplyConflict,
+                String::from_utf8_lossy(&a.stderr).into_owned(),
+            )),
+            Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
+        };
+    }
+
+    let tier1_stderr = match check {
+        Ok(out) => String::from_utf8_lossy(&out.stderr).into_owned(),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_patch);
+            return Err(RpcError::new(ErrorCode::IoError, err.to_string()));
         }
-        Ok(out) => Err(RpcError::new(
-            ErrorCode::PatchApplyConflict,
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )),
-        Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
     };
 
+    // Tier 2: Atomic 3-way merge fallback (`git apply --3way`) with full pre-apply rollback guard.
+    if git_head_sha(workspace_root).is_some() {
+        let diff_str = String::from_utf8_lossy(diff_bytes);
+        let touched_paths: Vec<String> = parse_unified_diff(&diff_str)
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        let backups = capture_file_backups(workspace_root, &touched_paths);
+
+        let three_way = Command::new("git")
+            .args(["apply", "--3way"])
+            .arg(&tmp_patch)
+            .current_dir(workspace_root)
+            .output();
+
+        let _ = std::fs::remove_file(&tmp_patch);
+
+        match three_way {
+            Ok(out) if out.status.success() => {
+                // Double-check no conflict markers slipped into any touched file.
+                let has_markers = touched_paths.iter().any(|rel| {
+                    std::fs::read_to_string(workspace_root.join(rel))
+                        .is_ok_and(|c| c.contains("<<<<<<< ") && c.contains(">>>>>>> "))
+                });
+                if !has_markers {
+                    // Unstage any index entries touched by `--3way` so working tree stays ergonomic.
+                    let _ = Command::new("git")
+                        .args(["reset", "HEAD", "--quiet"])
+                        .current_dir(workspace_root)
+                        .output();
+                    return Ok(PatchApplyMode::ThreeWay);
+                }
+                restore_file_backups(workspace_root, &backups);
+                let _ = Command::new("git")
+                    .args(["reset", "HEAD", "--quiet"])
+                    .current_dir(workspace_root)
+                    .output();
+                return Err(RpcError::new(
+                    ErrorCode::PatchApplyConflict,
+                    format!(
+                        "3-way merge detected overlapping conflicts (main workspace preserved cleanly; use Staging Rebase): {tier1_stderr}"
+                    ),
+                ));
+            }
+            Ok(out) => {
+                // Roll back ANY partial `--3way` markers immediately so main workspace stays 100% clean.
+                restore_file_backups(workspace_root, &backups);
+                let _ = Command::new("git")
+                    .args(["reset", "HEAD", "--quiet"])
+                    .current_dir(workspace_root)
+                    .output();
+                let three_way_err = String::from_utf8_lossy(&out.stderr);
+                return Err(RpcError::new(
+                    ErrorCode::PatchApplyConflict,
+                    format!(
+                        "semantic conflict requires Staging Rebase (main workspace preserved cleanly): {three_way_err}"
+                    ),
+                ));
+            }
+            Err(err) => {
+                restore_file_backups(workspace_root, &backups);
+                return Err(RpcError::new(ErrorCode::IoError, err.to_string()));
+            }
+        }
+    }
+
     let _ = std::fs::remove_file(&tmp_patch);
-    res
+    Err(RpcError::new(
+        ErrorCode::PatchApplyConflict,
+        tier1_stderr,
+    ))
 }
 
-/// Apply a stored `Patch` into the workspace using `git apply --check` + `git apply`.
-pub fn apply_patch_to_workspace(
+/// Apply a stored `Patch` into the workspace via the 3-tier elastic pipeline.
+pub fn apply_patch_elastic(
     store: &Store,
     patch_id: &str,
     workspace_root: &Path,
-) -> Result<Patch, RpcError> {
+) -> Result<(Patch, PatchApplyMode), RpcError> {
     let patch = store.get_patch(patch_id).map_err(RpcError::from)?;
     let diff_bytes = store
         .get_blob(&patch.diff_blob_hash)
         .map_err(RpcError::from)?;
     if diff_bytes.is_empty() {
-        return store
+        let updated = store
             .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
-            .map_err(RpcError::from);
+            .map_err(RpcError::from)?;
+        return Ok((updated, PatchApplyMode::Clean));
     }
 
-    let tmp_patch = std::env::temp_dir().join(format!("legato_{patch_id}.patch"));
-    std::fs::write(&tmp_patch, &diff_bytes)
-        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
-
-    let check = Command::new("git")
-        .args(["apply", "--check"])
-        .arg(&tmp_patch)
-        .current_dir(workspace_root)
-        .output();
-
-    let result = match check {
-        Ok(out) if out.status.success() => {
-            let applied = Command::new("git")
-                .args(["apply"])
-                .arg(&tmp_patch)
-                .current_dir(workspace_root)
-                .output();
-            match applied {
-                Ok(a) if a.status.success() => store
-                    .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
-                    .map_err(RpcError::from),
-                Ok(a) => {
-                    let _ = store.update_patch_apply_status(patch_id, PatchApplyStatus::Conflict);
-                    Err(RpcError::new(
-                        ErrorCode::PatchApplyConflict,
-                        String::from_utf8_lossy(&a.stderr).into_owned(),
-                    ))
-                }
-                Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
+    match apply_raw_diff_elastic(patch_id, &diff_bytes, workspace_root) {
+        Ok(mode) => {
+            let updated = store
+                .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
+                .map_err(RpcError::from)?;
+            Ok((updated, mode))
+        }
+        Err(err) => {
+            if err.code == ErrorCode::PatchApplyConflict {
+                let _ = store.update_patch_apply_status(patch_id, PatchApplyStatus::Conflict);
             }
+            Err(err)
         }
-        Ok(out) => {
-            let _ = store.update_patch_apply_status(patch_id, PatchApplyStatus::Conflict);
-            Err(RpcError::new(
-                ErrorCode::PatchApplyConflict,
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ))
-        }
-        Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
-    };
+    }
+}
 
-    let _ = std::fs::remove_file(&tmp_patch);
+/// Apply a stored `Patch` into the workspace (backwards-compatible wrapper over `apply_patch_elastic`).
+pub fn apply_patch_to_workspace(
+    store: &Store,
+    patch_id: &str,
+    workspace_root: &Path,
+) -> Result<Patch, RpcError> {
+    let (patch, _mode) = apply_patch_elastic(store, patch_id, workspace_root)?;
+    Ok(patch)
+}
+
+/// Stage a combined diff (e.g. Surgical Hunk/File Mix) inside an isolated dependency-ready
+/// worktree, run an optional verification command (<=30s timeout), and ONLY apply to the main
+/// workspace if staging verification succeeds.
+pub fn verify_diff_in_staging_worktree(
+    home_dir: &Path,
+    workspace_root: &Path,
+    slot_id: &str,
+    diff_bytes: &[u8],
+    verify_cmd: Option<&str>,
+) -> Result<String, RpcError> {
+    let lease = prepare_isolated_slot(home_dir, workspace_root, slot_id)?;
+    let result = (|| -> Result<String, RpcError> {
+        let _mode = apply_raw_diff_elastic(slot_id, diff_bytes, &lease.worktree_path)?;
+        if let Some(cmd) = verify_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+            let (ok, log) = run_verify_command_in_dir(workspace_root, &lease.worktree_path, cmd)?;
+            if !ok {
+                return Err(RpcError::new(
+                    ErrorCode::PatchApplyConflict,
+                    format!("staging verification failed (main workspace untouched):\n{log}"),
+                ));
+            }
+            Ok(log)
+        } else {
+            Ok("staging apply succeeded".to_owned())
+        }
+    })();
+    cleanup_worktree(&lease);
     result
+}
+
+/// Run a verification command in `run_dir` with shared worktree env (`CARGO_TARGET_DIR`, etc.).
+pub fn run_verify_command_in_dir(
+    repo_root: &Path,
+    run_dir: &Path,
+    command: &str,
+) -> Result<(bool, String), RpcError> {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command).current_dir(run_dir);
+    for (k, v) in shared_worktree_env(repo_root) {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = if stderr.is_empty() {
+        stdout.into_owned()
+    } else if stdout.is_empty() {
+        stderr.into_owned()
+    } else {
+        format!("{stdout}\n{stderr}")
+    };
+    Ok((output.status.success(), log))
 }
 
 /// Revert an applied `Patch` via `git apply -R` (or fallback to run's base snapshot).
@@ -162,7 +292,6 @@ pub fn revert_patch_in_workspace(
             .update_patch_apply_status(patch_id, PatchApplyStatus::Reverted)
             .map_err(RpcError::from),
         _ => {
-            // Fallback to run base snapshot if available.
             let run = store.get_run(&patch.run_id).map_err(RpcError::from)?;
             if let Some(snap_id) = run.base_snapshot_id {
                 let _ = restore_snapshot(store, &snap_id)?;
@@ -194,24 +323,8 @@ pub fn verify_patch_command(
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| workspace_root.to_path_buf());
 
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(&run_dir)
-        .output()
-        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let log = if stderr.is_empty() {
-        stdout.into_owned()
-    } else if stdout.is_empty() {
-        stderr.into_owned()
-    } else {
-        format!("{stdout}\n{stderr}")
-    };
-
-    let status = if output.status.success() {
+    let (ok, log) = run_verify_command_in_dir(workspace_root, &run_dir, command)?;
+    let status = if ok {
         VerificationStatus::Passed
     } else {
         VerificationStatus::Failed
@@ -220,4 +333,40 @@ pub fn verify_patch_command(
     store
         .update_patch_verification(patch_id, status, Some(&log))
         .map_err(RpcError::from)
+}
+
+fn capture_file_backups(
+    workspace_root: &Path,
+    rel_paths: &[String],
+) -> HashMap<String, Option<Vec<u8>>> {
+    let mut map = HashMap::new();
+    for rel in rel_paths {
+        let full = workspace_root.join(rel);
+        let bytes = if full.is_file() {
+            std::fs::read(&full).ok()
+        } else {
+            None
+        };
+        map.insert(rel.clone(), bytes);
+    }
+    map
+}
+
+fn restore_file_backups(workspace_root: &Path, backups: &HashMap<String, Option<Vec<u8>>>) {
+    for (rel, content) in backups {
+        let full = workspace_root.join(rel);
+        match content {
+            Some(bytes) => {
+                if let Some(parent) = full.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&full, bytes);
+            }
+            None => {
+                if full.is_file() {
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+        }
+    }
 }

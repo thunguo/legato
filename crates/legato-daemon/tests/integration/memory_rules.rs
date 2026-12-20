@@ -175,6 +175,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 content_md: "PERSONAL_RULE_TOKEN_9001: Always answer concisely in Chinese"
                     .to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -189,6 +190,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 storage: Some(MemoryStorage::Local),
                 content_md: "ALPHA_RULE_TOKEN_9002: Use pnpm instead of npm".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -203,6 +205,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 storage: Some(MemoryStorage::Local),
                 content_md: "BETA_SECRET_RULE_9003: Use cargo nextest only".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -259,6 +262,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                     workflow_def_id: None,
                     references: Vec::new(),
                     excluded_memory_ids: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -333,6 +337,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -379,6 +384,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -396,6 +402,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 storage: Some(MemoryStorage::Local),
                 content_md: "HOT_RESUME_DELTA_RULE_9005: Do not touch runtime/".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -421,6 +428,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -463,6 +471,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -490,6 +499,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
                 storage: Some(MemoryStorage::Local),
                 content_md: "EDITED_CONTENT_9006".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -732,6 +742,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
                 storage: Some(MemoryStorage::SharedAgentsMd),
                 content_md: "SHARED_BLOCK_RULE_101: Use pnpm everywhere".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -774,6 +785,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -819,6 +831,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;
@@ -927,6 +940,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
                     storage: Some(MemoryStorage::Local),
                     content_md: format!("Background memo #{idx} regarding unrelated CSS spacing"),
                     source: None,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -943,6 +957,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
                 content_md: "Daemon database migrations live in crates/legato-db/src/store.rs"
                     .to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -1121,6 +1136,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
                 storage: Some(MemoryStorage::Local),
                 content_md: "OLD_PKG_RULE: Use npm for builds".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -1135,6 +1151,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
                 storage: Some(MemoryStorage::Local),
                 content_md: "PERSONAL_STYLE_RULE: Reply concisely".to_owned(),
                 source: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -1441,6 +1458,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
                     workflow_def_id: None,
                     references: Vec::new(),
                     excluded_memory_ids: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -1533,6 +1551,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
                 workflow_def_id: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;

@@ -2,8 +2,8 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    MemoryImportCandidate, MemoryItem, MemoryKind, MemoryRevision, MemoryScope, MemorySource,
-    MemoryState, MemoryStorage, RuleCategory, RuleMemory, RuleScope,
+    MemoryAutoMode, MemoryCategory, MemoryImportCandidate, MemoryItem, MemoryKind, MemoryRevision,
+    MemoryScope, MemorySource, MemoryState, MemoryStorage, RuleCategory, RuleMemory, RuleScope,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
@@ -47,7 +47,7 @@ pub struct MemoryListParams {
     pub query: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct MemoryListResult {
     pub items: Vec<MemoryItem>,
     pub global_rev: i64,
@@ -55,7 +55,7 @@ pub struct MemoryListResult {
     pub rules_over_budget: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct MemoryUpsertParams {
     #[serde(default)]
     pub id: Option<String>,
@@ -68,6 +68,41 @@ pub struct MemoryUpsertParams {
     pub content_md: String,
     #[serde(default)]
     pub source: Option<MemorySource>,
+    #[serde(default)]
+    pub category: Option<MemoryCategory>,
+    #[serde(default)]
+    pub path_globs: Option<Vec<String>>,
+    #[serde(default)]
+    pub anchor_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_mode: Option<MemoryAutoMode>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub supersedes_memory_id: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+impl Default for MemoryUpsertParams {
+    fn default() -> Self {
+        Self {
+            id: None,
+            scope: MemoryScope::Personal,
+            workspace_id: None,
+            kind: MemoryKind::Memory,
+            storage: None,
+            content_md: String::new(),
+            source: None,
+            category: None,
+            path_globs: None,
+            anchor_files: None,
+            auto_mode: None,
+            confidence: None,
+            supersedes_memory_id: None,
+            tags: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -75,7 +110,7 @@ pub struct MemoryDeleteParams {
     pub id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct MemoryDeleteResult {
     pub deleted: bool,
     pub item: Option<MemoryItem>,
@@ -86,7 +121,7 @@ pub struct MemoryUndoParams {
     pub id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct MemoryUndoResult {
     pub item: MemoryItem,
     pub restored_from_archive: bool,
@@ -134,7 +169,7 @@ pub struct MemoryPreviewInjectionParams {
     pub excluded_memory_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct MemoryPreviewInjectionResult {
     pub rules: Vec<MemoryItem>,
     pub memories: Vec<MemoryItem>,
@@ -175,10 +210,16 @@ pub struct MemoryImportApplyParams {
     pub items: Vec<MemoryImportApplyItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct MemoryImportApplyResult {
     pub imported: Vec<MemoryItem>,
     pub skipped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+pub struct MemoryRunDreamingParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

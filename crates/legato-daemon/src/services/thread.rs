@@ -1,14 +1,22 @@
+use std::path::PathBuf;
+
 use legato_db::Store;
 use legato_protocol::{
-    AttentionListParams, PushEvent, RpcError, Thread, ThreadCreateParams, ThreadListParams,
-    ThreadListResult, ThreadSearchResult, ThreadSnapshot,
+    AttentionListParams, ErrorCode, MessageRole, NodeArtifact, PushEvent, QueuedMessageStatus,
+    QueuedThreadMessage, RollbackMode, RpcError, Thread, ThreadCreateParams, ThreadLedgerGetParams,
+    ThreadLedgerGetResult, ThreadListParams, ThreadListResult, ThreadQueueDeleteParams,
+    ThreadQueueDeleteResult, ThreadQueueEvent, ThreadQueueMessageParams, ThreadQueueUpdateParams,
+    ThreadRollbackParams, ThreadRollbackResult, ThreadSearchResult, ThreadSnapshot,
 };
 
+use crate::execution::isolation::restore_snapshot;
+use crate::execution::ledger::append_negative_lesson_to_ledger;
 use crate::infra::EventPublisher;
 
-/// Single source of truth for thread lifecycle, snapshots, and FTS5 message search.
+/// Single source of truth for thread lifecycle, snapshots, FTS5 search, Layer 1 ledger,
+/// silent message queue (D7), 3-state rollback (D13/G9), and read-only artifact lookup (G3).
 /// Shared by both JSON-RPC (`rpc/thread.rs`) and built-in MCP tools (`legato_get_thread_context`,
-/// `legato_search_threads`).
+/// `legato_search_threads`, `legato_read_artifact`) without creating any dependency cycle.
 #[derive(Debug, Clone)]
 pub struct ThreadService {
     store: Store,
@@ -65,10 +73,15 @@ impl ThreadService {
                 let nodes = s.list_run_nodes_for_thread(&tid)?;
                 let patches = s.list_patches(&tid)?;
                 let attention_items = s.list_attention_items(&AttentionListParams {
-                    thread_id: Some(tid),
+                    thread_id: Some(tid.clone()),
                     include_resolved: true,
                     ..Default::default()
                 })?;
+                let ledger = s.get_latest_thread_ledger(&tid)?;
+                let discussions = s.list_discussion_rooms(&tid)?;
+                let worktree_leases = s.list_worktree_leases_for_thread(&tid)?;
+                let queued_messages = s.list_queued_thread_messages(&tid)?;
+                let node_artifacts = s.list_node_artifacts_for_thread(&tid)?;
                 Ok(ThreadSnapshot {
                     thread,
                     messages,
@@ -76,6 +89,11 @@ impl ThreadService {
                     nodes,
                     patches,
                     attention_items,
+                    ledger,
+                    discussions,
+                    worktree_leases,
+                    queued_messages,
+                    node_artifacts,
                 })
             })
             .await
@@ -91,4 +109,322 @@ impl ThreadService {
             .map_err(RpcError::from)?;
         Ok(ThreadSearchResult { hits })
     }
+
+    pub async fn ledger_get(
+        &self,
+        params: ThreadLedgerGetParams,
+    ) -> Result<ThreadLedgerGetResult, RpcError> {
+        let ledger = self
+            .store
+            .run_read(move |s| match params.rev {
+                Some(rev) => s.get_thread_ledger_at_rev(&params.thread_id, rev),
+                None => s.get_latest_thread_ledger(&params.thread_id),
+            })
+            .await
+            .map_err(RpcError::from)?;
+        Ok(ThreadLedgerGetResult { ledger })
+    }
+
+    pub async fn queue_message(
+        &self,
+        params: ThreadQueueMessageParams,
+    ) -> Result<QueuedThreadMessage, RpcError> {
+        let tid = params.thread_id.clone();
+        let item = self
+            .store
+            .run_write(move |s| {
+                s.enqueue_thread_message(
+                    &params.thread_id,
+                    &params.prompt,
+                    &params.agents,
+                    &params.references,
+                )
+            })
+            .await
+            .map_err(RpcError::from)?;
+        self.emit_queue_update(&tid).await;
+        Ok(item)
+    }
+
+    pub async fn queue_update(
+        &self,
+        params: ThreadQueueUpdateParams,
+    ) -> Result<QueuedThreadMessage, RpcError> {
+        let next_status = if params.promote_to_steer {
+            Some(QueuedMessageStatus::PromotedToSteer)
+        } else {
+            None
+        };
+        let item = self
+            .store
+            .run_write(move |s| {
+                s.update_queued_thread_message(
+                    &params.id,
+                    params.prompt.as_deref(),
+                    next_status,
+                )
+            })
+            .await
+            .map_err(RpcError::from)?;
+        self.emit_queue_update(&item.thread_id).await;
+        Ok(item)
+    }
+
+    pub async fn queue_delete(
+        &self,
+        params: ThreadQueueDeleteParams,
+    ) -> Result<ThreadQueueDeleteResult, RpcError> {
+        let thread_id = self
+            .store
+            .run_write(move |s| s.delete_queued_thread_message(&params.id))
+            .await
+            .map_err(RpcError::from)?;
+        if let Some(ref tid) = thread_id {
+            self.emit_queue_update(tid).await;
+            Ok(ThreadQueueDeleteResult {
+                deleted: true,
+                thread_id: tid.clone(),
+            })
+        } else {
+            Ok(ThreadQueueDeleteResult {
+                deleted: false,
+                thread_id: String::new(),
+            })
+        }
+    }
+
+    async fn emit_queue_update(&self, thread_id: &str) {
+        let tid = thread_id.to_owned();
+        if let Ok(items) = self
+            .store
+            .run_read(move |s| s.list_queued_thread_messages(&tid))
+            .await
+        {
+            self.publisher.emit(PushEvent::ThreadQueueUpdated(ThreadQueueEvent {
+                thread_id: thread_id.to_owned(),
+                items,
+            }));
+        }
+    }
+
+    /// Three-state turn rollback (D13 / G9):
+    /// - `CodeAndChat`: restores pre-run base snapshot, truncates messages & ThreadLedger after
+    ///   target turn, and invalidates subsequent `main` `native_bindings` so HotResume never
+    ///   resurrects rolled-back turns.
+    /// - `CodeOnlyKeepMemory`: restores pre-run base snapshot ONLY, keeps chat history, and appends
+    ///   a negative lesson to `ThreadLedger` so the next turn avoids repeating the rolled-back path.
+    /// - `ForkThread`: clones messages & ThreadLedger up to `target_run_id` into a fresh thread.
+    pub async fn rollback(
+        &self,
+        params: ThreadRollbackParams,
+    ) -> Result<ThreadRollbackResult, RpcError> {
+        let tid = params.thread_id.clone();
+        let rid = params.target_run_id.clone();
+        let (thread, target_run, ws_root) = self
+            .store
+            .run_read(move |s| {
+                let thread = s.get_thread(&tid)?;
+                let run = s.get_run(&rid)?;
+                if run.thread_id != thread.id {
+                    return Err(legato_db::DbError::Invalid(format!(
+                        "run {rid} does not belong to thread {tid}"
+                    )));
+                }
+                let ws = s.get_workspace(&thread.workspace_id)?;
+                Ok((thread, run, PathBuf::from(ws.root_path)))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        match params.mode {
+            RollbackMode::ForkThread => {
+                let src_tid = thread.id.clone();
+                let src_rid = target_run.id.clone();
+                let forked = self
+                    .store
+                    .run_write(move |s| s.fork_thread_up_to_run(&src_tid, &src_rid, None))
+                    .await
+                    .map_err(RpcError::from)?;
+                self.publisher
+                    .emit(PushEvent::ThreadUpdated(forked.clone()));
+                return Ok(ThreadRollbackResult {
+                    mode: RollbackMode::ForkThread,
+                    thread_id: thread.id,
+                    forked_thread_id: Some(forked.id),
+                    restored_files: 0,
+                    removed_files: 0,
+                    invalidated_bindings: 0,
+                    ledger_rev: None,
+                });
+            }
+            RollbackMode::CodeAndChat | RollbackMode::CodeOnlyKeepMemory => {}
+        }
+
+        // Restore pre-run workspace snapshot if one exists for `target_run`.
+        let (restored_files, removed_files) = if let Some(ref snap_id) = target_run.base_snapshot_id
+        {
+            let store_snap = self.store.clone();
+            let sid = snap_id.clone();
+            let res = tokio::task::spawn_blocking(move || restore_snapshot(&store_snap, &sid))
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+            (res.restored_files, res.removed_files)
+        } else {
+            (0, 0)
+        };
+
+        if params.mode == RollbackMode::CodeOnlyKeepMemory {
+            let lesson = format!(
+                "Reverted code changes from run '{}' (prompt: {}) — avoid repeating this broken approach.",
+                target_run.id,
+                target_run.prompt.chars().take(100).collect::<String>()
+            );
+            let ledger = append_negative_lesson_to_ledger(
+                &self.store,
+                &thread.id,
+                &target_run.id,
+                &lesson,
+                &ws_root,
+            )
+            .await;
+            let tid_msg = thread.id.clone();
+            let rid_msg = target_run.id.clone();
+            let notice = format!(
+                "已仅回滚代码更改（恢复 {restored_files} 个文件，移除 {removed_files} 个文件），已保留对话与踩坑记录。"
+            );
+            if let Ok(msg) = self
+                .store
+                .run_write(move |s| {
+                    s.append_tagged_message(
+                        &tid_msg,
+                        Some(&rid_msg),
+                        None,
+                        MessageRole::System,
+                        None,
+                        &notice,
+                        Some("rollback_notice"),
+                    )
+                })
+                .await
+            {
+                self.publisher.emit(PushEvent::MessageCreated(msg));
+            }
+            let rev = ledger.as_ref().map(|l| l.rev);
+            if let Some(l) = ledger {
+                self.publisher.emit(PushEvent::ThreadLedgerUpdated(l));
+            }
+            return Ok(ThreadRollbackResult {
+                mode: RollbackMode::CodeOnlyKeepMemory,
+                thread_id: thread.id,
+                forked_thread_id: None,
+                restored_files,
+                removed_files,
+                invalidated_bindings: 0,
+                ledger_rev: rev,
+            });
+        }
+
+        // `CodeAndChat`: truncate messages, roll back ThreadLedger, and invalidate main native_bindings
+        // updated at or after target_run so HotResume cannot resurrect undone turns (G9).
+        let tid_w = thread.id.clone();
+        let rid_w = target_run.id.clone();
+        let cutoff_ts = target_run.created_at;
+        let (keep_rev, invalidated_bindings, refreshed_thread) = self
+            .store
+            .run_write(move |s| {
+                let keep_rev = s
+                    .find_thread_ledger_rev_before_run(&tid_w, &rid_w)?
+                    .unwrap_or(0);
+                let _ = s.truncate_thread_ledgers_after_rev(&tid_w, keep_rev)?;
+                let _ = s.delete_messages_from_run(&tid_w, &rid_w)?;
+                let invalidated =
+                    s.invalidate_native_bindings_after(&tid_w, keep_rev, cutoff_ts)?;
+                let thr = s.get_thread(&tid_w)?;
+                Ok((keep_rev, invalidated, thr))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        self.publisher
+            .emit(PushEvent::ThreadUpdated(refreshed_thread));
+        let tid_l = thread.id.clone();
+        if let Ok(Some(ledger)) = self
+            .store
+            .run_read(move |s| s.get_latest_thread_ledger(&tid_l))
+            .await
+        {
+            self.publisher.emit(PushEvent::ThreadLedgerUpdated(ledger));
+        }
+
+        Ok(ThreadRollbackResult {
+            mode: RollbackMode::CodeAndChat,
+            thread_id: thread.id,
+            forked_thread_id: None,
+            restored_files,
+            removed_files,
+            invalidated_bindings,
+            ledger_rev: Some(keep_rev),
+        })
+    }
+
+    /// Read-only artifact lookup exposed to `L3 capabilities/mcp/builtins.rs` (`legato_read_artifact`)
+    /// so MCP Hub NEVER depends on `RunService` or `RunEngine` (strict 6-layer DAG!).
+    pub async fn read_artifact_detail(&self, artifact_id: &str) -> Result<String, RpcError> {
+        let aid = artifact_id.to_owned();
+        self.store
+            .run_read(move |s| {
+                if let Ok(art) = s.get_node_artifact(&aid) {
+                    return Ok(format_node_artifact_for_mcp(&art));
+                }
+                if let Ok(room) = s.get_discussion_room(&aid) {
+                    let msgs = s.list_room_messages(&room.id).unwrap_or_default();
+                    let mut out = format!(
+                        "# Discussion Room `{}` ({})\nTopic: {}\nStatus: {:?}\n\n",
+                        room.id, room.moderator_agent_id, room.topic, room.status
+                    );
+                    if let Some(pkt) = &room.decision_packet {
+                        out.push_str(&format!("## Decision Summary\n{}\n\n", pkt.summary_md));
+                    }
+                    out.push_str("## Transcript\n");
+                    for m in msgs {
+                        let speaker = m.agent_id.as_deref().unwrap_or("human");
+                        let refs = if m.evidence_refs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", m.evidence_refs.join(", "))
+                        };
+                        out.push_str(&format!(
+                            "- #{} [{speaker}]{refs}: {}\n",
+                            m.seq, m.content_md
+                        ));
+                    }
+                    return Ok(out);
+                }
+                if let Ok(Some(ledger)) = s.get_latest_thread_ledger(&aid) {
+                    return Ok(crate::execution::ledger::format_ledger_markdown(&ledger));
+                }
+                Err(legato_db::DbError::NotFound(format!("artifact {aid}")))
+            })
+            .await
+            .map_err(RpcError::from)
+    }
+}
+
+fn format_node_artifact_for_mcp(art: &NodeArtifact) -> String {
+    let mut out = format!(
+        "# Node Artifact `{}` (`{}` · attempt {})\nVerdict: {:?}\nChanged files: {}\n\n## Summary\n{}\n",
+        art.id,
+        art.node_key,
+        art.attempt,
+        art.verdict,
+        art.changed_files.join(", "),
+        art.summary_md
+    );
+    if !art.stdout_tail.trim().is_empty() {
+        out.push_str(&format!("\n## Stdout Tail\n```\n{}\n```\n", art.stdout_tail));
+    }
+    if !art.stderr_tail.trim().is_empty() {
+        out.push_str(&format!("\n## Stderr Tail\n```\n{}\n```\n", art.stderr_tail));
+    }
+    out
 }

@@ -81,6 +81,143 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             conn.pragma_update(None, "foreign_keys", "ON")?;
         }
     }
+
+    // 3. Upgrade `native_bindings` to scoped bindings: UNIQUE(thread_id, scope_kind, scope_id, agent_id) + ledger_rev.
+    let has_native_bindings: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_bindings')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_native_bindings {
+        let mut stmt = conn.prepare("PRAGMA table_info(native_bindings)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "scope_kind") {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            conn.execute_batch(
+                "BEGIN TRANSACTION;
+                 CREATE TABLE native_bindings_v2 (
+                     id                TEXT PRIMARY KEY NOT NULL,
+                     thread_id         TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                     scope_kind        TEXT NOT NULL DEFAULT 'main',
+                     scope_id          TEXT NOT NULL DEFAULT '',
+                     agent_id          TEXT NOT NULL,
+                     native_session_id TEXT NOT NULL,
+                     cwd               TEXT NOT NULL,
+                     ledger_rev        INTEGER NOT NULL DEFAULT 0,
+                     metadata_json     TEXT NOT NULL DEFAULT '{}',
+                     last_used_at      INTEGER NOT NULL,
+                     UNIQUE(thread_id, scope_kind, scope_id, agent_id)
+                 );
+                 INSERT INTO native_bindings_v2 (
+                     id, thread_id, scope_kind, scope_id, agent_id,
+                     native_session_id, cwd, ledger_rev, metadata_json, last_used_at
+                 )
+                 SELECT id, thread_id, 'main', '', agent_id,
+                        native_session_id, cwd, 0, metadata_json, last_used_at
+                 FROM native_bindings;
+                 DROP TABLE native_bindings;
+                 ALTER TABLE native_bindings_v2 RENAME TO native_bindings;
+                 CREATE INDEX IF NOT EXISTS idx_native_bindings_thread_scope
+                     ON native_bindings(thread_id, scope_kind, scope_id);
+                 COMMIT;",
+            )?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+        }
+    }
+
+    // 4. Extend `memory_items` with path/glob scopes, anchor files, freshness, auto_mode, confidence, supersedes, bilingual tags.
+    let has_memory_items: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_items')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_memory_items {
+        let mut stmt = conn.prepare("PRAGMA table_info(memory_items)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let alters: &[(&str, &str)] = &[
+            (
+                "category",
+                "ALTER TABLE memory_items ADD COLUMN category TEXT NOT NULL DEFAULT 'general'",
+            ),
+            (
+                "path_globs_json",
+                "ALTER TABLE memory_items ADD COLUMN path_globs_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "anchor_files_json",
+                "ALTER TABLE memory_items ADD COLUMN anchor_files_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "freshness_state",
+                "ALTER TABLE memory_items ADD COLUMN freshness_state TEXT NOT NULL DEFAULT 'fresh'",
+            ),
+            (
+                "auto_mode",
+                "ALTER TABLE memory_items ADD COLUMN auto_mode TEXT NOT NULL DEFAULT 'manual'",
+            ),
+            (
+                "confidence",
+                "ALTER TABLE memory_items ADD COLUMN confidence REAL",
+            ),
+            (
+                "supersedes_memory_id",
+                "ALTER TABLE memory_items ADD COLUMN supersedes_memory_id TEXT",
+            ),
+            (
+                "tags_text",
+                "ALTER TABLE memory_items ADD COLUMN tags_text TEXT NOT NULL DEFAULT ''",
+            ),
+        ];
+        for (col, sql) in alters {
+            if !cols.iter().any(|c| c == col) {
+                conn.execute(sql, [])?;
+            }
+        }
+
+        // Upgrade `memory_items_fts` to also index `tags_text` for cross-language bilingual FTS5 retrieval.
+        let fts_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_items_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(sql) = fts_sql
+            && !sql.contains("tags_text")
+        {
+            conn.execute_batch(
+                "BEGIN TRANSACTION;
+                 DROP TRIGGER IF EXISTS memory_items_ai;
+                 DROP TRIGGER IF EXISTS memory_items_ad;
+                 DROP TRIGGER IF EXISTS memory_items_au;
+                 DROP TABLE IF EXISTS memory_items_fts;
+                 CREATE VIRTUAL TABLE memory_items_fts USING fts5(
+                     memory_id UNINDEXED,
+                     scope UNINDEXED,
+                     workspace_id UNINDEXED,
+                     content_md,
+                     tags_text,
+                     tokenize = 'unicode61'
+                 );
+                 INSERT INTO memory_items_fts(memory_id, scope, workspace_id, content_md, tags_text)
+                 SELECT id, scope, COALESCE(workspace_id, ''), content_md, COALESCE(tags_text, '')
+                 FROM memory_items;
+                 COMMIT;",
+            )?;
+        }
+    }
+
     Ok(())
 }
 

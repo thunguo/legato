@@ -191,6 +191,9 @@ impl PatchService {
                     label: patch.title,
                 }],
                 excluded_memory_ids: Vec::new(),
+                sandbox_auto_allow: None,
+                auto_verify: None,
+                verify_command: None,
             })
             .await
     }

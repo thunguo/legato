@@ -16,12 +16,13 @@ legato/
 │   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`) with strict 6-layer DAG:
 │   │   ├── src/lib.rs                 # Minimal public lifecycle API + composition root binding `app` & `rpc`
 │   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
-│   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/dag_gate/followup/summary), context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
+│   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/dag_gate/followup/summary), ledger, context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
 │   │   ├── src/services/              # L2: 7 domain facades (thread, workspace, patch, run, attention, memory, orchestration)
 │   │   ├── src/capabilities/          # L3: unified Capability Hub — McpHub (`mcp/`) + SkillHub (`skill/`)
 │   │   ├── src/app/                   # L4: DaemonState (`context.rs`), TaskTracker + teardown (`lifecycle.rs`), unified UDS/WS `run_session_loop` (`transport.rs`)
 │   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory, orchestration, capabilities)
-│   │   └── tests/integration/         # End-to-end integration & stress test suite (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf)
+│   │   ├── tests/architecture_layers.rs # Static guard: zero mod.rs, strict 6-layer DAG, CLI isolation, strict lints
+│   │   └── tests/integration/         # End-to-end integration & stress test suite (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf, flow_foundation)
 │   └── legato-cli/                    # Lightweight `legato` CLI (`daemon`, `status`, `ping`, `agents`, `threads`, `mcp`, `upgrade-stop`, `export-types`) — depends only on `legato-client` + `legato-protocol`
 ├── ext/legato-native/                 # Thin NSH desktop bridge (zero SQLite, zero polling, `init_lock`-serialized cold start & auto hot-upgrade)
 ├── ui/
@@ -76,8 +77,14 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 12. `attention_items` / `attention_messages` / `attention_outbox` — global inbox state machine, follow-up asks, idempotent durable delivery outbox
 13. `memory_items` / `memory_revisions` (+ `memory_items_fts`) — workspace-isolated Personal & Workspace Rules / Memories with revision undo and `AGENTS.md` sync
 14. `mcp_audit_logs` — per-invocation MCP tool audit & approval history
-15. `native_bindings` — `thread_id × agent_id` to native CLI session IDs for `HotResume`
+15. `native_bindings` — scoped `(thread_id × scope_kind × scope_id × agent_id)` native CLI session IDs + `ledger_rev` for `HotResume` & `Away-Delta` (branches never clobber `main`)
 16. `workflow_defs` — saved declarative workflows with validated 5-field cron schedules
+17. `thread_ledgers` — Layer 1 Git-style versioned per-thread working memory (`decisions`, `constraints`, `verified_anchors`, `workspace_fingerprint`)
+18. `discussion_rooms` / `room_messages` — persisted shared-bus multi-Harness Discussion Rooms, Claims Board, and structured `DecisionPacket`
+19. `worktree_leases` — dependency-ready Compare / Fusion / Workflow worktree lifecycle & restart reconciliation
+20. `node_artifacts` — typed upstream → downstream Workflow DAG artifacts & resume checkpoints
+21. `thread_message_queue` — silent `Enter` message queue while Single runs are active
+22. `memory_auto_settings` — global settings for background `SmallModel` extraction, Dreaming, and native memory coexistence
 
 ## SmallModel
 

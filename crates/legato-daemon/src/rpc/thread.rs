@@ -3,9 +3,10 @@ use std::sync::Arc;
 use legato_protocol::{
     ErrorCode, ProjectCreateParams, RpcError, SnapshotListParams, SnapshotRestoreParams,
     TerminalListParams, TerminalRunParams, TerminalTroubleshootParams, ThreadCreateParams,
-    ThreadGetParams, ThreadListParams, ThreadSearchParams, WorkspaceCreateParams,
-    WorkspaceListFilesParams, WorkspaceOpenExternalParams, WorkspaceReadFileParams,
-    WorkspaceWriteFileParams,
+    ThreadGetParams, ThreadLedgerGetParams, ThreadListParams, ThreadQueueDeleteParams,
+    ThreadQueueMessageParams, ThreadQueueUpdateParams, ThreadRollbackParams, ThreadSearchParams,
+    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceOpenExternalParams,
+    WorkspaceReadFileParams, WorkspaceWriteFileParams,
 };
 use serde_json::Value;
 
@@ -62,6 +63,26 @@ pub(super) async fn handle(
                     .search(&p.query, p.limit.unwrap_or(20))
                     .await?,
             )
+        }
+        "thread.ledger_get" => {
+            let p: ThreadLedgerGetParams = decode_params(params)?;
+            encode_result(state.thread_service.ledger_get(p).await?)
+        }
+        "thread.queue_message" => {
+            let p: ThreadQueueMessageParams = decode_params(params)?;
+            encode_result(state.thread_service.queue_message(p).await?)
+        }
+        "thread.queue_update" => {
+            let p: ThreadQueueUpdateParams = decode_params(params)?;
+            encode_result(state.thread_service.queue_update(p).await?)
+        }
+        "thread.queue_delete" => {
+            let p: ThreadQueueDeleteParams = decode_params(params)?;
+            encode_result(state.thread_service.queue_delete(p).await?)
+        }
+        "thread.rollback" => {
+            let p: ThreadRollbackParams = decode_params(params)?;
+            encode_result(state.thread_service.rollback(p).await?)
         }
         "snapshot.list" => {
             let p: SnapshotListParams = decode_params(params)?;
