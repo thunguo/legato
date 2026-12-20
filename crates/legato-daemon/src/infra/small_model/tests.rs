@@ -2,48 +2,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use legato_gateway::{ProviderRecord, ProviderVault, WireProtocol};
+use legato_gateway::{ProviderVault, WireProtocol};
 use legato_protocol::AgentBinding;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::tempdir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
+use super::test_support::{TestResult, Upstream, daemon, provider};
 use super::{Catalog, SmallModel, SmallModelError as Error, config, selector};
-use crate::{DaemonConfig, DaemonHandle, start_server};
-
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-fn provider(id: &str, url: &str, models: &[&str]) -> ProviderRecord {
-    ProviderRecord {
-        id: id.into(),
-        name: id.into(),
-        preset_id: None,
-        protocol: WireProtocol::OpenAiChat,
-        base_url: url.into(),
-        enabled: true,
-        models: models.iter().map(|m| m.to_string()).collect(),
-        default_model: None,
-        extra_headers: Default::default(),
-        created_at: 0,
-        updated_at: 0,
-    }
-}
-
-async fn daemon(home: &Path) -> TestResult<DaemonHandle> {
-    Ok(start_server(DaemonConfig {
-        home_dir: home.to_owned(),
-        socket_path: home.join("test.sock"),
-        db_path: home.join("test.db"),
-        ws_port: None,
-        allow_mock_fallback: true,
-        live_cli_execution: false,
-        mock_chunk_delay: Duration::ZERO,
-    })
-    .await?)
-}
 
 fn models(catalog: &Catalog) -> Vec<(&str, &str, u8)> {
     catalog
@@ -181,77 +149,6 @@ async fn cache_rebuilt_on_startup_and_provider_notifications_only() -> TestResul
     wait_for_cache(home, &Catalog::default()).await?;
     handle.shutdown().await;
     Ok(())
-}
-
-// Accept each request explicitly. Tests can hold one response open, replace a
-// provider mid-request, and check that no further connection was attempted.
-struct Upstream(TcpListener);
-
-struct Call {
-    stream: TcpStream,
-    path: String,
-    body: Value,
-}
-
-impl Upstream {
-    async fn bind() -> TestResult<Self> {
-        Ok(Self(TcpListener::bind(("127.0.0.1", 0)).await?))
-    }
-
-    fn url(&self) -> TestResult<String> {
-        Ok(format!("http://{}", self.0.local_addr()?))
-    }
-
-    async fn next(&self) -> TestResult<Call> {
-        timeout(Duration::from_secs(2), async {
-            let (stream, _) = self.0.accept().await?;
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            let path = line
-                .split_whitespace()
-                .nth(1)
-                .ok_or("missing path")?
-                .to_owned();
-            let mut length = None;
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    length = Some(value.trim().parse::<usize>()?);
-                }
-            }
-            let mut bytes = vec![0; length.ok_or("missing content length")?];
-            reader.read_exact(&mut bytes).await?;
-            Ok(Call {
-                stream: reader.into_inner(),
-                path,
-                body: serde_json::from_slice(&bytes)?,
-            })
-        })
-        .await?
-    }
-}
-
-impl Call {
-    async fn respond(mut self, status: u16, body: Value) -> TestResult {
-        let body = body.to_string();
-        let raw = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 10\r\n\r\n{body}",
-            body.len()
-        );
-        self.stream.write_all(raw.as_bytes()).await?;
-        Ok(())
-    }
-
-    async fn text(self, text: &str) -> TestResult {
-        self.respond(200, json!({"choices":[{"message":{"content":text}}]}))
-            .await
-    }
 }
 
 fn generate(service: &Arc<SmallModel>) -> tokio::task::JoinHandle<Result<String, Error>> {

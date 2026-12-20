@@ -3,7 +3,7 @@ use legato_protocol::{
     AttentionDeliveryState, AttentionKind, AttentionLane, AttentionListParams,
     AttentionResolveParams, AttentionStatus, AttentionSummaryState, IsolationMode, MessageRole,
     NodeKind, NodeStatus, NoteDeliveryMode, PatchFileSummary, PushEvent, RuleCategory, RuleScope,
-    RunShape, RunStatus, WorkspaceMode,
+    RunShape, RunStatus, TitleSource, WorkspaceMode,
 };
 
 use super::*;
@@ -457,6 +457,15 @@ fn migrates_legacy_approvals_and_events_tables_seamlessly() -> Result<(), Box<dy
     assert!(!tables.iter().any(|t| t == "approvals"));
     assert!(tables.iter().any(|t| t == "attention_items"));
 
+    let old = store.get_thread("thr_1")?;
+    assert_eq!(old.title_source, TitleSource::Manual);
+    assert_eq!(old.title, "Legacy Thread");
+    assert!(
+        store
+            .update_thread_title("thr_1", "Overwrite", TitleSource::Generated)?
+            .is_none()
+    );
+    assert_eq!(store.get_thread("thr_1")?, old);
     let migrated = store.get_attention_item("appr_old")?;
     assert_eq!(migrated.kind, AttentionKind::HumanGate);
     assert_eq!(migrated.status, AttentionStatus::Pending);
@@ -1066,5 +1075,80 @@ fn migrates_legacy_native_bindings_and_memory_items_online() -> DbResult<()> {
     let mem = store.get_memory_item("m-1")?;
     assert_eq!(mem.content_md, "Keep replies short");
     assert_eq!(mem.freshness_state, legato_protocol::MemoryFreshnessState::Fresh);
+    Ok(())
+}
+
+#[test]
+fn only_one_concurrent_prompt_claims_the_first_user_message()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("threads.db");
+    let store = Store::open(&path)?;
+    let ws =
+        store.create_workspace("test", "root", WorkspaceMode::Calm, IsolationMode::ReadOnly)?;
+    let thread = store.create_thread_with_source(
+        &ws.id,
+        None,
+        "Initial",
+        ws.mode,
+        TitleSource::Placeholder,
+    )?;
+    store.append_message(&thread.id, None, None, MessageRole::System, None, "Ignored")?;
+    // Separate writer connections exercise SQLite transaction boundaries as well
+    // as the per-Store lock. The two prompts may share a millisecond timestamp.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let writers = [store.clone(), Store::open(&path)?].map(|db| {
+        let id = thread.id.clone();
+        let ready = barrier.clone();
+        std::thread::spawn(move || {
+            ready.wait();
+            db.append_user_prompt(&id, "Concurrent")
+        })
+    });
+    let mut first_count = 0;
+    for writer in writers {
+        let (_, first) = writer.join().map_err(|_| "writer panicked")??;
+        first_count += usize::from(first);
+    }
+    assert_eq!(first_count, 1);
+    assert_eq!(store.list_messages(&thread.id)?.len(), 3);
+    let after_restart = Store::open(&path)?;
+    assert!(!after_restart.append_user_prompt(&thread.id, "again")?.1);
+    Ok(())
+}
+
+#[test]
+fn generated_titles_only_replace_placeholders_and_do_not_reorder_threads() -> DbResult<()> {
+    let store = Store::open_in_memory()?;
+    let ws =
+        store.create_workspace("test", "root", WorkspaceMode::Calm, IsolationMode::ReadOnly)?;
+    let thread = store.create_thread_with_source(
+        &ws.id,
+        None,
+        "Initial",
+        ws.mode,
+        TitleSource::Placeholder,
+    )?;
+    let saved = store.update_thread_title(&thread.id, "Generated", TitleSource::Generated)?;
+    let saved = saved.ok_or_else(|| DbError::NotFound("missing thread".into()))?;
+    assert_eq!(saved.updated_at, thread.updated_at);
+    assert_eq!(saved.title_source, TitleSource::Generated);
+    assert_eq!(saved.title, "Generated");
+    assert!(
+        store
+            .update_thread_title(&thread.id, "Again", TitleSource::Generated)?
+            .is_none()
+    );
+    store.update_thread_title(&thread.id, "Manual", TitleSource::Manual)?;
+    assert!(
+        store
+            .update_thread_title(&thread.id, "Too late", TitleSource::Generated)?
+            .is_none()
+    );
+    assert_eq!(store.get_thread(&thread.id)?.title, "Manual");
+    assert_eq!(
+        store.list_threads(Some(&ws.id), false)?[0].title_source,
+        TitleSource::Manual
+    );
     Ok(())
 }

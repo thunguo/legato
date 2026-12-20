@@ -64,11 +64,20 @@ pub struct ExtractedMemorySignal {
 }
 
 impl MemoryService {
-    /// Background entry point triggered by `L4 app/lifecycle.rs` whenever a committed
-    /// `ThreadLedgerUpdated` event arrives (Single / Discuss / Compare winner / Workflow).
     pub async fn extract_from_committed_ledger(
         &self,
         ledger: &ThreadLedger,
+    ) -> Result<Vec<MemoryItem>, RpcError> {
+        self.extract_from_committed_ledger_with_mode(ledger, true)
+            .await
+    }
+
+    /// Background entry point triggered by `L4 app/lifecycle.rs` whenever a committed
+    /// `ThreadLedgerUpdated` event arrives (Single / Discuss / Compare winner / Workflow).
+    pub async fn extract_from_committed_ledger_with_mode(
+        &self,
+        ledger: &ThreadLedger,
+        use_small_model: bool,
     ) -> Result<Vec<MemoryItem>, RpcError> {
         let settings = self.settings_get().await?;
         if !settings.auto_extract_enabled {
@@ -166,6 +175,7 @@ impl MemoryService {
                 &user_prompt,
                 &raw_signal_text,
                 &anchors,
+                use_small_model,
             )
             .await;
 
@@ -248,7 +258,7 @@ impl MemoryService {
             redact_secrets_basic(committed_outcome)
         );
         let signals = self
-            .extract_signals_with_small_model(shape, user_prompt, &sanitized, anchor_files)
+            .extract_signals_with_small_model(shape, user_prompt, &sanitized, anchor_files, true)
             .await;
         self.commit_extracted_signals(
             workspace_id,
@@ -267,7 +277,16 @@ impl MemoryService {
         user_prompt: &str,
         sanitized_context: &str,
         anchors: &[String],
+        use_small_model: bool,
     ) -> Vec<ExtractedMemorySignal> {
+        // Spec §7.2 Committed-Signal Gate: skip SmallModel completely on greetings, pure Q&A,
+        // or empty drafts with zero correction/preference/decision/habit cues (0% noise FP & zero wasted quota).
+        let deterministic =
+            extract_signals_deterministically(shape, user_prompt, sanitized_context, anchors);
+        if deterministic.is_empty() || !use_small_model {
+            return deterministic;
+        }
+
         let instruction = "Extract ONLY durable, reusable engineering memories, user corrections, personal style preferences, or multi-agent orchestration habits (`orchestration_pref`) from the committed interaction below.\n\
             STRICT NOISE FILTER: Return `{\"items\":[]}` for one-off Q&A, greetings, temporary debugging questions, or transient status outputs.\n\
             Output JSON: {\"items\":[{\"content\":\"concise single sentence\",\"scope\":\"personal|workspace\",\"kind\":\"rule|memory\",\"category\":\"general|rule|orchestration_pref\",\"path_globs\":[],\"anchor_files\":[],\"tags\":[],\"confidence\":0.85}]}";
@@ -320,8 +339,8 @@ impl MemoryService {
             return out;
         }
 
-        // Deterministic conservative signal extractor (0% Q&A noise FP, high precision on corrections/prefs/decisions/habits).
-        extract_signals_deterministically(shape, user_prompt, sanitized_context, anchors)
+        // Deterministic conservative signal extractor fallback when SmallModel is unconfigured.
+        deterministic
     }
 
     async fn commit_extracted_signals(

@@ -131,6 +131,11 @@ impl AgentRegistry {
     }
 
     #[must_use]
+    pub fn is_live_cli_enabled(&self) -> bool {
+        self.live_cli_execution
+    }
+
+    #[must_use]
     pub fn list(&self) -> Vec<AgentInfo> {
         self.adapters
             .read()

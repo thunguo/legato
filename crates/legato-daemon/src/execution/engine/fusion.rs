@@ -288,22 +288,24 @@ impl RunEngine {
         let adds: u32 = parsed.iter().map(|f| f.additions).sum();
         let dels: u32 = parsed.iter().map(|f| f.deletions).sum();
 
-        let diff_sample: String = diff_text.chars().take(2400).collect();
-        let out_sample: String = output_md.chars().take(800).collect();
-        let prompt = format!(
-            "Candidate: {label}\nStats: {file_count} files (+{adds}/-{dels})\nSummary:\n{out_sample}\nDiff excerpt:\n{diff_sample}\n\nWrite ONE concise sentence (<= 24 words) describing the core engineering approach of this candidate."
-        );
-        if let Ok(text) = self
-            .small_model
-            .generate(
-                "Summarize a code candidate's implementation approach in one sharp line without markdown.",
-                &prompt,
-            )
-            .await
-        {
-            let clean = text.lines().next().unwrap_or("").trim();
-            if !clean.is_empty() {
-                return clean.chars().take(140).collect();
+        if file_count > 0 && !self.uses_mock_only_agents() {
+            let diff_sample: String = diff_text.chars().take(2400).collect();
+            let out_sample: String = output_md.chars().take(800).collect();
+            let prompt = format!(
+                "Candidate: {label}\nStats: {file_count} files (+{adds}/-{dels})\nSummary:\n{out_sample}\nDiff excerpt:\n{diff_sample}\n\nWrite ONE concise sentence (<= 24 words) describing the core engineering approach of this candidate."
+            );
+            if let Ok(text) = self
+                .small_model
+                .generate(
+                    "Summarize a code candidate's implementation approach in one sharp line without markdown.",
+                    &prompt,
+                )
+                .await
+            {
+                let clean = text.lines().next().unwrap_or("").trim();
+                if !clean.is_empty() {
+                    return clean.chars().take(140).collect();
+                }
             }
         }
 

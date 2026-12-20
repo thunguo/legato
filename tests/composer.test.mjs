@@ -12,7 +12,17 @@ import {
   updateAgentModel,
   updateAgentReasoningEffort,
 } from "../ui/stores/composerLogic.ts";
-import { chipSpans, isFalsePositiveChipToken } from "../ui/composerText.ts";
+import { chipSpans, composeMessage, isFalsePositiveChipToken } from "../ui/composerText.ts";
+
+test("the title receives only the user draft, never attached or referenced files", () => {
+  const files = [{ name: "private.txt", text: "sensitive document" }];
+  for (const planning of [false, true]) {
+    const input = composeMessage(" 你好 ", files, planning);
+    assert.equal(input.text, " 你好 \n\n[" + (planning ? "引用" : "Legato 附件") + " · private.txt]\nsensitive document");
+    assert.equal(input.titleInput, "你好");
+    assert.equal(composeMessage("", files, planning).titleInput, "");
+  }
+});
 
 test("polymorphic RunShape derives cleanly from explicit UI state", () => {
   const base = createInitialComposerState();

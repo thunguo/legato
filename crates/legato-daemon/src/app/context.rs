@@ -105,7 +105,11 @@ impl DaemonState {
 
         // Construct core domain services first so McpHub's built-in tools reuse the exact same
         // service facades without any circular dependency.
-        let thread_service = Arc::new(ThreadService::new(store.clone(), publisher.clone()));
+        let thread_service = Arc::new(ThreadService::new(
+            store.clone(),
+            publisher.clone(),
+            Arc::clone(&small_model),
+        ));
         let patch_service = Arc::new(PatchService::new(store.clone(), publisher.clone()));
         let memory_service = Arc::new(MemoryService::new(
             store.clone(),
@@ -162,6 +166,7 @@ impl DaemonState {
             store.clone(),
             publisher.clone(),
             Arc::clone(&run_engine),
+            Arc::clone(&thread_service),
         ));
         let attention_service = Arc::new(AttentionService::new(
             Arc::clone(&attention),

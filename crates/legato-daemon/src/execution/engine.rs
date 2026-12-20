@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentBinding, AgentSelection, ErrorCode, IsolationMode, MessageRole, NodeKind, PermissionMode,
+    AgentBinding, AgentSelection, ErrorCode, IsolationMode, NodeKind, PermissionMode,
     PushEvent, RpcError, Run, RunHandoffContinueParams, RunNode, RunShape, RunStartParams,
     RunStartResult, RunStatus, RunSteerResult, ThreadQueueEvent, WorkflowDef, WorkflowNode,
 };
@@ -113,6 +113,10 @@ impl RunEngine {
         &self.small_model
     }
 
+    pub(super) fn uses_mock_only_agents(&self) -> bool {
+        !self.agents.is_live_cli_enabled()
+    }
+
     pub(super) async fn permission_mode_for_run(
         &self,
         run_id: &str,
@@ -189,6 +193,7 @@ impl RunEngine {
             };
             let _ = engine
                 .start_run(RunStartParams {
+                    title_input: None,
                     thread_id,
                     prompt: note,
                     shape: RunShape::Single,
@@ -411,6 +416,17 @@ impl RunEngine {
         self: &Arc<Self>,
         params: RunStartParams,
     ) -> Result<RunStartResult, RpcError> {
+        self.start_with_first_message(params)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// The flag comes from the committed message insert. It is internal to the
+    /// daemon and never derived from the number of agents, runs or UI requests.
+    pub(crate) async fn start_with_first_message(
+        self: &Arc<Self>,
+        params: RunStartParams,
+    ) -> Result<(RunStartResult, bool), RpcError> {
         let tid_lookup = params.thread_id.clone();
         let (thread, workspace) = self
             .store
@@ -464,18 +480,12 @@ impl RunEngine {
         let workflow_def_id_for_db = params.workflow_def_id.clone();
         let selections_for_db = selections.clone();
         let dag_def = parsed_dag.as_ref().map(|(def, _)| def.clone());
-        let (user_msg, run, updated_thread, nodes) = self
+        let (user_msg, first_user, run, updated_thread, nodes) = self
             .store
             .run_write(move |s| {
                 let primary_agent = selections_for_db.first().map(|sel| sel.agent_id.as_str());
-                let user_msg = s.append_message(
-                    &thread_id_for_db,
-                    None,
-                    None,
-                    MessageRole::User,
-                    None,
-                    &prompt_for_db,
-                )?;
+                let (user_msg, first_user) =
+                    s.append_user_prompt(&thread_id_for_db, &prompt_for_db)?;
                 let run = s.create_run(
                     &thread_id_for_db,
                     shape_for_db,
@@ -492,7 +502,7 @@ impl RunEngine {
                     &selections_for_db,
                     parsed_dag.as_ref(),
                 )?;
-                Ok((user_msg, run, updated_thread, nodes))
+                Ok((user_msg, first_user, run, updated_thread, nodes))
             })
             .await
             .map_err(RpcError::from)?;
@@ -559,7 +569,7 @@ impl RunEngine {
             engine.execute_run_task(run_clone, nodes_clone, ctx).await;
         });
 
-        Ok(RunStartResult { run, nodes })
+        Ok((RunStartResult { run, nodes }, first_user))
     }
 
     /// Execute a 1-click mid-write failover continuation from a previously failed run onto
@@ -580,6 +590,7 @@ impl RunEngine {
             prev_run.prompt
         );
         self.start_run(RunStartParams {
+            title_input: None,
             thread_id: prev_run.thread_id,
             prompt: continuation_prompt,
             shape: RunShape::Single,

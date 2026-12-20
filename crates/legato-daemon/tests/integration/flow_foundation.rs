@@ -78,6 +78,7 @@ async fn g6_scoped_bindings_compare_purity_and_discard_lesson()
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "G6 Isolation".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )
@@ -257,6 +258,7 @@ async fn g7_elastic_three_way_patch_apply_and_staging_hunk_mix()
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "G7 Elastic".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )
@@ -455,6 +457,7 @@ async fn d13_three_state_rollback_queue_and_sqlite_workflows()
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Rollback Thread".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )

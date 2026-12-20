@@ -401,7 +401,7 @@ impl RunEngine {
                 }
                 if let Some(ledger) = advance_thread_ledger(
                     &self.store,
-                    Some(&self.small_model),
+                    (!self.uses_mock_only_agents()).then_some(self.small_model.as_ref()),
                     &run_clone.thread_id,
                     &run_clone.id,
                     RunShape::Dag,

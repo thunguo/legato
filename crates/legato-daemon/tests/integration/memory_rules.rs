@@ -235,6 +235,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
             .call(
                 "thread.create",
                 &ThreadCreateParams {
+                    title_is_placeholder: false,
                     workspace_id: ws_a.id.clone(),
                     project_id: None,
                     title: format!("Inject test {agent_id}"),
@@ -246,6 +247,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
             .call(
                 "run.start",
                 &RunStartParams {
+                    title_input: None,
                     thread_id: thr.id.clone(),
                     prompt: "Check workspace setup".to_owned(),
                     shape: RunShape::Single,
@@ -310,6 +312,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_b.id.clone(),
                 project_id: None,
                 title: "Beta isolation test".to_owned(),
@@ -321,6 +324,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thr_b.id.clone(),
                 prompt: "Run tests".to_owned(),
                 shape: RunShape::Single,
@@ -357,6 +361,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_a.id.clone(),
                 project_id: None,
                 title: "Hot resume delta test".to_owned(),
@@ -368,6 +373,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thr_hot.id.clone(),
                 prompt: "Turn 1".to_owned(),
                 shape: RunShape::Single,
@@ -412,6 +418,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thr_hot.id.clone(),
                 prompt: "Turn 2".to_owned(),
                 shape: RunShape::Single,
@@ -455,6 +462,7 @@ async fn memory_p0_workspace_isolation_all_seven_harnesses_undo_and_hot_resume_d
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thr_hot.id.clone(),
                 prompt: "Turn 3".to_owned(),
                 shape: RunShape::Single,
@@ -758,6 +766,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Claude dual doc".to_owned(),
@@ -769,6 +778,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thr_claude.id.clone(),
                 prompt: "Check docs".to_owned(),
                 shape: RunShape::Single,
@@ -804,6 +814,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Codex dedup".to_owned(),
@@ -815,6 +826,7 @@ async fn memory_p1_agents_md_sync_watcher_dual_docs_budget_and_import_scan()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thr_codex.id.clone(),
                 prompt: "Check docs".to_owned(),
                 shape: RunShape::Single,
@@ -1105,6 +1117,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_a.id.clone(),
                 project_id: None,
                 title: "Alpha MCP".to_owned(),
@@ -1116,6 +1129,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_b.id.clone(),
                 project_id: None,
                 title: "Beta MCP".to_owned(),
@@ -1431,6 +1445,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
             .call(
                 "thread.create",
                 &ThreadCreateParams {
+                    title_is_placeholder: false,
                     workspace_id: ws_a.id.clone(),
                     project_id: None,
                     title: format!("No-silent {h}"),
@@ -1442,6 +1457,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
             .call(
                 "run.start",
                 &RunStartParams {
+                    title_input: None,
                     thread_id: t_check.id,
                     prompt: "Which package manager should we use?".to_owned(),
                     shape: RunShape::Single,
@@ -1524,6 +1540,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws_a.id.clone(),
                 project_id: None,
                 title: "After accept".to_owned(),
@@ -1535,6 +1552,7 @@ async fn memory_p3_mcp_remember_recall_no_silent_activation_and_cli_export()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: t_after.id,
                 prompt: "Build the repo".to_owned(),
                 shape: RunShape::Single,

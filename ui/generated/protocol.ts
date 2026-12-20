@@ -68,6 +68,8 @@ export type NodeStatus =
 
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
+export type TitleSource = "placeholder" | "generated" | "manual";
+
 export type VerificationStatus =
   | "pending"
   | "running"
@@ -254,6 +256,7 @@ export interface Thread {
   workspace_id: string;
   project_id: string | null;
   title: string;
+  title_source: TitleSource;
   mode: WorkspaceMode;
   pinned: boolean;
   archived: boolean;
@@ -1619,7 +1622,13 @@ export interface ThreadCreateParams {
   workspace_id: string;
   project_id?: string | null;
   title: string;
+  title_is_placeholder?: boolean;
   mode?: WorkspaceMode;
+}
+
+export interface ThreadRenameParams {
+  thread_id: string;
+  title: string;
 }
 
 export interface ThreadListParams {
@@ -1661,6 +1670,7 @@ export interface ThreadSearchResult {
 export interface RunStartParams {
   thread_id: string;
   prompt: string;
+  title_input?: string;
   shape: RunShape;
   agents?: AgentSelection[];
   isolation_mode?: IsolationMode;
@@ -2807,6 +2817,7 @@ export interface RpcMethodMap {
   "project.create": { params: ProjectCreateParams; result: Project };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };
   "thread.create": { params: ThreadCreateParams; result: Thread };
+  "thread.rename": { params: ThreadRenameParams; result: Thread };
   "thread.get": { params: ThreadGetParams; result: ThreadSnapshot };
   "thread.search": { params: ThreadSearchParams; result: ThreadSearchResult };
   "thread.rollback": { params: ThreadRollbackParams; result: ThreadRollbackResult };

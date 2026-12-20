@@ -19,6 +19,20 @@ pub(crate) fn initialize_schema(conn: &Connection) -> DbResult<()> {
 }
 
 fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
+    // Protect every existing title, including old automatically truncated titles.
+    let needs_title_source: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads'))
+            AND NOT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='title_source')",
+        [],
+        |row| row.get(0),
+    )?;
+    if needs_title_source {
+        conn.execute(
+            "ALTER TABLE threads ADD COLUMN title_source TEXT NOT NULL DEFAULT 'manual'",
+            [],
+        )?;
+    }
+
     // 1. Add nullable `tag` column to `messages` for follow-up Q&A badges without polluting `last_assistant_agent`.
     let has_messages: bool = conn
         .query_row(

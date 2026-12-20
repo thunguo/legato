@@ -5,6 +5,20 @@ import {
   createEmptyRuntimeView,
 } from "../ui/stores/pushReducer.ts";
 
+test("thread_updated replaces the displayed title in place without interrupting a running chat", () => {
+  const thread = { id: "t", title: "你好", title_source: "placeholder", active_run_id: "r" };
+  let state = { ...createEmptyRuntimeView(), activeThreadId: "t", threads: [thread], streamingBuffers: { n: "partial" } };
+  for (const [title, title_source] of [["日常问候", "generated"], ["我的会话", "manual"]]) {
+    state = applyPushEvent(state, { event: "thread_updated", data: { ...thread, title, title_source } });
+    assert.deepEqual(state.threads, [{ ...thread, title, title_source }]);
+    assert.equal(state.activeThreadId, "t");
+    assert.equal(state.streamingBuffers.n, "partial");
+  }
+  const lateRun = { ...thread, title: "日常问候", title_source: "generated", active_run_id: null };
+  state = applyPushEvent(state, { event: "thread_updated", data: lateRun });
+  assert.deepEqual(state.threads, [{ ...lateRun, title: "我的会话", title_source: "manual" }]);
+});
+
 test("pushReducer accumulates live RunDelta chunks and flushes on RunNode completion", () => {
   let state = {
     ...createEmptyRuntimeView(),

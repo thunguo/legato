@@ -74,6 +74,7 @@ async fn m4_1_mixed_signal_extraction_precision_recall_and_secret_redaction()
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Mixed Signal Eval".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )
@@ -246,6 +247,7 @@ async fn m4_2_stale_drift_conflict_100_percent_intercepted_and_replaced()
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Stale Drift Eval".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )
@@ -510,6 +512,7 @@ async fn m4_5_orchestration_habit_learns_after_2_escalations_and_hits_on_3rd_tur
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Habit Learning".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )
@@ -627,6 +630,7 @@ async fn section_10_3_1_discuss_quality_benchmark() -> Result<(), Box<dyn std::e
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Discuss Benchmark".to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )

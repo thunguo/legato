@@ -516,7 +516,6 @@ let cachedTemplates: WorkflowTemplate[] = [];
 let cachedSavedWorkflows: WorkflowRecord[] = [];
 let cachedPatchesByRun = new Map<string, Patch[]>();
 const archivedThreadIds = new Set<string>();
-const renamedTitles = new Map<string, string>();
 const agentCatalogSig = new Map<string, string>();
 const agentCatalogStamp = new Map<string, number>();
 let agentStampSeq = 1;
@@ -1738,7 +1737,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
     const isArchived = th.archived || archivedThreadIds.has(th.id);
     return {
       session: sessionNum(th.id),
-      title: renamedTitles.get(th.id) ?? th.title,
+      title: th.title,
       cwd,
       archived: isArchived ? 1 : 0,
       access: "ask" as const,
@@ -2005,7 +2004,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
 
       current = {
         session: requestedSession,
-        title: renamedTitles.get(snap.thread.id) ?? snap.thread.title,
+        title: snap.thread.title,
         cwd,
         archived: snap.thread.archived || archivedThreadIds.has(snap.thread.id) ? 1 : 0,
         access: "ask" as const,
@@ -2153,6 +2152,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
   if (op === "send") {
     await ensureBootstrapped();
     const text = String(args.text ?? "").trim();
+    const titleInput = typeof args.titleInput === "string" ? args.titleInput.trim() : undefined;
     const reqSession = Number(args.session || 0);
     const cwd = typeof args.cwd === "string" ? args.cwd : null;
     const ws = await resolveWorkspaceByPathOrCreate(cwd);
@@ -2161,7 +2161,8 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     if (!threadUuid) {
       const created = await transport.call("thread.create", {
         workspace_id: ws.id,
-        title: text.slice(0, 36) || "新会话",
+        title: titleInput || "新会话",
+        title_is_placeholder: true,
         mode: cwd ? "engineering" : "calm",
       });
       threadUuid = created.id;
@@ -2219,6 +2220,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     const started = await transport.call("run.start", {
       thread_id: threadUuid,
       prompt: text,
+      title_input: titleInput,
       shape,
       agents,
       isolation_mode: isolation,
@@ -2246,10 +2248,8 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     const sid = Number(args.session || 0);
     const uuid = threadNumToUuid.get(sid);
     const title = String(args.title ?? "").trim();
-    if (uuid && title) {
-      renamedTitles.set(uuid, title);
-      emitPush("structural");
-    }
+    if (!uuid || !title) throw new Error(errorMessage("INVALID_PARAMS"));
+    await transport.call("thread.rename", { thread_id: uuid, title });
     return { ok: true } as unknown as T;
   }
 
@@ -2444,6 +2444,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       const created = await transport.call("thread.create", {
         workspace_id: ws.id,
         title: String(args.name ?? "新会话"),
+        title_is_placeholder: args.name == null,
         mode: path ? "engineering" : "calm",
       });
       return { session: sessionNum(created.id) } as unknown as T;

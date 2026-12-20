@@ -195,11 +195,18 @@ impl RunEngine {
                 }
                 // Advance Layer 1 ThreadLedger cleanly for Single & Workflow commits
                 // (Compare advances ONLY on Adopt/Fuse/Discard; Discuss commits DecisionPacket).
+                let sm_for_ledger = if self.uses_mock_only_agents()
+                    || (changed_files_summary.is_empty() && terminal_output.chars().count() < 280)
+                {
+                    None
+                } else {
+                    Some(self.small_model.as_ref())
+                };
                 if status == RunStatus::Succeeded
                     && matches!(run.shape, RunShape::Single | RunShape::Dag)
                     && let Some(ledger) = advance_thread_ledger(
                         &self.store,
-                        Some(&self.small_model),
+                        sm_for_ledger,
                         &run.thread_id,
                         &run.id,
                         run.shape,

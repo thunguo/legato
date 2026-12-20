@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
 use legato_db::Store;
 use legato_protocol::{
     AgentSelection, DiscussionAddParticipantParams, DiscussionConvergeParams,
@@ -30,28 +33,70 @@ use crate::execution::ledger::{
 };
 use crate::infra::EventPublisher;
 use crate::infra::workflows::{list_workflow_templates, next_cron_run_ms, save_repo_workflow};
+use crate::services::ThreadService;
 
 /// Orchestrates user runs (single/compare/discuss/DAG), handoff continuation, fusion,
 /// and declarative YAML workflow management.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RunService {
     store: Store,
     publisher: EventPublisher,
     run_engine: Arc<RunEngine>,
+    threads: Arc<ThreadService>,
+    title_tasks: Mutex<Option<JoinSet<()>>>,
 }
 
 impl RunService {
     #[must_use]
-    pub fn new(store: Store, publisher: EventPublisher, run_engine: Arc<RunEngine>) -> Self {
+    pub fn new(
+        store: Store,
+        publisher: EventPublisher,
+        run_engine: Arc<RunEngine>,
+        threads: Arc<ThreadService>,
+    ) -> Self {
         Self {
             store,
             publisher,
             run_engine,
+            threads,
+            title_tasks: Mutex::new(Some(JoinSet::new())),
         }
     }
 
-    pub async fn start(&self, params: RunStartParams) -> Result<RunStartResult, RpcError> {
-        self.run_engine.start_run(params).await
+    pub async fn start(&self, mut params: RunStartParams) -> Result<RunStartResult, RpcError> {
+        let input = params.title_input.take();
+        let (result, first_user) = self.run_engine.start_with_first_message(params).await?;
+        if first_user
+            && result.run.shape != RunShape::Dag
+            && result.run.workflow_def_id.is_none()
+            && let Some(input) = input
+            && let Some(tasks) = self.title_tasks.lock().await.as_mut()
+        {
+            while tasks.try_join_next().is_some() {}
+            let threads = Arc::clone(&self.threads);
+            let thread_id = result.run.thread_id.clone();
+            tasks.spawn(async move {
+                threads.auto_generate_title(thread_id, input).await;
+            });
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn stop_title_tasks(&self) {
+        let pending = self.title_tasks.lock().await.take();
+        if let Some(mut tasks) = pending {
+            tasks.shutdown().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_titles(&self) -> Result<(), tokio::task::JoinError> {
+        if let Some(tasks) = self.title_tasks.lock().await.as_mut() {
+            while let Some(done) = tasks.join_next().await {
+                done?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn cancel(&self, run_id: String) -> Result<RunCancelResult, RpcError> {
@@ -179,6 +224,7 @@ impl RunService {
 
         self.run_engine
             .start_run(RunStartParams {
+                title_input: None,
                 thread_id: source_run.thread_id,
                 prompt: dossier,
                 shape: RunShape::Discuss,
@@ -212,6 +258,7 @@ impl RunService {
             .unwrap_or_else(|| source_run.prompt.clone());
         self.run_engine
             .start_run(RunStartParams {
+                title_input: None,
                 thread_id: source_run.thread_id,
                 prompt,
                 shape: RunShape::Single,

@@ -1,4 +1,4 @@
-use legato_protocol::{Message, MessageRole, MessageSearchHit, Thread, WorkspaceMode};
+use legato_protocol::{Message, MessageRole, MessageSearchHit, Thread, TitleSource, WorkspaceMode};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
@@ -13,6 +13,17 @@ impl Store {
         title: &str,
         mode: WorkspaceMode,
     ) -> DbResult<Thread> {
+        self.create_thread_with_source(workspace_id, project_id, title, mode, TitleSource::Manual)
+    }
+
+    pub fn create_thread_with_source(
+        &self,
+        workspace_id: &str,
+        project_id: Option<&str>,
+        title: &str,
+        mode: WorkspaceMode,
+        title_source: TitleSource,
+    ) -> DbResult<Thread> {
         self.with_write(|conn| {
             let now = now_ms();
             let thread = Thread {
@@ -20,6 +31,7 @@ impl Store {
                 workspace_id: workspace_id.to_owned(),
                 project_id: project_id.map(str::to_owned),
                 title: title.to_owned(),
+                title_source,
                 mode,
                 pinned: false,
                 archived: false,
@@ -28,8 +40,8 @@ impl Store {
                 updated_at: now,
             };
             conn.execute(
-                "INSERT INTO threads (id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, ?6, ?7)",
+                "INSERT INTO threads (id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, ?6, ?7, ?8)",
                 params![
                     thread.id,
                     thread.workspace_id,
@@ -38,16 +50,43 @@ impl Store {
                     enum_to_str(&thread.mode)?,
                     thread.created_at,
                     thread.updated_at,
+                    enum_to_str(&thread.title_source)?,
                 ],
             )?;
             Ok(thread)
         })
     }
 
+    /// Compare and update in a single statement. A late AI response must never
+    /// replace a manual title, even when the user kept the exact placeholder text.
+    /// Title changes do not count as new activity in the sidebar.
+    pub fn update_thread_title(
+        &self,
+        thread_id: &str,
+        title: &str,
+        source: TitleSource,
+    ) -> DbResult<Option<Thread>> {
+        if source == TitleSource::Placeholder {
+            return Err(DbError::Invalid("cannot restore a placeholder".into()));
+        }
+        self.with_write(|conn| {
+            Ok(conn
+                .query_row(
+                    "UPDATE threads SET title = ?1, title_source = ?2
+                 WHERE id = ?3 AND (?2 = 'manual' OR title_source = 'placeholder')
+                 RETURNING id, workspace_id, project_id, title, mode, pinned, archived,
+                           active_run_id, created_at, updated_at, title_source",
+                    params![title, enum_to_str(&source)?, thread_id],
+                    map_thread,
+                )
+                .optional()?)
+        })
+    }
+
     pub fn get_thread(&self, thread_id: &str) -> DbResult<Thread> {
         self.with_read(|conn| {
             conn.query_row(
-                "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
                  FROM threads WHERE id = ?1",
                 params![thread_id],
                 map_thread,
@@ -67,7 +106,7 @@ impl Store {
             match (workspace_id, include_archived) {
                 (Some(ws_id), true) => {
                     let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
                          FROM threads WHERE workspace_id = ?1 ORDER BY pinned DESC, updated_at DESC",
                     )?;
                     for row in stmt.query_map(params![ws_id], map_thread)? {
@@ -76,7 +115,7 @@ impl Store {
                 }
                 (Some(ws_id), false) => {
                     let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
                          FROM threads WHERE workspace_id = ?1 AND archived = 0 ORDER BY pinned DESC, updated_at DESC",
                     )?;
                     for row in stmt.query_map(params![ws_id], map_thread)? {
@@ -85,7 +124,7 @@ impl Store {
                 }
                 (None, true) => {
                     let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
                          FROM threads ORDER BY pinned DESC, updated_at DESC",
                     )?;
                     for row in stmt.query_map([], map_thread)? {
@@ -94,7 +133,7 @@ impl Store {
                 }
                 (None, false) => {
                     let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at
+                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
                          FROM threads WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC",
                     )?;
                     for row in stmt.query_map([], map_thread)? {
@@ -144,7 +183,32 @@ impl Store {
         content_md: &str,
         tag: Option<&str>,
     ) -> DbResult<Message> {
-        self.with_write(|conn| {
+        self.insert_message(thread_id, run_id, node_id, role, agent_id, content_md, tag)
+            .map(|(message, _)| message)
+    }
+
+    /// Only the first committed user message may trigger background title generation.
+    pub fn append_user_prompt(&self, thread_id: &str, prompt: &str) -> DbResult<(Message, bool)> {
+        self.insert_message(thread_id, None, None, MessageRole::User, None, prompt, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_message(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        role: MessageRole,
+        agent_id: Option<&str>,
+        content_md: &str,
+        tag: Option<&str>,
+    ) -> DbResult<(Message, bool)> {
+        self.with_write_tx(|conn| {
+            let first_user = role == MessageRole::User && conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND role = 'user')",
+                [thread_id],
+                |row| row.get::<_, bool>(0),
+            )?;
             let now = now_ms();
             let msg = Message {
                 id: new_id("msg"),
@@ -176,7 +240,7 @@ impl Store {
                 "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
                 params![now, thread_id],
             )?;
-            Ok(msg)
+            Ok((msg, first_user))
         })
     }
 
@@ -373,6 +437,7 @@ fn map_thread(row: &Row<'_>) -> rusqlite::Result<Thread> {
         active_run_id: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        title_source: str_to_enum(&row.get::<_, String>(10)?)?,
     })
 }
 

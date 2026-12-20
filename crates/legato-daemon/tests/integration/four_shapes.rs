@@ -66,6 +66,7 @@ async fn setup_workspace_and_thread(
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: title.to_owned(),
+                title_is_placeholder: false,
                 mode: WorkspaceMode::Engineering,
             },
         )

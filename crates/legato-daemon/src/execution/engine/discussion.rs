@@ -857,15 +857,16 @@ impl RunEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
-        if let Ok(parsed) = self
-            .small_model
-            .generate_json::<PacketJson>(
-                "Distill this multi-agent code discussion into JSON: \
-                 {summary_md, consensus[], rejected_pitfalls[], evidence_anchors[], recommended_next_action}. \
-                 Keep concise and strictly grounded.",
-                &format!("Topic: {}\nTranscript:\n{transcript}", room.topic),
-            )
-            .await
+        if !self.uses_mock_only_agents()
+            && let Ok(parsed) = self
+                .small_model
+                .generate_json::<PacketJson>(
+                    "Distill this multi-agent code discussion into JSON: \
+                     {summary_md, consensus[], rejected_pitfalls[], evidence_anchors[], recommended_next_action}. \
+                     Keep concise and strictly grounded.",
+                    &format!("Topic: {}\nTranscript:\n{transcript}", room.topic),
+                )
+                .await
         {
             for r in parsed.evidence_anchors {
                 if !anchors.contains(&r) {

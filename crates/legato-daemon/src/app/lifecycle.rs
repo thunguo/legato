@@ -124,6 +124,7 @@ impl DaemonHandle {
         let _ = self.shutdown_tx.send(true);
         self.state.auth_flow.cancel_all();
         self.state.setup_pty.shutdown_all();
+        self.state.run_service.stop_title_tasks().await;
         self.state.mcp_hub.shutdown_all().await;
         self.tasks.finish_all().await;
         if let Some(gw) = self.gateway.take() {
@@ -225,6 +226,7 @@ pub async fn start_server_with_dispatcher(
         Arc::clone(&state.memory_service),
         state.events_tx.subscribe(),
         shutdown_rx.clone(),
+        config.live_cli_execution,
     ));
 
     {
@@ -270,6 +272,7 @@ fn spawn_memory_background_worker(
     memory_service: Arc<crate::services::MemoryService>,
     mut events_rx: tokio::sync::broadcast::Receiver<(u64, PushEvent)>,
     mut shutdown_rx: watch::Receiver<bool>,
+    use_small_model: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut dreaming_interval = tokio::time::interval(Duration::from_secs(15 * 60));
@@ -284,7 +287,9 @@ fn spawn_memory_background_worker(
                 ev = events_rx.recv() => {
                     match ev {
                         Ok((_seq, PushEvent::ThreadLedgerUpdated(ledger))) => {
-                            let _ = memory_service.extract_from_committed_ledger(&ledger).await;
+                            let _ = memory_service
+                                .extract_from_committed_ledger_with_mode(&ledger, use_small_model)
+                                .await;
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

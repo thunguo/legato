@@ -43,6 +43,7 @@ async fn uds_handshake_streaming_single_compare_discuss_and_search()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id.clone(),
                 project_id: None,
                 title: "Zero-polling push verification".to_owned(),
@@ -55,6 +56,7 @@ async fn uds_handshake_streaming_single_compare_discuss_and_search()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Compare architecture options for daemon push streaming".to_owned(),
                 shape: RunShape::Compare,
@@ -184,6 +186,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "Claude -> Codex Handoff".to_owned(),
@@ -197,6 +200,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Update CI workflow for Rust checks".to_owned(),
                 shape: RunShape::Single,
@@ -232,6 +236,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Add clippy step too".to_owned(),
                 shape: RunShape::Single,
@@ -263,6 +268,7 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Review Claude's CI workflow and fix issue #2".to_owned(),
                 shape: RunShape::Single,
@@ -445,6 +451,7 @@ async fn dag_human_gate_pauses_and_resumes_on_approval() -> Result<(), Box<dyn s
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "DAG Gate Test".to_owned(),
@@ -481,6 +488,7 @@ nodes:
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id,
                 prompt: "Execute DAG with human gate".to_owned(),
                 shape: RunShape::Dag,
@@ -604,6 +612,7 @@ async fn discuss_run_synthesizes_multiple_perspectives() -> Result<(), Box<dyn s
         .call(
             "thread.create",
             &ThreadCreateParams {
+                title_is_placeholder: false,
                 workspace_id: ws.id,
                 project_id: None,
                 title: "Team discussion".to_owned(),
@@ -616,6 +625,7 @@ async fn discuss_run_synthesizes_multiple_perspectives() -> Result<(), Box<dyn s
         .call(
             "run.start",
             &RunStartParams {
+                title_input: None,
                 thread_id: thread.id,
                 prompt: "Brainstorm onboarding copy for everyday users".to_owned(),
                 shape: RunShape::Discuss,

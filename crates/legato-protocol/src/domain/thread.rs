@@ -63,6 +63,16 @@ pub enum MessageRole {
     Tool,
 }
 
+/// Explicit and pre-migration titles are protected from background updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    Placeholder,
+    Generated,
+    #[default]
+    Manual,
+}
+
 /// Core Concept 2: Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct Thread {
@@ -70,6 +80,8 @@ pub struct Thread {
     pub workspace_id: String,
     pub project_id: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub title_source: TitleSource,
     pub mode: WorkspaceMode,
     pub pinned: bool,
     pub archived: bool,

@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS threads (
     workspace_id  TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     project_id    TEXT REFERENCES projects(id) ON DELETE SET NULL,
     title         TEXT NOT NULL,
+    title_source  TEXT NOT NULL DEFAULT 'manual',
     mode          TEXT NOT NULL DEFAULT 'calm',
     pinned        INTEGER NOT NULL DEFAULT 0,
     archived      INTEGER NOT NULL DEFAULT 0,

@@ -16,8 +16,17 @@ pub struct ThreadCreateParams {
     #[serde(default)]
     pub project_id: Option<String>,
     pub title: String,
+    /// Only ordinary chats with a temporary display name opt into auto-titling.
+    #[serde(default)]
+    pub title_is_placeholder: bool,
     #[serde(default)]
     pub mode: WorkspaceMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadRenameParams {
+    pub thread_id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
@@ -74,6 +83,10 @@ pub struct ThreadSearchResult {
 pub struct RunStartParams {
     pub thread_id: String,
     pub prompt: String,
+    /// Original composer text before attachments, references or execution context.
+    /// An absent value must never be replaced with the assembled prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_input: Option<String>,
     pub shape: RunShape,
     #[serde(default)]
     pub agents: Vec<AgentSelection>,
