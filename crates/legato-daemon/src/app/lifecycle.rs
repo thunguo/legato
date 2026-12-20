@@ -221,6 +221,11 @@ pub async fn start_server_with_dispatcher(
     tasks.track_cooperative(tokio::spawn(
         Arc::clone(&state.small_model).monitor(provider_changes, shutdown_rx.clone()),
     ));
+    tasks.track_cooperative(spawn_memory_background_worker(
+        Arc::clone(&state.memory_service),
+        state.events_tx.subscribe(),
+        shutdown_rx.clone(),
+    ));
 
     {
         let st = Arc::clone(&state);
@@ -257,4 +262,43 @@ fn generate_ws_token() -> String {
     let mut bytes = [0u8; 24];
     rand::rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// L4 cooperative background worker subscribing to committed `ThreadLedgerUpdated` events
+/// and periodic Dreaming ticks (strictly enforcing `L1 < L2 < L4` DAG: L1 never calls L2!).
+fn spawn_memory_background_worker(
+    memory_service: Arc<crate::services::MemoryService>,
+    mut events_rx: tokio::sync::broadcast::Receiver<(u64, PushEvent)>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut dreaming_interval = tokio::time::interval(Duration::from_secs(15 * 60));
+        dreaming_interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                ev = events_rx.recv() => {
+                    match ev {
+                        Ok((_seq, PushEvent::ThreadLedgerUpdated(ledger))) => {
+                            let _ = memory_service.extract_from_committed_ledger(&ledger).await;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = dreaming_interval.tick() => {
+                    if memory_service.settings_get().await.is_ok_and(|s| s.dreaming_enabled) {
+                        let _ = memory_service
+                            .run_dreaming(legato_protocol::MemoryRunDreamingParams::default())
+                            .await;
+                    }
+                }
+            }
+        }
+    })
 }

@@ -1,6 +1,9 @@
+pub mod dreaming;
+pub mod extraction;
 pub mod import_export;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use legato_db::Store;
 use legato_protocol::{
@@ -23,6 +26,7 @@ use crate::infra::memory_support::agents_md::{
 use crate::infra::memory_support::ranking::{
     estimate_memory_tokens, rank_active_memories_for_prompt,
 };
+use crate::infra::SmallModel;
 
 use self::import_export::{export_memory_to_cli, scan_import_candidates};
 
@@ -35,12 +39,17 @@ use self::import_export::{export_memory_to_cli, scan_import_candidates};
 pub struct MemoryService {
     store: Store,
     publisher: EventPublisher,
+    small_model: Arc<SmallModel>,
 }
 
 impl MemoryService {
     #[must_use]
-    pub fn new(store: Store, publisher: EventPublisher) -> Self {
-        Self { store, publisher }
+    pub fn new(store: Store, publisher: EventPublisher, small_model: Arc<SmallModel>) -> Self {
+        Self {
+            store,
+            publisher,
+            small_model,
+        }
     }
 
     pub async fn settings_get(&self) -> Result<MemoryAutoSettings, RpcError> {

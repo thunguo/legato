@@ -5,6 +5,7 @@ mod integration {
     mod flow_foundation;
     mod four_shapes;
     mod lifecycle_perf;
+    mod memory_eval;
     mod memory_rules;
     mod patch_workflow;
     mod routing_gateway;

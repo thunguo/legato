@@ -47,7 +47,7 @@ async fn dispatch_inner(
         "run" | "workflow" | "discussion" => run::handle(state, method, params).await,
         "patch" | "git" => patch_git::handle(state, method, params).await,
         "attention" => attention::handle(state, method, params).await,
-        "rule" | "memory" => memory::handle(state, method, params).await,
+        "rule" | "memory" | "intent" => memory::handle(state, method, params).await,
         "agent" | "gateway" | "auto_routing" | "provider" | "routing" | "setup_pty" => {
             orchestration::handle(state, method, params).await
         }

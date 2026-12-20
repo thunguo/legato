@@ -139,7 +139,11 @@ impl AgentAdapter for LocalStreamingAdapter {
             if req.role_label == "DiscussionConflictGate" {
                 // Deterministic conflict gate: interject ONLY when seeing a new initial claim or human constraint
                 // for the first time; return silent `pass` once rebuttal/consensus exists (zero fluff!).
-                let has_rebuttal = req.prompt.contains("Rebuttal") || req.prompt.contains("verified");
+                let has_rebuttal = req.prompt.contains("Rebuttal")
+                    || req.prompt.contains("verified")
+                    || req.prompt.contains("counter-point")
+                    || req.prompt.contains("Disputed")
+                    || req.prompt.contains("[codex]:");
                 let has_human_preempt = req.prompt.contains("[human]:");
                 let should_interject =
                     has_human_preempt || (!has_rebuttal && agent_id == "codex");

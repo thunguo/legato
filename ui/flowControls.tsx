@@ -1,6 +1,8 @@
 import { Badge, Button as ActionButton, Spinner } from "nsh-longbridge";
-import { View, Text, signal, computed } from "nsh";
+import { View, Text, signal, computed, effect, cleanup } from "nsh";
 import type {
+  IntentSuggestion,
+  MemoryItem,
   QueuedThreadMessage,
   RollbackMode,
   RunActivityEvent,
@@ -10,6 +12,10 @@ import { Icon, IconButton, muted, row, text, theme as t } from "./common";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client, type Turn } from "./client";
 import {
+  v2AutoSavedMemories,
+  v2DismissAutoSavedMemory,
+  v2IntentAnalyze,
+  v2MemoryDelete,
   v2QueuedMessagesForThread,
   v2RunActivitiesForRun,
   v2RunEscalateCompare,
@@ -485,6 +491,242 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
           </View>
         </If>
       </View>
+    </If>
+  );
+}
+
+/**
+ * D14 Quiet 1-Line Auto-Memory Micro-Toast:
+ * Appears calmly above the composer whenever a low-risk memory was auto-remembered in the
+ * background (`auto_active`), with 1-click Undo or Inspect in Rules & Memory.
+ */
+export function AutoMemoryToast(p: { c: Client }) {
+  const { c } = p;
+  const undoing = signal("");
+
+  const latest = computed<MemoryItem | null>(() => {
+    c.flowRevision();
+    c.data();
+    const list = v2AutoSavedMemories();
+    return list.length > 0 ? list[0] : null;
+  });
+
+  async function undoMemory(item: MemoryItem) {
+    if (undoing()) return;
+    undoing.set(item.id);
+    try {
+      await v2MemoryDelete(item.id);
+      v2DismissAutoSavedMemory(item.id);
+      c.flowRevision.update((n) => n + 1);
+    } finally {
+      undoing.set("");
+    }
+  }
+
+  return (
+    <If when={latest()}>
+      {(mem) => (
+        <View
+          testID="auto-memory-toast"
+          style={{
+            ...row,
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderRadius: radii.field,
+            borderWidth: 1,
+            borderColor: t().line,
+            backgroundColor: t().fill,
+            alignItems: "center",
+          }}
+        >
+          <Icon name="layers" size={12} color={t().primary} />
+          <Text style={{ ...text(12, 480, t().ink), flex: 1, numberOfLines: 1 }}>
+            {tr(`已记住：${mem().content_md}`, `Remembered: ${mem().content_md}`)}
+          </Text>
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="auto-memory-undo"
+            disabled={undoing() === mem().id}
+            onPress={() => void undoMemory(mem())}
+          >
+            <Text style={text(11.5, 520, t().primary)}>{tr("撤销", "Undo")}</Text>
+          </ActionButton>
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="auto-memory-inspect"
+            onPress={() => {
+              c.memoryFocusId.set(mem().id);
+              c.openSettings("记忆");
+              v2DismissAutoSavedMemory(mem().id);
+            }}
+          >
+            <Text style={muted(11.5)}>{tr("查看", "View")}</Text>
+          </ActionButton>
+          <IconButton
+            id="auto-memory-dismiss"
+            icon="x"
+            size={11}
+            label={tr("关闭", "Dismiss")}
+            action={() => {
+              v2DismissAutoSavedMemory(mem().id);
+              c.flowRevision.update((n) => n + 1);
+            }}
+          />
+        </View>
+      )}
+    </If>
+  );
+}
+
+/**
+ * D1 Ultra-Light 1-Line Inline Shape Suggestion Bar:
+ * Powered by `intent.analyze` (natural language + personal `orchestration_pref` habits).
+ * Zero modal popups and zero silent 3x token fan-out: user chooses with 1 click or stays Single.
+ */
+export function IntentShapeBar(p: { c: Client }) {
+  const { c } = p;
+  const suggestion = signal<IntentSuggestion | null>(null);
+  const dismissedPrompt = signal("");
+  const running = signal(false);
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let reqSeq = 0;
+
+  effect(() => {
+    const draft = c.draft().trim();
+    const tid = v2ThreadUuidForSession(c.sid());
+    const busy = c.busy();
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!tid || busy || draft.length < 6 || draft.startsWith("#") || draft.startsWith("/")) {
+      queueMicrotask(() => suggestion.set(null));
+      return;
+    }
+    if (dismissedPrompt() === draft) return;
+
+    const mySeq = ++reqSeq;
+    const lastTurn = c.current()?.turns.at(-1);
+    const currentAgent = lastTurn?.harness || c.agents()[0] || "claude";
+    timer = setTimeout(() => {
+      void v2IntentAnalyze({
+        thread_id: tid,
+        prompt: draft,
+        current_agent_id: currentAgent,
+      })
+        .then((res) => {
+          if (mySeq !== reqSeq) return;
+          if (res.suggestion && dismissedPrompt() !== draft) {
+            suggestion.set(res.suggestion);
+          } else {
+            suggestion.set(null);
+          }
+        })
+        .catch(() => {
+          if (mySeq === reqSeq) suggestion.set(null);
+        });
+    }, 350);
+  });
+  cleanup(() => {
+    if (timer) clearTimeout(timer);
+  });
+
+  async function acceptSuggestion(sug: IntentSuggestion) {
+    const tid = v2ThreadUuidForSession(c.sid());
+    const draft = c.draft().trim();
+    if (!tid || !draft || running()) return;
+    running.set(true);
+    try {
+      if (sug.suggested_shape === "dag") {
+        const draftPlan =
+          sug.plan_draft ??
+          (await v2WorkflowPlanFromPrompt({
+            thread_id: tid,
+            prompt: draft,
+          }));
+        c.activeLivingPlan.set(draftPlan);
+        c.draft.set("");
+        suggestion.set(null);
+        return;
+      }
+      const started = await v2RunStart({
+        thread_id: tid,
+        prompt: draft,
+        shape: sug.suggested_shape,
+        agents: sug.agents,
+        isolation_mode: sug.suggested_shape === "discuss" ? "read_only" : "worktree_cow",
+        auto_verify: sug.suggested_shape === "compare",
+      });
+      c.draft.set("");
+      suggestion.set(null);
+      c.flowRevision.update((n) => n + 1);
+      if (sug.suggested_shape === "compare" && started?.run?.id) {
+        c.openComparePanel(started.run.id);
+      }
+      c.refresh(true);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      running.set(false);
+    }
+  }
+
+  const shapeBadge = (shape: IntentSuggestion["suggested_shape"]) =>
+    shape === "discuss"
+      ? tr("多模型讨论", "Discuss")
+      : shape === "compare"
+        ? tr("并行对比", "Compare")
+        : tr("多步工作流", "Workflow");
+
+  return (
+    <If when={suggestion()}>
+      {(sug) => (
+        <View
+          testID="intent-shape-bar"
+          style={{
+            ...row,
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderRadius: radii.field,
+            borderWidth: 1,
+            borderColor: t().primary + "44",
+            backgroundColor: t().fill,
+            alignItems: "center",
+          }}
+        >
+          <Badge variant="secondary">{shapeBadge(sug().suggested_shape)}</Badge>
+          <Text style={{ ...text(12, 480, t().ink), flex: 1, numberOfLines: 1 }}>
+            {sug().reason}
+          </Text>
+          <ActionButton
+            variant="outline"
+            size="xs"
+            testID="intent-shape-accept"
+            disabled={running()}
+            onPress={() => void acceptSuggestion(sug())}
+          >
+            <Text style={text(11.5, 540, t().primary)}>
+              {tr("按此形态执行", "Run this way")}
+            </Text>
+          </ActionButton>
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="intent-shape-dismiss"
+            onPress={() => {
+              dismissedPrompt.set(c.draft().trim());
+              suggestion.set(null);
+            }}
+          >
+            <Text style={muted(11.5)}>{tr("保持单模型", "Stay Single")}</Text>
+          </ActionButton>
+        </View>
+      )}
     </If>
   );
 }

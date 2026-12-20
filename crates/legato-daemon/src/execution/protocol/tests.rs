@@ -236,6 +236,7 @@ else:
         binding_override: None,
         attention_ctx: None,
         mcp_injection: None,
+        disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
     let out = run_bidirectional(&mock, CliDialect::ClaudeCode, None, &req, &ctx, &tx, None).await?;
@@ -392,6 +393,7 @@ for line in sys.stdin:
         binding_override: None,
         attention_ctx: None,
         mcp_injection: None,
+        disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
 
@@ -561,6 +563,7 @@ for line in sys.stdin:
             }),
             attention_ctx: None,
             mcp_injection: None,
+            disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
 
@@ -674,6 +677,7 @@ print(json.dumps({"type":"agent_settled"}), flush=True)
         binding_override: None,
         attention_ctx: None,
         mcp_injection: None,
+        disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
 
@@ -1413,6 +1417,7 @@ async fn live_all_seven_clis_permission_and_isolation_probe()
                 }),
                 attention_ctx: None,
                 mcp_injection: None,
+                disable_claude_auto_memory: false,
             };
             let (tx, _rx) = mpsc::unbounded_channel();
             let out = tokio::time::timeout(
@@ -1474,6 +1479,7 @@ async fn live_all_seven_clis_permission_and_isolation_probe()
         }),
         attention_ctx: None,
         mcp_injection: None,
+        disable_claude_auto_memory: false,
     };
     let (tx_pi, _rx_pi) = mpsc::unbounded_channel();
     let out_pi = tokio::time::timeout(

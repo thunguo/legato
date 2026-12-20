@@ -335,6 +335,7 @@ impl RunEngine {
                 binding_override: Some(slot.binding.clone()),
                 attention_ctx: None,
                 mcp_injection: None,
+                disable_claude_auto_memory: false,
             };
             match tokio::time::timeout(Duration::from_secs(45), adapter.run_streaming(req, tx))
                 .await

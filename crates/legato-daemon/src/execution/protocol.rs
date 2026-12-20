@@ -83,6 +83,9 @@ pub fn prepare_bridge_env(
     if let Some(fake_home) = user_home_override {
         env.push(("HOME".to_owned(), fake_home.display().to_string()));
     }
+    if req.agent_id == "claude" && req.disable_claude_auto_memory {
+        env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned()));
+    }
 
     if let Some(gw) = gateway {
         let effective_binding = req

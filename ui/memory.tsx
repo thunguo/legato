@@ -5,6 +5,7 @@ import {
   FieldLabel,
   Input,
   Select,
+  Switch,
   Tabs,
   TabsList,
   TabsTrigger,
@@ -25,6 +26,8 @@ import { type Client, type Scope, nameOf, folderName } from "./client";
 import { tr } from "./i18n/index.ts";
 import { Icon, IconButton, Button, motion, muted, text, row, theme as t } from "./common";
 import type {
+  ClaudeNativeMemoryMode,
+  MemoryAutoSettings,
   MemoryImportCandidate,
   MemoryItem,
   MemoryKind,
@@ -42,6 +45,9 @@ import {
   v2MemoryImportScan,
   v2MemoryList,
   v2MemoryPreviewInjection,
+  v2MemoryRunDreaming,
+  v2MemorySettingsGet,
+  v2MemorySettingsSet,
   v2MemoryUndo,
   v2MemoryUpsert,
   v2ThreadUuidForSession,
@@ -95,6 +101,9 @@ function sourceCaption(item: MemoryItem): string {
   }
   if (s.kind === "correction") {
     return tr("来自对话纠正", "From correction");
+  }
+  if (s.kind === "auto_extracted") {
+    return tr("后台自动提炼", "Auto-extracted");
   }
   return "";
 }
@@ -481,6 +490,12 @@ function MemoryRow(p: {
     }
     const src = sourceCaption(p.item);
     if (src) parts.push(src);
+    if (p.item.category === "orchestration_pref") {
+      parts.push(tr("编排习惯", "Orchestration habit"));
+    }
+    if (p.item.freshness_state === "stale_suspect") {
+      parts.push(tr("代码锚点变更 · 建议复核", "Code anchor changed · review"));
+    }
     parts.push(formatRelativeTime(p.item.last_used_at));
     return parts.join(" · ");
   });
@@ -1010,6 +1025,55 @@ function UnifiedMemoryView(p: Props) {
   const candidates = signal<MemoryImportCandidate[]>([]);
   const undoBanner = signal<{ id: string; preview: string } | null>(null);
   const notice = signal("");
+  const autoSettings = signal<MemoryAutoSettings>({
+    auto_extract_enabled: true,
+    strict_confirm_all: false,
+    claude_native_mode: "coexist_dedup",
+    dreaming_enabled: true,
+  });
+  const dreamingBusy = signal(false);
+  const showAutoConfig = signal(false);
+
+  async function loadAutoSettings() {
+    try {
+      const cfg = await v2MemorySettingsGet();
+      autoSettings.set(cfg);
+    } catch {
+      // Keep defaults on transient error
+    }
+  }
+
+  async function updateAutoSettings(patch: Partial<MemoryAutoSettings>) {
+    const next: MemoryAutoSettings = { ...autoSettings(), ...patch };
+    autoSettings.set(next);
+    try {
+      const saved = await v2MemorySettingsSet(next);
+      autoSettings.set(saved);
+    } catch {
+      void loadAutoSettings();
+    }
+  }
+
+  async function triggerDreaming() {
+    if (dreamingBusy()) return;
+    dreamingBusy.set(true);
+    try {
+      const rep = await v2MemoryRunDreaming(selectedWsId() ?? undefined);
+      notice.set(
+        tr(
+          `记忆整理完成：合并 ${rep.merged_count} 条 · 锚点过期标疑 ${rep.stale_flagged_count} 条 · 衰减归档 ${rep.decayed_archived_count} 条`,
+          `Dreaming done: merged ${rep.merged_count} · stale anchors ${rep.stale_flagged_count} · decayed ${rep.decayed_archived_count}`,
+        ),
+      );
+      void reload();
+    } catch (e) {
+      notice.set((e as Error).message || tr("整理失败", "Dreaming failed"));
+    } finally {
+      dreamingBusy.set(false);
+    }
+  }
+
+  void loadAutoSettings();
 
   let loadSeq = 0;
 
@@ -1086,6 +1150,7 @@ function UnifiedMemoryView(p: Props) {
   const activeItems = computed(() => items().filter((i) => i.state === "active"));
 
   const isStale = (item: MemoryItem) =>
+    item.freshness_state === "stale_suspect" ||
     now() - (item.last_used_at ?? item.created_at) > STALE_DAYS_MS;
 
   const freshRules = computed(() =>
@@ -1219,6 +1284,12 @@ function UnifiedMemoryView(p: Props) {
                 <PageHeading title={tr("规则与记忆", "Rules & Memory")} />
               </View>
               <Quiet
+                id="memory-auto-config-toggle"
+                icon="sliders_horizontal"
+                label={tr("自动提炼", "Auto-Memory")}
+                action={() => showAutoConfig.update((v) => !v)}
+              />
+              <Quiet
                 id="memory-export-open"
                 icon="external_link"
                 label={tr("导出", "Export")}
@@ -1239,6 +1310,101 @@ function UnifiedMemoryView(p: Props) {
               )}
             </Text>
           </View>
+
+          {/* Collapsible Golden Gate Auto-Memory, Claude Native Coexistence & Dreaming Controls (D14) */}
+          <If when={showAutoConfig()}>
+            <View
+              testID="memory-auto-settings-panel"
+              style={{
+                gap: 14,
+                paddingVertical: 14,
+                borderTopWidth: 1,
+                borderBottomWidth: 1,
+                borderColor: t().line,
+              }}
+            >
+              <View style={{ ...row, gap: 14, alignItems: "center" }}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={text(13, 540, t().ink)}>
+                    {tr("后台自动提炼记忆", "Background Auto-Memory Extraction")}
+                  </Text>
+                  <Text style={muted(11.5)}>
+                    {tr(
+                      "由内部小模型在已定案结论后自动提炼，低风险静默生效并可撤销，冲突或硬规则始终先确认。",
+                      "Uses SmallModel on committed outcomes only; low-risk items auto-save with undo, conflicts/rules always ask first.",
+                    )}
+                  </Text>
+                </View>
+                <Switch
+                  testID="memory-auto-extract-switch"
+                  checked={autoSettings().auto_extract_enabled}
+                  accessibilityLabel={tr("后台自动提炼记忆", "Background Auto-Memory Extraction")}
+                  onChange={(e) => void updateAutoSettings({ auto_extract_enabled: e.checked })}
+                />
+              </View>
+
+              <View style={{ ...row, gap: 14, alignItems: "center" }}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={text(13, 540, t().ink)}>
+                    {tr("严格模式（全部先确认）", "Strict Mode (Confirm Everything)")}
+                  </Text>
+                  <Text style={muted(11.5)}>
+                    {tr(
+                      "开启后，所有自动提炼条目都进入「待确认」列表，必须点一下才生效。",
+                      "When enabled, every extracted memory waits in Pending Review until confirmed.",
+                    )}
+                  </Text>
+                </View>
+                <Switch
+                  testID="memory-strict-confirm-switch"
+                  checked={autoSettings().strict_confirm_all}
+                  accessibilityLabel={tr("严格模式", "Strict Mode")}
+                  onChange={(e) => void updateAutoSettings({ strict_confirm_all: e.checked })}
+                />
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
+                <Field style={{ flex: 1, minWidth: 220 }}>
+                  <FieldLabel>
+                    <Text>{tr("Claude 原生记忆协同", "Claude Native Memory Mode")}</Text>
+                  </FieldLabel>
+                  <Select
+                    size="md"
+                    triggerTestID="memory-claude-native-mode"
+                    style={{ width: "100%" }}
+                    value={autoSettings().claude_native_mode}
+                    items={[
+                      {
+                        value: "coexist_dedup",
+                        title: tr("共存去重（只读比对 MEMORY.md）", "Coexist & Dedup (read-only MEMORY.md)"),
+                      },
+                      {
+                        value: "strict_disable",
+                        title: tr("严格禁用原生（按进程注入隔离）", "Strict Legato-only (per-process env)"),
+                      },
+                    ]}
+                    onChange={(e) => {
+                      const val = String(e.value ?? "coexist_dedup") as ClaudeNativeMemoryMode;
+                      void updateAutoSettings({ claude_native_mode: val });
+                    }}
+                  />
+                </Field>
+                <ActionButton
+                  variant="outline"
+                  size="md"
+                  testID="memory-run-dreaming"
+                  disabled={dreamingBusy()}
+                  onPress={() => void triggerDreaming()}
+                >
+                  <Text style={text(12.5, 520, t().ink)}>
+                    {dreamingBusy()
+                      ? tr("整理中…", "Dreaming…")
+                      : tr("立即整理保鲜 (Dreaming)", "Run Dreaming Now")}
+                  </Text>
+                </ActionButton>
+              </View>
+            </View>
+          </If>
 
           {/* Restrained First-Run Import Strip (matching Skills & MCP) */}
           <If when={showImportStrip()}>

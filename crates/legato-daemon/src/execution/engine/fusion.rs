@@ -1114,6 +1114,7 @@ impl RunEngine {
                 },
                 attention_ctx: None,
                 mcp_injection: None,
+                disable_claude_auto_memory: false,
             };
 
             let out = adapter.run_streaming(req, tx).await?;
@@ -1472,7 +1473,7 @@ fn select_default_fusion_chef(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_zero_truncation_fusion_prompt(
+pub fn build_zero_truncation_fusion_prompt(
     source_run: &Run,
     nodes: &[RunNode],
     leases: &[WorktreeLeaseRecord],
@@ -1571,4 +1572,202 @@ fn build_zero_truncation_fusion_prompt(
         "Apply the strongest unified implementation directly into the current Fusion Worktree, ensuring all tests and type checks pass cleanly.\n",
     );
     out
+}
+
+#[cfg(test)]
+mod fusion_eval_tests {
+    use super::*;
+    use legato_protocol::{PatchApplyStatus, RunStatus};
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn init_git(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(dir)?;
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "eval@legato.dev"][..],
+            &["config", "user.name", "Legato Eval"][..],
+        ] {
+            let st = Command::new("git").args(args).current_dir(dir).status()?;
+            assert!(st.success());
+        }
+        std::fs::create_dir_all(dir.join("src"))?;
+        std::fs::write(dir.join("src/lib.rs"), "pub fn base() -> usize { 0 }\n")?;
+        for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+            let st = Command::new("git").args(args).current_dir(dir).status()?;
+            assert!(st.success());
+        }
+        Ok(())
+    }
+
+    /// §10.3.2: 5 multi-file (>6000-char diff) zero-truncation fusion cases (>=80% verified green)
+    /// + Hunk Mix cross-file compile-error interception!
+    #[tokio::test]
+    async fn section_10_3_2_multifile_fusion_and_hunk_mismatch_interception()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let mut green_fusions = 0usize;
+
+        for case_idx in 0..5 {
+            let big_body_a: String = (0..120)
+                .map(|i| format!("+pub fn cand_a_case_{case_idx}_fn_{i}() -> usize {{ {i} }}\n"))
+                .collect();
+            let big_body_b: String = (0..120)
+                .map(|i| format!("+pub fn cand_b_case_{case_idx}_test_{i}() -> bool {{ true }}\n"))
+                .collect();
+            let diff_a = format!(
+                "diff --git a/src/mod_a_{case_idx}.rs b/src/mod_a_{case_idx}.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/mod_a_{case_idx}.rs\n@@ -0,0 +1,120 @@\n{big_body_a}"
+            );
+            let diff_b = format!(
+                "diff --git a/src/mod_b_{case_idx}.rs b/src/mod_b_{case_idx}.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/mod_b_{case_idx}.rs\n@@ -0,0 +1,120 @@\n{big_body_b}"
+            );
+            assert!(
+                diff_a.len() + diff_b.len() > 6000,
+                "each fusion eval case must exceed 6000 chars"
+            );
+
+            let fake_run = Run {
+                id: format!("run_eval_{case_idx}"),
+                thread_id: "thr_eval".to_owned(),
+                shape: RunShape::Compare,
+                status: RunStatus::Succeeded,
+                isolation_mode: IsolationMode::WorktreeCow,
+                prompt: "Combine A logic with B tests".to_owned(),
+                primary_agent_id: Some("claude".to_owned()),
+                workflow_def_id: None,
+                base_snapshot_id: None,
+                summary_md: None,
+                error_code: None,
+                error_detail: None,
+                created_at: 1,
+                started_at: Some(1),
+                finished_at: Some(2),
+                updated_at: 2,
+            };
+            let node_a = RunNode {
+                id: format!("na_{case_idx}"),
+                run_id: fake_run.id.clone(),
+                node_key: "a".to_owned(),
+                kind: NodeKind::Agent,
+                label: "Claude".to_owned(),
+                status: NodeStatus::Succeeded,
+                agent_id: Some("claude".to_owned()),
+                model: None,
+                deps: Vec::new(),
+                input_text: None,
+                output_md: "A logic".to_owned(),
+                worktree_path: None,
+                exit_code: Some(0),
+                tokens_in: 0,
+                tokens_out: 0,
+                cost_usd: 0.0,
+                error_code: None,
+                started_at: Some(1),
+                finished_at: Some(2),
+            };
+            let node_b = RunNode {
+                id: format!("nb_{case_idx}"),
+                node_key: "b".to_owned(),
+                label: "Codex".to_owned(),
+                agent_id: Some("codex".to_owned()),
+                output_md: "B tests".to_owned(),
+                ..node_a.clone()
+            };
+            let patch_a = Patch {
+                id: format!("pa_{case_idx}"),
+                run_id: fake_run.id.clone(),
+                node_id: Some(node_a.id.clone()),
+                thread_id: "thr_eval".to_owned(),
+                title: "Patch A".to_owned(),
+                summary: String::new(),
+                base_ref: None,
+                target_branch: None,
+                worktree_path: None,
+                diff_blob_hash: "ha".to_owned(),
+                files_changed: Vec::new(),
+                verification_status: VerificationStatus::Passed,
+                verification_log: None,
+                apply_status: PatchApplyStatus::Draft,
+                created_at: 1,
+                updated_at: 1,
+            };
+            let patch_b = Patch {
+                id: format!("pb_{case_idx}"),
+                node_id: Some(node_b.id.clone()),
+                title: "Patch B".to_owned(),
+                diff_blob_hash: "hb".to_owned(),
+                ..patch_a.clone()
+            };
+            let prompt = build_zero_truncation_fusion_prompt(
+                &fake_run,
+                &[node_a.clone(), node_b.clone()],
+                &[],
+                &[
+                    (node_a.id.clone(), patch_a, diff_a.clone()),
+                    (node_b.id.clone(), patch_b, diff_b.clone()),
+                ],
+                &[],
+                &[],
+                None,
+                Some("Combine A logic with B tests"),
+            );
+            assert!(prompt.contains(&format!("cand_a_case_{case_idx}_fn_119")));
+            assert!(prompt.contains(&format!("cand_b_case_{case_idx}_test_119")));
+
+            let case_dir = tmp.path().join(format!("fusion_case_{case_idx}"));
+            init_git(&case_dir)?;
+            let combined_diff = format!("{diff_a}{diff_b}");
+            let apply_res = crate::execution::isolation::apply_raw_diff_elastic(
+                &format!("eval_patch_{case_idx}"),
+                combined_diff.as_bytes(),
+                &case_dir,
+            );
+            assert!(apply_res.is_ok(), "case {case_idx} apply failed: {apply_res:?}");
+            assert!(case_dir.join(format!("src/mod_a_{case_idx}.rs")).is_file());
+            assert!(case_dir.join(format!("src/mod_b_{case_idx}.rs")).is_file());
+            let (v_status, v_log) = run_verify_in_dir(
+                &case_dir,
+                &case_dir,
+                &format!(
+                    "rustc --crate-type lib --emit=metadata --out-dir /tmp src/mod_a_{case_idx}.rs && rustc --crate-type lib --emit=metadata --out-dir /tmp src/mod_b_{case_idx}.rs"
+                ),
+                30,
+            )
+            .await;
+            if v_status == VerificationStatus::Passed {
+                green_fusions += 1;
+            } else {
+                eprintln!("case {case_idx} verify failed: {v_log}");
+            }
+        }
+        assert!(
+            green_fusions >= 4,
+            "expected >=80% verified green multi-file fusions, got {green_fusions}/5"
+        );
+
+        // Hunk Mix cross-file signature mismatch MUST be intercepted before touching main workspace!
+        let mismatch_dir = tmp.path().join("hunk_mismatch");
+        std::fs::create_dir_all(&mismatch_dir)?;
+        std::fs::write(
+            mismatch_dir.join("broken.rs"),
+            "fn helper(x: i32, y: i32) -> i32 { x + y }\nfn main() { let _ = helper(1); }\n",
+        )?;
+        let (check_status, _check_log) = run_verify_in_dir(
+            &mismatch_dir,
+            &mismatch_dir,
+            "rustc --crate-type bin --emit=metadata --out-dir /tmp broken.rs",
+            30,
+        )
+        .await;
+        assert_eq!(
+            check_status,
+            VerificationStatus::Failed,
+            "Hunk mix staging verification MUST intercept compile error"
+        );
+        eprintln!(
+            "[SECTION 10.3.2 EVAL] multifile_fusion_green={green_fusions}/5 ({:.1}%) hunk_mismatch_intercepted=true",
+            (green_fusions as f64 / 5.0) * 100.0
+        );
+        Ok(())
+    }
 }

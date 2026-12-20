@@ -998,6 +998,7 @@ impl RunEngine {
                 steer_rx: None,
             }),
             mcp_injection: None,
+            disable_claude_auto_memory: false,
         };
 
         let out = adapter.run_streaming(req, tx).await?;

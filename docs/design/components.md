@@ -664,9 +664,11 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [LiveActivityStrip](../../ui/flowControls.tsx#L27) | Button、Spinner | Icon | 聚合折叠实时活动流与 D11 沙盒自动放行一键切换 |
-| [SilentQueueBar](../../ui/flowControls.tsx#L162) | Badge、Button | Icon、IconButton | D7 静默排队消息条与「改为立即引导」/移除 |
-| [TurnEscalationBar](../../ui/flowControls.tsx#L261) | Button | Icon | D2 回合底部升级三连（找人挑刺/另写一版/拆步执行）与 D13 三态回滚菜单 |
+| [LiveActivityStrip](../../ui/flowControls.tsx#L30) | Button、Spinner | Icon | 聚合折叠实时活动流与 D11 沙盒自动放行一键切换 |
+| [SilentQueueBar](../../ui/flowControls.tsx#L167) | Badge、Button | Icon、IconButton | D7 静默排队消息条与「改为立即引导」/移除 |
+| [TurnEscalationBar](../../ui/flowControls.tsx#L273) | Button | Icon | D2 回合底部升级三连（找人挑刺/另写一版/拆步执行）与 D13 三态回滚菜单 |
+| [AutoMemoryToast](../../ui/flowControls.tsx#L497) | Button | Icon、IconButton | D14 后台静默记住微提示条（1 键撤销 / 查看记忆） |
+| [IntentShapeBar](../../ui/flowControls.tsx#L583) | Badge、Button | 主题排版与布局 | D1 极轻 1 行内联形态建议条（自然语言 + 个人编排习惯记忆） |
 
 ## [ui/livingPlan.tsx](../../ui/livingPlan.tsx)
 

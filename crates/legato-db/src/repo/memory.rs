@@ -525,6 +525,23 @@ impl Store {
         })
     }
 
+    /// Transition a memory item to `suggested` (`pending_confirm`) so it cannot take effect until confirmed.
+    pub fn mark_memory_suggested(&self, memory_id: &str) -> DbResult<MemoryItem> {
+        let now = now_ms();
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE memory_items
+                 SET state = 'suggested', auto_mode = 'pending_confirm', updated_at = ?1
+                 WHERE id = ?2",
+                params![now, memory_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("memory_item {memory_id}")));
+            }
+            get_memory_item_conn(conn, memory_id)
+        })
+    }
+
     /// Update freshness state (used by async Dreaming: `stale_suspect`, `decayed_archived`, `fresh`).
     pub fn update_memory_freshness(
         &self,

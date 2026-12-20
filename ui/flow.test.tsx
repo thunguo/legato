@@ -208,15 +208,15 @@ function createFourShapeMockDaemon() {
   const artifacts: NodeArtifact[] = [];
 
   const ok = (data: unknown) => JSON.stringify({ ok: true, data });
-  let pushedActivity = false;
+  let pushedSeq = 0;
 
   const modules = {
     "legato-native": {
       "Daemon.subscribe": () => ok({ subscription_id: "sub_flow" }),
       "Daemon.unsubscribe": () => ok({ ok: true }),
       "Daemon.nextEvent": () => {
-        if (!pushedActivity) {
-          pushedActivity = true;
+        if (pushedSeq === 0) {
+          pushedSeq = 1;
           return ok({
             closed: false,
             seq: 1,
@@ -238,6 +238,44 @@ function createFourShapeMockDaemon() {
                 additions: null,
                 deletions: null,
                 created_at: now - 22_000,
+              },
+            },
+          });
+        }
+        if (pushedSeq === 1) {
+          pushedSeq = 2;
+          return ok({
+            closed: false,
+            seq: 2,
+            push: {
+              event: "memory_auto_saved",
+              data: {
+                id: "mem_auto_1",
+                scope: "personal",
+                workspace_id: null,
+                kind: "memory",
+                storage: "local",
+                state: "active",
+                content_md: "重构核心架构前默认开启多模型讨论室",
+                source: {
+                  kind: "auto_extracted",
+                  run_id: "run_single",
+                  thread_id: "thr_flow",
+                  shape: "single",
+                },
+                category: "orchestration_pref",
+                path_globs: [],
+                anchor_files: [],
+                freshness_state: "fresh",
+                auto_mode: "auto_active",
+                confidence: 0.9,
+                supersedes_memory_id: null,
+                tags: ["discuss", "architecture"],
+                last_used_at: null,
+                use_count: 0,
+                rev: 1,
+                created_at: now - 1_000,
+                updated_at: now - 1_000,
               },
             },
           });
@@ -687,6 +725,42 @@ function createFourShapeMockDaemon() {
             return ok({ items: [], actionable_count: 0, unread_activity_count: 0, latest_seq: 1 });
           case "memory.list":
             return ok({ items: [], global_rev: 1, rules_tokens_est: 0, rules_over_budget: false });
+          case "memory.delete":
+            return ok({ deleted: true, item: null });
+          case "memory.settings_get":
+            return ok({
+              auto_extract_enabled: true,
+              strict_confirm_all: false,
+              claude_native_mode: "coexist_dedup",
+              dreaming_enabled: true,
+            });
+          case "memory.settings_set":
+            return ok(params);
+          case "memory.run_dreaming":
+            return ok({
+              merged_count: 1,
+              stale_flagged_count: 1,
+              decayed_archived_count: 0,
+              pending_confirm_count: 0,
+              ran_at: Date.now(),
+            });
+          case "intent.analyze":
+            if (String(params.prompt || "").includes("架构")) {
+              return ok({
+                suggestion: {
+                  suggested_shape: "discuss",
+                  confidence: 0.9,
+                  reason: "依据你的习惯「重构核心架构前默认开启多模型讨论室」推荐此形态",
+                  agents: [
+                    { agent_id: "claude", role_tag: "Lead" },
+                    { agent_id: "codex", role_tag: "Peer" },
+                  ],
+                  habit_memory_id: "mem_auto_1",
+                  plan_draft: null,
+                },
+              });
+            }
+            return ok({ suggestion: null });
           case "workflow.list":
             return ok({ workflows: [] });
           case "workflow.templates":
@@ -805,4 +879,29 @@ test("M3 Four-Shape Natural-Flow UI: Discuss 2A Room, Compare Matrix/Fusion, Liv
         c.params.apply_immediately === true,
     ),
   );
+
+  // 6. D14 Quiet Auto-Memory Toast + 1-click Undo
+  await app.waitFor("id:auto-memory-toast");
+  await app.press("id:auto-memory-undo");
+  await app.waitUntil(() =>
+    mock.calls.some((c) => c.method === "memory.delete" && c.params.id === "mem_auto_1"),
+  );
+
+  // 7. D1 Inline Intent Shape Bar triggered by personal orchestration_pref habit
+  await app.type("id:composer", "帮我重新设计权限校验模块架构");
+  await app.waitFor("id:intent-shape-bar");
+  await app.press("id:intent-shape-accept");
+  await app.waitUntil(() =>
+    mock.calls.some((c) => c.method === "run.start" && c.params.shape === "discuss"),
+  );
+
+  // 8. Rules & Memory Auto-Memory & Dreaming controls
+  await app.press("规则与记忆");
+  await app.waitFor("id:memory-auto-config-toggle");
+  await app.press("id:memory-auto-config-toggle");
+  await app.waitFor("id:memory-auto-settings-panel");
+  await app.press("id:memory-strict-confirm-switch");
+  await app.waitUntil(() => mock.calls.some((c) => c.method === "memory.settings_set"));
+  await app.press("id:memory-run-dreaming");
+  await app.waitUntil(() => mock.calls.some((c) => c.method === "memory.run_dreaming"));
 }, 30000);

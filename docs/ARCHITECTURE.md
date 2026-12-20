@@ -16,13 +16,13 @@ legato/
 │   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`) with strict 6-layer DAG:
 │   │   ├── src/lib.rs                 # Minimal public lifecycle API + composition root binding `app` & `rpc`
 │   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
-│   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/dag_gate/followup/summary), ledger, context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
-│   │   ├── src/services/              # L2: 7 domain facades (thread, workspace, patch, run, attention, memory, orchestration)
+│   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/discussion/fusion/dag_gate/planner/followup/summary), ledger, context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
+│   │   ├── src/services/              # L2: 8 domain facades (thread, workspace, patch, run, attention, memory/{extraction,dreaming,import_export}, intent, orchestration)
 │   │   ├── src/capabilities/          # L3: unified Capability Hub — McpHub (`mcp/`) + SkillHub (`skill/`)
-│   │   ├── src/app/                   # L4: DaemonState (`context.rs`), TaskTracker + teardown (`lifecycle.rs`), unified UDS/WS `run_session_loop` (`transport.rs`)
-│   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory, orchestration, capabilities)
+│   │   ├── src/app/                   # L4: DaemonState (`context.rs`), TaskTracker + cooperative memory worker + teardown (`lifecycle.rs`), unified UDS/WS `run_session_loop` (`transport.rs`)
+│   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory+intent, orchestration, capabilities)
 │   │   ├── tests/architecture_layers.rs # Static guard: zero mod.rs, strict 6-layer DAG, CLI isolation, strict lints
-│   │   └── tests/integration/         # End-to-end integration & stress test suite (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf, flow_foundation)
+│   │   └── tests/integration/         # End-to-end integration & eval suites (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf, flow_foundation, four_shapes, memory_eval)
 │   └── legato-cli/                    # Lightweight `legato` CLI (`daemon`, `status`, `ping`, `agents`, `threads`, `mcp`, `upgrade-stop`, `export-types`) — depends only on `legato-client` + `legato-protocol`
 ├── ext/legato-native/                 # Thin NSH desktop bridge (zero SQLite, zero polling, `init_lock`-serialized cold start & auto hot-upgrade)
 ├── ui/
@@ -55,7 +55,7 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
           legatod (Tokio Async Runtime · Strict 6-Layer DAG)
             ├── L5 rpc/ -> L4 app/ (DaemonState + unified UDS/WS SessionLoop + TaskTracker)
             ├── L3 capabilities/ (McpHub + SkillHub + progressive disclosure + per-tool approvals)
-            ├── L2 services/ (Thread / Workspace / Patch / Run / Attention / Memory / Orchestration)
+            ├── L2 services/ (Thread / Workspace / Patch / Run / Attention / Memory / Intent / Orchestration)
             ├── L1 execution/ (RunEngine + Live Context Spine + Routing + 7-Harness Bridges + Isolation)
             ├── L0 infra/ (EventPublisher + AttentionBus + OrchestrationStore + HarnessSpec + SmallModel)
             └── SQLite WAL + 4-reader pool + FTS5 (`legato-db`) & loopback multi-protocol AI Gateway (`legato-gateway`)

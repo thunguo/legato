@@ -16,8 +16,8 @@ use crate::execution::terminal::TerminalManager;
 use crate::execution::{AgentRegistry, AuthFlowManager, SetupPtyManager};
 use crate::infra::{AttentionBus, EventPublisher, OrchestrationStore, SmallModel};
 use crate::services::{
-    AttentionService, MemoryService, OrchestrationService, PatchService, RunService, ThreadService,
-    WorkspaceService,
+    AttentionService, IntentService, MemoryService, OrchestrationService, PatchService, RunService,
+    ThreadService, WorkspaceService,
 };
 
 #[derive(Debug, Clone)]
@@ -55,6 +55,7 @@ pub struct DaemonState {
     pub run_service: Arc<RunService>,
     pub attention_service: Arc<AttentionService>,
     pub memory_service: Arc<MemoryService>,
+    pub intent_service: Arc<IntentService>,
     pub orchestration_service: Arc<OrchestrationService>,
 }
 
@@ -106,7 +107,16 @@ impl DaemonState {
         // service facades without any circular dependency.
         let thread_service = Arc::new(ThreadService::new(store.clone(), publisher.clone()));
         let patch_service = Arc::new(PatchService::new(store.clone(), publisher.clone()));
-        let memory_service = Arc::new(MemoryService::new(store.clone(), publisher.clone()));
+        let memory_service = Arc::new(MemoryService::new(
+            store.clone(),
+            publisher.clone(),
+            Arc::clone(&small_model),
+        ));
+        let intent_service = Arc::new(IntentService::new(
+            store.clone(),
+            Arc::clone(&agents),
+            Arc::clone(&small_model),
+        ));
 
         let skill_hub = SkillHub::new(&runtime_info.home_dir, store.clone(), publisher.clone())
             .map_err(|err| {
@@ -192,6 +202,7 @@ impl DaemonState {
             run_service,
             attention_service,
             memory_service,
+            intent_service,
             orchestration_service,
         }))
     }

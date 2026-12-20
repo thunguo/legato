@@ -50,6 +50,8 @@ pub struct AdapterRunRequest {
     pub attention_ctx: Option<BridgeAttentionContext>,
     /// Optional process-scoped Legato MCP Hub injection carried across failover handoffs.
     pub mcp_injection: Option<McpRunInjection>,
+    /// Per-process `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` toggle when `ClaudeNativeMemoryMode::StrictDisable` is set.
+    pub disable_claude_auto_memory: bool,
 }
 
 #[derive(Debug, Clone)]

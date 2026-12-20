@@ -29,7 +29,13 @@ import { RoundView } from "./team";
 import { DiscussionCompactCard } from "./discussionRoom";
 import { CompareLimboBar, CompareMatrixCard } from "./compareView";
 import { LivingPlanCard, WorkflowCompactProgress } from "./livingPlan";
-import { LiveActivityStrip, SilentQueueBar, TurnEscalationBar } from "./flowControls";
+import {
+  AutoMemoryToast,
+  IntentShapeBar,
+  LiveActivityStrip,
+  SilentQueueBar,
+  TurnEscalationBar,
+} from "./flowControls";
 import { WorkspaceDock } from "./workspaceDock";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { TextView } from "nsh/base";
@@ -321,6 +327,8 @@ function Composer(p:Props) {
       </View>
     </If>
     <MemoryCaptureSheet c={c} onDone={focus}/>
+    <AutoMemoryToast c={c}/>
+    <IntentShapeBar c={c}/>
     <SilentQueueBar c={c}/>
     <CompareLimboBar c={c}/>
     <LivingPlanCard c={c}/>
@@ -986,7 +994,7 @@ function Conversation(p:Props) {
                 const rid=runUuid();
                 if(!rid)return [];
                 return v2CachedMemoryItems().filter(
-                  m=>m.state==="suggested"&&m.source.kind==="agent_suggested"&&m.source.run_id===rid
+                  m=>m.state==="suggested"&&(m.source.kind==="agent_suggested"||m.source.kind==="auto_extracted")&&m.source.run_id===rid
                 );
               });
               const activePool=computed(()=>{

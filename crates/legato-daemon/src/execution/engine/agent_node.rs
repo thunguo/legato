@@ -271,6 +271,17 @@ impl RunEngine {
                             .insert(run.id.clone(), (agent_id.clone(), steer_tx));
                     }
 
+                    let disable_claude_auto_memory = agent_id == "claude"
+                        && self
+                            .store
+                            .run_read(legato_db::Store::get_memory_auto_settings)
+                            .await
+                            .ok()
+                            .is_some_and(|s| {
+                                s.claude_native_mode
+                                    == legato_protocol::ClaudeNativeMemoryMode::StrictDisable
+                            });
+
                     let req = AdapterRunRequest {
                         agent_id: agent_id.clone(),
                         model: current_slot.model.clone().or_else(|| node.model.clone()),
@@ -302,6 +313,7 @@ impl RunEngine {
                             steer_rx: Some(Arc::new(tokio::sync::Mutex::new(steer_rx))),
                         }),
                         mcp_injection: Some(mcp_inj),
+                        disable_claude_auto_memory,
                     };
 
                     let run_res = adapter.run_streaming(req, chunk_tx).await;

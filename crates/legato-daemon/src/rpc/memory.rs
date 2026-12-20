@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use legato_protocol::{
-    ErrorCode, MemoryAutoSettings, MemoryDeleteParams, MemoryExportToCliParams,
-    MemoryImportApplyParams, MemoryImportScanParams, MemoryListParams,
+    ErrorCode, IntentAnalyzeParams, MemoryAutoSettings, MemoryDeleteParams,
+    MemoryExportToCliParams, MemoryImportApplyParams, MemoryImportScanParams, MemoryListParams,
     MemoryPreviewInjectionParams, MemoryResolveSuggestionParams, MemoryRevisionsParams,
-    MemoryUndoParams, MemoryUpsertParams, RpcError, RuleDeleteParams, RuleListParams,
-    RulePromoteFromRunParams, RuleUpsertParams,
+    MemoryRunDreamingParams, MemoryUndoParams, MemoryUpsertParams, RpcError, RuleDeleteParams,
+    RuleListParams, RulePromoteFromRunParams, RuleUpsertParams,
 };
 use serde_json::Value;
 
@@ -77,6 +77,14 @@ pub(super) async fn handle(
         "memory.settings_set" => {
             let p: MemoryAutoSettings = decode_params(params)?;
             encode_result(state.memory_service.settings_set(p).await?)
+        }
+        "memory.run_dreaming" => {
+            let p: MemoryRunDreamingParams = decode_params_or_default(params)?;
+            encode_result(state.memory_service.run_dreaming(p).await?)
+        }
+        "intent.analyze" => {
+            let p: IntentAnalyzeParams = decode_params(params)?;
+            encode_result(state.intent_service.analyze(p).await?)
         }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

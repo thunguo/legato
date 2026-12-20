@@ -30,6 +30,7 @@ import {
   type CapabilityScanResult,
   type CapabilityScopeSetParams,
   type CapabilityScopeSetResult,
+  type ClaudeNativeMemoryMode,
   type DaemonStatus,
   type DiscussionAddParticipantParams,
   type DiscussionConvergeParams,
@@ -37,10 +38,13 @@ import {
   type DiscussionDetailResult,
   type DiscussionInterjectParams,
   type DiscussionRoom,
+  type DreamingReport,
   type ExecutionSlot,
   type FailoverOfferEvent,
   type GatewayStatus,
   type HandoffReceipt,
+  type IntentAnalyzeParams,
+  type IntentAnalyzeResult,
   type IsolationMode,
   type LocalEngineInfo,
   type McpAuditListParams,
@@ -3563,3 +3567,21 @@ export async function v2WorkflowPlanFromPrompt(
   await ensureBootstrapped();
   return transport.call("workflow.plan_from_prompt", params);
 }
+
+export async function v2MemoryRunDreaming(workspaceId?: string): Promise<DreamingReport> {
+  await ensureBootstrapped();
+  const report = await transport.call("memory.run_dreaming", {
+    workspace_id: workspaceId,
+  });
+  emitPush("structural");
+  return report;
+}
+
+export async function v2IntentAnalyze(
+  params: IntentAnalyzeParams,
+): Promise<IntentAnalyzeResult> {
+  await ensureBootstrapped();
+  return transport.call("intent.analyze", params);
+}
+
+export type { ClaudeNativeMemoryMode };

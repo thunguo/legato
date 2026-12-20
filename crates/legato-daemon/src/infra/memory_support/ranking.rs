@@ -1,6 +1,6 @@
 use chrono::Utc;
 use legato_db::{DbResult, Store};
-use legato_protocol::{MemoryItem, MemoryScope};
+use legato_protocol::{MemoryFreshnessState, MemoryItem, MemoryScope};
 
 /// Conservative token estimator covering mixed ASCII + CJK text (~3 chars/token + bullet overhead).
 #[must_use]
@@ -30,14 +30,18 @@ pub fn rank_active_memories_for_prompt(
 
     let trimmed_prompt = prompt.trim();
     let prompt_terms = extract_relevance_terms(trimmed_prompt);
+    let mentioned_paths = extract_mentioned_paths(trimmed_prompt);
     let now = Utc::now().timestamp_millis();
 
     let mut scored: Vec<(MemoryItem, f64, f64)> = candidates
         .into_iter()
+        .filter(|item| item.freshness_state != MemoryFreshnessState::DecayedArchived)
         .map(|item| {
             let fts = fts_scores.get(&item.id).copied().unwrap_or(0.0);
             let lex = compute_lexical_overlap(&prompt_terms, &item.content_md);
-            let relevance = fts + lex;
+            let tag_boost = compute_tags_overlap(&prompt_terms, &item.tags);
+            let path_boost = compute_path_glob_boost(&mentioned_paths, &item.path_globs);
+            let relevance = fts + lex + tag_boost + path_boost.max(0.0);
             let ws_bonus = if relevance > 0.0 && item.scope == MemoryScope::Workspace {
                 0.35
             } else {
@@ -52,7 +56,14 @@ pub fn rank_active_memories_for_prompt(
                     0.25 / (1.0 + age_days / 7.0)
                 })
                 .unwrap_or(0.0);
-            let total = relevance + ws_bonus + use_bonus + recency_bonus;
+            let stale_penalty = if item.freshness_state == MemoryFreshnessState::StaleSuspect {
+                -1.2
+            } else {
+                0.0
+            };
+            let scope_mismatch_penalty = if path_boost < 0.0 { path_boost } else { 0.0 };
+            let total =
+                relevance + ws_bonus + use_bonus + recency_bonus + stale_penalty + scope_mismatch_penalty;
             (item, relevance, total)
         })
         .collect();
@@ -180,6 +191,82 @@ fn compute_lexical_overlap(terms: &[String], content: &str) -> f64 {
         }
     }
     score
+}
+
+fn compute_tags_overlap(terms: &[String], tags: &[String]) -> f64 {
+    if terms.is_empty() || tags.is_empty() {
+        return 0.0;
+    }
+    let mut score = 0.0;
+    for tag in tags {
+        let tl = tag.to_lowercase();
+        if terms
+            .iter()
+            .any(|term| tl == *term || tl.contains(term.as_str()) || term.contains(tl.as_str()))
+        {
+            score += 1.8;
+        }
+    }
+    score
+}
+
+/// Extract relative path tokens mentioned in a prompt (e.g. `src/auth.rs`, `crates/legato-db/src/pool.rs`).
+#[must_use]
+pub fn extract_mentioned_paths(prompt: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for raw in prompt.split_whitespace() {
+        let cleaned = raw
+            .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | ':' | '.' | '#' | '@'))
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if cleaned.contains('/') && !cleaned.starts_with("http") && cleaned.len() >= 3 {
+            let norm = cleaned.trim_start_matches("./").to_owned();
+            if !paths.contains(&norm) {
+                paths.push(norm);
+            }
+        }
+    }
+    paths
+}
+
+/// Simple deterministic glob matcher supporting `**`, `*`, and prefix directory scopes.
+#[must_use]
+pub fn glob_matches_path(glob: &str, path: &str) -> bool {
+    let g = glob.trim().trim_start_matches("./");
+    let p = path.trim().trim_start_matches("./");
+    if g.is_empty() || p.is_empty() {
+        return false;
+    }
+    if g == "**" || g == "*" || g == p {
+        return true;
+    }
+    if let Some(prefix) = g.strip_suffix("/**") {
+        return p == prefix || p.starts_with(&format!("{prefix}/"));
+    }
+    if let Some(prefix) = g.strip_suffix("/*") {
+        return p
+            .strip_prefix(&format!("{prefix}/"))
+            .is_some_and(|rest| !rest.contains('/'));
+    }
+    if let Some((pre, suf)) = g.split_once('*') {
+        return p.starts_with(pre) && p.ends_with(suf) && p.len() >= pre.len() + suf.len();
+    }
+    p.starts_with(g)
+}
+
+fn compute_path_glob_boost(mentioned_paths: &[String], path_globs: &[String]) -> f64 {
+    if path_globs.is_empty() || mentioned_paths.is_empty() {
+        return 0.0;
+    }
+    let matched = mentioned_paths
+        .iter()
+        .any(|path| path_globs.iter().any(|g| glob_matches_path(g, path)));
+    if matched {
+        3.0
+    } else {
+        -0.8
+    }
 }
 
 #[cfg(test)]

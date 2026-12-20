@@ -3,9 +3,9 @@ use std::path::Path;
 use chrono::Utc;
 use legato_db::Store;
 use legato_protocol::{
-    BindingScopeKind, EntityReference, HandoffMode, HandoffReceipt, MemoryItem, MemoryKind,
-    MemoryPreviewInjectionResult, MemoryScope, MemoryState, MemoryStorage, MessageRole,
-    ReferenceKind, RpcError,
+    BindingScopeKind, ClaudeNativeMemoryMode, EntityReference, HandoffMode, HandoffReceipt,
+    MemoryItem, MemoryKind, MemoryPreviewInjectionResult, MemoryScope, MemoryState, MemoryStorage,
+    MessageRole, ReferenceKind, RpcError,
 };
 
 use crate::execution::isolation::git_diff_stat;
@@ -50,7 +50,7 @@ pub fn harness_reads_agents_md_natively(agent_id: &str) -> bool {
 pub fn preview_memory_injection(
     store: &Store,
     workspace_id: &str,
-    _agent_id: Option<&str>,
+    agent_id: Option<&str>,
     cwd: Option<&Path>,
     prompt: &str,
     excluded_memory_ids: &[String],
@@ -61,7 +61,7 @@ pub fn preview_memory_injection(
     let rules = store
         .list_active_rules_for_workspace(workspace_id, excluded_memory_ids)
         .map_err(RpcError::from)?;
-    let memories = rank_active_memories_for_prompt(
+    let mut memories = rank_active_memories_for_prompt(
         store,
         workspace_id,
         prompt,
@@ -70,6 +70,20 @@ pub fn preview_memory_injection(
         MEMORY_RECALL_TOKEN_BUDGET,
     )
     .map_err(RpcError::from)?;
+    // D14: Read-only Claude native memory coexistence in preview as well.
+    if agent_id == Some("claude")
+        && let Some(dir) = cwd
+        && store
+            .get_memory_auto_settings()
+            .unwrap_or_default()
+            .claude_native_mode
+            == ClaudeNativeMemoryMode::CoexistDedup
+    {
+        let claude_lines = read_claude_project_memory_lines(dir, None);
+        if !claude_lines.is_empty() {
+            memories = filter_dedup_against_claude_memory(memories, &claude_lines);
+        }
+    }
 
     let rules_tokens_est: usize = rules
         .iter()
@@ -198,7 +212,7 @@ pub fn prepare_agent_context(
     let rules = store
         .list_active_rules_for_workspace(workspace_id, excluded_memory_ids)
         .map_err(RpcError::from)?;
-    let memories = rank_active_memories_for_prompt(
+    let mut memories = rank_active_memories_for_prompt(
         store,
         workspace_id,
         prompt,
@@ -207,6 +221,20 @@ pub fn prepare_agent_context(
         MEMORY_RECALL_TOKEN_BUDGET,
     )
     .map_err(RpcError::from)?;
+    // D14: Read-only Claude native memory coexistence — never writes to `~/.claude`,
+    // only reads project `MEMORY.md` to deduplicate already-covered items before injection.
+    if target_agent_id == "claude"
+        && store
+            .get_memory_auto_settings()
+            .unwrap_or_default()
+            .claude_native_mode
+            == ClaudeNativeMemoryMode::CoexistDedup
+    {
+        let claude_lines = read_claude_project_memory_lines(cwd, None);
+        if !claude_lines.is_empty() {
+            memories = filter_dedup_against_claude_memory(memories, &claude_lines);
+        }
+    }
     let (diff_files_count, diff_stat_text) = git_diff_stat(cwd);
 
     let active_memory_ids: Vec<String> = rules
@@ -584,4 +612,207 @@ pub fn discover_repo_instructions(cwd: &Path) -> Vec<(&'static str, String)> {
         }
     }
     docs
+}
+
+/// Strictly READ-ONLY scan of Claude Code's native project auto-memory (`~/.claude/projects/<key>/memory/MEMORY.md`).
+/// Never writes, creates, or mutates anything under `~/.claude`.
+#[must_use]
+pub fn read_claude_project_memory_lines(cwd: &Path, home_override: Option<&Path>) -> Vec<String> {
+    let Some(home) = home_override
+        .map(Path::to_path_buf)
+        .or_else(crate::infra::sandbox::home_dir)
+    else {
+        return Vec::new();
+    };
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let raw_str = canonical.to_string_lossy();
+    let hyphen_key = raw_str.replace(['/', '\\'], "-");
+    let trimmed_key = hyphen_key.trim_start_matches('-').to_owned();
+
+    let projects_root = home.join(".claude").join("projects");
+    let candidates = [
+        projects_root.join(&hyphen_key).join("memory").join("MEMORY.md"),
+        projects_root.join(&trimmed_key).join("memory").join("MEMORY.md"),
+    ];
+    for path in candidates {
+        if path.is_file()
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            return text
+                .lines()
+                .map(|l| l.trim().trim_start_matches(['-', '*', ' ']).trim().to_owned())
+                .filter(|l| l.chars().count() >= 6 && !l.starts_with('#'))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Filter out Legato memories whose content is already covered in Claude's native `MEMORY.md`
+/// so Claude receives clean, non-duplicated context under `CoexistDedup`.
+#[must_use]
+pub fn filter_dedup_against_claude_memory(
+    memories: Vec<MemoryItem>,
+    claude_lines: &[String],
+) -> Vec<MemoryItem> {
+    if claude_lines.is_empty() {
+        return memories;
+    }
+    let norm = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+            .collect()
+    };
+    let claude_norms: Vec<String> = claude_lines.iter().map(|l| norm(l)).collect();
+    memories
+        .into_iter()
+        .filter(|m| {
+            let mn = norm(&m.content_md);
+            if mn.is_empty() {
+                return false;
+            }
+            !claude_norms
+                .iter()
+                .any(|cn| !cn.is_empty() && (cn == &mn || cn.contains(&mn) || mn.contains(cn.as_str())))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod claude_coexistence_tests {
+    use super::*;
+    use crate::execution::protocol::prepare_bridge_env;
+    use crate::execution::types::{AdapterRunRequest, CliDialect};
+    use legato_protocol::{
+        IsolationMode, MemoryAutoMode, MemoryCategory, MemoryFreshnessState, MemorySource,
+        PermissionMode,
+    };
+    use sha2::{Digest, Sha256};
+    use tempfile::tempdir;
+
+    fn dir_sha256(root: &Path) -> String {
+        let mut hasher = Sha256::new();
+        let mut entries = Vec::new();
+        fn walk(base: &Path, cur: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            if let Ok(rd) = std::fs::read_dir(cur) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        walk(base, &p, out);
+                    } else if let Ok(bytes) = std::fs::read(&p) {
+                        let rel = p
+                            .strip_prefix(base)
+                            .map(|r| r.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        out.push((rel, bytes));
+                    }
+                }
+            }
+        }
+        walk(root, root, &mut entries);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, bytes) in entries {
+            hasher.update(rel.as_bytes());
+            hasher.update(b":");
+            hasher.update(&bytes);
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[test]
+    fn claude_native_coexist_dedup_and_strict_disable_zero_pollution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let fake_home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+
+        let canonical_repo = std::fs::canonicalize(&repo)?;
+        let key = canonical_repo.to_string_lossy().replace(['/', '\\'], "-");
+        let claude_mem_dir = fake_home
+            .join(".claude")
+            .join("projects")
+            .join(&key)
+            .join("memory");
+        std::fs::create_dir_all(&claude_mem_dir)?;
+        std::fs::write(
+            claude_mem_dir.join("MEMORY.md"),
+            "# Project Memory\n- Always use pnpm instead of npm\n",
+        )?;
+        let claude_root = fake_home.join(".claude");
+        let hash_before = dir_sha256(&claude_root);
+
+        let lines = read_claude_project_memory_lines(&repo, Some(&fake_home));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("pnpm"));
+
+        let dup_item = MemoryItem {
+            id: "m1".to_owned(),
+            scope: MemoryScope::Workspace,
+            workspace_id: Some("ws1".to_owned()),
+            kind: MemoryKind::Memory,
+            storage: MemoryStorage::Local,
+            state: MemoryState::Active,
+            content_md: "Always use pnpm instead of npm".to_owned(),
+            source: MemorySource::Manual,
+            category: MemoryCategory::General,
+            path_globs: Vec::new(),
+            anchor_files: Vec::new(),
+            freshness_state: MemoryFreshnessState::Fresh,
+            auto_mode: MemoryAutoMode::Manual,
+            confidence: None,
+            supersedes_memory_id: None,
+            tags: Vec::new(),
+            last_used_at: None,
+            use_count: 0,
+            rev: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let unique_item = MemoryItem {
+            id: "m2".to_owned(),
+            content_md: "Backend enforces zero mod.rs files".to_owned(),
+            ..dup_item.clone()
+        };
+        let deduped = filter_dedup_against_claude_memory(vec![dup_item, unique_item], &lines);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, "m2");
+
+        let req = AdapterRunRequest {
+            agent_id: "claude".to_owned(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "hi".to_owned(),
+            system_context: None,
+            resume_session_id: None,
+            isolation_mode: IsolationMode::ReadOnly,
+            cwd: repo,
+            role_label: "Single".to_owned(),
+            binding_override: None,
+            attention_ctx: None,
+            mcp_injection: None,
+            disable_claude_auto_memory: true,
+        };
+        let bridge = prepare_bridge_env(
+            CliDialect::ClaudeCode,
+            None,
+            &req,
+            PermissionMode::ReadOnly,
+            Some(&fake_home),
+        );
+        assert!(
+            bridge
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_DISABLE_AUTO_MEMORY" && v == "1"),
+            "StrictDisable must inject CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 per-process"
+        );
+        assert_eq!(
+            hash_before,
+            dir_sha256(&claude_root),
+            "fake ~/.claude directory MUST be 100% byte-identical"
+        );
+        Ok(())
+    }
 }

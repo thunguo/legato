@@ -43,6 +43,9 @@ pub(crate) fn execute_cli_subprocess_with_home(
     if let Some(fake_home) = user_home_override {
         cmd.env("HOME", fake_home);
     }
+    if req.agent_id == "claude" && req.disable_claude_auto_memory {
+        cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    }
 
     // Scoped zero-pollution Legato Gateway injection (respects per-run `binding_override`
     // for Auto-Routing / Failover slots, falling back to agent's default binding).
