@@ -639,6 +639,45 @@
 | [Controls](../../ui/workflow.tsx#L350) | — | QuietButton、FailureDetail、Button、StateLine、FormEntry | 路径、主界面 |
 | [FlowPanel](../../ui/workflow.tsx#L394) | Button | Selector、IconButton、Controls、Icon、Button、GraphCanvas、QuietButton、Evidence、Body、Inspector、Impact、Library、Timeline、Proposal | 路径、主界面 |
 
+## [ui/compareView.tsx](../../ui/compareView.tsx)
+
+并行对比验货矩阵、未决提醒条、并排 Diff、Hunk 精细混选与验证驱动语义融合
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [CompareMatrixCard](../../ui/compareView.tsx#L53) | Badge、Button、Spinner | AgentMark、Icon | 主会话内 2–3 候选验货矩阵与三出口（采纳/融合/放弃）及就差异讨论 |
+| [CompareLimboBar](../../ui/compareView.tsx#L276) | Button | Icon | D12 未决态温和并行提醒条，不阻塞主对话继续发送 |
+| [CompareDetailPanel](../../ui/compareView.tsx#L349) | Button、Checkbox、Textarea | Segments、AgentMark、Empty、Icon、DiffView | 右侧工作面板并排 Diff、重新验货、Hunk 混选与 D9 主厨语义融合 |
+
+## [ui/discussionRoom.tsx](../../ui/discussionRoom.tsx)
+
+多 Harness 讨论室缩略卡、右侧 2A 空间排布讨论室、争议黑板、代码证据锚点与实时插话抢占
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [DiscussionCompactCard](../../ui/discussionRoom.tsx#L63) | Badge、Button、Spinner | Icon | 主会话实时讨论缩略卡、一键权衡拍板与后续动作（实现/拆步/融合） |
+| [DiscussionRoomPanel](../../ui/discussionRoom.tsx#L325) | Badge、Button、Textarea | AgentMark、Button、Empty、Icon | 右侧 2A 讨论室（AI 居左带主持/锚点、人居右抢占）、折叠争议黑板与底部插话 |
+
+## [ui/flowControls.tsx](../../ui/flowControls.tsx)
+
+实时结构化活动流、沙盒自动放行切换、静默排队胶囊、回合事后升级三连与三态回滚
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [LiveActivityStrip](../../ui/flowControls.tsx#L27) | Button、Spinner | Icon | 聚合折叠实时活动流与 D11 沙盒自动放行一键切换 |
+| [SilentQueueBar](../../ui/flowControls.tsx#L162) | Badge、Button | Icon、IconButton | D7 静默排队消息条与「改为立即引导」/移除 |
+| [TurnEscalationBar](../../ui/flowControls.tsx#L261) | Button | Icon | D2 回合底部升级三连（找人挑刺/另写一版/拆步执行）与 D13 三态回滚菜单 |
+
+## [ui/livingPlan.tsx](../../ui/livingPlan.tsx)
+
+自然语言活计划草案卡、工作流折叠进度条与单步产物下钻及断点续跑
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [LivingPlanCard](../../ui/livingPlan.tsx#L39) | Badge、Button | AgentMark、Icon、IconButton | D10 活计划卡：3–5 步、原地换执行者/删步、一步确认开跑与画布展开 |
+| [WorkflowCompactProgress](../../ui/livingPlan.tsx#L204) | Button、Spinner | Icon | 主会话内工作流折叠进度条与单步下钻入口 |
+| [WorkflowStepPanel](../../ui/livingPlan.tsx#L287) | Badge、Button | Empty、Icon | 右侧工作流步骤产物（NodeArtifact）下钻与一键断点续跑 |
+
 ## [ui/workspaceDock.tsx](../../ui/workspaceDock.tsx)
 
 输入框底舱托盘：项目切换、Git 分支与官方状态图标、工作树与权限

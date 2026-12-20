@@ -17,7 +17,7 @@ import {modelLine, parseSeats} from "./workbench";
 
 export type TriggerSigil="@"|"#"|"$"|"/";
 export type ComposerApi={focus():void;blur():void;setSelection(start:number,end:number):void;insertTrigger(sigil:TriggerSigil):void};
-type Keys={onEnter:()=>void;onArrow:(delta:number)=>boolean;onEscape:()=>boolean};
+type Keys={onEnter:()=>void;onSteer?:()=>void;onArrow:(delta:number)=>boolean;onEscape:()=>boolean};
 
 const triggers=[{key:"at",tag:"@"},{key:"hash",tag:"#"},{key:"skill",tag:"$"},{key:"slash",tag:"/"}] as const;
 const chipClass="rounded-md bg-secondary px-1.5 font-medium text-foreground";
@@ -162,7 +162,12 @@ export function ComposerField(p:{
     node:{group:"inline",inline:true,atom:true,selectable:true,attrs:{token:{default:""}},renderText:"{token}"},
     addNodeView:()=>ChipView
   });
-  keyPlugin.captureKeys(["Enter","ArrowUp","ArrowDown","Escape"],key=>{
+  keyPlugin.captureKeys(["Enter","Mod-Enter","ArrowUp","ArrowDown","Escape"],key=>{
+    if(key==="Mod-Enter"){
+      if(keys.onSteer){keys.onSteer();return;}
+      keys.onEnter();
+      return;
+    }
     if(key==="Enter"){
       if(!readWord(editor)&&editor.isActive("codeBlock")&&editor.can({command:"newlineInCode"})){
         editor.run({command:"newlineInCode"});

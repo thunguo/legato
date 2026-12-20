@@ -7,6 +7,9 @@ import { Button, Icon, IconButton, Empty, row, theme as t, text, muted } from ".
 import {Results} from "./results";
 import {barHeight,controlsInset} from "./windowBar";
 import {FlowPanel} from "./workflow";
+import {DiscussionRoomPanel} from "./discussionRoom";
+import {CompareDetailPanel} from "./compareView";
+import {WorkflowStepPanel} from "./livingPlan";
 import {Inspector} from "./memory";
 import {toolLabel,tools} from "./workbench";
 import {tr} from "./i18n/index.ts";
@@ -113,20 +116,37 @@ function Contents(props:Props){
       <If when={!c.floating()}><IconButton id="expand-panel" icon={c.maximized()?"shrink":"expand"} label={c.maximized()?tr("还原工作面板","Restore Panel"):tr("放大工作面板","Maximize Panel")} action={()=>c.maximized.update(v=>!v)}/></If>
       <IconButton id="close-panel" icon="x" label={tr("收起工作面板","Close Panel")} action={c.closePanel}/>
     </View>
-    <If when={c.tab()==="flow"}><FlowPanel c={c}/></If>
+    <If when={c.tab()==="room"}><DiscussionRoomPanel c={c}/></If>
+    <If when={c.tab()==="flow"}>
+      <If when={c.activeWorkflowRunId()} else={<FlowPanel c={c}/>}>
+        {rid=>
+          <View style={{flex:1,minHeight:0}}>
+            <View style={{...row,paddingHorizontal:12,paddingVertical:6,borderBottomWidth:1,borderColor:t().line,gap:8}}>
+              <Text style={{...muted(11.5,520),flex:1}}>{tr("工作流步骤产物与断点续跑","Workflow Step Artifacts & Resume")}</Text>
+              <ActionButton variant="ghost" size="xs" testID="wf-switch-canvas" onPress={()=>c.activeWorkflowRunId.set("")}>
+                {tr("切换画布","Open Canvas")}
+              </ActionButton>
+            </View>
+            <WorkflowStepPanel c={c} runId={rid()}/>
+          </View>
+        }
+      </If>
+    </If>
     <If when={c.tab()==="context"}><Inspector c={c}/></If>
     <If when={c.tab()==="diff"}>
-      <If when={c.nodeChange()} else={<If when={c.compareGroup()} else={<Results c={c}><Changes c={c}/></Results>}>{g=><ComparisonPanel c={c} g={g()}/>}</If>}>
-        <If when={c.nodePatch()} else={<Empty title="无法读取这份差异" icon="file_diff" detail="请返回画布核对运行记录。"/>}>{change=>
-          <View style={{flex:1}}>
-            <View style={{...row,gap:9,padding:12}}>
-              <Text style={{...text(13,540),flex:1,numberOfLines:1}}>{change().title} · {change().path}</Text>
-              <If when={change().path&&change().root}><Button id="patch-file" label="打开文件" action={()=>c.locate(change().root!,change().path)}/></If>
+      <If when={c.activeCompareRunId()} else={
+        <If when={c.nodeChange()} else={<If when={c.compareGroup()} else={<Results c={c}><Changes c={c}/></Results>}>{g=><ComparisonPanel c={c} g={g()}/>}</If>}>
+          <If when={c.nodePatch()} else={<Empty title="无法读取这份差异" icon="file_diff" detail="请返回画布核对运行记录。"/>}>{change=>
+            <View style={{flex:1}}>
+              <View style={{...row,gap:9,padding:12}}>
+                <Text style={{...text(13,540),flex:1,numberOfLines:1}}>{change().title} · {change().path}</Text>
+                <If when={change().path&&change().root}><Button id="patch-file" label="打开文件" action={()=>c.locate(change().root!,change().path)}/></If>
+              </View>
+              <DiffView {...codeMetrics} styles={diffStyles()} testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers softWrap style={{flex:1}}/>
             </View>
-            <DiffView {...codeMetrics} styles={diffStyles()} testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers softWrap style={{flex:1}}/>
-          </View>
-        }</If>
-      </If>
+          }</If>
+        </If>
+      }>{rid=><CompareDetailPanel c={c} runId={rid()}/>}</If>
     </If>
     <If when={c.tab()==="log"}><Log c={c}/></If>
     <If when={c.tab()==="files"}><Files c={c}/></If>

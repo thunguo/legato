@@ -15,6 +15,7 @@ export function terminalReply(body:string){
 }
 
 export function toolLabel(tab:Tab){
+  if(tab==="room")return tr("讨论室","Room");
   if(tab==="flow")return tr("工作流","Workflow");
   if(tab==="files")return tr("文件","Files");
   if(tab==="diff")return tr("差异","Diff");
@@ -23,12 +24,13 @@ export function toolLabel(tab:Tab){
   return tr("执行记录","Logs");
 }
 export const tools: Record<Tab,{label:string;icon:string}>={
+  room:{label:"讨论室",icon:"corner_down_right"},
   flow:{label:"工作流",icon:"workflow"},files:{label:"文件",icon:"files"},
   diff:{label:"差异",icon:"file_diff"},git:{label:"Git",icon:"git_branch"},
   context:{label:"上下文",icon:"layers"},log:{label:"执行记录",icon:"activity"}
 };
 export type ChangeRef={flow:number;run:number;node:string;index:number};
-export type Place={change?:ChangeRef;tab:Tab;event:number;group:number;member:number;file:string;repo:string};
+export type Place={change?:ChangeRef;tab:Tab;event:number;group:number;member:number;file:string;repo:string;roomId?:string;compareRunId?:string;workflowRunId?:string;workflowNodeKey?:string};
 export function pushTrail(stack:Place[],current:Place,next:Tab){
   if(current.tab===next)return stack;
   const at=stack.findIndex(item=>item.tab===next);

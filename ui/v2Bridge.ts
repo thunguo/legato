@@ -31,6 +31,12 @@ import {
   type CapabilityScopeSetParams,
   type CapabilityScopeSetResult,
   type DaemonStatus,
+  type DiscussionAddParticipantParams,
+  type DiscussionConvergeParams,
+  type DiscussionDecideTradeoffParams,
+  type DiscussionDetailResult,
+  type DiscussionInterjectParams,
+  type DiscussionRoom,
   type ExecutionSlot,
   type FailoverOfferEvent,
   type GatewayStatus,
@@ -83,7 +89,9 @@ import {
   type MemoryScope,
   type MemoryUndoResult,
   type MemoryUpsertParams,
+  type NodeArtifact,
   type Patch,
+  type PatchGetDiffResult,
   type PermissionMode,
   PROTOCOL_VERSION,
   type ProviderConfigView,
@@ -95,11 +103,23 @@ import {
   type PushEvent,
   type QueuedThreadMessage,
   type RollbackMode,
+  type RoomMessage,
   type RoutingGroupInfo,
   type RoutingUpsertParams,
   type Run,
+  type RunActivityEvent,
+  type RunCrossDiscussParams,
+  type RunDiscardCompareParams,
+  type RunDiscardCompareResult,
+  type RunEscalateCompareParams,
+  type RunFuseParams,
+  type RunFuseResult,
   type RunNode,
+  type RunReverifyCompareParams,
   type RunShape,
+  type RunStartParams,
+  type RunStartResult,
+  type RunSteerResult,
   type SetupPtyOutputEvent,
   type SetupPtyStartResult,
   type SkillDeleteParams,
@@ -124,12 +144,17 @@ import {
   type SlotCooldownInfo,
   type TerminalBlock,
   type Thread,
+  type ThreadLedger,
   type ThreadLedgerGetResult,
+  type ThreadQueueDeleteResult,
+  type ThreadQueueUpdateParams,
   type ThreadRollbackResult,
   type WorkflowPlanParams,
   type WorkflowRecord,
+  type WorkflowResumeParams,
   type WorkflowTemplate,
   type Workspace,
+  type WorktreeLeaseRecord,
 } from "./generated/protocol.ts";
 import { PushEventBatcher } from "./stores/deltaBatcher.ts";
 import {
@@ -246,6 +271,18 @@ let cachedSkills: SkillView[] = [];
 let cachedMemoryItems: MemoryItem[] = [];
 const cachedMcpOAuthByServer = new Map<string, McpOAuthSessionView>();
 const attentionItemsById = new Map<string, AttentionItem>();
+const activitiesByRun = new Map<string, RunActivityEvent[]>();
+const discussionsByThread = new Map<string, DiscussionRoom[]>();
+const discussionsById = new Map<string, DiscussionRoom>();
+const roomMessagesByRoom = new Map<string, RoomMessage[]>();
+const leasesByThread = new Map<string, WorktreeLeaseRecord[]>();
+const leasesByRun = new Map<string, WorktreeLeaseRecord[]>();
+const artifactsByRun = new Map<string, NodeArtifact[]>();
+const queuedMessagesByThread = new Map<string, QueuedThreadMessage[]>();
+const ledgerByThread = new Map<string, ThreadLedger>();
+const runsByThread = new Map<string, Run[]>();
+const nodesByRunCache = new Map<string, RunNode[]>();
+const autoSavedMemories: MemoryItem[] = [];
 let lastDurableSeq = 0;
 let replaying = false;
 
@@ -367,6 +404,55 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
   } else if (ev.event === "terminal_block_updated") {
     kind = "structural";
     terminalBlocks.set(ev.data.id, ev.data);
+  } else if (ev.event === "run_activity") {
+    kind = "delta";
+    const list = activitiesByRun.get(ev.data.run_id) ?? [];
+    list.push(ev.data);
+    if (list.length > 200) list.splice(0, list.length - 200);
+    activitiesByRun.set(ev.data.run_id, list);
+  } else if (ev.event === "thread_ledger_updated") {
+    kind = "structural";
+    ledgerByThread.set(ev.data.thread_id, ev.data);
+  } else if (ev.event === "discussion_updated") {
+    kind = "structural";
+    discussionsById.set(ev.data.id, ev.data);
+    const list = discussionsByThread.get(ev.data.thread_id) ?? [];
+    const idx = list.findIndex((r) => r.id === ev.data.id);
+    const next = idx === -1 ? [ev.data, ...list] : list.map((r, i) => (i === idx ? ev.data : r));
+    discussionsByThread.set(ev.data.thread_id, next);
+  } else if (ev.event === "room_message_created") {
+    kind = "structural";
+    const list = roomMessagesByRoom.get(ev.data.room_id) ?? [];
+    if (!list.some((m) => m.id === ev.data.id)) {
+      roomMessagesByRoom.set(ev.data.room_id, [...list, ev.data]);
+    }
+  } else if (ev.event === "worktree_lease_updated") {
+    kind = "structural";
+    const tList = leasesByThread.get(ev.data.thread_id) ?? [];
+    const tIdx = tList.findIndex((l) => l.id === ev.data.id);
+    leasesByThread.set(
+      ev.data.thread_id,
+      tIdx === -1 ? [ev.data, ...tList] : tList.map((l, i) => (i === tIdx ? ev.data : l)),
+    );
+    const rList = leasesByRun.get(ev.data.run_id) ?? [];
+    const rIdx = rList.findIndex((l) => l.id === ev.data.id);
+    leasesByRun.set(
+      ev.data.run_id,
+      rIdx === -1 ? [...rList, ev.data] : rList.map((l, i) => (i === rIdx ? ev.data : l)),
+    );
+  } else if (ev.event === "node_artifact_created") {
+    kind = "structural";
+    const list = artifactsByRun.get(ev.data.run_id) ?? [];
+    if (!list.some((a) => a.id === ev.data.id)) {
+      artifactsByRun.set(ev.data.run_id, [...list, ev.data]);
+    }
+  } else if (ev.event === "thread_queue_updated") {
+    kind = "structural";
+    queuedMessagesByThread.set(ev.data.thread_id, ev.data.items);
+  } else if (ev.event === "memory_auto_saved") {
+    kind = "structural";
+    autoSavedMemories.unshift(ev.data);
+    if (autoSavedMemories.length > 20) autoSavedMemories.length = 20;
   } else {
     kind = "structural";
   }
@@ -1668,6 +1754,36 @@ async function buildSnapshot(args: Record<string, unknown>) {
       const ws = wsById.get(snap.thread.workspace_id);
       const cwd = ws && ws.root_path !== "." ? ws.root_path : null;
 
+      // Hydrate M1/M2 live four-shape caches directly from ThreadSnapshot.
+      runsByThread.set(threadUuid, snap.runs);
+      if (snap.ledger) ledgerByThread.set(threadUuid, snap.ledger);
+      if (Array.isArray(snap.discussions)) {
+        discussionsByThread.set(threadUuid, snap.discussions);
+        for (const r of snap.discussions) discussionsById.set(r.id, r);
+      }
+      if (Array.isArray(snap.worktree_leases)) {
+        leasesByThread.set(threadUuid, snap.worktree_leases);
+        const byRun = new Map<string, WorktreeLeaseRecord[]>();
+        for (const l of snap.worktree_leases) {
+          const arr = byRun.get(l.run_id) ?? [];
+          arr.push(l);
+          byRun.set(l.run_id, arr);
+        }
+        for (const [rid, arr] of byRun) leasesByRun.set(rid, arr);
+      }
+      if (Array.isArray(snap.node_artifacts)) {
+        const byRun = new Map<string, NodeArtifact[]>();
+        for (const a of snap.node_artifacts) {
+          const arr = byRun.get(a.run_id) ?? [];
+          arr.push(a);
+          byRun.set(a.run_id, arr);
+        }
+        for (const [rid, arr] of byRun) artifactsByRun.set(rid, arr);
+      }
+      if (Array.isArray(snap.queued_messages)) {
+        queuedMessagesByThread.set(threadUuid, snap.queued_messages);
+      }
+
       const patchesByRun = new Map<string, Patch[]>();
       for (const p of snap.patches) {
         patchNum(p.id);
@@ -1682,6 +1798,9 @@ async function buildSnapshot(args: Record<string, unknown>) {
         const list = nodesByRun.get(n.run_id) ?? [];
         list.push(n);
         nodesByRun.set(n.run_id, list);
+      }
+      for (const [rid, list] of nodesByRun) {
+        nodesByRunCache.set(rid, list);
       }
 
       const activity: {
@@ -3212,14 +3331,222 @@ export async function v2ThreadRollback(
 export async function v2ThreadQueueMessage(
   threadId: string,
   prompt: string,
+  agents: AgentSelection[] = [],
 ): Promise<QueuedThreadMessage> {
   await ensureBootstrapped();
   const res = await transport.call("thread.queue_message", {
     thread_id: threadId,
     prompt,
+    agents,
   });
   emitPush("structural");
   return res;
+}
+
+export async function v2ThreadQueueUpdate(
+  params: ThreadQueueUpdateParams,
+): Promise<QueuedThreadMessage> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.queue_update", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2ThreadQueueDelete(id: string): Promise<ThreadQueueDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.queue_delete", { id });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunSteer(runId: string, text: string): Promise<RunSteerResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.steer", { run_id: runId, text });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunStart(params: RunStartParams): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.start", params);
+  turnNum(res.run.id);
+  sessionNum(res.run.thread_id);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2DiscussionGet(roomId: string): Promise<DiscussionDetailResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("discussion.get", { room_id: roomId });
+  discussionsById.set(res.room.id, res.room);
+  roomMessagesByRoom.set(res.room.id, res.messages);
+  return res;
+}
+
+export async function v2DiscussionInterject(
+  params: DiscussionInterjectParams,
+): Promise<RoomMessage> {
+  await ensureBootstrapped();
+  const msg = await transport.call("discussion.interject", params);
+  const prev = roomMessagesByRoom.get(params.room_id) ?? [];
+  if (!prev.some((m) => m.id === msg.id)) {
+    roomMessagesByRoom.set(params.room_id, [...prev, msg]);
+  }
+  emitPush("structural");
+  return msg;
+}
+
+export async function v2DiscussionConverge(
+  params: DiscussionConvergeParams,
+): Promise<DiscussionRoom> {
+  await ensureBootstrapped();
+  const room = await transport.call("discussion.converge", params);
+  discussionsById.set(room.id, room);
+  emitPush("structural");
+  return room;
+}
+
+export async function v2DiscussionDecideTradeoff(
+  params: DiscussionDecideTradeoffParams,
+): Promise<DiscussionRoom> {
+  await ensureBootstrapped();
+  const room = await transport.call("discussion.decide_tradeoff", params);
+  discussionsById.set(room.id, room);
+  emitPush("structural");
+  return room;
+}
+
+export async function v2DiscussionAddParticipant(
+  params: DiscussionAddParticipantParams,
+): Promise<DiscussionRoom> {
+  await ensureBootstrapped();
+  const room = await transport.call("discussion.add_participant", params);
+  discussionsById.set(room.id, room);
+  emitPush("structural");
+  return room;
+}
+
+export async function v2RunEscalateCompare(
+  params: RunEscalateCompareParams,
+): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.escalate_compare", params);
+  turnNum(res.run.id);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunReverifyCompare(
+  params: RunReverifyCompareParams,
+): Promise<WorktreeLeaseRecord> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.reverify_compare", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunDiscardCompare(
+  params: RunDiscardCompareParams,
+): Promise<RunDiscardCompareResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.discard_compare", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunFuse(params: RunFuseParams): Promise<RunFuseResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.fuse", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunCrossDiscuss(
+  params: RunCrossDiscussParams,
+): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.cross_discuss", params);
+  turnNum(res.run.id);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2PatchDiff(patchId: string): Promise<PatchGetDiffResult> {
+  await ensureBootstrapped();
+  return transport.call("patch.get_diff", { patch_id: patchId });
+}
+
+export async function v2WorkflowResumeFromNode(
+  params: WorkflowResumeParams,
+): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("workflow.resume_from_node", params);
+  emitPush("structural");
+  return res;
+}
+
+export function v2RunActivitiesForRun(runId: string): RunActivityEvent[] {
+  return activitiesByRun.get(runId) ?? [];
+}
+
+export function v2DiscussionsForThread(threadId: string): DiscussionRoom[] {
+  return discussionsByThread.get(threadId) ?? [];
+}
+
+export function v2DiscussionById(roomId: string): DiscussionRoom | undefined {
+  return discussionsById.get(roomId);
+}
+
+export function v2DiscussionForRun(threadId: string, runId: string): DiscussionRoom | undefined {
+  return (discussionsByThread.get(threadId) ?? []).find((r) => r.run_id === runId);
+}
+
+export function v2RoomMessages(roomId: string): RoomMessage[] {
+  return roomMessagesByRoom.get(roomId) ?? [];
+}
+
+export function v2WorktreeLeasesForThread(threadId: string): WorktreeLeaseRecord[] {
+  return leasesByThread.get(threadId) ?? [];
+}
+
+export function v2WorktreeLeasesForRun(runId: string): WorktreeLeaseRecord[] {
+  return leasesByRun.get(runId) ?? [];
+}
+
+export function v2NodeArtifactsForRun(runId: string): NodeArtifact[] {
+  return artifactsByRun.get(runId) ?? [];
+}
+
+export function v2QueuedMessagesForThread(threadId: string): QueuedThreadMessage[] {
+  return queuedMessagesByThread.get(threadId) ?? [];
+}
+
+export function v2LatestLedgerForThread(threadId: string): ThreadLedger | undefined {
+  return ledgerByThread.get(threadId);
+}
+
+export function v2RunsForThread(threadId: string): Run[] {
+  return runsByThread.get(threadId) ?? [];
+}
+
+export function v2RunNodesForRun(runId: string): RunNode[] {
+  return nodesByRunCache.get(runId) ?? [];
+}
+
+export function v2PatchesForRun(runId: string): Patch[] {
+  return cachedPatchesByRun.get(runId) ?? [];
+}
+
+export function v2AutoSavedMemories(): MemoryItem[] {
+  return [...autoSavedMemories];
+}
+
+export function v2DismissAutoSavedMemory(memoryId: string): void {
+  const idx = autoSavedMemories.findIndex((e) => e.id === memoryId);
+  if (idx >= 0) {
+    autoSavedMemories.splice(idx, 1);
+    emitPush("structural");
+  }
 }
 
 export async function v2ThreadLedgerGet(

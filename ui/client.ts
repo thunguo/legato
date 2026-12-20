@@ -9,8 +9,13 @@ import {
   onV2Push,
   v2AttentionForThread,
   v2AttentionSnapshot,
+  v2DiscussionGet,
   v2Request,
+  v2RunSteer,
+  v2RunUuidForTurn,
   v2SessionNumForThread,
+  v2ThreadQueueMessage,
+  v2ThreadUuidForSession,
   v2TurnNumForRun,
 } from "./v2Bridge";
 import { onSystemNotificationPress } from "./systemNotify";
@@ -19,6 +24,7 @@ import type {
   AttentionItem,
   AuthMethodInfo,
   FailoverOfferEvent,
+  LivingPlanDraft,
 } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
 
@@ -41,7 +47,7 @@ const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kim
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
 export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;defaultEffort?:string;releaseDate?:string|null};
-export type Tab="context"|"flow"|"diff"|"files"|"log"|"git";
+export type Tab="room"|"context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
 type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
@@ -242,6 +248,39 @@ export function client() {
     return sid() ? v2AttentionForThread(sid()) : [];
   });
   const hasRequests = computed(() => badge() > 0);
+  const activeRoomId = signal<string>("");
+  const activeCompareRunId = signal<string>("");
+  const activeWorkflowRunId = signal<string>("");
+  const focusedWorkflowNodeKey = signal<string>("");
+  const activeLivingPlan = signal<LivingPlanDraft | null>(null);
+  const sandboxAutoAllow = signal<boolean>(true);
+  const steerBanner = signal<string>("");
+  const flowRevision = signal<number>(0);
+
+  function openDiscussionRoom(roomId: string) {
+    if (!roomId) return;
+    activeRoomId.set(roomId);
+    show("room");
+    void v2DiscussionGet(roomId)
+      .then(() => flowRevision.update((n) => n + 1))
+      .catch(() => {});
+  }
+
+  function openComparePanel(runId: string) {
+    if (!runId) return;
+    activeCompareRunId.set(runId);
+    nodeChange.set(undefined);
+    compareId.set(0);
+    show("diff");
+  }
+
+  function openWorkflowRun(runId: string, nodeKey = "") {
+    if (!runId) return;
+    activeWorkflowRunId.set(runId);
+    focusedWorkflowNodeKey.set(nodeKey);
+    show("flow");
+  }
+
   function openAttentionSource(item: AttentionItem) {
     if (pending()) return;
     const targetSession = v2SessionNumForThread(item.thread_id);
@@ -250,6 +289,23 @@ export function client() {
       jumpTurn(targetSession, targetTurn, [targetTurn], "");
     } else {
       switchTo(targetSession);
+    }
+    // G11: Precise right-panel deep-link matching Inbox item type!
+    let ev: Record<string, unknown> = {};
+    try {
+      ev = item.evidence_json ? (JSON.parse(item.evidence_json) as Record<string, unknown>) : {};
+    } catch {
+      ev = {};
+    }
+    if (typeof ev.room_id === "string" && ev.room_id) {
+      openDiscussionRoom(ev.room_id);
+    } else if (item.kind === "candidate_pick" && item.run_id) {
+      openComparePanel(item.run_id);
+    } else if (
+      (item.kind === "human_gate" || ev.kind === "workflow_retry_exhausted") &&
+      item.run_id
+    ) {
+      openWorkflowRun(item.run_id, typeof ev.node_key === "string" ? ev.node_key : "");
     }
   }
   const scrollOffsets=new Map<number,{y:number;turn:number;inset:number}>(),expanded=signal<Record<number,boolean>>({});
@@ -400,7 +456,7 @@ export function client() {
     const change={flow:wf.fid(),run:wf.run()?.id||0,node:wf.selection(),index};
     show("diff");compareId.set(0);nodeChange.set(change);
   }
-  const position=():Place=>({change:nodeChange(),tab:tab(),event:focusEvent(),group:compareId(),member:compareMember(),file:editKey(),repo:repoPage()});
+  const position=():Place=>({change:nodeChange(),tab:tab(),event:focusEvent(),group:compareId(),member:compareMember(),file:editKey(),repo:repoPage(),roomId:activeRoomId(),compareRunId:activeCompareRunId(),workflowRunId:activeWorkflowRunId(),workflowNodeKey:focusedWorkflowNodeKey()});
   function visit(next:Tab){
     error.set("");
     tab.set(next);inspect.set(next==="context");wf.open.set(next==="flow");panel.set(true);
@@ -408,6 +464,8 @@ export function client() {
   }
   function restorePlace(p:Place){
     nodeChange.set(p.change);focusEvent.set(p.event);compareId.set(p.group);compareMember.set(p.member);
+    activeRoomId.set(p.roomId||"");activeCompareRunId.set(p.compareRunId||"");
+    activeWorkflowRunId.set(p.workflowRunId||"");focusedWorkflowNodeKey.set(p.workflowNodeKey||"");
     if(p.tab==="files")editKey.set(p.file);
     if(p.tab==="git")repoPage.set(p.repo);
     visit(p.tab);
@@ -456,6 +514,7 @@ export function client() {
     panelWidth.set(old.layout.width);dockLeft.set(old.layout.left);dockHeight.set(old.layout.height);repoPage.set(old.layout.repo);
     tab.set(old.place.tab);compareId.set(old.place.group);compareMember.set(old.place.member);focusEvent.set(old.place.event);
     if(old.open){restorePlace(old.place);maximized.set(old.expanded)}
+    else {activeRoomId.set(old.place.roomId||"");activeCompareRunId.set(old.place.compareRunId||"");activeWorkflowRunId.set(old.place.workflowRunId||"");focusedWorkflowNodeKey.set(old.place.workflowNodeKey||"");}
   }
 
   const key=()=>[sid(),cwd(),target()].join(":");
@@ -731,6 +790,7 @@ export function client() {
   let cross=0,stopped=false, reading=false, refreshAgain=false;
   let pulseAt=0;
   cleanup(onV2Push((kind) => {
+    flowRevision.update((n) => n + 1);
     if (kind === "structural") {
       attentionRevision.update((n) => n + 1);
     }
@@ -777,6 +837,7 @@ export function client() {
       if (stopped || sid()!==session) return;
       if (snapshot) batch(() => {
         attentionRevision.update((n) => n + 1);
+        flowRevision.update((n) => n + 1);
         cross=Date.now();for(const a of snapshot.hub)labels[a.id]=a.title;
         if(snapshot.current) {
           const g=snapshot.current.goals?.current||0;
@@ -1302,6 +1363,34 @@ export function client() {
     if(!active||!text.trim()||pending()||importing()||importIssues().length)return;
     void act("steer",{session:sid(),turn:active.turn,text},()=>{queue.set(false);if(draft()===text)draft.set("")});
   }
+  /** D7: Cmd/Ctrl+Enter mid-run live steering across Claude/Codex/Pi/Demo (honest queue fallback on ACP). */
+  async function steerNow(){
+    const text=draft().trim();
+    if(!text||pending())return;
+    const activeJob=jobs().find(j=>j.state==="running"||j.state==="waiting");
+    const runUuid=activeJob?v2RunUuidForTurn(activeJob.turn):undefined;
+    if(!runUuid){
+      send();
+      return;
+    }
+    draft.set("");
+    try{
+      const res=await v2RunSteer(runUuid,text);
+      steerBanner.set(res.mode_label);
+      flowRevision.update((n)=>n+1);
+      setTimeout(()=>{if(steerBanner()===res.mode_label)steerBanner.set("");},2800);
+    }catch(e){
+      error.set((e as Error).message);
+      draft.set(text);
+    }
+  }
+  /** D7: Esc soft-pause active Single run cleanly. */
+  function softPauseRun(){
+    const activeJob=jobs().find(j=>j.state==="running"||j.state==="waiting");
+    if(!activeJob||pending())return false;
+    void act("cancel",{id:activeJob.turn});
+    return true;
+  }
   const reviewKey=()=>JSON.stringify([desk().id,sid(),goalId(),draft(),excluded()]);
   const matchChoices=computed(()=>matchKey()===reviewKey()?candidates():[]);
   const issuePick=computed(()=>matchKey()===reviewKey()?resolved():null);
@@ -1362,7 +1451,34 @@ export function client() {
       return;
     }
     if (!stage&&jobs().some(j=>j.state==="blocked")) {organizer.set("queue");error.set("请先核对队列，或点「继续安排」加入新消息");return;}
-    if (!stage && busy() && !confirmed) {queue.set(true);return;}
+    if (!stage && busy() && !confirmed) {
+      // D7: Silent queue on plain Enter while running (zero 5-button modal banner!).
+      const threadUuid = v2ThreadUuidForSession(sid());
+      if (threadUuid && !multi()) {
+        const queuedText = composePrompt().trim();
+        if (queuedText) {
+          draft.set("");
+          materials.set([]);
+          void v2ThreadQueueMessage(threadUuid, queuedText, [
+            {
+              agent_id: target() === "auto" ? (route()?.id || "claude") : target(),
+              model: config().model || undefined,
+              reasoning_effort: config().effort || undefined,
+            },
+          ])
+            .then(() => {
+              flowRevision.update((n) => n + 1);
+            })
+            .catch((e: unknown) => {
+              error.set((e as Error).message);
+              draft.set(queuedText);
+            });
+          return;
+        }
+      }
+      queue.set(true);
+      return;
+    }
     const session=sid(),destination=choice(),perm=policy()?.depth==="chat"?"read":access();
     const only=seats.length===1&&!extra?seats[0]:undefined;
     if(only&&!only.once)configure(only.model,only.effort);
@@ -1499,7 +1615,9 @@ export function client() {
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
     attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
-    memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem};
+    memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
+    activeRoomId,activeCompareRunId,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
+    openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};
 }
 export type Client = ReturnType<typeof client>;
 

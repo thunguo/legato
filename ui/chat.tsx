@@ -26,6 +26,10 @@ import { Attachments,Pin,References,SentImages } from "./references";
 import { SeatChips } from "./seats";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
+import { DiscussionCompactCard } from "./discussionRoom";
+import { CompareLimboBar, CompareMatrixCard } from "./compareView";
+import { LivingPlanCard, WorkflowCompactProgress } from "./livingPlan";
+import { LiveActivityStrip, SilentQueueBar, TurnEscalationBar } from "./flowControls";
 import { WorkspaceDock } from "./workspaceDock";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
 import { TextView } from "nsh/base";
@@ -34,8 +38,11 @@ import { tr } from "./i18n/index.ts";
 import {
   v2AgentSupportsToolPermissions,
   v2CachedMemoryItems,
+  v2DiscussionForRun,
   v2RunHandoffContinue,
+  v2RunsForThread,
   v2RunUuidForTurn,
+  v2ThreadUuidForSession,
   v2TurnNumForRun,
 } from "./v2Bridge";
 import {
@@ -181,9 +188,8 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     if(c.intentChoice())items.push("要一起讨论，还是各自做一版？");
     return items;
   });
-  const tip=computed(()=>c.steerable()?"引导会补充到当前任务。排队会等待结果，并行会从当前进度独立开始。":c.choice().plan?"计划模式会等当前任务结束后再发送。":"排队会等待结果，并行会从当前进度独立开始。");
-  const tone=computed(()=>c.queue()||c.intentChoice()?"accent":c.missing()||c.imageWarning()||noToolPermissions()?"warning":"neutral");
-  const iconName=()=>c.queue()?"activity":c.missing()||c.imageWarning()||noToolPermissions()?"circle_alert":c.planning()?"workflow":c.target()==="auto"?"git_branch":c.intentChoice()?"layers":"layers";
+  const tone=computed(()=>c.intentChoice()?"accent":c.missing()||c.imageWarning()||noToolPermissions()?"warning":"neutral");
+  const iconName=()=>c.missing()||c.imageWarning()||noToolPermissions()?"circle_alert":c.planning()?"workflow":c.target()==="auto"?"git_branch":"layers";
   const barStyle=()=>({
     ...row,gap:8,minWidth:0,minHeight:36,flexWrap:"wrap" as const,
     paddingHorizontal:12,paddingVertical:6,borderRadius:design.radius.sheet,borderWidth:1,
@@ -191,8 +197,7 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     borderColor:tone()==="warning"?t().warning+"38":tone()==="accent"?t().primary+"33":t().line
   });
   const toneColor=()=>tone()==="warning"?t().warning:tone()==="accent"?t().primary:t().muted;
-  return <If when={c.queue()||parts().length}>
-    <If when={c.queue()} else={
+  return <If when={parts().length}>
       <View style={barStyle()}>
         <Icon name={iconName()} size={14} color={toneColor()}/>
         <Text style={{...text(12.5,tone()==="warning"?500:460,tone()==="warning"?t().ink:t().copy),flex:1,minWidth:72,numberOfLines:1}} tooltip={parts().join("\n")}>{parts().join(" · ")}</Text>
@@ -211,19 +216,6 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
           </If>
         </View>
       </View>
-    }>
-      <View style={barStyle()}>
-        <Icon name="activity" size={14} color={t().primary}/>
-        <Text style={{...text(12.5,500,t().ink),flex:1,minWidth:72,numberOfLines:1}} tooltip={tip()}>上一条任务仍在执行</Text>
-        <View style={{...row,gap:6,flexWrap:"wrap"}}>
-          <If when={c.steerable()}><QuietButton compact accent id="steer" label="立即引导" action={c.steer}/></If>
-          <If when={!c.choice().plan}><QuietButton compact accent id="run-now" label="立即并行" action={()=>c.send(true,true)}/></If>
-          <QuietButton compact id="cancel-progress" label="取消" action={()=>{c.queue.set(false);focus()}}/>
-          <If when={!c.multi()}><QuietButton compact id="stage-in-flight" label="安排多条" action={()=>{c.queue.set(false);c.staging.set(true)}}/></If>
-          <QuietButton compact id="queue-progress" label="排队等结果" primary action={()=>c.send(true)}/>
-        </View>
-      </View>
-    </If>
   </If>;
 }
 
@@ -237,7 +229,7 @@ function Composer(p:Props) {
   effect(()=>{if(c.missionOpen())input?.blur()});
   const Picker=composerPicker(c,focus);
   const suggest=suggestions(c,()=>input,focused,token);
-  const keys={onEnter:()=>suggest.submit(c.draft()),onArrow:suggest.move,onEscape:suggest.dismiss};
+  const keys={onEnter:()=>suggest.submit(c.draft()),onSteer:()=>void c.steerNow(),onArrow:suggest.move,onEscape:()=>suggest.dismiss()||c.softPauseRun()};
   const Choices=suggest.Choices;
   effect(()=>{
     const id=c.target(),content=c.draft();
@@ -329,6 +321,9 @@ function Composer(p:Props) {
       </View>
     </If>
     <MemoryCaptureSheet c={c} onDone={focus}/>
+    <SilentQueueBar c={c}/>
+    <CompareLimboBar c={c}/>
+    <LivingPlanCard c={c}/>
     <ComposerStatus c={c} focus={focus}/>
     <Proposal c={c}/>
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
@@ -780,12 +775,30 @@ function Conversation(p:Props) {
       style={[actionLayout.stack, {alignSelf:"flex-end"}]}>
               <Text style={text(12,500,t().primary)}>再次引用这组材料</Text>
             </ActionButton></If>
-            <If when={turn().round}>{g=><View style={{gap:5}}>
-              <RoundView c={c} g={g()}/>
-              <If when={g().state==="done"&&(turn().written||turn().assessment||c.changes().some(e=>e.turn===turn().turn))}>
-                <ResultSummary c={c} turn={turn()}/>
-              </If>
-            </View>}</If>
+            <If when={turn().round}>{g=>{
+              const runUuid=()=>turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||"";
+              const threadUuid=()=>v2ThreadUuidForSession(c.sid())||"";
+              const discussRoom=computed(()=>{
+                c.flowRevision();
+                const tid=threadUuid(),rid=runUuid();
+                return tid&&rid?v2DiscussionForRun(tid,rid):undefined;
+              });
+              const v2Run=computed(()=>{
+                c.flowRevision();
+                const tid=threadUuid(),rid=runUuid();
+                return tid&&rid?v2RunsForThread(tid).find(r=>r.id===rid):undefined;
+              });
+              return <View style={{gap:8}}>
+                <If when={discussRoom()} else={
+                  <If when={v2Run()?.shape==="compare"&&runUuid()} else={<RoundView c={c} g={g()}/>}>
+                    <CompareMatrixCard c={c} runId={runUuid()}/>
+                  </If>
+                }>{rm=><DiscussionCompactCard c={c} room={rm()}/>}</If>
+                <If when={g().state==="done"&&(turn().written||turn().assessment||c.changes().some(e=>e.turn===turn().turn))}>
+                  <ResultSummary c={c} turn={turn()}/>
+                </If>
+              </View>;
+            }}</If>
             <If when={!turn().round}>
             <View style={{gap:10}}>
               <View style={{gap:4}}>
@@ -877,6 +890,23 @@ function Conversation(p:Props) {
               <If when={!turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer")&&(!!turn().partial||!!c.feedback(turn().turn)?.items.length)}>
                 <ReplyStream c={c} turn={turn()} body={turn().partial||""} live/>
               </If>
+              {()=>{
+                const runUuid=()=>turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||"";
+                const threadUuid=()=>v2ThreadUuidForSession(c.sid())||"";
+                const v2Run=computed(()=>{
+                  c.flowRevision();
+                  const tid=threadUuid(),rid=runUuid();
+                  return tid&&rid?v2RunsForThread(tid).find(r=>r.id===rid):undefined;
+                });
+                return <View style={{gap:6}}>
+                  <If when={v2Run()?.shape==="dag"&&runUuid()}>
+                    <WorkflowCompactProgress c={c} runId={runUuid()}/>
+                  </If>
+                  <If when={runUuid()}>
+                    <LiveActivityStrip c={c} runId={runUuid()} active={turn().state==="running"}/>
+                  </If>
+                </View>;
+              }}
               <Each of={turn().messages.filter(m=>(m.role!=="user"||m.tag==="followup_question")&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
                 <If when={m().tag==="followup_question"||m().tag==="followup_answer"} else={
                   <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
@@ -930,6 +960,7 @@ function Conversation(p:Props) {
               <If when={turn().options.access&&turn().options.access!=="read"}><Text style={text(11,500,t().warning)}>{accessName[turn().options.access!]}</Text></If>
               </View>
               </TurnActions>
+              <TurnEscalationBar c={c} turn={turn()} runId={turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||""}/>
               <If when={c.expanded()[turn().turn]}>
                 <View style={{gap:8,padding:12,borderRadius:radii.sheet,backgroundColor:t().fill}}>
                   <Text style={{...muted(12),lineHeight:20}}>{[turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>

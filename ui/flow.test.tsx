@@ -1,0 +1,808 @@
+import { open, test, expect } from "nsh/test";
+import type {
+  DiscussionRoom,
+  LivingPlanDraft,
+  NodeArtifact,
+  Patch,
+  QueuedThreadMessage,
+  RoomMessage,
+  Workspace,
+  WorktreeLeaseRecord,
+} from "./generated/protocol.ts";
+
+function createFourShapeMockDaemon() {
+  const ws: Workspace = {
+    id: "ws_flow",
+    name: "legato-flow",
+    root_path: "/tmp/legato-flow",
+    mode: "engineering",
+    default_isolation: "worktree_cow",
+    created_at: 1,
+    updated_at: 1,
+  };
+
+  const now = Date.now();
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+
+  const room1: DiscussionRoom = {
+    id: "room_1",
+    thread_id: "thr_flow",
+    run_id: "run_disc",
+    moderator_agent_id: "claude",
+    participants: ["claude", "codex"],
+    topic: "隔离锁边界与状态一致性设计",
+    source_patch_id: null,
+    parked_compare_run_id: null,
+    claims_board: {
+      entries: [
+        {
+          id: "c1",
+          text: "锁粒度应限定在内存状态表，避免跨 await 持有",
+          status: "consensus",
+          proponent_agent_id: "claude",
+          evidence_refs: ["src/auth.rs:12"],
+          round_count: 1,
+        },
+        {
+          id: "c2",
+          text: "热更新是否允许强制中断执行中的审批节点",
+          status: "active_dispute",
+          proponent_agent_id: "codex",
+          evidence_refs: ["src/auth.rs:42"],
+          round_count: 2,
+        },
+      ],
+    },
+    decision_packet: {
+      summary_md: "两位执行者一致同意采用细粒度非阻塞锁，仅在热升级宽限期策略上有权衡待你拍板。",
+      consensus: ["细粒度锁不跨 await 持有"],
+      open_tradeoffs: [
+        {
+          id: "tr_grace",
+          question: "热升级时对运行中的长任务采取哪种策略？",
+          options: [
+            {
+              id: "opt_drain",
+              label: "优雅等待完成",
+              agent_id: "claude",
+              evidence: "src/auth.rs:12",
+              cost: "升级耗时最多增加 10s",
+            },
+            {
+              id: "opt_fast",
+              label: "立即接管并重连",
+              agent_id: "codex",
+              evidence: "src/auth.rs:42",
+              cost: "需客户端补发事件",
+            },
+          ],
+          chosen_option_id: null,
+        },
+      ],
+      rejected_pitfalls: ["禁止在 MutexGuard 内调用异步网络 I/O"],
+      evidence_anchors: ["src/auth.rs:12", "src/auth.rs:42"],
+      recommended_next_action: "implement",
+    },
+    status: "awaiting_decision",
+    round_count: 2,
+    created_at: now - 12_000,
+    updated_at: now - 8_000,
+  };
+
+  const roomMessages: RoomMessage[] = [
+    {
+      id: "rmsg_1",
+      room_id: "room_1",
+      seq: 1,
+      sender_kind: "moderator",
+      agent_id: "claude",
+      reply_to_msg_id: null,
+      evidence_refs: ["src/auth.rs:12"],
+      reaction_kind: "open",
+      content_md: "建议采用非阻塞读写锁并在 await 前立即释放守卫。",
+      created_at: now - 11_000,
+    },
+    {
+      id: "rmsg_2",
+      room_id: "room_1",
+      seq: 2,
+      sender_kind: "participant",
+      agent_id: "codex",
+      reply_to_msg_id: "rmsg_1",
+      evidence_refs: ["src/auth.rs:42"],
+      reaction_kind: "rebuttal",
+      content_md: "同意锁边界方案；但热升级时需要明确长任务的宽限期上限。",
+      created_at: now - 9_000,
+    },
+  ];
+
+  const leases: WorktreeLeaseRecord[] = [
+    {
+      id: "wt_cand_a",
+      thread_id: "thr_flow",
+      run_id: "run_cmp",
+      node_id: "node_cmp_a",
+      repo_root: "/tmp/legato-flow",
+      worktree_path: "/tmp/legato-wt-a",
+      base_ref: "HEAD",
+      base_snapshot_id: "snap_1",
+      status: "awaiting_decision",
+      verify_status: "passed",
+      verify_command: "cargo check --quiet",
+      verify_log: "$ cargo check --quiet\n[exit_code=0]",
+      strategy_summary: "修改 1 个文件（+14/-2）：采用最小改动方案保持接口兼容",
+      created_at: now - 7_000,
+      updated_at: now - 5_000,
+    },
+    {
+      id: "wt_cand_b",
+      thread_id: "thr_flow",
+      run_id: "run_cmp",
+      node_id: "node_cmp_b",
+      repo_root: "/tmp/legato-flow",
+      worktree_path: "/tmp/legato-wt-b",
+      base_ref: "HEAD",
+      base_snapshot_id: "snap_1",
+      status: "awaiting_decision",
+      verify_status: "pending",
+      verify_command: "cargo check --quiet",
+      verify_log: null,
+      strategy_summary: "修改 1 个文件（+22/-6）：重构鉴权校验逻辑并增加单元测试",
+      created_at: now - 7_000,
+      updated_at: now - 5_000,
+    },
+  ];
+
+  const patches: Patch[] = [
+    {
+      id: "patch_cmp_a",
+      run_id: "run_cmp",
+      node_id: "node_cmp_a",
+      thread_id: "thr_flow",
+      title: "Candidate A · claude",
+      summary: "最小改动方案 (+14/-2)",
+      base_ref: "HEAD",
+      target_branch: null,
+      worktree_path: "/tmp/legato-wt-a",
+      diff_blob_hash: "hash_a",
+      files_changed: [{ path: "src/auth.rs", additions: 14, deletions: 2, status: "modified" }],
+      verification_status: "passed",
+      verification_log: "ok",
+      apply_status: "draft",
+      created_at: now - 6_000,
+      updated_at: now - 5_000,
+    },
+    {
+      id: "patch_cmp_b",
+      run_id: "run_cmp",
+      node_id: "node_cmp_b",
+      thread_id: "thr_flow",
+      title: "Candidate B · codex",
+      summary: "重构鉴权与测试 (+22/-6)",
+      base_ref: "HEAD",
+      target_branch: null,
+      worktree_path: "/tmp/legato-wt-b",
+      diff_blob_hash: "hash_b",
+      files_changed: [{ path: "src/auth.rs", additions: 22, deletions: 6, status: "modified" }],
+      verification_status: "pending",
+      verification_log: null,
+      apply_status: "draft",
+      created_at: now - 6_000,
+      updated_at: now - 5_000,
+    },
+  ];
+
+  const queuedMessages: QueuedThreadMessage[] = [
+    {
+      id: "qmsg_1",
+      thread_id: "thr_flow",
+      prompt: "顺手补一下空 token 的边界测试",
+      agents: [{ agent_id: "claude" }],
+      references: [],
+      status: "queued",
+      created_at: now - 2_000,
+      updated_at: now - 2_000,
+    },
+  ];
+
+  const artifacts: NodeArtifact[] = [];
+
+  const ok = (data: unknown) => JSON.stringify({ ok: true, data });
+  let pushedActivity = false;
+
+  const modules = {
+    "legato-native": {
+      "Daemon.subscribe": () => ok({ subscription_id: "sub_flow" }),
+      "Daemon.unsubscribe": () => ok({ ok: true }),
+      "Daemon.nextEvent": () => {
+        if (!pushedActivity) {
+          pushedActivity = true;
+          return ok({
+            closed: false,
+            seq: 1,
+            push: {
+              event: "run_activity",
+              data: {
+                id: "act_1",
+                run_id: "run_single",
+                node_id: "node_single",
+                thread_id: "thr_flow",
+                agent_id: "claude",
+                kind: "tool_finished",
+                label: "Read src/auth.rs",
+                detail: null,
+                path: "src/auth.rs",
+                command: null,
+                status: "ok",
+                duration_ms: 14,
+                additions: null,
+                deletions: null,
+                created_at: now - 22_000,
+              },
+            },
+          });
+        }
+        return ok({ closed: true });
+      },
+      "Daemon.call": (...rawArgs: unknown[]) => {
+        const method = String(rawArgs[0] ?? "");
+        const paramsJson = typeof rawArgs[1] === "string" ? rawArgs[1] : "";
+        const params = paramsJson ? (JSON.parse(paramsJson) as Record<string, unknown>) : {};
+        calls.push({ method, params });
+
+        switch (method) {
+          case "daemon.hello":
+            return ok({
+              daemon_version: "2.0.0",
+              protocol_version: 2,
+              status: {
+                daemon_version: "2.0.0",
+                protocol_version: 2,
+                pid: 9999,
+                uptime_secs: 10,
+                socket_path: "/tmp/mock.sock",
+                ws_url: null,
+                db_path: "/tmp/mock.db",
+                active_runs: 0,
+                pending_approvals: 0,
+                unread_activity: 0,
+                ready_agents: 2,
+              },
+            });
+          case "workspace.list":
+            return ok({ workspaces: [ws] });
+          case "thread.list":
+            return ok({
+              threads: [
+                {
+                  id: "thr_flow",
+                  workspace_id: "ws_flow",
+                  project_id: null,
+                  title: "四态心流端到端验证",
+                  mode: "engineering",
+                  active_run_id: null,
+                  archived: false,
+                  created_at: now - 30_000,
+                  updated_at: now,
+                },
+              ],
+            });
+          case "thread.get":
+            return ok({
+              thread: {
+                id: "thr_flow",
+                workspace_id: "ws_flow",
+                project_id: null,
+                title: "四态心流端到端验证",
+                mode: "engineering",
+                active_run_id: null,
+                archived: false,
+                created_at: now - 30_000,
+                updated_at: now,
+              },
+              runs: [
+                {
+                  id: "run_single",
+                  thread_id: "thr_flow",
+                  shape: "single",
+                  status: "succeeded",
+                  isolation_mode: "direct_snapshot",
+                  prompt: "检查 src/auth.rs 的锁边界",
+                  primary_agent_id: "claude",
+                  workflow_def_id: null,
+                  base_snapshot_id: "snap_0",
+                  summary_md: "已完成 src/auth.rs 锁边界检查。",
+                  error_code: null,
+                  error_detail: null,
+                  started_at: now - 25_000,
+                  finished_at: now - 20_000,
+                  created_at: now - 25_000,
+                  updated_at: now - 20_000,
+                },
+                {
+                  id: "run_disc",
+                  thread_id: "thr_flow",
+                  shape: "discuss",
+                  status: "succeeded",
+                  isolation_mode: "read_only",
+                  prompt: "讨论隔离锁边界与状态一致性设计",
+                  primary_agent_id: "claude",
+                  workflow_def_id: null,
+                  base_snapshot_id: null,
+                  summary_md: "讨论室已收束",
+                  error_code: null,
+                  error_detail: null,
+                  started_at: now - 15_000,
+                  finished_at: now - 10_000,
+                  created_at: now - 15_000,
+                  updated_at: now - 10_000,
+                },
+                {
+                  id: "run_cmp",
+                  thread_id: "thr_flow",
+                  shape: "compare",
+                  status: "succeeded",
+                  isolation_mode: "worktree_cow",
+                  prompt: "分别实现 auth 校验改进",
+                  primary_agent_id: "claude",
+                  workflow_def_id: null,
+                  base_snapshot_id: "snap_1",
+                  summary_md: "已完成 2 个隔离候选方案",
+                  error_code: null,
+                  error_detail: null,
+                  started_at: now - 8_000,
+                  finished_at: now - 4_000,
+                  created_at: now - 8_000,
+                  updated_at: now - 4_000,
+                },
+              ],
+              nodes: [
+                {
+                  id: "node_single",
+                  run_id: "run_single",
+                  node_key: "answer",
+                  kind: "agent",
+                  label: "Agent · claude",
+                  agent_id: "claude",
+                  model: "claude-sonnet-4-6",
+                  status: "succeeded",
+                  deps: [],
+                  worktree_path: null,
+                  input_text: "检查 src/auth.rs 的锁边界",
+                  output_md: "已检查 `src/auth.rs`，建议将锁边界收窄。",
+                  exit_code: 0,
+                  tokens_in: 40,
+                  tokens_out: 30,
+                  cost_usd: 0,
+                  error_code: null,
+                  started_at: now - 25_000,
+                  finished_at: now - 20_000,
+                },
+                {
+                  id: "node_disc_1",
+                  run_id: "run_disc",
+                  node_key: "p1",
+                  kind: "agent",
+                  label: "Claude",
+                  agent_id: "claude",
+                  model: "claude-sonnet-4-6",
+                  status: "succeeded",
+                  deps: [],
+                  worktree_path: null,
+                  input_text: "讨论隔离锁边界",
+                  output_md: "讨论室结论已生成",
+                  exit_code: 0,
+                  tokens_in: 20,
+                  tokens_out: 20,
+                  cost_usd: 0,
+                  error_code: null,
+                  started_at: now - 15_000,
+                  finished_at: now - 10_000,
+                },
+                {
+                  id: "node_cmp_a",
+                  run_id: "run_cmp",
+                  node_key: "cand_1",
+                  kind: "agent",
+                  label: "Candidate A · claude",
+                  agent_id: "claude",
+                  model: "claude-sonnet-4-6",
+                  status: "succeeded",
+                  deps: [],
+                  worktree_path: "/tmp/legato-wt-a",
+                  input_text: "分别实现 auth 校验改进",
+                  output_md: "最小改动方案已完成",
+                  exit_code: 0,
+                  tokens_in: 40,
+                  tokens_out: 35,
+                  cost_usd: 0,
+                  error_code: null,
+                  started_at: now - 8_000,
+                  finished_at: now - 4_000,
+                },
+                {
+                  id: "node_cmp_b",
+                  run_id: "run_cmp",
+                  node_key: "cand_2",
+                  kind: "agent",
+                  label: "Candidate B · codex",
+                  agent_id: "codex",
+                  model: "gpt-5-codex",
+                  status: "succeeded",
+                  deps: [],
+                  worktree_path: "/tmp/legato-wt-b",
+                  input_text: "分别实现 auth 校验改进",
+                  output_md: "重构鉴权与测试已完成",
+                  exit_code: 0,
+                  tokens_in: 45,
+                  tokens_out: 40,
+                  cost_usd: 0,
+                  error_code: null,
+                  started_at: now - 8_000,
+                  finished_at: now - 4_000,
+                },
+              ],
+              messages: [
+                {
+                  id: "m1",
+                  thread_id: "thr_flow",
+                  run_id: "run_single",
+                  node_id: null,
+                  role: "user",
+                  agent_id: null,
+                  content_md: "检查 src/auth.rs 的锁边界",
+                  tag: null,
+                  created_at: now - 25_000,
+                },
+                {
+                  id: "m2",
+                  thread_id: "thr_flow",
+                  run_id: "run_single",
+                  node_id: "node_single",
+                  role: "assistant",
+                  agent_id: "claude",
+                  content_md: "已检查 `src/auth.rs`，建议将锁边界收窄。",
+                  tag: null,
+                  created_at: now - 20_000,
+                },
+              ],
+              patches,
+              attention_items: [],
+              ledger: null,
+              discussions: [room1],
+              worktree_leases: leases,
+              queued_messages: queuedMessages,
+              node_artifacts: artifacts,
+            });
+          case "agent.list":
+          case "agent.probe":
+            return ok({
+              agents: [
+                {
+                  id: "claude",
+                  display_name: "Claude Code",
+                  binary_name: "claude",
+                  availability: "ready",
+                  version: "1.0.0",
+                  auth_source: "official",
+                  default_model: "claude-sonnet-4-6",
+                  models: ["claude-sonnet-4-6"],
+                  model_catalog: [],
+                  reasoning_efforts: [],
+                  auth_methods: [],
+                  active_binding: { mode: "native_official" },
+                  capabilities: {
+                    streaming: true,
+                    native_session_resume: true,
+                    mcp_stdio: true,
+                    worktree_compatible: true,
+                    supports_tool_permissions: true,
+                    supports_user_questions: true,
+                    supports_readonly_bypass: true,
+                  },
+                },
+                {
+                  id: "codex",
+                  display_name: "Codex",
+                  binary_name: "codex",
+                  availability: "ready",
+                  version: "1.0.0",
+                  auth_source: "official",
+                  default_model: "gpt-5-codex",
+                  models: ["gpt-5-codex"],
+                  model_catalog: [],
+                  reasoning_efforts: [],
+                  auth_methods: [],
+                  active_binding: { mode: "native_official" },
+                  capabilities: {
+                    streaming: true,
+                    native_session_resume: true,
+                    mcp_stdio: true,
+                    worktree_compatible: true,
+                    supports_tool_permissions: true,
+                    supports_user_questions: true,
+                    supports_readonly_bypass: true,
+                  },
+                },
+              ],
+            });
+          case "discussion.get":
+            return ok({ room: room1, messages: roomMessages });
+          case "discussion.interject": {
+            const nextMsg: RoomMessage = {
+              id: `rmsg_human_${roomMessages.length + 1}`,
+              room_id: String(params.room_id ?? "room_1"),
+              seq: roomMessages.length + 1,
+              sender_kind: "human",
+              agent_id: null,
+              reply_to_msg_id: null,
+              evidence_refs: [],
+              reaction_kind: "human_preempt",
+              content_md: String(params.content ?? ""),
+              created_at: Date.now(),
+            };
+            roomMessages.push(nextMsg);
+            return ok(nextMsg);
+          }
+          case "discussion.decide_tradeoff": {
+            if (room1.decision_packet) {
+              for (const t of room1.decision_packet.open_tradeoffs) {
+                if (t.id === params.tradeoff_id) {
+                  t.chosen_option_id = String(params.option_id ?? "");
+                }
+              }
+            }
+            room1.status = "settled";
+            return ok(room1);
+          }
+          case "patch.get_diff": {
+            const pt = patches.find((p) => p.id === params.patch_id) ?? patches[0]!;
+            return ok({
+              patch: pt,
+              diff_text:
+                "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,4 @@\n pub fn verify() -> bool {\n+    // narrowed lock boundary\n     true\n }\n",
+              files: [
+                {
+                  path: "src/auth.rs",
+                  status: "modified",
+                  additions: 2,
+                  deletions: 0,
+                  hunks: [
+                    {
+                      hunk_id: "src/auth.rs#0",
+                      file_path: "src/auth.rs",
+                      header: "@@ -1,2 +1,4 @@",
+                      old_start: 1,
+                      old_lines: 2,
+                      new_start: 1,
+                      new_lines: 4,
+                      additions: 2,
+                      deletions: 0,
+                      lines: ["+    // narrowed lock boundary"],
+                    },
+                  ],
+                },
+              ],
+              comments: [],
+            });
+          }
+          case "run.reverify_compare": {
+            const lease = leases.find((l) => l.id === params.lease_id) ?? leases[0]!;
+            lease.verify_status = "passed";
+            return ok(lease);
+          }
+          case "run.fuse":
+            return ok({
+              strategy: params.strategy ?? "agent_synthesize",
+              patch: patches[0],
+              run: null,
+              apply_mode: "clean",
+              verify_log: "ok",
+            });
+          case "thread.rollback":
+            return ok({
+              mode: params.mode,
+              thread_id: params.thread_id,
+              forked_thread_id: null,
+              restored_files: 1,
+              removed_files: 0,
+              invalidated_bindings: 1,
+              ledger_rev: 2,
+            });
+          case "thread.queue_update":
+            return ok({ ...queuedMessages[0], status: "promoted_to_steer" });
+          case "workflow.plan_from_prompt": {
+            const draft: LivingPlanDraft = {
+              id: "plan_1",
+              thread_id: "thr_flow",
+              title: "重构 auth 锁边界并加验证",
+              description: String(params.prompt ?? ""),
+              steps: [
+                {
+                  id: "implement",
+                  label: "实现改动",
+                  kind: "agent",
+                  agent_id: "claude",
+                  deps: [],
+                  prompt: "实现锁边界改动",
+                  command: null,
+                  gate_prompt: null,
+                  read_only: false,
+                  on_fail_target: null,
+                },
+                {
+                  id: "verify",
+                  label: "自动验证与测试",
+                  kind: "command",
+                  agent_id: null,
+                  deps: ["implement"],
+                  prompt: null,
+                  command: "cargo check --quiet",
+                  gate_prompt: null,
+                  read_only: false,
+                  on_fail_target: "implement",
+                },
+                {
+                  id: "review",
+                  label: "交叉代码审查",
+                  kind: "agent",
+                  agent_id: "codex",
+                  deps: ["verify"],
+                  prompt: "Review diff",
+                  command: null,
+                  gate_prompt: null,
+                  read_only: true,
+                  on_fail_target: null,
+                },
+              ],
+              yaml_source: "name: plan\nnodes: []\n",
+              based_on_habit: "默认 Claude 实现 + Codex 审查",
+              created_at: Date.now(),
+            };
+            return ok(draft);
+          }
+          case "run.start":
+            return ok({
+              run: {
+                id: "run_wf_new",
+                thread_id: "thr_flow",
+                shape: params.shape ?? "dag",
+                status: "running",
+                isolation_mode: "worktree_cow",
+                prompt: String(params.prompt ?? ""),
+                primary_agent_id: "claude",
+                workflow_def_id: null,
+                base_snapshot_id: null,
+                summary_md: null,
+                error_code: null,
+                error_detail: null,
+                started_at: Date.now(),
+                finished_at: null,
+                created_at: Date.now(),
+                updated_at: Date.now(),
+              },
+              nodes: [],
+            });
+          case "attention.list":
+            return ok({ items: [], actionable_count: 0, unread_activity_count: 0, latest_seq: 1 });
+          case "memory.list":
+            return ok({ items: [], global_rev: 1, rules_tokens_est: 0, rules_over_budget: false });
+          case "workflow.list":
+            return ok({ workflows: [] });
+          case "workflow.templates":
+            return ok({ templates: [] });
+          case "gateway.status":
+            return ok({
+              running: true,
+              listen_addr: "127.0.0.1:0",
+              providers: [],
+              failover_pools: [],
+              presets: [],
+            });
+          case "mcp.list":
+            return ok({ servers: [] });
+          case "skill.list":
+            return ok({ skills: [] });
+          default:
+            return ok({});
+        }
+      },
+    },
+  };
+
+  return { modules, calls };
+}
+
+test("M3 Four-Shape Natural-Flow UI: Discuss 2A Room, Compare Matrix/Fusion, Living Plan, Silent Queue & 3-State Rollback", async () => {
+  const mock = createFourShapeMockDaemon();
+  const app = await open("../App.tsx", {
+    width: 1320,
+    height: 860,
+    platform: "macos",
+    modules: mock.modules,
+  });
+
+  // Open the thread containing all shapes
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+
+  // 1. Silent Queue Bar (D7) & Compare Limbo Bar (D12) above composer
+  await app.waitFor("id:silent-queue-bar");
+  await app.waitFor("id:compare-limbo-bar");
+  await app.press("id:queue-promote-qmsg_1");
+  await app.waitUntil(() =>
+    mock.calls.some(
+      (c) =>
+        c.method === "thread.queue_update" &&
+        c.params.id === "qmsg_1" &&
+        c.params.promote_to_steer === true,
+    ),
+  );
+
+  // 2. Single Turn Escalation Bar (D2) + 3-State Rollback Menu (D13)
+  await app.waitFor("id:turn-escalate-1");
+  await app.press("id:rollback-menu-1");
+  await app.waitFor("id:rollback-options-1");
+  await app.press("id:rollback-code-only-1");
+  await app.waitUntil(() =>
+    mock.calls.some(
+      (c) =>
+        c.method === "thread.rollback" &&
+        c.params.mode === "code_only_keep_memory",
+    ),
+  );
+
+  // 3. Escalate Single -> Workflow Living Plan Card (D10), swap agent inline & confirm!
+  await app.press("id:escalate-workflow-1");
+  await app.waitFor("id:living-plan-card");
+  await app.press("id:living-plan-agent-implement");
+  await app.press("id:living-plan-confirm");
+  await app.waitUntil(() =>
+    mock.calls.some((c) => c.method === "run.start" && c.params.shape === "dag"),
+  );
+
+  // 4. Discuss Compact Card -> Open Right Panel 2A Room -> Interject & 1-Click Tradeoff!
+  await app.waitFor("id:discuss-card-room_1");
+  await app.press("id:open-room-room_1");
+  await app.waitFor("id:discussion-room-panel");
+  expect(app.shows("id:room-msg-1")).toBe(true);
+  expect(app.shows("id:room-msg-2")).toBe(true);
+  await app.type("id:room-interject-input", "优先保障优雅等待完成");
+  await app.press("id:room-interject-send");
+  await app.waitUntil(() =>
+    mock.calls.some(
+      (c) =>
+        c.method === "discussion.interject" &&
+        String(c.params.content || "").includes("优先保障优雅等待完成"),
+    ),
+  );
+  await app.press("id:tradeoff-tr_grace-opt_drain");
+  await app.waitUntil(() =>
+    mock.calls.some(
+      (c) =>
+        c.method === "discussion.decide_tradeoff" &&
+        c.params.tradeoff_id === "tr_grace" &&
+        c.params.option_id === "opt_drain",
+    ),
+  );
+
+  // 5. Compare Matrix Card -> Open Right Panel Compare Detail -> Reverify -> Smart Fuse Chef!
+  await app.waitFor("id:compare-matrix-run_cmp");
+  await app.press("id:compare-open-detail-run_cmp");
+  await app.waitFor("id:compare-detail-panel");
+  await app.press("id:compare-reverify");
+  await app.waitUntil(() => mock.calls.some((c) => c.method === "run.reverify_compare"));
+
+  await app.press("智能融合");
+  await app.waitFor("id:fusion-chef-codex");
+  await app.press("id:fusion-chef-codex");
+  await app.press("id:fusion-run-apply");
+  await app.waitUntil(() =>
+    mock.calls.some(
+      (c) =>
+        c.method === "run.fuse" &&
+        c.params.strategy === "agent_synthesize" &&
+        c.params.apply_immediately === true,
+    ),
+  );
+}, 30000);
