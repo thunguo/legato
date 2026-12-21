@@ -1,8 +1,8 @@
-import { radii, actionLayout, design } from "./design";
+import { radii, actionLayout, applyThemePreference, design, toggleThemePreference } from "./design";
 import { Button as ActionButton, Badge, Kbd, ContextMenu, DropdownMenuItem, Input, type InputRef } from "nsh-longbridge";
 
 import {Segments} from "./controls";
-import { linkedSignal, Text, View, Scroll, signal, computed, effect, setColorScheme, platform, keymap } from "nsh";
+import { linkedSignal, Text, View, Scroll, signal, computed, effect, platform, keymap } from "nsh";
 import {Outline} from "./outline";
 import {barHeight,controlsInset} from "./windowBar";
 import {menuTrigger, NavigationMenu, type MenuRow} from "./navigationMenu";
@@ -36,7 +36,7 @@ export function navigation(c:Client) {
   function toggle() {
     const on=!c.visibleSide();c.side.set(on);c.forceSide.set(on);if(on)c.maximized.set(false);
   }
-  function toggleTheme() {setColorScheme(dark()?"light":"dark");}
+  function toggleTheme() {toggleThemePreference();}
   const project=c.pick;
   const shortcutOf=(id:string)=>shortcutBinding(id)||undefined;
   const actions:Record<string,()=>void>={
@@ -49,9 +49,14 @@ export function navigation(c:Client) {
     memory:()=>c.go("memory"),
     settings:()=>c.openSettings(),
     overview:c.openOverviewPanel,
-    models:()=>c.openModels(),
-    agent_codex:()=>c.select("codex"),
-    agent_claude:()=>c.select("claude"),
+    models:()=>{
+      if(c.page()!=="chat"){
+        c.go("chat");
+        requestAnimationFrame(()=>c.openModels());
+      }else c.openModels();
+    },
+    agent_codex:()=>{c.go("chat");c.select("codex")},
+    agent_claude:()=>{c.go("chat");c.select("claude")},
     git:()=>{if(c.cwd()){c.go("chat");c.show("git")}else c.pick()},
     terminal:()=>{if(c.cwd()){c.go("chat");c.consoleOpen.update(v=>!v)}else c.pick()},
     sidebar:toggle,
@@ -120,8 +125,8 @@ export function navigation(c:Client) {
           {label:tr("切换专注/工程模式","Toggle Focus / Engineering Mode"),onSelect:()=>c.setFocusMode(!c.focusMode())},
           {label:tr("切换语言 (简体中文 / English)","Switch Language (中文 / English)"),onSelect:toggleLocale},
           {label:tr("切换侧栏","Toggle Sidebar"),shortcut:menuShortcut("sidebar"),onSelect:()=>invokeAction("sidebar")},sep,
-          {label:tr("跟随系统","System Theme"),onSelect:()=>setColorScheme("system")},
-          {label:tr("浅色","Light"),onSelect:()=>setColorScheme("light")},{label:tr("深色","Dark"),onSelect:()=>setColorScheme("dark")},sep,{role:"toggleFullScreen"}]},
+          {label:tr("跟随系统","System Theme"),onSelect:()=>applyThemePreference("system")},
+          {label:tr("浅色","Light"),onSelect:()=>applyThemePreference("light")},{label:tr("深色","Dark"),onSelect:()=>applyThemePreference("dark")},sep,{role:"toggleFullScreen"}]},
         {label:tr("窗口","Window"),submenu:[{role:"minimize"},{role:"zoom"}]},
       ];
       Menu.setApplicationMenu(menus);
@@ -184,7 +189,7 @@ export function Sidebar(p:Props) {
   function projectLabel(path:string) {
     const branch=c.desk().branches.find(b=>b.kind!=="dialog"&&(c.data().sessions.some(s=>s.session===b.session&&s.cwd===path)||c.desk().links.some(l=>l.session===b.session&&l.path===path)));
     if(!branch)return folderName(path);
-    return folderName(path)+(branch.kind==="history"?" · 历史副本":" · 工作副本");
+    return folderName(path)+(branch.kind==="history"?tr(" · 历史副本"," · History copy"):tr(" · 工作副本"," · Worktree"));
   }
   function History(q:{items:Session[];inset?:boolean;link?:string}) {
     return <Each of={q.items} key={s=>s.session}>{s=>{
@@ -338,6 +343,23 @@ export function Sidebar(p:Props) {
     </View>
     <If when={c.page()==="personal"} else={
     <View style={{flex:1,minHeight:0}}>
+    <If when={c.desk().places.length>1}>
+      <ActionButton variant="ghost" size="sm" testID="switch-space" accessibilityLabel={tr("切换工作空间 · ","Switch Workspace · ")+c.here()} ref={spaces.ref} onPress={spaces.toggle} expanded={spaces.open()}
+        style={[actionLayout.row, {...row,height:34,paddingHorizontal:11,gap:9,backgroundColor:spaces.open()?t().hover:"transparent"}]}>
+        <Icon name="layers" size={15} color={t().copy}/>
+        <Text style={{...text(13.5,560),flex:1,numberOfLines:1}}>{c.here()}</Text>
+        <Icon name="chevron_down" size={12} color={t().muted}/>
+      </ActionButton>
+      <If when={spaces.open()}>
+        <NavigationMenu trigger={spaces} width={221} title={tr("工作空间","Workspaces")}
+          items={c.desk().places.map(space=>({
+            id:"space-option-"+space.id,label:space.name,icon:"layers",tooltip:space.name,
+            selected:space.id===c.desk().id,hint:space.waiting?tr(`${space.waiting} 项待处理`,`${space.waiting} pending`):undefined,
+            action:()=>{if(space.id!==c.desk().id)void c.switchSpace(space.id)}
+          }))}
+          footer={{id:"manage-spaces",label:tr("管理工作空间","Manage Workspaces"),icon:"settings_2",action:()=>c.manage("空间")}}/>
+      </If>
+    </If>
     <View style={{marginTop:4}}>
       <NavItem label={tr("新会话","New Chat")} icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint={shortcutKbd("new_chat")||undefined} action={()=>nav.newChat()}/>
       <NavItem id="search" label={tr("搜索","Search")} icon="search" active={false} keyHint={shortcutKbd("search_chats")||undefined} action={nav.search}/>
@@ -349,19 +371,24 @@ export function Sidebar(p:Props) {
         <IconButton icon="plus" label={tr("选择项目","Select Project")+shortcutTipSuffix("open_project")} action={nav.project} size={14}/>
       </View>
       <Each of={c.projects()}>{folder=>{
+        const folderSessions=computed(()=>c.sessions().filter(s=>s.cwd===folder()||c.desk().links.some(l=>l.session===s.session&&l.path===folder())));
+        const activeFolder=()=> (c.page()==="project"&&c.projectRoot()===folder()) || (c.page()==="chat"&&!c.sid()&&c.cwd()===folder());
         const toggleFolder=()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()]);
         return <View>
-          <View style={{...row,height:32,paddingLeft:10,paddingRight:4,gap:4,borderRadius:radii.field}} hoverStyle={{backgroundColor:t().hover}}>
-            <ActionButton variant="ghost" size="sm" testID={"home-"+folderName(folder())} tooltip={folder()} onPress={toggleFolder}
-      style={[actionLayout.row, {...row,gap:8,flex:1,height:32}]}>
-              <Icon name={collapsed(folder())?"folder":"folder_open"} size={14}/>
-              <Text style={{...text(13,500),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
+          <View style={{...row,height:32,paddingLeft:10,paddingRight:4,gap:4,borderRadius:radii.field,backgroundColor:activeFolder()?t().selected:"transparent"}} hoverStyle={{backgroundColor:activeFolder()?t().selected:t().hover}}>
+            <ActionButton variant="ghost" size="sm" testID={"home-"+folderName(folder())} tooltip={folder()}
+              onPress={()=>folderSessions().length>0?toggleFolder():nav.newChat(folder())}
+              style={[actionLayout.row, {...row,gap:8,flex:1,height:32}]}>
+              <Icon name={collapsed(folder())?"folder":"folder_open"} size={14} color={activeFolder()?t().primary:t().copy}/>
+              <Text style={{...text(13,activeFolder()?560:500,activeFolder()?t().ink:t().copy),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
             </ActionButton>
             <IconButton icon="plus" size={12} label={tr("在此项目新建会话","New Chat in Project")} action={()=>nav.newChat(folder())}/>
-            <IconButton icon={collapsed(folder())?"chevron_right":"chevron_down"} size={12} label={tr("展开或折叠项目","Toggle Project")} action={toggleFolder}/>
+            <If when={folderSessions().length>0}>
+              <IconButton icon={collapsed(folder())?"chevron_right":"chevron_down"} size={12} label={tr("展开或折叠项目","Toggle Project")} action={toggleFolder}/>
+            </If>
           </View>
-          <If when={!collapsed(folder())}>
-            <History link={folder()} items={c.sessions().filter(s=>s.cwd===folder()||c.desk().links.some(l=>l.session===s.session&&l.path===folder()))} inset/>
+          <If when={!collapsed(folder())&&folderSessions().length>0}>
+            <History link={folder()} items={folderSessions()} inset/>
           </If>
         </View>;
       }}</Each>
@@ -492,9 +519,9 @@ export function Header(p:Props) {
           <Icon name="chevron_right" size={12}/></ActionButton>}</If>
         <If when={c.desk().projects.length>1}><ActionButton variant="ghost" size="sm" onPress={()=>c.manage()}
       style={actionLayout.stack}><Text style={text(12,550,t().primary)}>+{c.desk().projects.length-1}</Text></ActionButton></If>
-        <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
-          <Input accessibilityLabel="会话名称" cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
-          <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
+        <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||tr("会话","Chat")}</Text>}>
+          <Input accessibilityLabel={tr("会话名称","Chat title")} cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
+          <IconButton icon="check" label={tr("确认名称","Confirm title")} action={rename}/><IconButton icon="x" label={tr("取消重命名","Cancel rename")} action={()=>naming.set(false)}/>
         </If>
         <If when={!naming()&&c.stream().length>=6}><Outline c={c}/></If>
       </View>

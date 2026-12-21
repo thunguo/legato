@@ -164,19 +164,32 @@ function Contents(props: Props) {
     return "log";
   });
 
+  const collabTarget = computed<"room" | "compare" | "flow">(() => {
+    if (c.tab() === "room") return "room";
+    if (c.activeCompareRunId()) return "compare";
+    if (c.activeWorkflowRunId() || c.activeLivingPlan()) return "flow";
+    if (c.activeRoomId()) return "room";
+    return "flow";
+  });
+
   const collabLabel = computed(() => {
-    if (c.tab() === "room" || (!c.activeCompareRunId() && !c.activeWorkflowRunId() && !c.activeLivingPlan() && c.activeRoomId())) {
-      return tr("讨论", "Room");
-    }
-    if (c.activeCompareRunId()) return tr("对比", "Compare");
+    const tgt = collabTarget();
+    if (tgt === "room") return tr("讨论", "Room");
+    if (tgt === "compare") return tr("对比", "Compare");
     if (c.activeWorkflowRunId() || c.activeLivingPlan()) return tr("画布", "Canvas");
     return tr("协同", "Collab");
   });
 
   function openCollab() {
-    if (c.activeRoomId()) c.show("room");
-    else if (c.activeCompareRunId()) c.openComparePanel(c.activeCompareRunId());
+    const tgt = collabTarget();
+    if (tgt === "room" && c.activeRoomId()) c.show("room");
+    else if (tgt === "compare" && c.activeCompareRunId()) c.openComparePanel(c.activeCompareRunId());
     else c.show("flow");
+  }
+
+  function openSessionDiff() {
+    c.show("diff");
+    c.activeCompareRunId.set("");
   }
 
   function openSlot(slot: SlotId) {
@@ -186,7 +199,7 @@ function Contents(props: Props) {
       if (c.cwd()) c.show("files");
     } else if (slot === "changes") {
       if (c.tab() === "git") c.show("git");
-      else if (c.changes().length > 0 || !c.cwd()) c.show("diff");
+      else if (c.changes().length > 0 || !c.cwd()) openSessionDiff();
       else c.show("git");
     } else c.show("log");
   }
@@ -209,7 +222,7 @@ function Contents(props: Props) {
       { id: "tab-room", label: toolLabel("room"), icon: tools.room.icon, selected: c.tab() === "room", action: () => c.show("room") },
       { id: "tab-flow", label: toolLabel("flow"), icon: tools.flow.icon, selected: c.tab() === "flow", action: () => c.show("flow") },
       { id: "tab-files", label: toolLabel("files"), icon: tools.files.icon, selected: c.tab() === "files", disabled: !c.cwd(), hint: !c.cwd() ? tr("先关联项目", "Link a project first") : undefined, action: () => c.show("files") },
-      { id: "tab-diff", label: toolLabel("diff"), icon: tools.diff.icon, selected: c.tab() === "diff" && !c.activeCompareRunId(), action: () => c.show("diff") },
+      { id: "tab-diff", label: toolLabel("diff"), icon: tools.diff.icon, selected: c.tab() === "diff" && !c.activeCompareRunId(), action: openSessionDiff },
       { id: "tab-git", label: toolLabel("git"), icon: tools.git.icon, selected: c.tab() === "git", disabled: !c.cwd(), hint: !c.cwd() ? tr("先关联项目", "Link a project first") : undefined, action: () => c.show("git") },
       { id: "tab-context", label: toolLabel("context"), icon: tools.context.icon, selected: c.tab() === "context", action: () => c.show("context") },
       { id: "tab-log", label: toolLabel("log"), icon: tools.log.icon, selected: c.tab() === "log", action: () => c.show("log") },
@@ -355,7 +368,7 @@ function Contents(props: Props) {
             size="xs"
             testID="changes-sub-diff"
             selected={c.tab() === "diff"}
-            onPress={() => c.show("diff")}
+            onPress={openSessionDiff}
             style={[
               actionLayout.row,
               {

@@ -1,5 +1,6 @@
-import { signal, computed, windowSize, setColorScheme } from "nsh";
+import { signal, computed, windowSize } from "nsh";
 import { Dialog, DialogContent } from "nsh-longbridge";
+import { toggleThemePreference } from "./design";
 import { type Client, request, folderName, nameOf } from "./client";
 import { dark } from "./common";
 import { toggleLocale, tr } from "./i18n/index.ts";
@@ -218,7 +219,7 @@ export function Launcher(p: { c: Client }) {
       add(
         dark() ? tr("切换到浅色外观", "Switch to Light Theme") : tr("切换到深色外观", "Switch to Dark Theme"),
         tr("外观", "Theme"),
-        () => setColorScheme(dark() ? "light" : "dark"),
+        toggleThemePreference,
         "cmd:theme",
         "theme dark light appearance",
         undefined,

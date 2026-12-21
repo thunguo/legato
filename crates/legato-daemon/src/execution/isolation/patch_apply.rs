@@ -10,7 +10,7 @@ use legato_protocol::{
 use uuid::Uuid;
 
 use super::worktree::{
-    cleanup_worktree, git_head_sha, prepare_isolated_slot, shared_worktree_env,
+    cleanup_worktree, git_head_sha, prepare_isolated_slot, shared_worktree_env_for_slot,
 };
 use crate::execution::diff_hunks::{filter_unified_diff_by_hunks, parse_unified_diff};
 use crate::execution::harness::process_group::run_std_command_with_timeout;
@@ -245,7 +245,11 @@ pub fn run_verify_command_in_dir(
 ) -> Result<(bool, String), RpcError> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command).current_dir(run_dir);
-    for (k, v) in shared_worktree_env(repo_root) {
+    let slot_key = run_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("verify");
+    for (k, v) in shared_worktree_env_for_slot(repo_root, slot_key) {
         cmd.env(k, v);
     }
     let output = run_std_command_with_timeout(cmd, Duration::from_secs(60))

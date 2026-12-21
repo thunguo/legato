@@ -2,9 +2,10 @@ import { radii, actionLayout, codeMetrics } from "./design";
 import { Button as ActionButton, Input } from "nsh-longbridge";
 
 import {commandMenu,Selector,projectOptions} from "./navigationMenu";
-import { View, Text, Scroll, signal, computed, untracked, effect, cleanup } from "nsh";
+import { View, Text, Scroll, signal, computed, untracked, effect, cleanup, keymap } from "nsh";
 import { Editor, type EditorDiagnostic, type EditorSelection, type EditorRef, type EditorCompletionItem } from "nsh/base";
 import {type Client,type SourceFile,request,folderName,nameOf} from "./client";
+import { buildFileTreeRows, collectAllTreeDirs } from "./fileTree";
 import { setCodeSurfaceFocused } from "./shortcuts";
 import {tr} from "./i18n/index.ts";
 import {onV2Push} from "./v2Bridge";
@@ -13,7 +14,7 @@ import { Button, IconButton, Icon, row, theme as t, text, muted } from "./common
 type Props={c:Client};
 type Entry={path:string;folder:boolean};
 const keyOf=(f:Pick<SourceFile,"root"|"path">)=>JSON.stringify([f.root,f.path]);
-const dirty=(f:SourceFile)=>f.value!==f.original;
+const dirty=(f:SourceFile)=>!f.unloaded&&f.value!==f.original;
 const at=(line:number,column=0)=>({line,column});
 
 export function diagnostics(f:SourceFile):EditorDiagnostic[]{
@@ -76,15 +77,38 @@ export function Files(p:Props){
   const roots=computed(()=>c.sid()?c.desk().projects:[c.cwd()||""]);
   const tabs=computed(()=>Object.values(c.editors()).filter(f=>roots().includes(f.root)));
   const file=computed(()=>tabs().find(f=>keyOf(f)===c.editKey()));
-  const listRoot=signal(c.cwd()||""),dir=signal("."),entries=signal<Entry[]>([]),problem=signal("");
+  const listRoot=signal(c.cwd()||""),entries=signal<Entry[]>([]),problem=signal("");
+  const treeFilter=signal(""),expanded=signal<Set<string>>(new Set());
   const args=(root:string)=>({session:c.sid(),cwd:c.cwd(),root,_space:c.desk().id});
+  const filePaths=computed(()=>entries().filter(e=>!e.folder).map(e=>e.path));
+  const allDirs=computed(()=>collectAllTreeDirs(filePaths()));
+  const treeRows=computed(()=>buildFileTreeRows(filePaths(),expanded(),treeFilter()));
+  const anyExpanded=computed(()=>expanded().size>0);
   let token=0;
-  async function list(root:string,folder="."){
-    const n=++token;problem.set("");entries.set([]);listRoot.set(root);dir.set(folder);
+  async function list(root:string){
+    const n=++token;problem.set("");entries.set([]);listRoot.set(root);
     try{
-      const files=await request<Entry[]>("files",{...args(root),path:folder});
-      if(n===token)entries.set(files);
+      const files=await request<Entry[]>("files",{...args(root),path:".",limit:2000});
+      if(n===token){
+        entries.set(files);
+        // Auto-expand top-level directory when there is only 1–2 root folders so the tree feels alive immediately.
+        const topDirs=[...new Set(files.filter(f=>!f.folder&&f.path.includes("/")).map(f=>f.path.split("/")[0]!))];
+        if(topDirs.length>0&&topDirs.length<=2){
+          expanded.set(new Set(topDirs));
+        }
+      }
     }catch(e){if(n===token)problem.set((e as Error).message)}
+  }
+  function toggleFolder(path:string){
+    expanded.update(prev=>{
+      const next=new Set(prev);
+      if(next.has(path))next.delete(path);else next.add(path);
+      return next;
+    });
+  }
+  function toggleExpandAll(){
+    if(anyExpanded())expanded.set(new Set());
+    else expanded.set(new Set(allDirs()));
   }
   function put(f:SourceFile){c.editors.update(all=>({...all,[keyOf(f)]:f}));}
   function close(f:SourceFile){
@@ -95,22 +119,26 @@ export function Files(p:Props){
   function open(root:string,path:string,line?:number,version?:number,issue?:string){
     const k=keyOf({root,path}),old=c.editors()[k];
     if(line&&old&&dirty(old)){c.error.set("本地有未保存的修改，已保留草稿。请先核对版本再定位。");c.editKey.set(k);return;}
-    if(old&&!line){c.editKey.set(k);return;}
+    if(old&&!old.unloaded&&!line){c.editKey.set(k);return;}
     void c.act("read",{...args(root),path,version},(value:string)=>{
       if(line)c.editorPositions.delete(k);
-      put({root,path,original:value,value,line,issue});c.editKey.set(k);
+      put({root,path,original:value,value,unloaded:false,line,issue});c.editKey.set(k);
     });
   }
-  untracked(()=>void list(c.cwd()||""));
+  queueMicrotask(()=>void list(c.cwd()||""));
   effect(()=>{
     const where=c.jump();
     if(!where||c.pending())return;
-    untracked(()=>{c.jump.set(null);open(where.root,where.path,where.line,where.version,where.issue);});
+    queueMicrotask(()=>{
+      if(c.jump()!==where)return;
+      c.jump.set(null);
+      open(where.root,where.path,where.line,where.version,where.issue);
+    });
   });
   return <View style={{flex:1,minWidth:0}}>
     <If when={tabs().length > 0}>
       <View style={{...row,gap:5,paddingHorizontal:9,height:38,borderBottomWidth:1,borderColor:t().line}}>
-        <IconButton id="editor-list" icon="folder_open" label={tr("浏览文件","Browse Files")} action={()=>{const root=file()?.root||listRoot();c.editKey.set("");void list(root)}}/>
+        <IconButton id="editor-list" icon="folder_open" label={tr("浏览文件树","Browse File Tree")} action={()=>{const root=file()?.root||listRoot();c.editKey.set("");void list(root)}}/>
         <Scroll horizontal style={{flex:1,height:29}} contentStyle={{...row,gap:4}}>
           <Each of={tabs()} key={keyOf}>{f=>
             <View style={{...row,borderRadius:radii.inner,paddingLeft:9,backgroundColor:keyOf(f())===c.editKey()?t().faint:t().fill}}>
@@ -126,22 +154,84 @@ export function Files(p:Props){
     </If>
     <If when={!file()}>
       <View style={{...row,paddingHorizontal:12,paddingVertical:8,gap:6,borderBottomWidth:1,borderColor:t().line,alignItems:"center"}}>
-        <If when={dir()!=="."}><IconButton label={tr("上一级","Parent Folder")} icon="chevron_left" action={()=>void list(listRoot(),dir().split("/").slice(0,-1).join("/")||".")}/></If>
         <Icon name="folder_open" size={14} color={t().primary}/>
-        <Selector id="files-project" plain title={tr("选择项目","Select Project")} label={folderName(listRoot())+(dir()==="."?"":"/"+dir())} options={()=>projectOptions(roots(),listRoot(),path=>void list(path))}/>
+        <Selector id="files-project" plain title={tr("选择项目","Select Project")} label={folderName(listRoot())} options={()=>projectOptions(roots(),listRoot(),path=>{expanded.set(new Set());treeFilter.set("");void list(path)})}/>
+        <Text style={muted(11)}>{filePaths().length}</Text>
         <View style={{flex:1}}/>
-        <IconButton label={tr("刷新文件","Refresh Files")} icon="rotate_ccw" size={14} action={()=>void list(listRoot(),dir())}/>
+        <If when={!treeFilter().trim()&&allDirs().length>0}>
+          <IconButton
+            id="file-tree-expand-all"
+            label={anyExpanded()?tr("全部折叠","Collapse All"):tr("全部展开","Expand All")}
+            icon="layers"
+            size={13.5}
+            action={toggleExpandAll}
+          />
+        </If>
+        <IconButton label={tr("刷新文件","Refresh Files")} icon="rotate_ccw" size={14} action={()=>void list(listRoot())}/>
+      </View>
+      <View style={{...row,gap:6,paddingHorizontal:10,paddingVertical:6,borderBottomWidth:1,borderColor:t().line,alignItems:"center"}}>
+        <Icon name="search" size={13} color={t().muted}/>
+        <Input
+          testID="file-tree-search"
+          size="sm"
+          cleanable={false}
+          variant="unstyled"
+          accessibilityLabel={tr("过滤文件","Filter files")}
+          placeholder={tr("快速过滤路径…","Filter files by path…")}
+          value={treeFilter()}
+          onChange={e=>treeFilter.set(e.value)}
+          onSubmit={()=>{
+            const first=treeRows().find(r=>!r.folder);
+            if(first)open(listRoot(),first.path);
+          }}
+          style={{...text(12.5),flex:1,height:24}}
+        />
+        <If when={treeFilter()}>
+          <IconButton label={tr("清空过滤","Clear Filter")} icon="x" size={12} action={()=>treeFilter.set("")}/>
+        </If>
       </View>
       <If when={problem()}><Text style={{...muted(),padding:12}}>{problem()}</Text></If>
-      <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:8,paddingVertical:6,gap:1}}>
-        <Each of={entries()} key={f=>f.path}>{f=>
-          <ActionButton variant="ghost" size="sm" testID={"file-"+f().path} onPress={()=>f().folder?void list(listRoot(),f().path):open(listRoot(),f().path)}
-      style={[actionLayout.row, {...row,height:32,gap:8,paddingHorizontal:8,borderRadius:radii.field}]}>
-            <Icon name={f().folder?"folder":"files"} size={14} color={f().folder?t().primary:t().muted}/>
-            <Text style={{...text(12.5,f().folder?540:440,t().ink),fontFamily:f().folder?undefined:"Menlo",flex:1,numberOfLines:1}}>{folderName(f().path)}</Text>
-            <If when={f().folder}><Icon name="chevron_right" size={12} color={t().muted}/></If>
+      <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:6,paddingVertical:6,gap:1}}>
+        <Each of={treeRows()} key={r=>(r.folder?"d:":"f:")+r.path}>{r=>
+          <ActionButton
+            variant="ghost"
+            size="sm"
+            testID={"file-"+r().path}
+            tooltip={r().path}
+            onPress={()=>r().folder?toggleFolder(r().path):open(listRoot(),r().path)}
+            style={[
+              actionLayout.row,
+              {
+                ...row,
+                height:30,
+                gap:6,
+                paddingLeft:8+r().depth*14,
+                paddingRight:8,
+                borderRadius:radii.field,
+              },
+            ]}
+          >
+            <If when={r().folder} else={<View style={{width:12}}/>}>
+              <Icon name={expanded().has(r().path)?"chevron_down":"chevron_right"} size={11.5} color={t().muted}/>
+            </If>
+            <Icon name={r().folder?"folder":"files"} size={13.5} color={r().folder?t().primary:t().muted}/>
+            <Text style={{...text(12.5,r().folder?540:440,t().ink),fontFamily:r().folder?undefined:"Menlo",flexShrink:1,numberOfLines:1}}>
+              {r().name}
+            </Text>
+            <If when={treeFilter().trim()&&r().parent}>
+              <Text style={{...muted(11),fontFamily:"Menlo",flex:1,numberOfLines:1}}>{r().parent}</Text>
+            </If>
+            <If when={!treeFilter().trim()}><View style={{flex:1}}/></If>
+            <If when={r().folder&&r().childCount>0}>
+              <Text style={muted(10.5)}>{r().childCount}</Text>
+            </If>
           </ActionButton>
         }</Each>
+        <If when={!problem()&&treeRows().length===0}>
+          <Text style={{...muted(12),padding:12}}>
+            {treeFilter().trim()?tr("未找到匹配文件","No matching files"):tr("当前工作区暂无可展示文件","No workspace files found")}
+          </Text>
+        </If>
       </Scroll>
     </If>
     <Each of={file()?[file()!]:[]} key={keyOf}>{f=><BufferView c={c} file={f()} put={put}/>}</Each>
@@ -153,15 +243,17 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
   const HeadMenu=head.Layer,FootMenu=foot.Layer;
   const args=()=>({session:c.sid(),cwd:c.cwd(),root:f().root,path:f().path,_space:c.desk().id});
   let editor:EditorRef|undefined,closed=false,reading=false,editorFocused=false;
+  const focused=signal(false);
   const setFocused=(on:boolean)=>{
     if(editorFocused===on)return;
     editorFocused=on;
+    focused.set(on);
     setCodeSurfaceFocused(on);
   };
   cleanup(()=>{closed=true;setFocused(false)});
   const selection=signal<EditorSelection>({head:at(0),anchor:at(0)});
   const finding=signal(false),query=signal(""),replacement=signal(""),count=signal(0);
-  const external=signal<string|null>(null),problem=signal("");
+  const external=signal<string|null>(null),problem=signal(""),saveConflict=signal(false);
   const report=computed(()=>diagnostics(f()));
   const selected=computed(()=>excerpt(f().value,selection()));
   function goto(line:number){
@@ -183,29 +275,84 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
   async function verify(){
     if(closed||reading||c.pending())return;
     reading=true;
-    const before=f().original;
+    const snap=f();
+    const before=snap.original;
     try{
       const disk=await request<string>("read",args());
-      if(!closed&&before===f().original){external.set(disk===before?null:disk);problem.set("")}
+      if(closed)return;
+      if(snap.unloaded){
+        p.put({...f(),original:disk,value:disk,unloaded:false});
+        external.set(null);saveConflict.set(false);problem.set("");
+      }else if(before===f().original){
+        external.set(disk===before?null:disk);
+        if(disk===before)saveConflict.set(false);
+        problem.set("");
+      }
     }catch(e){if(!closed)problem.set((e as Error).message)}
     finally{reading=false}
   }
   const stopPush=onV2Push((kind)=>{if(kind==="structural"&&!closed)void verify()});
   cleanup(()=>{closed=true;stopPush()});
   untracked(()=>void verify());
-  function save(){
+  function save(force=false){
     const source=f();
-    void c.act("save",{...args(),before:source.original,text:source.value},()=>{p.put({...source,original:source.value,line:undefined,issue:undefined});external.set(null)});
+    if(!dirty(source)&&!force)return;
+    saveConflict.set(false);
+    problem.set("");
+    void request("save",{...args(),before:source.original,text:source.value,force})
+      .then(()=>{
+        if(closed)return;
+        p.put({...source,original:source.value,unloaded:false,line:undefined,issue:undefined});
+        external.set(null);
+        saveConflict.set(false);
+        problem.set("");
+      })
+      .catch((e:unknown)=>{
+        if(closed)return;
+        const msg=e instanceof Error?e.message:String(e);
+        if(/modified externally|conflict|mtime/i.test(msg)){
+          saveConflict.set(true);
+          problem.set(tr("磁盘文件已被外部修改，已阻止静默覆盖","File changed externally on disk — prevented silent overwrite"));
+          void verify();
+        }else{
+          problem.set(msg);
+          c.error.set(msg);
+        }
+      });
+  }
+  effect(()=>{
+    if(!focused())return;
+    return keymap.bind(
+      {"mod+s":()=>{if(!closed&&!c.pending()&&dirty(f()))save(false)}},
+      {when:"always",overFocused:true},
+    );
+  });
+  function reloadFromDisk(){
+    const disk=external();
+    if(disk!==null){
+      p.put({...f(),value:disk,original:disk,unloaded:false,line:undefined,issue:undefined});
+      external.set(null);saveConflict.set(false);problem.set("");
+      return;
+    }
+    void request<string>("read",args()).then(latest=>{
+      if(closed)return;
+      p.put({...f(),value:latest,original:latest,unloaded:false,line:undefined,issue:undefined});
+      external.set(null);saveConflict.set(false);problem.set("");
+    }).catch(e=>{if(!closed)problem.set((e as Error).message)});
   }
   function reload(){
-    const disk=external();if(disk===null)return;
-    const update=()=>p.put({...f(),value:disk,original:disk,line:undefined,issue:undefined});
-    if(!dirty(f())){update();external.set(null);return}
+    const disk=external();if(disk===null){reloadFromDisk();return}
+    const update=()=>{p.put({...f(),value:disk,original:disk,unloaded:false,line:undefined,issue:undefined});external.set(null);saveConflict.set(false);problem.set("")};
+    if(!dirty(f())){update();return}
     const original=f().value;
-    head.choose(["保留草稿","放弃草稿并载入磁盘版本","保留草稿，手动合并"],i=>{
-      if(i===0||external()!==disk||f().value!==original)return;
-      if(i===1)update();else p.put({...f(),original:disk,line:undefined,issue:undefined});
-      external.set(null);
+    head.choose([
+      tr("保留草稿","Keep Draft"),
+      tr("放弃草稿并从磁盘重载","Discard Draft & Reload from Disk"),
+      tr("保留草稿并强制覆盖磁盘","Force Overwrite Disk"),
+    ],i=>{
+      if(i===0||f().value!==original)return;
+      if(i===1)update();
+      else save(true);
     });
   }
   function ide(){
@@ -236,12 +383,17 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
       <IconButton id="editor-find" icon="search" label={tr("查找和替换","Find & Replace")} size={15} action={()=>finding.update(v=>!v)}/>
       <IconButton icon="paperclip" label={tr("引用此文件","Attach File")} size={15} action={()=>dirty(f())?c.attach(f().path+" · "+tr("草稿","Draft"),f().value):c.pin({kind:"file",session:c.sid(),path:f().path,root:f().root})}/>
       <IconButton id="editor-external" icon="external_link" label={tr("在外部 IDE 打开","Open in External IDE")} size={15} action={()=>dirty(f())?c.error.set(tr("请先保存草稿，再定位外部编辑器","Save changes before opening in external IDE")):ide()}/>
-      <If when={dirty(f())}><Button id="editor-save" label={tr("保存","Save")} primary disabled={c.pending()||external()!==null||!!problem()} action={save}/></If>
+      <If when={dirty(f())}><Button id="editor-save" label={tr("保存 ⌘S","Save ⌘S")} primary disabled={c.pending()||external()!==null||saveConflict()} action={()=>save(false)}/></If>
     </View>
-    <If when={external()!==null||problem()}>
-      <View style={{...row,gap:7,padding:10,backgroundColor:t().fill}}>
+    <If when={external()!==null||saveConflict()||problem()}>
+      <View testID="editor-conflict-banner" style={{...row,gap:7,padding:10,backgroundColor:t().fill,borderBottomWidth:1,borderColor:t().line}}>
         <Text style={{...text(12,500,t().warning),flex:1}}>{problem()||tr("磁盘内容已变化，已保留当前编辑","File changed on disk; keeping your edits")}</Text>
-        <If when={external()!==null}><Button id="editor-reload" label={tr("核对版本","Resolve")} action={reload}/></If>
+        <If when={external()!==null||saveConflict()}>
+          <Button id="editor-reload" label={tr("从磁盘重载","Reload from Disk")} action={reload}/>
+          <If when={dirty(f())}>
+            <Button id="editor-force-save" label={tr("强制覆盖","Force Overwrite")} action={()=>save(true)}/>
+          </If>
+        </If>
       </View>
     </If>
     <If when={finding()}>
@@ -266,7 +418,7 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
       onLineNumberPress={e=>goto(e.line+1)}
       onCompletionRequest={e=>editor?.presentCompletions(e.id,suggestions(f(),e.query))}
       onSelectionChange={e=>{if(e.selections[0]){selection.set(e.selections[0]);c.editorPositions.set(key,e.selections[0].head)}}}
-      style={{flex:1}} onFocus={()=>{setFocused(true);void verify()}} onBlur={()=>setFocused(false)} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,issue:undefined,line:undefined})}}/>
+      style={{flex:1}} onFocus={()=>{setFocused(true);void verify()}} onBlur={()=>setFocused(false)} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,unloaded:false,issue:undefined,line:undefined})}}/>
     <If when={report().length}><ActionButton variant="ghost" size="sm" onPress={()=>foot.choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>{const entry=report()[i];if(entry)goto(entry.range.start.line+1)})}
       style={[actionLayout.row, {...row,padding:9,gap:6}]}>
       <Icon name="circle_alert" color={t().warning} size={13}/><Text style={{...muted(12),flex:1,numberOfLines:1}}>{report().length} 项 · {report()[0]?.message}</Text>

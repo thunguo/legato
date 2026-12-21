@@ -393,3 +393,110 @@ fn cleanup_worktree_path_refuses_to_delete_main_repo_and_large_files_survive_res
 
     Ok(())
 }
+
+#[test]
+fn worktreeinclude_intersection_lockfile_skip_and_port_base()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(repo.join(".legato"))?;
+    std::fs::create_dir_all(repo.join("node_modules/pkg"))?;
+    std::fs::create_dir_all(repo.join(".local-cache"))?;
+    std::fs::write(repo.join("node_modules/pkg/index.js"), "ok\n")?;
+    std::fs::write(repo.join(".local-cache/model.bin"), "cached\n")?;
+    std::fs::write(repo.join("secret.ignored"), "DO_NOT_COPY\n")?;
+    std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\":3,\"v\":1}\n")?;
+    std::fs::write(
+        repo.join(".gitignore"),
+        "node_modules/\n.local-cache/\nsecret.ignored\nsetup_runs.log\n",
+    )?;
+    std::fs::write(
+        repo.join(".worktreeinclude"),
+        "# Include only local cache, not secret.ignored\n.local-cache\n",
+    )?;
+    let log_file = tmp.path().join("setup_runs.log");
+    std::fs::write(
+        repo.join(".legato/worktree.json"),
+        serde_json::json!({
+            "setup_command": format!("echo run:$LEGATO_PORT_BASE >> '{}'", log_file.display())
+        })
+        .to_string(),
+    )?;
+    std::fs::write(repo.join("app.ts"), "export const x = 1;\n")?;
+
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@legato.local"],
+        vec!["config", "user.name", "Legato Test"],
+        vec!["add", ".gitignore", ".worktreeinclude", ".legato/worktree.json", "package-lock.json", "app.ts"],
+        vec!["commit", "-q", "-m", "init"],
+    ] {
+        let st = Command::new("git").args(&args).current_dir(&repo).status()?;
+        assert!(st.success(), "git {:?} failed", args);
+    }
+
+    // 1st worktree: copies .local-cache (in .worktreeinclude ∩ gitignored), skips secret.ignored, runs setup_command once with LEGATO_PORT_BASE.
+    let wt1 = prepare_worktree(&home, &repo, "slot_alpha")?;
+    assert!(wt1.worktree_path.join(".local-cache/model.bin").is_file());
+    assert!(!wt1.worktree_path.join("secret.ignored").exists());
+    let log1 = std::fs::read_to_string(&log_file)?;
+    let expected_port_1 = allocate_worktree_port_base("slot_alpha");
+    assert!((20_000..=59_900).contains(&expected_port_1));
+    assert_eq!(expected_port_1 % 100, 0);
+    assert_eq!(log1.lines().count(), 1);
+    assert!(log1.contains(&format!("run:{expected_port_1}")));
+    cleanup_worktree(&wt1);
+
+    // 2nd worktree with unchanged lockfile + CoW-cloned node_modules: skips setup_command!
+    let wt2 = prepare_worktree(&home, &repo, "slot_beta")?;
+    let log2 = std::fs::read_to_string(&log_file)?;
+    assert_eq!(
+        log2.lines().count(),
+        1,
+        "setup_command must be skipped when lockfile hash is unchanged and deps were CoW-cloned"
+    );
+    cleanup_worktree(&wt2);
+
+    // Mutate lockfile -> setup_command MUST re-run!
+    std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\":3,\"v\":2}\n")?;
+    let wt3 = prepare_worktree(&home, &repo, "slot_gamma")?;
+    let log3 = std::fs::read_to_string(&log_file)?;
+    assert_eq!(
+        log3.lines().count(),
+        2,
+        "setup_command must re-run after lockfile changes"
+    );
+    cleanup_worktree(&wt3);
+    Ok(())
+}
+
+#[test]
+fn safe_workspace_file_write_enforces_optimistic_mtime_conflict_guard()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    std::fs::write(tmp.path().join("notes.txt"), "v1\n")?;
+    let (body, mtime1) = read_safe_workspace_file_with_meta(tmp.path(), "notes.txt")?;
+    assert_eq!(body, "v1\n");
+    let m1 = mtime1.ok_or("expected mtime_ms on existing file")?;
+
+    // Matching expected_mtime_ms succeeds cleanly.
+    let (written, mtime2) =
+        write_safe_workspace_file_checked(tmp.path(), "notes.txt", "v2\n", Some(m1))?;
+    assert_eq!(written, 3);
+    assert!(mtime2.is_some());
+
+    // Mismatched expected_mtime_ms (stale client) MUST fail with ErrorCode::Conflict without overwriting!
+    let err = write_safe_workspace_file_checked(
+        tmp.path(),
+        "notes.txt",
+        "stale overwrite\n",
+        Some(m1.saturating_sub(5_000)),
+    );
+    assert!(matches!(
+        err,
+        Err(ref e) if e.code == legato_protocol::ErrorCode::Conflict
+    ));
+    assert_eq!(std::fs::read_to_string(tmp.path().join("notes.txt"))?, "v2\n");
+    Ok(())
+}

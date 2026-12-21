@@ -1,186 +1,137 @@
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use legato_protocol::{ErrorCode, PushEvent, RpcError, SetupPtyOutputEvent, SetupPtyStartResult};
-use serde_json::{Value, json};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use uuid::Uuid;
 
 use crate::execution::AgentRegistry;
 use crate::infra::EventPublisher;
 use crate::infra::sandbox::home_dir;
 
-#[derive(Debug)]
+/// Maximum circular replay buffer retained per active PTY session (128 KiB).
+pub const PTY_RING_BUFFER_MAX: usize = 128 * 1024;
+
 struct PtySession {
-    stdin: Mutex<ChildStdin>,
-    child_pid: u32,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    ring: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl std::fmt::Debug for PtySession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let buffered = self.ring.lock().map(|r| r.len()).unwrap_or(0);
+        f.debug_struct("PtySession")
+            .field("buffered_bytes", &buffered)
+            .finish()
+    }
 }
 
 impl PtySession {
-    fn send_json(&self, val: &Value) -> bool {
-        let Ok(mut stdin) = self.stdin.lock() else {
+    fn write_bytes(&self, data: &[u8]) -> bool {
+        let Ok(mut writer) = self.writer.lock() else {
             return false;
         };
-        let Ok(encoded) = serde_json::to_string(val) else {
+        writer.write_all(data).is_ok() && writer.flush().is_ok()
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> bool {
+        let Ok(master) = self.master.lock() else {
             return false;
         };
-        stdin.write_all(encoded.as_bytes()).is_ok()
-            && stdin.write_all(b"\n").is_ok()
-            && stdin.flush().is_ok()
+        master
+            .resize(PtySize {
+                rows: rows.clamp(6, 120),
+                cols: cols.clamp(20, 400),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .is_ok()
     }
 
     fn terminate(&self) {
-        let _ = self.send_json(&json!({"k": 1}));
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &self.child_pid.to_string()])
-            .status();
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
+        }
+    }
+
+    fn snapshot_replay(&self) -> String {
+        let Ok(ring) = self.ring.lock() else {
+            return String::new();
+        };
+        let mut bytes: Vec<u8> = ring.iter().copied().collect();
+        // If ring buffer wrapped mid-rune, drop up to 3 leading UTF-8 continuation bytes (`10xxxxxx`).
+        let mut skip = 0usize;
+        while skip < bytes.len() && skip < 3 && (bytes[skip] & 0b1100_0000) == 0b1000_0000 {
+            skip += 1;
+        }
+        if skip > 0 {
+            bytes.drain(..skip);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
-/// Minimal zero-`unsafe` Python 3 PTY bridge (stdlib only: `pty`, `termios`, `fcntl`, `select`).
-/// Emits JSONL frames on stdout:
-///   `{"o": "<base64-bytes>"}` for raw PTY output
-///   `{"e": <exit_code>}` on process exit
-/// Reads JSONL frames on stdin:
-///   `{"w": "<base64-bytes>"}` to write keystrokes into the PTY
-///   `{"r": [cols, rows]}` to resize (`TIOCSWINSZ` + `SIGWINCH`)
-///   `{"k": 1}` to terminate the process group cleanly
-pub(crate) const PTY_BRIDGE_PY: &str = r#"
-import base64, errno, fcntl, json, os, pty, select, signal, struct, sys, termios
+/// Append raw bytes to a bounded circular replay buffer (evicting oldest bytes past `max_bytes`).
+pub(crate) fn push_ring_bytes(ring: &mut VecDeque<u8>, bytes: &[u8], max_bytes: usize) {
+    if bytes.len() >= max_bytes {
+        ring.clear();
+        ring.extend(&bytes[bytes.len() - max_bytes..]);
+        return;
+    }
+    let overflow = ring.len().saturating_add(bytes.len()).saturating_sub(max_bytes);
+    if overflow > 0 {
+        ring.drain(..overflow);
+    }
+    ring.extend(bytes);
+}
 
-cmd = sys.argv[1]
-cols = max(20, int(sys.argv[2]))
-rows = max(6, int(sys.argv[3]))
+/// Decode a raw PTY byte chunk without splitting multi-byte UTF-8 runes (e.g. CJK / emoji)
+/// across arbitrary OS `read()` boundaries. Incomplete trailing sequence bytes are carried in
+/// `pending` until the next chunk arrives.
+pub(crate) fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, incoming: &[u8]) -> String {
+    pending.extend_from_slice(incoming);
+    let mut out = String::new();
+    let mut cursor = 0usize;
 
-master, slave = pty.openpty()
-try:
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-except Exception:
-    pass
+    while cursor < pending.len() {
+        match std::str::from_utf8(&pending[cursor..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                cursor = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0
+                    && let Ok(valid) = std::str::from_utf8(&pending[cursor..cursor + valid_len])
+                {
+                    out.push_str(valid);
+                }
+                cursor += valid_len;
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        cursor += invalid_len;
+                    }
+                    None => {
+                        // Incomplete multi-byte sequence at end of chunk: carry over to next read!
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
-pid = os.fork()
-if pid == 0:
-    os.close(master)
-    os.setsid()
-    try:
-        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    except Exception:
-        pass
-    os.dup2(slave, 0)
-    os.dup2(slave, 1)
-    os.dup2(slave, 2)
-    if slave > 2:
-        os.close(slave)
-    env = os.environ.copy()
-    env.setdefault("TERM", "xterm-256color")
-    env.setdefault("COLORTERM", "truecolor")
-    shell = env.get("SHELL", "/bin/zsh")
-    if not os.path.exists(shell):
-        shell = "/bin/sh"
-    if cmd:
-        os.execvpe(shell, [shell, "-lc", cmd], env)
-    else:
-        os.execvpe(shell, [shell, "-l"], env)
-
-os.close(slave)
-os.set_blocking(master, False)
-stdin_fd = sys.stdin.fileno()
-os.set_blocking(stdin_fd, False)
-stdin_buf = b""
-stdin_eof = False
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
-
-exit_code = None
-while True:
-    watch = [master]
-    if not stdin_eof:
-        watch.append(stdin_fd)
-    try:
-        rlist, _, _ = select.select(watch, [], [], 0.08)
-    except InterruptedError:
-        continue
-
-    if master in rlist:
-        try:
-            chunk = os.read(master, 8192)
-            if chunk:
-                emit({"o": base64.b64encode(chunk).decode("ascii")})
-            else:
-                break
-        except OSError as e:
-            if e.errno in (errno.EIO, errno.EBADF):
-                break
-            if e.errno != errno.EAGAIN:
-                break
-
-    if stdin_fd in rlist:
-        try:
-            data = os.read(stdin_fd, 4096)
-            if not data:
-                stdin_eof = True
-            else:
-                stdin_buf += data
-                while b"\n" in stdin_buf:
-                    line, stdin_buf = stdin_buf.split(b"\n", 1)
-                    if not line.strip():
-                        continue
-                    try:
-                        msg = json.loads(line.decode("utf-8", errors="ignore"))
-                    except Exception:
-                        continue
-                    if "w" in msg:
-                        try:
-                            os.write(master, base64.b64decode(msg["w"]))
-                        except Exception:
-                            pass
-                    elif "r" in msg and isinstance(msg["r"], list) and len(msg["r"]) == 2:
-                        c2, r2 = max(20, int(msg["r"][0])), max(6, int(msg["r"][1]))
-                        try:
-                            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r2, c2, 0, 0))
-                            os.killpg(pid, signal.SIGWINCH)
-                        except Exception:
-                            pass
-                    elif "k" in msg:
-                        try:
-                            os.killpg(pid, signal.SIGTERM)
-                        except Exception:
-                            pass
-        except OSError as e:
-            if e.errno != errno.EAGAIN:
-                stdin_eof = True
-
-    try:
-        wpid, st = os.waitpid(pid, os.WNOHANG)
-        if wpid == pid:
-            exit_code = os.waitstatus_to_exitcode(st)
-            # Drain remaining PTY buffer before exiting
-            for _ in range(16):
-                try:
-                    rem = os.read(master, 8192)
-                    if not rem:
-                        break
-                    emit({"o": base64.b64encode(rem).decode("ascii")})
-                except OSError:
-                    break
-            break
-    except ChildProcessError:
-        exit_code = 0
-        break
-
-try:
-    os.close(master)
-except Exception:
-    pass
-emit({"e": 0 if exit_code is None else exit_code})
-"#;
+    if cursor > 0 {
+        pending.drain(..cursor);
+    }
+    out
+}
 
 /// Strip ANSI CSI / OSC escape sequences so OAuth URLs printed by interactive CLIs parse cleanly.
 #[must_use]
@@ -222,8 +173,22 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
-/// Manages interactive mini-PTY sessions rendered inside NSH's native `<Terminal />`
-/// so users can install CLIs or run interactive TUI logins without leaving Legato.
+fn resolve_interactive_shell() -> String {
+    if let Ok(shell) = std::env::var("SHELL")
+        && !shell.trim().is_empty()
+        && PathBuf::from(&shell).is_file()
+    {
+        return shell;
+    }
+    if PathBuf::from("/bin/zsh").is_file() {
+        return "/bin/zsh".to_owned();
+    }
+    "/bin/sh".to_owned()
+}
+
+/// Pure-Rust `portable-pty` manager for interactive terminal & CLI setup sessions rendered inside
+/// NSH's native `<Terminal />` (zero Python bridge dependency, 128 KiB circular replay buffer,
+/// UTF-8 chunk-boundary safe streaming, native `TIOCSWINSZ` resize).
 #[derive(Debug)]
 pub struct SetupPtyManager {
     sessions: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
@@ -249,38 +214,60 @@ impl SetupPtyManager {
         agents: Arc<AgentRegistry>,
     ) -> Result<SetupPtyStartResult, RpcError> {
         let session_id = format!("pty_{}", Uuid::new_v4().simple());
-        let cols_s = cols.clamp(20, 400).to_string();
-        let rows_s = rows.clamp(6, 120).to_string();
+        let clamped_cols = cols.clamp(20, 400);
+        let clamped_rows = rows.clamp(6, 120);
         let cwd = cwd
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .or_else(home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let mut child: Child = Command::new("/usr/bin/python3")
-            .args(["-u", "-c", PTY_BRIDGE_PY, &command, &cols_s, &rows_s])
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: clamped_rows,
+                cols: clamped_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| {
-                RpcError::new(ErrorCode::InternalError, format!("spawn PTY failed: {e}"))
+                RpcError::new(ErrorCode::InternalError, format!("open native PTY failed: {e}"))
             })?;
 
-        let pid = child.id();
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "PTY stdin missing"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "PTY stdout missing"))?;
+        let shell = resolve_interactive_shell();
+        let mut cmd = CommandBuilder::new(&shell);
+        if command.trim().is_empty() {
+            cmd.arg("-l");
+        } else {
+            cmd.args(["-lc", &command]);
+        }
+        cmd.cwd(&cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
 
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("spawn PTY shell failed: {e}"),
+            )
+        })?;
+        // Drop slave end immediately in parent so master reader receives EOF once child exits.
+        drop(pair.slave);
+
+        let killer = child.clone_killer();
+        let mut reader = pair.master.try_clone_reader().map_err(|e| {
+            RpcError::new(ErrorCode::InternalError, format!("PTY reader clone failed: {e}"))
+        })?;
+        let writer = pair.master.take_writer().map_err(|e| {
+            RpcError::new(ErrorCode::InternalError, format!("PTY writer open failed: {e}"))
+        })?;
+
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
         let session = Arc::new(PtySession {
-            stdin: Mutex::new(stdin),
-            child_pid: pid,
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            killer: Mutex::new(killer),
+            ring: Arc::clone(&ring),
         });
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(session_id.clone(), session);
@@ -292,30 +279,48 @@ impl SetupPtyManager {
         let aid = agent_id.clone();
 
         std::thread::spawn(move || {
-            let mut exit_code: Option<i32> = None;
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if let Some(b64) = val["o"].as_str()
-                    && let Ok(bytes) = B64.decode(b64)
-                {
-                    let chunk = String::from_utf8_lossy(&bytes).into_owned();
-                    publisher.emit(PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
-                        session_id: sid.clone(),
-                        agent_id: aid.clone(),
-                        chunk,
-                        exited: false,
-                        exit_code: None,
-                    }));
-                }
-                if let Some(code) = val["e"].as_i64() {
-                    exit_code = Some(i32::try_from(code).unwrap_or(-1));
-                    break;
+            let mut buf = [0u8; 8192];
+            let mut utf8_pending = Vec::new();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let raw = &buf[..n];
+                        if let Ok(mut r) = ring.lock() {
+                            push_ring_bytes(&mut r, raw, PTY_RING_BUFFER_MAX);
+                        }
+                        let chunk = decode_utf8_stream_chunk(&mut utf8_pending, raw);
+                        if !chunk.is_empty() {
+                            publisher.emit(PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
+                                session_id: sid.clone(),
+                                agent_id: aid.clone(),
+                                chunk,
+                                exited: false,
+                                exit_code: None,
+                            }));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
 
-            let _ = child.wait();
+            if !utf8_pending.is_empty() {
+                let tail = String::from_utf8_lossy(&utf8_pending).into_owned();
+                publisher.emit(PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
+                    session_id: sid.clone(),
+                    agent_id: aid.clone(),
+                    chunk: tail,
+                    exited: false,
+                    exit_code: None,
+                }));
+            }
+
+            let exit_code = child
+                .wait()
+                .ok()
+                .map(|status| i32::try_from(status.exit_code()).unwrap_or(-1));
+
             if let Ok(mut map) = sessions.lock() {
                 map.remove(&sid);
             }
@@ -357,7 +362,7 @@ impl SetupPtyManager {
                     format!("PTY session '{session_id}' not active"),
                 )
             })?;
-        Ok(session.send_json(&json!({"w": B64.encode(data.as_bytes())})))
+        Ok(session.write_bytes(data.as_bytes()))
     }
 
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<bool, RpcError> {
@@ -372,7 +377,18 @@ impl SetupPtyManager {
                     format!("PTY session '{session_id}' not active"),
                 )
             })?;
-        Ok(session.send_json(&json!({"r": [cols.clamp(20, 400), rows.clamp(6, 120)]})))
+        Ok(session.resize(cols, rows))
+    }
+
+    /// Snapshot the active session's 128 KiB circular replay buffer (useful for instant re-attach).
+    #[must_use]
+    pub fn replay_snapshot(&self, session_id: &str) -> Option<String> {
+        let session = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned())?;
+        Some(session.snapshot_replay())
     }
 
     pub fn close(&self, session_id: &str) -> bool {
@@ -406,6 +422,7 @@ impl SetupPtyManager {
 mod tests {
     use super::*;
     use crate::execution::extract_https_url;
+    use crate::infra::sandbox::safe_remove_temp_dir;
 
     #[test]
     fn strip_ansi_preserves_oauth_urls() {
@@ -415,6 +432,29 @@ mod tests {
             extract_https_url(&clean),
             Some("https://claude.ai/oauth/authorize?code=abc123".to_owned())
         );
+    }
+
+    #[test]
+    fn utf8_stream_decoder_preserves_split_cjk_and_ring_caps_at_128kib() {
+        let mut pending = Vec::new();
+        let bytes = "你好Legato🚀".as_bytes();
+        // Split right in the middle of the first 3-byte Chinese character!
+        let part1 = decode_utf8_stream_chunk(&mut pending, &bytes[..2]);
+        assert!(part1.is_empty());
+        assert_eq!(pending.len(), 2);
+        let part2 = decode_utf8_stream_chunk(&mut pending, &bytes[2..]);
+        assert_eq!(part2, "你好Legato🚀");
+        assert!(pending.is_empty());
+
+        // Circular ring buffer caps strictly at PTY_RING_BUFFER_MAX.
+        let mut ring = VecDeque::new();
+        let big = vec![b'A'; PTY_RING_BUFFER_MAX + 1024];
+        push_ring_bytes(&mut ring, &big, PTY_RING_BUFFER_MAX);
+        assert_eq!(ring.len(), PTY_RING_BUFFER_MAX);
+        push_ring_bytes(&mut ring, b"TAIL", PTY_RING_BUFFER_MAX);
+        assert_eq!(ring.len(), PTY_RING_BUFFER_MAX);
+        let tail: Vec<u8> = ring.iter().rev().take(4).copied().collect();
+        assert_eq!(tail, vec![b'L', b'I', b'A', b'T']);
     }
 
     #[test]
@@ -458,13 +498,67 @@ mod tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(25)),
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = safe_remove_temp_dir(&dir);
         let clean = strip_ansi(&collected);
         assert!(
             clean.contains(&canonical.to_string_lossy().into_owned()),
             "expected PTY output to contain cwd {}, got: {clean:?}",
             canonical.display()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_pty_supports_write_resize_and_replay_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = legato_db::Store::open_in_memory()?;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(128);
+        let publisher = EventPublisher::new(store, tx);
+        let mgr = SetupPtyManager::new(publisher);
+        let agents = Arc::new(AgentRegistry::discover(
+            true,
+            false,
+            Duration::ZERO,
+            None,
+            None,
+        ));
+        let res = mgr.start(
+            "shell".to_owned(),
+            "cat".to_owned(),
+            None,
+            80,
+            24,
+            agents,
+        )?;
+
+        assert!(mgr.resize(&res.session_id, 120, 40)?);
+        assert!(mgr.write(&res.session_id, "HELLO_PORTABLE_PTY\n")?);
+
+        let mut collected = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok((_, PushEvent::SetupPtyOutput(ev))) if ev.session_id == res.session_id => {
+                    collected.push_str(&ev.chunk);
+                    if collected.contains("HELLO_PORTABLE_PTY") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+
+        assert!(
+            collected.contains("HELLO_PORTABLE_PTY"),
+            "expected echoed text from portable-pty, got {collected:?}"
+        );
+        let snap = mgr.replay_snapshot(&res.session_id).unwrap_or_default();
+        assert!(
+            snap.contains("HELLO_PORTABLE_PTY"),
+            "expected 128KiB replay ring to retain output"
+        );
+        assert!(mgr.close(&res.session_id));
         Ok(())
     }
 }

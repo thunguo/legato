@@ -1134,12 +1134,12 @@ function UnifiedMemoryView(p: Props) {
     activeScope();
     selectedWsId();
     query();
-    void reload();
+    queueMicrotask(() => void reload());
   });
 
   effect(() => {
     selectedWsId();
-    void scanImports();
+    queueMicrotask(() => void scanImports());
   });
 
   const unsub = onV2Push((kind) => {
@@ -2044,7 +2044,7 @@ function Inputs(p: Props) {
     const threadId = sid ? v2ThreadUuidForSession(sid) : undefined;
     const wsId = v2WorkspaceForPath(cwd)?.id ?? v2ActiveWorkspaceId() ?? undefined;
     if (!threadId && !wsId) {
-      preview.set(null);
+      queueMicrotask(() => preview.set(null));
       return;
     }
     let active = true;

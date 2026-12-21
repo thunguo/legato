@@ -22,7 +22,7 @@ use crate::execution::diff_hunks::parse_unified_diff;
 use crate::execution::isolation::{
     SnapshotManifest, apply_patch_elastic, capture_snapshot, cleanup_worktree_path,
     diff_workspace_against_manifest, prepare_isolated_slot, prepare_worktree_from_snapshot,
-    shared_worktree_env,
+    shared_worktree_env_for_slot,
 };
 use crate::execution::ledger::commit_compare_outcome_to_ledger;
 use crate::execution::types::AdapterRunRequest;
@@ -103,7 +103,11 @@ pub async fn run_verify_in_dir(
         .arg(command)
         .current_dir(cwd)
         .kill_on_drop(true);
-    for (k, v) in shared_worktree_env(repo_root) {
+    let slot_key = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("verify");
+    for (k, v) in shared_worktree_env_for_slot(repo_root, slot_key) {
         cmd.env(k, v);
     }
 

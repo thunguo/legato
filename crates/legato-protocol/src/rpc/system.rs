@@ -95,6 +95,8 @@ pub struct WorkspaceReadFileParams {
 pub struct WorkspaceReadFileResult {
     pub rel_path: String,
     pub content: String,
+    #[serde(default)]
+    pub mtime_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -104,12 +106,16 @@ pub struct WorkspaceWriteFileParams {
     pub content: String,
     #[serde(default)]
     pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub expected_mtime_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkspaceWriteFileResult {
     pub rel_path: String,
     pub bytes_written: usize,
+    #[serde(default)]
+    pub mtime_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

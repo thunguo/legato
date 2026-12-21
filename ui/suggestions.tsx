@@ -65,11 +65,11 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     let active=true;
     if(tag==="@"){
       const cached=v2CachedMcpServers();
-      if(cached.length)liveMcps.set(cached);
+      if(cached.length)queueMicrotask(()=>{if(active)liveMcps.set(cached)});
       void v2McpList({}).then(res=>{if(active)liveMcps.set(res.servers)}).catch(()=>{});
     }else if(tag==="$"){
       const cached=v2CachedSkills();
-      if(cached.length)liveSkills.set(cached);
+      if(cached.length)queueMicrotask(()=>{if(active)liveSkills.set(cached)});
       void v2SkillList({workspace_root:c.cwd()||undefined}).then(res=>{if(active)liveSkills.set(res.skills)}).catch(()=>{});
     }
     return ()=>{active=false};
@@ -111,19 +111,25 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
       const cmd=(id:string,help:string,run:()=>void)=>add(id,help,run,"/"+id+" "+id,{
         group:tr("快捷命令","Slash Commands"),icon:slashMeta[id]?.icon||"terminal",iconColor:palette.copy
       });
-      cmd("discuss",tr("多模型只读讨论 · 沉淀决议","Multi-agent discussion · settle decisions"),()=>{
-        replace(tr("让 Claude 和 Codex 一起讨论：","Have Claude and Codex discuss: "));
+      cmd("plan",c.choice().plan?tr("退出只读计划模式","Exit Read-Only Plan Mode"):tr("计划模式 · 只读分析方案，不修改文件","Plan Mode · read-only analysis before editing"),()=>{
+        replace();c.togglePlan();
       });
-      cmd("compare",tr("并行产出候选 · 对比与融合","Parallel compare · diff & fuse"),()=>{
-        replace(tr("让两个执行者并行各做一版方案并对比：","Compare parallel implementations for: "));
+      cmd("workflow",c.planning()?tr("退出工作流拟图","Exit Workflow Planning"):tr("工作流拟图 · 编排多步活计划与画布","Draft Workflow · living plan & DAG canvas"),()=>{
+        replace();
+        if(c.activeWorkflowRunId()||c.activeLivingPlan())c.show("flow");
+        else c.toggleWorkflowPlan();
       });
-      cmd("plan",tr("规划多步工作流活计划","Draft a multi-step Living Plan"),()=>{
-        replace(tr("帮我规划一个多步工作流：","Plan a multi-step workflow to: "));
+      cmd("discuss",tr("多模型讨论 · 切换至多位执行者只读讨论","Multi-Agent Discuss · switch to read-only discussion"),()=>{
+        replace();c.enterCollab("talk");
+      });
+      cmd("compare",tr("并行对比 · 切换至多工作树并行方案对比","Parallel Compare · switch to multi-agent compare"),()=>{
+        replace();c.enterCollab("compare");
       });
       if(c.cwd()){
         cmd("files",tr("打开项目文件浏览器","Browse project files"),()=>{replace();c.show("files")});
         cmd("review",tr("查看代码变更与 Git 工作树","Inspect diffs & Git worktree"),()=>{replace();c.show("diff")});
       }
+      cmd("context",tr("检查上下文与 Token 容量","Inspect context & token budget"),()=>{replace();c.inspector()});
       cmd("overview",tr("打开会话脉络与产物索引","Open Session Overview & artifacts"),()=>{replace();c.openOverviewPanel()});
       cmd("inbox",tr("打开收件箱","Open Inbox"),()=>{replace();c.go("inbox")});
       add(tr("记住","remember"),tr("随手记住一条规则或记忆（也可用 & 开头）","Save a rule or memory (or start with & )"),()=>{replace(tr("/记住 ","/remember "))},"/记住 /remember remember 记住",{
@@ -230,7 +236,7 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     },{when:"always",forFocus:true});
     if(!n)return keymap.bind({"ctrl+p":()=>recall(1),"ctrl+n":()=>recall(-1)},{when:"always",forFocus:true});
   });
-  function submit(value:string){
+  function submit(value:string,onSend?:()=>void){
     if(composing())return;
     if(value!==c.draft())change(value);
     const quickMemory=parseQuickMemoryInput(value);
@@ -248,7 +254,9 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
     }
     const option=options()[current()];
     if(option){option.run();return}
-    browsing=-1;c.send();
+    browsing=-1;
+    if(onSend)onSend();
+    else c.send();
   }
   const maxRows=7;
   const from=()=>Math.max(0,Math.min(current()-3,options().length-maxRows));

@@ -20,7 +20,8 @@ use crate::execution::git_ops::{
     git_stage_paths, git_status,
 };
 use crate::execution::isolation::{
-    open_in_external_editor, read_safe_workspace_file, restore_snapshot, write_safe_workspace_file,
+    open_in_external_editor, read_safe_workspace_file_with_meta, restore_snapshot,
+    write_safe_workspace_file_checked,
 };
 use crate::execution::terminal::{TerminalManager, redact_secrets};
 use crate::infra::sandbox::list_safe_workspace_files;
@@ -150,12 +151,15 @@ impl WorkspaceService {
             .resolve_workspace_or_worktree(&params.workspace_id, params.worktree_path.as_deref())
             .await?;
         let rel = params.rel_path.clone();
-        let content = tokio::task::spawn_blocking(move || read_safe_workspace_file(&base, &rel))
-            .await
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let (content, mtime_ms) = tokio::task::spawn_blocking(move || {
+            read_safe_workspace_file_with_meta(&base, &rel)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
         Ok(WorkspaceReadFileResult {
             rel_path: params.rel_path,
             content,
+            mtime_ms,
         })
     }
 
@@ -168,13 +172,16 @@ impl WorkspaceService {
             .await?;
         let rel = params.rel_path.clone();
         let body = params.content;
-        let bytes_written =
-            tokio::task::spawn_blocking(move || write_safe_workspace_file(&base, &rel, &body))
-                .await
-                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let expected_mtime = params.expected_mtime_ms;
+        let (bytes_written, mtime_ms) = tokio::task::spawn_blocking(move || {
+            write_safe_workspace_file_checked(&base, &rel, &body, expected_mtime)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
         Ok(WorkspaceWriteFileResult {
             rel_path: params.rel_path,
             bytes_written,
+            mtime_ms,
         })
     }
 

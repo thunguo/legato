@@ -201,12 +201,23 @@ impl FrameWriter for WsWriter {
     }
 }
 
+const UDS_SOCKET_BUF_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+fn tune_uds_buffers(stream: &UnixStream) {
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_recv_buffer_size(UDS_SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(UDS_SOCKET_BUF_BYTES);
+}
+
 async fn handle_uds_connection(
     stream: UnixStream,
     state: Arc<DaemonState>,
     dispatcher: RpcDispatcher,
     shutdown_rx: watch::Receiver<bool>,
 ) {
+    #[cfg(unix)]
+    tune_uds_buffers(&stream);
     let (read_half, write_half) = stream.into_split();
     let reader = UdsReader {
         lines: BufReader::new(read_half).lines(),

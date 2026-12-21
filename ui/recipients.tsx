@@ -35,7 +35,8 @@ function Mark(p:{id:string}){
 
 // Both composer buttons own the same overlay. Hover changes only this local
 // preview. Never change the send target, permissions or draft on pointer travel.
-export function composerPicker(c:Client,focus:()=>void){
+export function composerPicker(c:Client,focus:()=>void,stageActive?:()=>boolean){
+  const onStage=()=>!!stageActive?.();
   const open=c.modelOpen,origin=signal<Trigger>("models"),pane=signal<Pane>("models");
   const multiple=signal(false),adding=signal(false),pendingTeam=signal(false);
   const picked=signal<Instance[]>([]),member=signal(0),over=signal(-1);
@@ -208,8 +209,8 @@ export function composerPicker(c:Client,focus:()=>void){
   effect(()=>{
     const id=c.importScope(),visible=open();
     if(!visible){clearTimers();clearTimeout(collapseTimer);session="";triggerRect=null;return}
-    if(!session)untracked(()=>{pinned.set(true);keyboard.set(true);begin("models");syncTriggerRect()});
-    else if(session!==id)untracked(()=>dismiss(false));
+    if(!session)queueMicrotask(()=>{if(open()){pinned.set(true);keyboard.set(true);begin("models");syncTriggerRect()}});
+    else if(session!==id)queueMicrotask(()=>{if(open())dismiss(false)});
   });
   cleanup(()=>{clearTimers();clearTimeout(collapseTimer)});
 
@@ -353,45 +354,80 @@ export function composerPicker(c:Client,focus:()=>void){
     </View>
   }
   function Triggers(){
-    const expandLeft=()=>open()?wide():hovered()==="target";
+    const stage=()=>onStage();
+    const expandLeft=()=>stage()?false:(open()?wide():hovered()==="target");
     const highlightOn=()=>open()||!!hovered();
     return <View ref={v=>pickerRef=v} onMouseLeave={away} style={{...row,flexShrink:1,gap:1}}>
-      <View ref={v=>highlightRef=v} testID="picker-highlight" style={{position:"absolute",top:0,bottom:0,right:0,left:expandLeft()?0:modelLeft(),
-        backgroundColor:t().hover,borderRadius:radii.button,pointerEvents:"none",opacity:highlightOn()?1:0,transitionProperty:"opacity",transitionDuration:reduceMotion()?0:110}}/>
-      <ActionButton variant="ghost" size="sm" class="hover:bg-transparent" testID="target" accessibilityLabel={tr("切换执行者","Switch Agent")}
-        expanded={open()&&wide()} onMouseEnter={()=>hover("target")}
-        onPress={()=>show("target",true)}
-        style={{...row,flexShrink:1,maxWidth:c.chatWidth()<510?110:188,height:28,gap:5,paddingHorizontal:7,borderRadius:radii.button}}>
-        <If when={c.multi()} else={
-          <View style={{...row,flexShrink:1,gap:6}}>
-            <Mark id={c.target()}/>
-            <If when={c.chatWidth()>395||c.target()==="auto"}>
-              <Text style={{...text(12.5,500,t().ink),flexShrink:1,numberOfLines:1}}>{nameOf(c.target())}</Text>
+      <If when={!stage()||(c.target()!=="auto"&&!c.multi())||c.multi()}>
+        <View ref={v=>highlightRef=v} testID="picker-highlight" style={{position:"absolute",top:0,bottom:0,right:0,left:expandLeft()?0:modelLeft(),
+          backgroundColor:t().hover,borderRadius:radii.button,pointerEvents:"none",opacity:highlightOn()?1:0,transitionProperty:"opacity",transitionDuration:reduceMotion()?0:110}}/>
+      </If>
+      <If when={!stage()}>
+        <ActionButton variant="ghost" size="sm" class="hover:bg-transparent" testID="target" accessibilityLabel={tr("切换执行者","Switch Agent")}
+          expanded={open()&&wide()} onMouseEnter={()=>hover("target")}
+          onPress={()=>show("target",true)}
+          style={{...row,flexShrink:1,maxWidth:c.chatWidth()<510?110:188,height:28,gap:5,paddingHorizontal:7,borderRadius:radii.button}}>
+          <If when={c.multi()} else={
+            <View style={{...row,flexShrink:1,gap:6}}>
+              <Mark id={c.target()}/>
+              <If when={c.chatWidth()>395||c.target()==="auto"}>
+                <Text style={{...text(12.5,500,t().ink),flexShrink:1,numberOfLines:1}}>{nameOf(c.target())}</Text>
+              </If>
+            </View>
+          }>
+            <If when={c.chatWidth()>=518}>
+              <Each of={[...new Set(c.team().map(x=>x.harness))]} key={id=>id}>{id=><Mark id={id()}/>}</Each>
             </If>
-          </View>
-        }>
-          <If when={c.chatWidth()>=518}>
-            <Each of={[...new Set(c.team().map(x=>x.harness))]} key={id=>id}>{id=><Mark id={id()}/>}</Each>
+            <View testID="team-summary" style={{flexShrink:1}}><Text style={{...text(12.5,500,t().ink),numberOfLines:1}}>{teamTitle()}</Text></View>
           </If>
-          <View testID="team-summary" style={{flexShrink:1}}><Text style={{...text(12.5,500,t().ink),numberOfLines:1}}>{teamTitle()}</Text></View>
+          <If when={c.target()==="auto"||c.multi()}><Icon name="chevron_down" size={11} color={t().muted}/></If>
+        </ActionButton>
+        <If when={c.target()!=="auto"}>
+          <View style={{width:1,height:11,flexShrink:0,rotate:21,backgroundColor:t().muted,opacity:highlightOn()&&expandLeft()?.18:.28,
+            transitionProperty:"opacity",transitionDuration:reduceMotion()?0:revealDuration}}/>
         </If>
-        <If when={c.target()==="auto"||c.multi()}><Icon name="chevron_down" size={11} color={t().muted}/></If>
-      </ActionButton>
-      <If when={c.target()!=="auto"}>
-        <View style={{width:1,height:11,flexShrink:0,rotate:21,backgroundColor:t().muted,opacity:highlightOn()&&expandLeft()?.18:.28,
-          transitionProperty:"opacity",transitionDuration:reduceMotion()?0:revealDuration}}/>
+      </If>
+      <If when={stage()&&c.multi()}>
+        <ActionButton variant="ghost" size="sm" testID="stage-collab-mode"
+          accessibilityLabel={c.mode()==="talk"?tr("切换为并行方案对比","Switch to Parallel Compare"):tr("切换为多模型讨论","Switch to Multi-Agent Discuss")}
+          tooltip={tr("点击在「并行对比」与「多模型讨论」间切换","Click to toggle between Parallel Compare and Multi-Agent Discuss")}
+          onPress={()=>c.mode.set(c.mode()==="talk"?"compare":"talk")}
+          style={[actionLayout.row,{...row,height:28,paddingHorizontal:8,gap:5,borderRadius:radii.button,backgroundColor:t().primarySubtle,borderWidth:1,borderColor:t().primaryBorder}]}
+          hoverStyle={{backgroundColor:t().faint}}>
+          <Icon name={c.mode()==="talk"?"corner_down_right":"file_diff"} size={12} color={t().primary}/>
+          <Text style={text(12,560,t().primary)}>{c.mode()==="talk"?tr("多模型讨论","Discuss"):tr("并行对比","Compare")}</Text>
+        </ActionButton>
+        <View style={{width:1,height:11,flexShrink:0,rotate:21,backgroundColor:t().muted,opacity:0.24,marginHorizontal:3}}/>
       </If>
       <Models/>
     </View>
   }
   function Models(){
     const revealW=22;
+    const stage=()=>onStage();
+    const modelLabel=()=>{
+      if(stage()&&c.multi())return tr(`${c.team().length} 席模型配置`,`${c.team().length} seats · Models`);
+      return !c.showModel()?tr("模型","Model"):title();
+    };
     return <View onLayout={e=>modelLeft.set(e.bounds.origin.x)} style={{flexShrink:1,minWidth:44}}>
-      <If when={c.target()==="auto"}><Text style={{...muted(12),paddingHorizontal:4}}>{tr("跟随路由","Auto-routed")}</Text></If>
+      <If when={c.target()==="auto"&&!c.multi()}>
+        <If when={stage()} else={<Text style={{...muted(12),paddingHorizontal:4}}>{tr("跟随路由","Auto-routed")}</Text>}>
+          <ActionButton variant="ghost" size="sm" testID="stage-auto-hint"
+            tooltip={tr("根据任务类型自动路由，点击调整自动路由规则","Auto-routed by task intent — click to configure routing rules")}
+            onPress={()=>c.openSettings("自动路由")}
+            style={[actionLayout.row,{...row,height:28,paddingHorizontal:7,gap:5,borderRadius:radii.button}]}
+            hoverStyle={{backgroundColor:t().hover}}>
+            <Icon name="sparkles" size={12} color={t().primary}/>
+            <Text style={text(12,480,t().muted)}>
+              {c.route()?tr(`自动路由 → ${nameOf(c.route()!.id)}`,`Auto → ${nameOf(c.route()!.id)}`):tr("自动路由 · 按任务分配","Auto-routed by task")}
+            </Text>
+          </ActionButton>
+        </If>
+      </If>
       <ActionButton variant="ghost" size="sm" class="hover:bg-transparent" testID="models" accessibilityLabel={tr("选择模型与推理强度 · ","Select model & effort · ")+title()} tooltip={allNames()} onMouseEnter={()=>hover("models")}
         onPress={()=>show("models",true)} expanded={open()&&(!wide()||multiple())}
-        style={[actionLayout.row, {...row,display:c.target()==="auto"?"none":"flex",paddingHorizontal:7,gap:4,height:28,borderRadius:radii.button}]}>
-        <Text style={{...text(12.5,450,open()||hovered()==="models"?t().ink:t().muted),flexShrink:1,numberOfLines:1}}>{!c.showModel()?tr("模型","Model"):title()}</Text>
+        style={[actionLayout.row, {...row,display:c.target()==="auto"&&!c.multi()?"none":"flex",paddingHorizontal:7,gap:4,height:28,borderRadius:radii.button}]}>
+        <Text style={{...text(12.5,460,open()||hovered()==="models"?t().ink:t().copy),flexShrink:1,numberOfLines:1}}>{modelLabel()}</Text>
         <Icon name="chevron_down" size={11} color={open()||hovered()==="models"?t().ink:t().muted}/>
       </ActionButton>
       <If when={open()}>
@@ -401,7 +437,7 @@ export function composerPicker(c:Client,focus:()=>void){
           style={{width:width()+revealW,height:height(),flexDirection:"row",justifyContent:"flex-end",alignItems:"stretch",pointerEvents:"box-none"}}>
           <If when={!wide()&&!multiple()&&!collapsing()}>
             <View style={{width:revealW,justifyContent:"center",alignItems:"flex-end",paddingRight:4,pointerEvents:"box-none"}}>
-              <View testID="reveal-harnesses" accessibilityLabel="展开执行者列表"
+              <View testID="reveal-harnesses" accessibilityLabel={tr("展开执行者列表","Show agent list")}
                 macos={{backdrop:{material:"popover",blending:"withinWindow"}}}
                 onMouseEnter={()=>{clearTimeout(leave);if(open()&&!wide())switchTrigger("target")}}
                 style={{...center,width:18,height:52,borderRadius:radii.round,
@@ -452,14 +488,14 @@ export function composerPicker(c:Client,focus:()=>void){
     return <View style={{width:railWidth(),flex:1,backgroundColor:dark()?t().fill+"b8":t().side,padding:4,borderRightWidth:1,borderColor:t().line}}>
       <If when={conflict()}>
         <View style={{gap:6,padding:6}}>
-          <Text style={muted(12)}>草稿已保留。多选需退出{c.choice().plan?"计划模式":c.staging()?"消息安排":c.planning()?"拟图":"本次运行设置"}。</Text>
+          <Text style={muted(12)}>{tr("草稿已保留。多选需退出","Draft preserved. Multi-select requires exiting ")}{c.choice().plan?tr("计划模式","Plan Mode"):c.staging()?tr("消息安排","Queue Mode"):c.planning()?tr("拟图","Workflow Plan"):tr("本次运行设置","Run Policy")}{tr("。",".")}</Text>
           <View style={{...row,gap:4}}>
-            <Button id="switch-multi" label="退出并多选" action={()=>{
+            <Button id="switch-multi" label={tr("退出并多选","Exit & Multi-Select")} action={()=>{
               if(c.pending())return;
               if(c.choice().plan)c.togglePlan();
               c.clearPolicy();c.staging.set(false);c.wf.intent.set(-2);conflict.set(false);toggleTeam()
             }}/>
-            <Button label="取消" action={()=>conflict.set(false)}/>
+            <Button label={tr("取消","Cancel")} action={()=>conflict.set(false)}/>
           </View>
         </View>
       </If>
@@ -490,10 +526,10 @@ export function composerPicker(c:Client,focus:()=>void){
               </ActionButton>
               <View style={{...row,marginRight:2,opacity:over()===i()?1:0}}>
                 <If when={!full()}>
-                  <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"duplicate-"+i()} accessibilityLabel={"复制 "+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>add({...m()})}
+                  <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"duplicate-"+i()} accessibilityLabel={tr("复制 ","Duplicate ")+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>add({...m()})}
       style={[actionLayout.square, quiet]}><Icon name="copy" size={11}/></ActionButton>
                 </If>
-                <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"remove-"+i()} accessibilityLabel={"移除 "+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>remove(i())}
+                <ActionButton variant="ghost" size="sm" focusable={keyboard()} testID={"remove-"+i()} accessibilityLabel={tr("移除 ","Remove ")+memberName(m(),i())} onFocus={()=>over.set(i())} onPress={()=>remove(i())}
       style={[actionLayout.square, {...quiet}]}><Icon name="x" size={11}/></ActionButton>
               </View>
             </View>
@@ -581,7 +617,7 @@ export function composerPicker(c:Client,focus:()=>void){
       <If when={searching()} else={
         <View style={{...row,flex:1}}>
           <Text style={{...muted(11,500),flex:1}}>{p.label}</Text>
-          <ActionButton variant="ghost" size="sm" focusable={false} testID="picker-search" accessibilityLabel={"搜索"+p.label} onPress={search}
+          <ActionButton variant="ghost" size="sm" focusable={false} testID="picker-search" accessibilityLabel={tr("搜索","Search ")+p.label} onPress={search}
             style={[actionLayout.square, {...quiet,minHeight:0}]}
             hoverStyle={{backgroundColor:t().hover}}><Icon name="search" size={13}/></ActionButton>
         </View>

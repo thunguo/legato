@@ -130,6 +130,9 @@ impl DaemonHandle {
         self.state.run_service.stop_title_tasks().await;
         self.state.mcp_hub.shutdown_all().await;
         self.tasks.finish_all().await;
+        crate::execution::git_ops::shutdown_git_batch_readers();
+        crate::execution::isolation::global_worktree_pool().shutdown_all();
+        crate::execution::harness::global_harness_standby_pool().clear();
         if let Some(gw) = self.gateway.take() {
             gw.shutdown().await;
         }
@@ -233,6 +236,13 @@ pub async fn start_server_with_dispatcher(
     ));
     tasks.track_cooperative(spawn_attention_outbox_retry_worker(
         Arc::clone(&state.attention_service),
+        shutdown_rx.clone(),
+    ));
+    tasks.track_cooperative(spawn_process_tree_rss_guard(shutdown_rx.clone()));
+    tasks.track_cooperative(spawn_pool_maintenance_worker(shutdown_rx.clone()));
+    #[cfg(target_os = "macos")]
+    tasks.track_cooperative(spawn_active_run_sleep_guard(
+        Arc::clone(&state.run_engine),
         shutdown_rx.clone(),
     ));
 
@@ -346,6 +356,151 @@ fn spawn_attention_outbox_retry_worker(
                     let _ = attention_service.retry_pending_outbox().await;
                 }
             }
+        }
+    })
+}
+
+/// L4 cooperative 2-second process-tree RSS guard (`sysinfo`, zero `unsafe`):
+/// monitors descendant processes of `legatod` and terminates any runaway child exceeding
+/// `LEGATO_MAX_CHILD_RSS_MB` (default 8192 MiB) so a leaking subprocess never OOMs the Mac.
+fn spawn_process_tree_rss_guard(mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let max_child_mb: u64 = std::env::var("LEGATO_MAX_CHILD_RSS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&mb| mb >= 512)
+            .unwrap_or(8192);
+        let max_child_bytes = max_child_mb.saturating_mul(1024 * 1024);
+        let warn_total_bytes: u64 = 2 * 1024 * 1024 * 1024;
+        let root_pid = sysinfo::Pid::from_u32(std::process::id());
+
+        let mut sys = sysinfo::System::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    sys.refresh_processes_specifics(
+                        sysinfo::ProcessesToUpdate::All,
+                        true,
+                        sysinfo::ProcessRefreshKind::nothing().with_memory(),
+                    );
+                    let mut descendants = std::collections::HashSet::new();
+                    let mut frontier = vec![root_pid];
+                    while let Some(parent_pid) = frontier.pop() {
+                        for (pid, proc_info) in sys.processes() {
+                            if proc_info.parent() == Some(parent_pid) && descendants.insert(*pid) {
+                                frontier.push(*pid);
+                            }
+                        }
+                    }
+
+                    let mut total_bytes: u64 = 0;
+                    for pid in descendants {
+                        if let Some(proc_info) = sys.process(pid) {
+                            let rss = proc_info.memory();
+                            total_bytes = total_bytes.saturating_add(rss);
+                            if rss > max_child_bytes {
+                                tracing::warn!(
+                                    pid = pid.as_u32(),
+                                    rss_mb = rss / (1024 * 1024),
+                                    limit_mb = max_child_mb,
+                                    "terminating runaway descendant process exceeding RSS guard"
+                                );
+                                let _ = proc_info.kill();
+                            }
+                        }
+                    }
+                    if total_bytes > warn_total_bytes {
+                        tracing::debug!(
+                            total_rss_mb = total_bytes / (1024 * 1024),
+                            "daemon descendant process tree memory elevated"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// L4 cooperative maintenance worker pruning expired warm worktrees & standby harness slots.
+fn spawn_pool_maintenance_worker(mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        crate::execution::isolation::global_worktree_pool().prune_stale();
+                        crate::execution::harness::global_harness_standby_pool().maintain();
+                    })
+                    .await;
+                }
+            }
+        }
+    })
+}
+
+/// L4 cooperative macOS sleep-prevention guard: keeps `/usr/bin/caffeinate -i -w <pid>` alive
+/// ONLY while `run_engine.active_run_count() > 0`, dropping it immediately when idle or shutting down.
+#[cfg(target_os = "macos")]
+fn spawn_active_run_sleep_guard(
+    run_engine: Arc<crate::execution::engine::RunEngine>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut caffeinate: Option<tokio::process::Child> = None;
+        let daemon_pid = std::process::id().to_string();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let active = run_engine.active_run_count().await;
+                    if active > 0 {
+                        let needs_spawn = match caffeinate.as_mut() {
+                            Some(child) => child.try_wait().ok().flatten().is_some(),
+                            None => true,
+                        };
+                        if needs_spawn {
+                            caffeinate = tokio::process::Command::new("/usr/bin/caffeinate")
+                                .args(["-i", "-w", &daemon_pid])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .kill_on_drop(true)
+                                .spawn()
+                                .ok();
+                        }
+                    } else if let Some(mut child) = caffeinate.take() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                }
+            }
+        }
+
+        if let Some(mut child) = caffeinate.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     })
 }

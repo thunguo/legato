@@ -1,6 +1,6 @@
-import { radii, actionLayout } from "./design";
+import { radii, actionLayout, terminalPalette } from "./design";
 import { Badge, Button as ActionButton } from "nsh-longbridge";
-import { View, Text, signal, cleanup, PanResponder, windowSize } from "nsh";
+import { View, Text, signal, effect, cleanup, PanResponder, windowSize } from "nsh";
 import { Terminal, type TerminalRef } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { Icon, IconButton, Button, text, muted, row, theme as t } from "./common";
@@ -40,11 +40,25 @@ function redactSecrets(input: string): string {
 
 export function Dock(p: { c: Client }) {
   const { c } = p;
+  const everOpened = signal(false);
+  // Mount the PTY host lazily on the first open, then keep it mounted (hidden via `display: "none"`)
+  // when toggled closed so running shells, dev servers, and scrollback are NEVER destroyed!
+  effect(() => {
+    if (c.consoleOpen() && c.cwd() && !everOpened()) {
+      queueMicrotask(() => {
+        if (c.consoleOpen() && c.cwd()) everOpened.set(true);
+      });
+    }
+  });
+  const dockVisible = () => c.page() === "chat" && !!c.cwd() && c.consoleOpen();
   return (
-    <If when={c.page() === "chat" && c.cwd() && c.consoleOpen()}>
+    <If when={c.cwd() && (everOpened() || c.consoleOpen())}>
       <Each of={[c.cwd()!]} key={(r) => JSON.stringify([c.desk().id, r])}>
         {(r) => (
-          <If when={c.terminalWindow()} else={<ProjectConsole root={r()} c={c} />}>
+          <If
+            when={c.terminalWindow() && dockVisible()}
+            else={<ProjectConsole root={r()} c={c} visible={dockVisible()} />}
+          >
             <Window
               id="terminal"
               title={`Legato · ${tr("终端", "Terminal")} · ${folderName(r())}`}
@@ -52,7 +66,7 @@ export function Dock(p: { c: Client }) {
               minSize={{ width: 520, height: 268 }}
               onClosePress={() => c.terminalWindow.set(false)}
             >
-              {() => <ProjectConsole root={r()} c={c} />}
+              {() => <ProjectConsole root={r()} c={c} visible={true} />}
             </Window>
           </If>
         )}
@@ -61,7 +75,7 @@ export function Dock(p: { c: Client }) {
   );
 }
 
-function ProjectConsole(p: { c: Client; root: string }) {
+function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
   const { c, root } = p;
   const height = c.dockHeight;
   let seq = 1;
@@ -148,6 +162,9 @@ function ProjectConsole(p: { c: Client; root: string }) {
     <View
       testID="terminal-dock"
       style={{
+        display: p.visible ? "flex" : "none",
+        flexDirection: "column",
+        width: "100%",
         height: c.terminalWindow() ? "100%" : Math.min(height(), windowSize().height - 260),
         backgroundColor: t().paper,
       }}
@@ -272,7 +289,7 @@ function ProjectConsole(p: { c: Client; root: string }) {
             <ShellPtyPane
               tabId={tb().id}
               root={root}
-              visible={activeId() === tb().id}
+              visible={p.visible && activeId() === tb().id}
               onOutput={(chunk) => {
                 const prev = buffers.get(tb().id) ?? "";
                 const combined = prev + chunk;
@@ -353,6 +370,14 @@ function ShellPtyPane(p: {
   }
 
   void boot();
+  effect(() => {
+    if (p.visible && alive && termRef) {
+      const ref = termRef;
+      setTimeout(() => {
+        if (alive && p.visible) ref.focus();
+      }, 30);
+    }
+  });
   cleanup(() => {
     alive = false;
     unsub?.();
@@ -364,6 +389,7 @@ function ShellPtyPane(p: {
       testID={"terminal-pty-" + p.tabId}
       style={{
         display: p.visible ? "flex" : "none",
+        flexDirection: "column",
         flex: 1,
         minHeight: 0,
         backgroundColor: t().paper,
@@ -399,6 +425,7 @@ function ShellPtyPane(p: {
         ref={(r) => {
           termRef = r;
         }}
+        palette={terminalPalette()}
         style={{ flex: 1, minHeight: 0, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: t().paper }}
         fontSize={12.5}
         lineHeight={18}

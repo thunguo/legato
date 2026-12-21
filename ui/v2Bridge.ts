@@ -39,6 +39,7 @@ import {
   type DiscussionInterjectParams,
   type DiscussionRoom,
   type DreamingReport,
+  type EntityReference,
   type ExecutionSlot,
   type FailoverOfferEvent,
   type GatewayStatus,
@@ -171,7 +172,7 @@ import {
   syncAppDockBadge,
 } from "./systemNotify.ts";
 import { createDefaultTransport, DaemonRpcError } from "./transport/daemon.ts";
-import { errorMessage } from "./i18n/index.ts";
+import { errorMessage, tr } from "./i18n/index.ts";
 
 const transport = createDefaultTransport();
 
@@ -182,6 +183,43 @@ let nextQuestionNum = 1;
 let nextRuleNum = 1;
 let nextPatchNum = 1;
 let nextFlowNum = 1;
+let nextCiteNum = 1;
+
+interface CitedMaterialRecord {
+  id: number;
+  name: string;
+  parent?: string;
+  text: string;
+  rev: string;
+  source: Record<string, unknown>;
+  live: boolean;
+  entityRef?: EntityReference;
+}
+
+const citedMaterials = new Map<number, CitedMaterialRecord>();
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|tiff?|ico)$/i;
+
+function decodeBase64Utf8(b64: string): string {
+  const bin = atob(b64);
+  if (bin.length > 192 * 1024) {
+    throw new Error(tr("文本附件超过 192 KiB 上限，请精简后重试。", "Text attachment exceeds 192 KiB limit."));
+  }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    const code = bin.charCodeAt(i);
+    if (code === 0) {
+      throw new Error(tr("暂不支持二进制文件附件，请附加文本或代码文件。", "Binary files are not supported — attach text or code files instead."));
+    }
+    bytes[i] = code;
+  }
+  if (typeof TextDecoder !== "undefined") {
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]!);
+  return out;
+}
 
 const threadUuidToNum = new Map<string, number>();
 const threadNumToUuid = new Map<number, string>();
@@ -504,8 +542,10 @@ async function replayMissedEventsAfterReconnect(
 
 export type V2PushKind = "delta" | "structural";
 const pushListeners = new Set<(kind: V2PushKind) => void>();
+let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+const DELTA_COALESCE_MS = 32;
 
-function emitPush(kind: V2PushKind): void {
+function dispatchPushNow(kind: V2PushKind): void {
   for (const fn of pushListeners) {
     try {
       fn(kind);
@@ -513,6 +553,28 @@ function emitPush(kind: V2PushKind): void {
       // Isolate listener errors.
     }
   }
+}
+
+function emitPush(kind: V2PushKind): void {
+  if (kind === "structural") {
+    if (deltaFlushTimer !== null) {
+      clearTimeout(deltaFlushTimer);
+      deltaFlushTimer = null;
+    }
+    dispatchPushNow("structural");
+    return;
+  }
+  if (deltaFlushTimer !== null) return;
+  deltaFlushTimer = setTimeout(() => {
+    deltaFlushTimer = null;
+    dispatchPushNow("delta");
+  }, DELTA_COALESCE_MS);
+}
+
+const fileMtimeByKey = new Map<string, number>();
+
+function fileMtimeKey(wsId: string, relPath: string): string {
+  return `${wsId}\0${relPath}`;
 }
 
 let subscribed = false;
@@ -1602,9 +1664,16 @@ function toUiAgent(agent: AgentInfo) {
   };
 }
 
+function normalizeWorkspacePath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed || trimmed === "." || trimmed === "/") return trimmed;
+  return trimmed.replace(/\/+$/, "");
+}
+
 function workspaceForPath(path?: string | null): Workspace | undefined {
   if (path) {
-    const exact = cachedWorkspaces.find((w) => w.root_path === path);
+    const clean = normalizeWorkspacePath(path);
+    const exact = cachedWorkspaces.find((w) => normalizeWorkspacePath(w.root_path) === clean);
     if (exact) return exact;
   }
   return (
@@ -1615,14 +1684,15 @@ function workspaceForPath(path?: string | null): Workspace | undefined {
 
 async function resolveWorkspaceByPathOrCreate(path?: string | null): Promise<Workspace> {
   await ensureBootstrapped();
-  if (path && path.trim() && path !== ".") {
-    const existing = cachedWorkspaces.find((w) => w.root_path === path);
+  if (path && path.trim() && path.trim() !== ".") {
+    const clean = normalizeWorkspacePath(path);
+    const existing = cachedWorkspaces.find((w) => normalizeWorkspacePath(w.root_path) === clean);
     if (existing) return existing;
-    const segments = path.replace(/\/+$/, "").split("/");
+    const segments = clean.split("/").filter(Boolean);
     const name = segments[segments.length - 1] || "Project";
     const created = await transport.call("workspace.create", {
       name,
-      root_path: path,
+      root_path: clean,
       mode: "engineering",
       default_isolation: "worktree_cow",
     });
@@ -1832,7 +1902,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
 
   const sessions = allThreads.map((th) => {
     const ws = wsById.get(th.workspace_id);
-    const cwd = ws && ws.root_path !== "." ? ws.root_path : null;
+    const cwd = ws && ws.root_path !== "." ? normalizeWorkspacePath(ws.root_path) : null;
     const isArchived = th.archived || archivedThreadIds.has(th.id);
     return {
       session: sessionNum(th.id),
@@ -1854,7 +1924,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
     if (threadUuid) {
       const snap = await transport.call("thread.get", { thread_id: threadUuid });
       const ws = wsById.get(snap.thread.workspace_id);
-      const cwd = ws && ws.root_path !== "." ? ws.root_path : null;
+      const cwd = ws && ws.root_path !== "." ? normalizeWorkspacePath(ws.root_path) : null;
 
       // Hydrate M1/M2 live four-shape caches directly from ThreadSnapshot.
       runsByThread.set(threadUuid, snap.runs);
@@ -2274,9 +2344,13 @@ async function buildSnapshot(args: Record<string, unknown>) {
   );
   const inbox = actionableItems.map(mapAttentionToLegacyQuestion);
 
-  const projectPaths = cachedWorkspaces
-    .map((w) => w.root_path)
-    .filter((p) => p && p !== ".");
+  const projectPaths = [
+    ...new Set(
+      cachedWorkspaces
+        .map((w) => normalizeWorkspacePath(w.root_path))
+        .filter((p) => p && p !== "."),
+    ),
+  ];
 
   const places = cachedWorkspaces.map((w) => ({
     id: w.id,
@@ -2356,7 +2430,18 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
   const args = rawArgs as Record<string, unknown>;
 
   if (op === "pickFolder") {
-    return (await transport.pickFolder()) as unknown as T;
+    const picked = await transport.pickFolder();
+    if (typeof picked === "string" && picked.trim()) {
+      const clean = normalizeWorkspacePath(picked);
+      try {
+        await resolveWorkspaceByPathOrCreate(clean);
+        emitPush("structural");
+      } catch {
+        // Still return selected folder path even if workspace creation fails.
+      }
+      return clean as unknown as T;
+    }
+    return picked as unknown as T;
   }
 
   if (op === "snapshot") {
@@ -2445,15 +2530,46 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       .map((k) => (k.startsWith("mem:") ? k.slice(4) : k.startsWith("mem_") ? k : ""))
       .filter(Boolean);
 
+    const rawRefs = Array.isArray(args.refs)
+      ? (args.refs as { id?: number | string; live?: boolean }[])
+      : [];
+    const references: EntityReference[] = [];
+    const seenRefKeys = new Set<string>();
+    const inlineReferenceBlocks: string[] = [];
+    for (const refArg of rawRefs) {
+      const cid = Number(refArg?.id || 0);
+      if (!cid) continue;
+      const cited = citedMaterials.get(cid);
+      if (!cited) continue;
+      const srcKind = String(cited.source.kind ?? "");
+      if (cited.entityRef) {
+        const dedupKey = `${cited.entityRef.kind}:${cited.entityRef.id}`;
+        if (!seenRefKeys.has(dedupKey)) {
+          seenRefKeys.add(dedupKey);
+          references.push(cited.entityRef);
+        }
+      }
+      if (srcKind !== "file" && srcKind !== "patch" && cited.text.trim()) {
+        const snippet = cited.text.slice(0, 12_000);
+        inlineReferenceBlocks.push(`[Legato 引用 · ${cited.name}]\n${snippet}`);
+      } else if (srcKind === "file" && !cited.entityRef && cited.text.trim()) {
+        inlineReferenceBlocks.push(`[Legato 引用 · ${cited.name}]\n${cited.text.slice(0, 12_000)}`);
+      }
+    }
+    const finalPrompt =
+      inlineReferenceBlocks.length > 0
+        ? `${text}\n\n${inlineReferenceBlocks.join("\n\n")}`
+        : text;
+
     const started = await transport.call("run.start", {
       thread_id: threadUuid,
-      prompt: text,
+      prompt: finalPrompt,
       title_input: titleInput,
       shape,
       agents,
       isolation_mode: isolation,
       permission_mode: permissionMode,
-      references: [],
+      references,
       excluded_memory_ids: excludedMemoryIds,
     });
 
@@ -2654,19 +2770,43 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       }) as unknown as T;
     }
     if (action === "createSpace" || action === "link") {
-      const path = typeof args.path === "string" ? args.path : ".";
+      const rawPath = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
+      const path = rawPath === "." ? "." : normalizeWorkspacePath(rawPath);
+      if (path !== ".") {
+        const existing = cachedWorkspaces.find((w) => normalizeWorkspacePath(w.root_path) === path);
+        if (existing) {
+          activeWorkspaceId = existing.id;
+          emitPush("structural");
+          return { id: existing.id } as unknown as T;
+        }
+      }
       const name =
         typeof args.name === "string" && args.name.trim()
           ? args.name.trim()
           : path.split("/").filter(Boolean).pop() || "Workspace";
+      const requestedMode =
+        args.mode === "calm" || args.mode === "engineering"
+          ? args.mode
+          : path !== "."
+            ? "engineering"
+            : "calm";
+      const requestedIsolation =
+        args.default_isolation === "direct_snapshot" ||
+        args.default_isolation === "worktree_cow" ||
+        args.default_isolation === "read_only"
+          ? args.default_isolation
+          : path !== "."
+            ? "worktree_cow"
+            : "direct_snapshot";
       const created = await transport.call("workspace.create", {
         name,
         root_path: path,
-        mode: path !== "." ? "engineering" : "calm",
-        default_isolation: path !== "." ? "worktree_cow" : "direct_snapshot",
+        mode: requestedMode,
+        default_isolation: requestedIsolation,
       });
       cachedWorkspaces = [...cachedWorkspaces, created];
       activeWorkspaceId = created.id;
+      emitPush("structural");
       return { id: created.id } as unknown as T;
     }
     if (action === "switch") {
@@ -3113,9 +3253,12 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     const ws = await resolveWorkspaceByPathOrCreate(
       typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
     );
+    const query = typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined;
+    const limit = typeof args.limit === "number" && args.limit > 0 ? Math.min(2000, Math.floor(args.limit)) : 2000;
     const res = await transport.call("workspace.list_files", {
       workspace_id: ws.id,
-      limit: 120,
+      query,
+      limit,
     });
     return res.files.map((path) => ({ path, folder: false })) as unknown as T;
   }
@@ -3125,10 +3268,14 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     const ws = await resolveWorkspaceByPathOrCreate(
       typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
     );
+    const relPath = String(args.path ?? "");
     const res = await transport.call("workspace.read_file", {
       workspace_id: ws.id,
-      rel_path: String(args.path ?? ""),
+      rel_path: relPath,
     });
+    if (typeof res.mtime_ms === "number") {
+      fileMtimeByKey.set(fileMtimeKey(ws.id, relPath), res.mtime_ms);
+    }
     return res.content as unknown as T;
   }
 
@@ -3137,12 +3284,19 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     const ws = await resolveWorkspaceByPathOrCreate(
       typeof args.root === "string" ? args.root : typeof args.cwd === "string" ? args.cwd : null,
     );
-    await transport.call("workspace.write_file", {
+    const relPath = String(args.path ?? "");
+    const key = fileMtimeKey(ws.id, relPath);
+    const expectedMtime = args.force ? undefined : fileMtimeByKey.get(key);
+    const written = await transport.call("workspace.write_file", {
       workspace_id: ws.id,
-      rel_path: String(args.path ?? ""),
+      rel_path: relPath,
       content: String(args.text ?? args.value ?? args.content ?? ""),
+      expected_mtime_ms: expectedMtime,
     });
-    return { ok: true } as unknown as T;
+    if (typeof written.mtime_ms === "number") {
+      fileMtimeByKey.set(key, written.mtime_ms);
+    }
+    return { ok: true, mtime_ms: written.mtime_ms } as unknown as T;
   }
 
   if (op === "ide") {
@@ -3399,36 +3553,191 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     if (args.discard) {
       return { ok: true } as unknown as T;
     }
+    if (typeof args.preview === "string" && args.preview) {
+      throw new Error(tr("当前版本暂不支持图片附件预览。", "Image attachment preview is not available in this build."));
+    }
     const meta = args.metadata as Record<string, unknown> | undefined;
     const name =
       (typeof meta?.name === "string" && meta.name) ||
       (typeof args.name === "string" && args.name) ||
       "attachment";
+    if (IMAGE_EXT_RE.test(name)) {
+      throw new Error(
+        tr(
+          "当前版本暂不支持向执行者发送图片附件，请粘贴文字或使用 # 引用代码文件。",
+          "Image attachments are not yet supported in v2 runs — paste text or reference files with # instead.",
+        ),
+      );
+    }
+    if (typeof args.base64 === "string" && args.base64) {
+      const decoded = decodeBase64Utf8(args.base64);
+      return { name, text: decoded } as unknown as T;
+    }
+    if (typeof args.path === "string" && args.path) {
+      await ensureBootstrapped();
+      const absPath = args.path.replace(/\/+$/, "");
+      const matchedWs = cachedWorkspaces.find(
+        (w) => absPath === w.root_path || absPath.startsWith(w.root_path.replace(/\/+$/, "") + "/"),
+      );
+      if (matchedWs) {
+        const relPath = absPath.slice(matchedWs.root_path.replace(/\/+$/, "").length + 1);
+        const res = await transport.call("workspace.read_file", {
+          workspace_id: matchedWs.id,
+          rel_path: relPath,
+        });
+        return { name, text: res.content.slice(0, 192 * 1024) } as unknown as T;
+      }
+      throw new Error(
+        tr(
+          "请从文件选择器选择或拖入当前项目目录内的文本文件。",
+          "Pick the file from the file picker or drop a text file from the active workspace.",
+        ),
+      );
+    }
     return { name, text: "" } as unknown as T;
   }
 
   if (op === "cite") {
-    const src = args.source as Record<string, unknown> | undefined;
-    const id =
-      (typeof args.id === "string" && args.id) ||
-      (src && typeof src.id === "string" && src.id) ||
-      `cite_${Date.now()}`;
-    const label =
-      (src && typeof src.title === "string" && src.title) ||
-      (src && typeof src.path === "string" && src.path) ||
-      (src && typeof src.kind === "string" && src.kind) ||
-      id;
-    const textVal =
-      (src && typeof src.text === "string" && src.text) ||
-      (src && typeof src.excerpt === "string" && src.excerpt) ||
+    await ensureBootstrapped();
+    const action = String(args.action ?? "pin");
+    if (action === "preview") {
+      const cid = Number(args.id || 0);
+      const existing = cid ? citedMaterials.get(cid) : undefined;
+      if (!existing) {
+        throw new Error(tr("找不到该引用记录。", "Citation record not found."));
+      }
+      let nextText = existing.text;
+      let changed = false;
+      if (existing.source.kind === "file" && typeof existing.source.path === "string") {
+        const rootPath = typeof existing.source.root === "string" ? existing.source.root : null;
+        const ws = await resolveWorkspaceByPathOrCreate(rootPath);
+        try {
+          const res = await transport.call("workspace.read_file", {
+            workspace_id: ws.id,
+            rel_path: existing.source.path,
+          });
+          const fresh = res.content.slice(0, 160_000);
+          changed = fresh !== existing.text;
+          if (args.live) {
+            nextText = fresh;
+            existing.text = fresh;
+          }
+        } catch {
+          // Keep snapshot text if file was removed/unreadable
+        }
+      }
+      return {
+        id: existing.id,
+        name: existing.name,
+        parent: existing.parent,
+        text: nextText,
+        rev: existing.rev,
+        source: existing.source,
+        live: Boolean(args.live ?? existing.live),
+        changed,
+      } as unknown as T;
+    }
+
+    const src = (args.source as Record<string, unknown> | undefined) ?? {};
+    const kind = String(src.kind ?? "");
+    let name =
+      (typeof src.title === "string" && src.title) ||
+      (typeof src.path === "string" && src.path) ||
+      (kind || "citation");
+    let parent: string | undefined;
+    let textVal =
+      (typeof src.text === "string" && src.text) ||
+      (typeof src.excerpt === "string" && src.excerpt) ||
       "";
-    return {
+    let entityRef: EntityReference | undefined;
+
+    if (kind === "file" && typeof src.path === "string" && src.path) {
+      const relPath = src.path;
+      const cut = relPath.lastIndexOf("/");
+      name = cut >= 0 ? relPath.slice(cut + 1) : relPath;
+      parent = cut >= 0 ? relPath.slice(0, cut) : undefined;
+      const rootPath = typeof src.root === "string" ? src.root : null;
+      const ws = await resolveWorkspaceByPathOrCreate(rootPath);
+      const res = await transport.call("workspace.read_file", {
+        workspace_id: ws.id,
+        rel_path: relPath,
+      });
+      textVal = res.content.slice(0, 160_000);
+      entityRef = { kind: "file", id: relPath, label: relPath };
+    } else if (kind === "answer" && typeof src.id === "number") {
+      const runUuid = runNumToUuid.get(src.id);
+      name = tr(`回答 #${src.id}`, `Reply #${src.id}`);
+      if (runUuid) {
+        const nodes = nodesByRunCache.get(runUuid) ?? [];
+        const outputs = nodes
+          .map((n) => (n.output_md || streamByNode.get(n.id) || "").trim())
+          .filter(Boolean);
+        textVal = outputs.join("\n\n") || (streamByRun.get(runUuid) ?? "").trim();
+        const tid = typeof src.session === "number" ? threadNumToUuid.get(src.session) : undefined;
+        if (tid) {
+          entityRef = { kind: "thread", id: tid, label: name };
+        }
+      }
+    } else if (kind === "diff" && typeof src.id === "number") {
+      const patchUuid = patchNumToUuid.get(src.id);
+      name = `Diff #${src.id}`;
+      if (patchUuid) {
+        for (const list of cachedPatchesByRun.values()) {
+          const hit = list.find((p) => p.id === patchUuid);
+          if (hit) {
+            const firstFile = hit.files_changed[0]?.path;
+            if (firstFile) name = firstFile;
+            textVal = hit.summary.slice(0, 160_000);
+            break;
+          }
+        }
+        try {
+          const diffRes = await transport.call("patch.get_diff", { patch_id: patchUuid });
+          const firstFile = diffRes.patch.files_changed[0]?.path;
+          if (firstFile) name = firstFile;
+          if (diffRes.diff_text) textVal = diffRes.diff_text.slice(0, 160_000);
+        } catch {
+          // Keep cached summary fallback when patch diff cannot be loaded.
+        }
+        entityRef = { kind: "patch", id: patchUuid, label: name };
+      }
+    } else if (kind === "session" && typeof src.session === "number") {
+      const tid = threadNumToUuid.get(src.session);
+      name = tr(`会话 #${src.session}`, `Chat #${src.session}`);
+      if (tid) {
+        const runs = runsByThread.get(tid) ?? [];
+        const lines = runs.slice(-6).map((r) => {
+          const nodes = nodesByRunCache.get(r.id) ?? [];
+          const reply =
+            nodes.map((n) => (n.output_md || "").trim()).filter(Boolean).join(" ") ||
+            (streamByRun.get(r.id) ?? "").trim();
+          return `User: ${r.prompt.slice(0, 240)}\nAssistant: ${reply.slice(0, 400)}`;
+        });
+        textVal = lines.join("\n\n");
+        entityRef = { kind: "thread", id: tid, label: name };
+      }
+    }
+
+    const id = nextCiteNum++;
+    const record: CitedMaterialRecord = {
       id,
-      name: label,
+      name,
+      parent,
       text: textVal,
-      rev: 1,
+      rev: "1",
       source: src,
-      live: Boolean(args.live),
+      live: kind === "file" ? Boolean(args.live ?? true) : Boolean(args.live),
+      entityRef,
+    };
+    citedMaterials.set(id, record);
+    return {
+      id: record.id,
+      name: record.name,
+      parent: record.parent,
+      text: record.text,
+      rev: record.rev,
+      source: record.source,
+      live: record.live,
     } as unknown as T;
   }
 

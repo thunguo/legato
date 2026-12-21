@@ -1,17 +1,16 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use legato_protocol::{AgentAuthEvent, AgentAuthStage, PushEvent};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{AuthFlowManager, finish_auth_and_refresh};
-use crate::execution::pty::{PTY_BRIDGE_PY, strip_ansi};
+use crate::execution::pty::{decode_utf8_stream_chunk, strip_ansi};
 use crate::execution::{AgentRegistry, extract_https_url};
 use crate::infra::sandbox::home_dir;
 
@@ -416,16 +415,37 @@ pub(super) fn run_claude_pty_login(
         "sso" => "--sso",
         _ => "--claudeai",
     };
-    let bin = binary_path.display().to_string();
-    let cmd_str = format!("'{}' auth login {flag}", bin.replace('\'', "'\\''"));
 
-    let mut child = match Command::new("/usr/bin/python3")
-        .args(["-u", "-c", PTY_BRIDGE_PY, &cmd_str, "420", "30"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let pty_system = native_pty_system();
+    let pair = match pty_system.openpty(PtySize {
+        rows: 30,
+        cols: 420,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) {
+        Ok(p) => p,
+        Err(err) => {
+            mgr.emit_auth(AgentAuthEvent {
+                agent_id: agent_id.to_owned(),
+                method_id: method_id.to_owned(),
+                stage: AgentAuthStage::Failed,
+                message: format!("无法打开 Claude 登录 PTY: {err}"),
+                auth_url: None,
+                device_code: None,
+                verification_uri: None,
+            });
+            return;
+        }
+    };
+
+    let mut cmd = CommandBuilder::new(binary_path);
+    cmd.args(["auth", "login", flag]);
+    if let Some(home) = home_dir() {
+        cmd.cwd(home);
+    }
+    cmd.env("TERM", "xterm-256color");
+
+    let mut child = match pair.slave.spawn_command(cmd) {
         Ok(c) => c,
         Err(err) => {
             mgr.emit_auth(AgentAuthEvent {
@@ -440,51 +460,59 @@ pub(super) fn run_claude_pty_login(
             return;
         }
     };
+    drop(pair.slave);
+
     if let Ok(mut g) = child_pid.lock() {
-        *g = Some(child.id());
+        *g = child.process_id();
     }
 
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+    let mut killer = child.clone_killer();
+    let Ok(mut reader) = pair.master.try_clone_reader() else {
+        let _ = killer.kill();
+        let _ = child.wait();
         return;
     };
+
     let mut accumulated = String::new();
     let mut url_emitted = false;
-    let mut exit_code = -1i32;
+    let mut utf8_pending = Vec::new();
+    let mut buf = [0u8; 4096];
 
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+    loop {
         if cancelled.load(Ordering::SeqCst) {
+            let _ = killer.kill();
             break;
         }
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if let Some(b64) = val["o"].as_str()
-            && let Ok(bytes) = B64.decode(b64)
-        {
-            let text = strip_ansi(&String::from_utf8_lossy(&bytes));
-            accumulated.push_str(&text);
-            if !url_emitted && let Some(url) = extract_https_url(&accumulated) {
-                url_emitted = true;
-                mgr.emit_auth(AgentAuthEvent {
-                    agent_id: agent_id.to_owned(),
-                    method_id: method_id.to_owned(),
-                    stage: AgentAuthStage::AwaitingBrowser,
-                    message: "请在浏览器中完成 Claude 登录授权，授权完成后将自动生效".to_owned(),
-                    auth_url: Some(url),
-                    device_code: None,
-                    verification_uri: None,
-                });
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let decoded = decode_utf8_stream_chunk(&mut utf8_pending, &buf[..n]);
+                let text = strip_ansi(&decoded);
+                accumulated.push_str(&text);
+                if !url_emitted && let Some(url) = extract_https_url(&accumulated) {
+                    url_emitted = true;
+                    mgr.emit_auth(AgentAuthEvent {
+                        agent_id: agent_id.to_owned(),
+                        method_id: method_id.to_owned(),
+                        stage: AgentAuthStage::AwaitingBrowser,
+                        message: "请在浏览器中完成 Claude 登录授权，授权完成后将自动生效"
+                            .to_owned(),
+                        auth_url: Some(url),
+                        device_code: None,
+                        verification_uri: None,
+                    });
+                }
             }
-        }
-        if let Some(code) = val["e"].as_i64() {
-            exit_code = i32::try_from(code).unwrap_or(-1);
-            break;
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    let exit_code = child
+        .wait()
+        .ok()
+        .map(|st| i32::try_from(st.exit_code()).unwrap_or(-1))
+        .unwrap_or(-1);
 
     if cancelled.load(Ordering::SeqCst) {
         return;

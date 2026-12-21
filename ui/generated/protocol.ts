@@ -1548,6 +1548,7 @@ export interface WorkspaceReadFileParams {
 export interface WorkspaceReadFileResult {
   rel_path: string;
   content: string;
+  mtime_ms?: number | null;
 }
 
 export interface WorkspaceWriteFileParams {
@@ -1555,11 +1556,13 @@ export interface WorkspaceWriteFileParams {
   rel_path: string;
   content: string;
   worktree_path?: string | null;
+  expected_mtime_ms?: number | null;
 }
 
 export interface WorkspaceWriteFileResult {
   rel_path: string;
   bytes_written: number;
+  mtime_ms?: number | null;
 }
 
 export interface WorkspaceOpenExternalParams {

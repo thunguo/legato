@@ -1,5 +1,5 @@
 import { Button as ActionButton, Checkbox, Spinner, Textarea } from "nsh-longbridge";
-import { View, Text, Scroll, signal, computed, effect } from "nsh";
+import { View, Text, Scroll, signal, linkedSignal, computed, effect } from "nsh";
 import { DiffView } from "nsh/base";
 import type {
   Patch,
@@ -401,7 +401,7 @@ export function CompareLimboBar(p: { c: Client }) {
  */
 export function CompareDetailPanel(p: { c: Client; runId: string }) {
   const { c } = p;
-  const subTab = signal(c.activeCompareSubTab());
+  const subTab = linkedSignal(() => c.activeCompareSubTab());
   const splitMode = signal(false);
   const selectedPatchId = signal("");
   const diffCache = signal<Record<string, PatchGetDiffResult>>({});
@@ -411,10 +411,6 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
   const fusionNote = signal("");
   const busy = signal(false);
   const statusMsg = signal("");
-
-  effect(() => {
-    subTab.set(c.activeCompareSubTab());
-  });
 
   const nodes = computed(() => {
     c.flowRevision();

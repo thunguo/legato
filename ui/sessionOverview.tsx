@@ -1,5 +1,5 @@
 import { Button as ActionButton } from "nsh-longbridge";
-import { View, Text, Scroll, computed, effect, signal } from "nsh";
+import { View, Text, Scroll, computed, effect, linkedSignal, signal } from "nsh";
 import type {
   DiscussionRoom,
   MemoryPreviewInjectionResult,
@@ -92,8 +92,14 @@ export function SessionOverviewPanel(p: { c: Client }) {
     return [...set];
   });
 
-  const showAllDecisions = signal(false);
-  const showAllConstraints = signal(false);
+  const showAllDecisions = linkedSignal<boolean>(() => {
+    threadUuid();
+    return false;
+  });
+  const showAllConstraints = linkedSignal<boolean>(() => {
+    threadUuid();
+    return false;
+  });
   const showInjection = signal(false);
   const injection = signal<MemoryPreviewInjectionResult | null>(null);
   const injectionBusy = signal(false);
@@ -120,13 +126,13 @@ export function SessionOverviewPanel(p: { c: Client }) {
   // Hydrate latest ledger + soft injection preview counts whenever switching threads.
   effect(() => {
     const tid = threadUuid();
-    showAllDecisions.set(false);
-    showAllConstraints.set(false);
     if (!tid) return;
-    void v2ThreadLedgerGet(tid)
-      .then(() => c.flowRevision.update((n) => n + 1))
-      .catch(() => {});
-    void loadInjectionPreview();
+    queueMicrotask(() => {
+      void v2ThreadLedgerGet(tid)
+        .then(() => c.flowRevision.update((n) => n + 1))
+        .catch(() => {});
+      void loadInjectionPreview();
+    });
   });
 
   const goalText = computed(() => {

@@ -197,12 +197,12 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Spaces](../../ui/desk.tsx#L19) | — | PageHeading、Icon、Button、FormEntry | 路径 |
-| [Projects](../../ui/desk.tsx#L47) | Button | PageHeading、Button、Icon | 路径 |
-| [Branch](../../ui/desk.tsx#L94) | Button | PageHeading、Selector、Icon、FormEntry、Button | 路径 |
-| [History](../../ui/desk.tsx#L146) | — | PageHeading、FormEntry、Button、StateLine、DiffView | 路径 |
-| [Search](../../ui/desk.tsx#L204) | Button | FormEntry、Button | 独立 · 键盘提交项目或会话检索 |
-| [Desk](../../ui/desk.tsx#L222) | — | Segments、Spaces、Projects、Search、Button、Branch、History | 路径 |
+| [Spaces](../../ui/desk.tsx#L49) | Button、Field、FieldLabel、Input、Select | Icon、IconButton | Golden Gate 分组列表与可折叠自定义新建 |
+| [Projects](../../ui/desk.tsx#L467) | Button | Icon | Golden Gate 项目分组列表 |
+| [Branch](../../ui/desk.tsx#L644) | Button | PageHeading、Selector、Icon、FormEntry、Button | 路径 |
+| [History](../../ui/desk.tsx#L786) | — | PageHeading、FormEntry、Button、StateLine、DiffView | 路径 |
+| [Search](../../ui/desk.tsx#L916) | Button、Input | Icon | 独立 · 键盘提交项目或会话检索 |
+| [Desk](../../ui/desk.tsx#L1011) | Button | Segments、Spaces、Projects、Search、Branch、History | 路径 |
 
 ## [ui/dispatch.tsx](../../ui/dispatch.tsx)
 
@@ -217,13 +217,13 @@
 
 ## [ui/editor.tsx](../../ui/editor.tsx)
 
-未保存关闭、查找替换、文件切换与选中范围
+可折叠工作区文件树与模糊过滤、未保存关闭、查找替换、`Cmd+S` 保存、`mtime_ms` 外部冲突检测、文件切换与选中范围
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [CloseFile](../../ui/editor.tsx#L59) | — | IconButton、Layer | 路径 |
-| [Files](../../ui/editor.tsx#L71) | Button | IconButton、CloseFile、Selector、Icon、BufferView | 路径 |
-| [BufferView](../../ui/editor.tsx#L142) | Input、Button | HeadMenu、IconButton、Button、Icon、FootMenu、Editor | 路径 |
+| [CloseFile](../../ui/editor.tsx#L63) | — | IconButton、Layer | 路径 |
+| [Files](../../ui/editor.tsx#L75) | Button、Input | IconButton、CloseFile、Selector、Icon、BufferView | 路径 |
+| [BufferView](../../ui/editor.tsx#L219) | Input、Button | HeadMenu、IconButton、Button、Icon、FootMenu、Editor | 路径 |
 
 ## [ui/executionView.tsx](../../ui/executionView.tsx)
 
@@ -621,13 +621,13 @@ v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排�
 
 ## [ui/terminal.tsx](../../ui/terminal.tsx)
 
-停靠、拆窗、控制权、输出授权与中断
+停靠、拆窗、常驻隐藏保活、明暗自适应 ANSI 调色板、控制权、输出授权与中断
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Dock](../../ui/terminal.tsx#L38) | — | ProjectConsole、Window | 路径、主界面 |
-| [ProjectConsole](../../ui/terminal.tsx#L61) | Button | Icon、IconButton、Button、ShellPtyPane | 路径 |
-| [ShellPtyPane](../../ui/terminal.tsx#L254) | Badge | Icon、Button、Terminal | 路径 |
+| [Dock](../../ui/terminal.tsx#L41) | — | ProjectConsole、Window | 路径、主界面 |
+| [ProjectConsole](../../ui/terminal.tsx#L83) | Button | Icon、IconButton、Button、ShellPtyPane | 路径 |
+| [ShellPtyPane](../../ui/terminal.tsx#L315) | Badge | Icon、Button、Terminal | 路径 |
 
 ## [ui/turnActions.tsx](../../ui/turnActions.tsx)
 

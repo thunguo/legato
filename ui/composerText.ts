@@ -38,9 +38,11 @@ const markToken:Record<(typeof markOrder)[number],string>={code:"`",strike:"~~",
 
 export type SlashMeta={icon:string;desc:string;accent:boolean};
 export const slashMeta:Record<string,SlashMeta>={
-  discuss:{icon:"corner_down_right",desc:"多模型讨论 · 让多位执行者只读辩论并沉淀决议",accent:true},
-  compare:{icon:"file_diff",desc:"并行方案对比 · 独立工作树产出候选与验货矩阵",accent:true},
-  plan:{icon:"workflow",desc:"生成活计划 · 拆解步骤并在右侧查看拓扑与 YAML",accent:true},
+  plan:{icon:"layers",desc:"计划模式 · 只读分析方案，不直接改文件",accent:true},
+  workflow:{icon:"workflow",desc:"工作流拟图 · 生成活计划并在画布中编排步骤",accent:true},
+  discuss:{icon:"corner_down_right",desc:"多模型讨论 · 切换至多位执行者只读讨论模式",accent:true},
+  compare:{icon:"file_diff",desc:"并行方案对比 · 切换至多工作树并行对比模式",accent:true},
+  context:{icon:"layers",desc:"检查本轮发送给执行者的上下文与容量",accent:true},
   files:{icon:"files",desc:"打开项目文件浏览器",accent:true},
   review:{icon:"file_diff",desc:"查看当前会话的代码变更与 Git 工作树",accent:true},
   overview:{icon:"compass",desc:"打开会话脉络与产物索引",accent:true},

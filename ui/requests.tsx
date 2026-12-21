@@ -62,7 +62,11 @@ export function Inbox(p: Props) {
     if (match) {
       lastAutoNavigatedKey = requested;
       const targetLane = match.blocking ? "actionable" : "activity";
-      if (lane() !== targetLane) lane.set(targetLane);
+      if (lane() !== targetLane) {
+        queueMicrotask(() => {
+          if (c.inboxKey() === requested && lane() !== targetLane) lane.set(targetLane);
+        });
+      }
     }
   });
 

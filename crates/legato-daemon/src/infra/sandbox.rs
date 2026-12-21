@@ -99,7 +99,7 @@ pub fn list_safe_workspace_files(
     query: Option<&str>,
     limit: usize,
 ) -> Vec<String> {
-    let max_items = limit.clamp(1, 500);
+    let max_items = limit.clamp(1, 2000);
     let (files, _) = list_safe_workspace_files_bounded(workspace_root, query, max_items);
     files
 }

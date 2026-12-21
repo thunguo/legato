@@ -63,6 +63,14 @@ impl DaemonClient {
                 .retryable(true)
             })?;
 
+        #[cfg(unix)]
+        {
+            const UDS_SOCKET_BUF_BYTES: usize = 256 * 1024;
+            let sock = socket2::SockRef::from(&stream);
+            let _ = sock.set_recv_buffer_size(UDS_SOCKET_BUF_BYTES);
+            let _ = sock.set_send_buffer_size(UDS_SOCKET_BUF_BYTES);
+        }
+
         let (read_half, mut write_half) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResponse>>>> =

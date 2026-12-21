@@ -1253,7 +1253,7 @@ export function ProvidersPanel(p: Props) {
     }
   }
 
-  void reload();
+  queueMicrotask(() => void reload());
   cleanup(
     onV2Push((kind) => {
       if (kind === "structural") {
@@ -1387,13 +1387,13 @@ export function ProvidersPanel(p: Props) {
           onSaved={(msg) => {
             view.set({ kind: "list" });
             notice.set(msg);
-            void reload();
+            queueMicrotask(() => void reload());
             void c.refresh(true);
           }}
           onDeleted={() => {
             view.set({ kind: "list" });
             notice.set(tr("已删除服务商", "Provider deleted"));
-            void reload();
+            queueMicrotask(() => void reload());
             void c.refresh(true);
           }}
           onResetHealth={(id) => void resetHealth(id)}
@@ -1407,7 +1407,7 @@ export function ProvidersPanel(p: Props) {
           onSaved={() => {
             view.set({ kind: "list" });
             notice.set(tr("容灾池已创建", "Failover pool created"));
-            void reload();
+            queueMicrotask(() => void reload());
           }}
         />
       </If>

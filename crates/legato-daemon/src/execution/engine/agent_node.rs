@@ -658,7 +658,8 @@ impl RunEngine {
         } else {
             PathBuf::from(".")
         };
-        let env_pairs = crate::execution::isolation::shared_worktree_env(repo_root);
+        let env_pairs =
+            crate::execution::isolation::shared_worktree_env_for_slot(repo_root, &node.id);
         let output = tokio::time::timeout(
             Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {

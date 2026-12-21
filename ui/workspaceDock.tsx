@@ -61,8 +61,8 @@ function ProjectControl(p: { c: Client; focus: () => void }) {
   };
   return <View ref={v => anchor = v} style={{ flexShrink: 1, minWidth: 0 }}>
     <ActionButton variant="ghost" size="sm" testID={c.sid() ? "dock-project" : "select-project"}
-      accessibilityLabel={c.cwd() ? "项目 " + folderName(c.cwd()!) : "选择项目"}
-      tooltip={c.cwd() || "选择项目文件夹，或直接独立对话"}
+      accessibilityLabel={c.cwd() ? tr("项目 ", "Project ") + folderName(c.cwd()!) : tr("选择项目", "Select Project")}
+      tooltip={c.cwd() || tr("选择项目文件夹，或直接独立对话", "Select a project folder or chat standalone")}
       expanded={open()} onPress={toggle}
       style={[actionLayout.row, { ...dockBtn(), maxWidth: 180, backgroundColor: open() ? t().hover : "transparent" }]}
       hoverStyle={{ backgroundColor: t().hover }}>
@@ -267,7 +267,7 @@ function WorktreeControl(p: { c: Client; focus: () => void }) {
                 style={[actionLayout.row, { ...menuItem(), backgroundColor: w().current ? t().hover : "transparent" }]}
                 hoverStyle={{ backgroundColor: t().hover }}>
                 <Icon name={i() === 0 ? "laptop" : "octicon_git_branch"} size={13.5} color={w().current ? t().primary : t().muted}/>
-                <Text style={{ ...text(12.5, w().current ? 520 : 450), flex: 1, numberOfLines: 1 }}>{i() === 0 ? "本地 · " + name() : name()}</Text>
+                <Text style={{ ...text(12.5, w().current ? 520 : 450), flex: 1, numberOfLines: 1 }}>{i() === 0 ? tr("本地 · ", "Local · ") + name() : name()}</Text>
                 <If when={w().current}><Icon name="check" size={13} color={t().primary}/></If>
               </ActionButton>;
             }}</Each>
@@ -278,7 +278,7 @@ function WorktreeControl(p: { c: Client; focus: () => void }) {
             style={[actionLayout.row, menuItem()]}
             hoverStyle={{ backgroundColor: t().hover }}>
             <Icon name="plus" size={13.5} color={t().muted}/>
-            <Text style={{ ...text(12.5, 450), flex: 1 }}>新建隔离工作树…</Text>
+            <Text style={{ ...text(12.5, 450), flex: 1 }}>{tr("新建隔离工作树…", "New Isolated Worktree…")}</Text>
           </ActionButton>
         </View>
       </Sheet>

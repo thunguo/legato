@@ -332,11 +332,11 @@ export function AutoRoutingPanel(p: Props) {
     }
   }
 
-  void reload();
+  queueMicrotask(() => void reload());
   cleanup(
     onV2Push((kind) => {
       if (kind === "structural") {
-        void reload();
+        queueMicrotask(() => void reload());
       }
     }),
   );

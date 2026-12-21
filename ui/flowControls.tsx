@@ -14,6 +14,7 @@ import { nameOf, type Client, type Turn } from "./client";
 import {
   v2AutoSavedMemories,
   v2DismissAutoSavedMemory,
+  v2EnsureThread,
   v2IntentAnalyze,
   v2MemoryDelete,
   v2QueuedMessagesForThread,
@@ -646,10 +647,14 @@ export function IntentShapeBar(p: { c: Client }) {
     const sug = suggestion();
     if (sug) {
       activeIntentAcceptor = () => void acceptSuggestion(sug);
-      activeIntentPresent.set(true);
+      queueMicrotask(() => {
+        if (suggestion() === sug) activeIntentPresent.set(true);
+      });
     } else {
       activeIntentAcceptor = null;
-      activeIntentPresent.set(false);
+      queueMicrotask(() => {
+        if (!suggestion()) activeIntentPresent.set(false);
+      });
     }
   });
   cleanup(() => {
@@ -662,13 +667,20 @@ export function IntentShapeBar(p: { c: Client }) {
 
   effect(() => {
     const draft = c.draft().trim();
-    const tid = v2ThreadUuidForSession(c.sid());
+    const tid = v2ThreadUuidForSession(c.sid()) || "";
     const busy = c.busy();
+    const alreadySpecialized = c.planning() || c.choice().plan;
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
-    if (!tid || busy || draft.length < 6 || draft.startsWith("#") || draft.startsWith("/")) {
+    if (
+      busy ||
+      alreadySpecialized ||
+      draft.length < 6 ||
+      draft.startsWith("&") ||
+      draft.startsWith("/")
+    ) {
       queueMicrotask(() => suggestion.set(null));
       return;
     }
@@ -676,7 +688,7 @@ export function IntentShapeBar(p: { c: Client }) {
 
     const mySeq = ++reqSeq;
     const lastTurn = c.current()?.turns.at(-1);
-    const currentAgent = lastTurn?.harness || c.agents()[0] || "claude";
+    const currentAgent = lastTurn?.harness || (c.target() !== "auto" ? c.target() : c.agents()[0]) || "claude";
     timer = setTimeout(() => {
       void v2IntentAnalyze({
         thread_id: tid,
@@ -701,11 +713,11 @@ export function IntentShapeBar(p: { c: Client }) {
   });
 
   async function acceptSuggestion(sug: IntentSuggestion) {
-    const tid = v2ThreadUuidForSession(c.sid());
     const draft = c.draft().trim();
-    if (!tid || !draft || running()) return;
+    if (!draft || running()) return;
     running.set(true);
     try {
+      let tid = v2ThreadUuidForSession(c.sid()) || "";
       if (sug.suggested_shape === "dag") {
         const draftPlan =
           sug.plan_draft ??
@@ -717,6 +729,11 @@ export function IntentShapeBar(p: { c: Client }) {
         c.draft.set("");
         suggestion.set(null);
         return;
+      }
+      if (!tid) {
+        const created = await v2EnsureThread(c.cwd(), draft.slice(0, 60));
+        tid = created.threadId;
+        c.switchTo(created.sessionNum);
       }
       const started = await v2RunStart({
         thread_id: tid,

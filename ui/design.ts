@@ -1,4 +1,4 @@
-import {colorScheme, computed, token, type Tokens} from "nsh";
+import {colorScheme, computed, setColorScheme, signal, Storage, token, type Tokens} from "nsh";
 
 // Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
 // in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
@@ -11,6 +11,26 @@ export const design={
 } as const;
 export const radii=design.radius;
 export const dark=()=>colorScheme()==="dark";
+export type ThemePreference="system"|"light"|"dark";
+const THEME_STORAGE_KEY="legato.v2.theme";
+export const themePreference=signal<ThemePreference>("system");
+export function applyThemePreference(mode:ThemePreference){
+  themePreference.set(mode);
+  setColorScheme(mode);
+  if(mode==="system")void Storage.removeItem(THEME_STORAGE_KEY).catch(()=>{});
+  else void Storage.setItem(THEME_STORAGE_KEY,mode).catch(()=>{});
+}
+export function toggleThemePreference(){
+  applyThemePreference(dark()?"light":"dark");
+}
+void Storage.getItem(THEME_STORAGE_KEY)
+  .then(raw=>{
+    if(raw==="light"||raw==="dark"||raw==="system"){
+      themePreference.set(raw);
+      setColorScheme(raw);
+    }
+  })
+  .catch(()=>{});
 export const theme=computed(()=>{
   const color=(key:keyof Tokens)=>String(token(key)).replace(/^(#[0-9a-f]{6})ff$/i,"$1");
   const extra=(key:string,fallback:string)=>{
@@ -97,5 +117,27 @@ export function diffStyles(){
     lineAdded:{backgroundColor:palette.success+"16"},lineDeleted:{backgroundColor:palette.danger+"16"},
     wordAdded:{backgroundColor:palette.success+"32"},wordDeleted:{backgroundColor:palette.danger+"32"},
     filler:{backgroundColor:palette.fill}
+  };
+}
+
+/**
+ * Light/Dark adaptive 16-color ANSI palette for NSH `<Terminal>` derived strictly from
+ * Legato semantic theme tokens so Light Mode is crisp & high-contrast (no dark-only canvas).
+ */
+export function terminalPalette(){
+  const p=theme();
+  const isDark=dark();
+  return {
+    foreground:p.ink,
+    background:p.paper,
+    ansi:isDark
+      ?[
+        p.raised,p.danger,p.success,p.warning,p.primary,p.gitMerged,p.mcp,p.copy,
+        p.muted,p.danger,p.success,p.warning,p.primary,p.skill,p.mcp,p.ink
+      ]
+      :[
+        p.ink,p.danger,p.success,p.warning,p.primary,p.gitMerged,p.mcp,p.muted,
+        p.copy,p.danger,p.success,p.warning,p.primary,p.skill,p.mcp,p.line
+      ]
   };
 }

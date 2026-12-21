@@ -24,7 +24,7 @@ function readings(c:Client){
       const different=previous&&(previous.harness!==p.harness||(previous.options.model||"")!==p.model);
       const old=different&&previous?c.current()?.capacities?.find(a=>a.harness===previous.harness&&a.model===(previous.options.model||""))?.usage.window:0;
       const delta=old&&limit?limit-old:0;
-      const change=different&&old?"上一轮 "+nameOf(previous!.harness)+" · "+number(old)+(delta?"　"+(delta>0?"增加 ":"减少 ")+number(Math.abs(delta)):""):"";
+      const change=different&&old?tr("上一轮 ","Prev ")+nameOf(previous!.harness)+" · "+number(old)+(delta?"　"+(delta>0?tr("增加 ","+"):tr("减少 ","−"))+number(Math.abs(delta)):""):"";
       const counts=e?.counts||[0,0,0,0];
       const used=e?.used||0;
       // Runtime resolves live references and includes the attachment headers once.
@@ -34,8 +34,8 @@ function readings(c:Client){
       const displayPercent=Math.round(total/fallbackLimit*100);
       const title=(list.length>1?letter(i)+" · ":"")+nameOf(p.harness);
       const images=(e?.images||0)+c.images().length;
-      const label=title+" · 约 "+number(total)+(limit?" / "+number(limit)+" tokens · "+percent+"%":" / "+compactTokens(fallbackLimit)+" tokens（估算）");
-      return {title,label,change,limit,fallbackLimit,total,percent,displayPercent,counts,used,files,images,e,model:model?.title||p.model||last?.model||"默认模型"};
+      const label=title+" · "+tr("约 ","~")+number(total)+(limit?" / "+number(limit)+" tokens · "+percent+"%":" / "+compactTokens(fallbackLimit)+tr(" tokens（估算）"," tokens (est.)"));
+      return {title,label,change,limit,fallbackLimit,total,percent,displayPercent,counts,used,files,images,e,model:model?.title||p.model||last?.model||tr("默认模型","Default model")};
     });
   });
 }
@@ -86,16 +86,16 @@ export function Budget(p:{c:Client}){
          </View>
        </View>
        <View style={{gap:5}}>
-         <Text style={text(12,480,warn()?t().warning:t().copy)}>约 {number(r().total)}{r().limit?" / "+number(r().limit)+" tokens":" tokens · 模型未报告容量"}</Text>
-         <If when={r().limit}><Progress value={Math.min(100,r().percent)} accessibilityLabel={r().title+" 上下文占用"}
+         <Text style={text(12,480,warn()?t().warning:t().copy)}>{tr("约 ","~")}{number(r().total)}{r().limit?" / "+number(r().limit)+" tokens":tr(" tokens · 模型未报告容量"," tokens · capacity unknown")}</Text>
+         <If when={r().limit}><Progress value={Math.min(100,r().percent)} accessibilityLabel={r().title+tr(" 上下文占用"," context usage")}
            indicatorStyle={{backgroundColor:tone()}}/></If>
          <If when={r().change}><Text style={muted(11.5)}>{r().change}</Text></If>
        </View>
        <View style={{height:1,backgroundColor:t().line}}/>
        <View style={{gap:5}}>
-         <If when={r().used}><View style={row}><Text style={{...muted(12),flex:1}}>既有线程 · 上次用量</Text><Text style={{...text(11.5,500),fontFamily:codeMetrics.fontFamily}}>{number(r().used)}</Text></View></If>
-         <If when={r().e?.resume&&r().e?.used==null}><Text style={muted(11)}>线程未报告用量，按本地历史原文估算</Text></If>
-         <Each of={["历史消息","记忆和规则","工具结果","文本附件","新消息"]}>{(item,i)=>{
+         <If when={r().used}><View style={row}><Text style={{...muted(12),flex:1}}>{tr("既有线程 · 上次用量","Existing thread · Last usage")}</Text><Text style={{...text(11.5,500),fontFamily:codeMetrics.fontFamily}}>{number(r().used)}</Text></View></If>
+         <If when={r().e?.resume&&r().e?.used==null}><Text style={muted(11)}>{tr("线程未报告用量，按本地历史原文估算","Thread usage unreported; estimated from local history")}</Text></If>
+         <Each of={[tr("历史消息","History"),tr("记忆和规则","Rules & Memory"),tr("工具结果","Tool Outputs"),tr("文本附件","Attachments"),tr("新消息","New Message")]}>{(item,i)=>{
            const val=()=>i()===4?tokens(c.draft()):r().counts[i()]+(i()===3?r().files:0);
            return <View style={row}>
              <Text style={{...muted(12),flex:1}}>{item()}</Text>
@@ -103,20 +103,20 @@ export function Budget(p:{c:Client}){
            </View>;
          }}</Each>
        </View>
-       <If when={r().images}><Text style={muted(11)}>另有 {r().images} 张图片，未计入估算</Text></If>
+       <If when={r().images}><Text style={muted(11)}>{tr(`另有 ${r().images} 张图片，未计入估算`,`Plus ${r().images} image(s) not included in estimate`)}</Text></If>
        <If when={r().e?.compressed}>
          <View style={{paddingHorizontal:9,paddingVertical:6,borderRadius:radii.field,backgroundColor:t().warning+"14",borderWidth:1,borderColor:t().warning+"33"}}>
-           <Text style={text(11.5,500,t().warning)}>早期材料将摘录 · {(r().e?.earlier||[]).slice(0,8).map(n=>"#"+n).join("、")}{(r().e?.earlier.length||0)>8?" 等":""}　可在下方固定原文</Text>
+           <Text style={text(11.5,500,t().warning)}>{tr("早期材料将摘录 · ","Earlier turns will be excerpted · ")}{(r().e?.earlier||[]).slice(0,8).map(n=>"#"+n).join("、")}{(r().e?.earlier.length||0)>8?tr(" 等","…"):""}{tr("　可在下方固定原文"," · Pin verbatim below")}</Text>
          </View>
        </If>
        <If when={warn()}>
          <View style={{paddingHorizontal:9,paddingVertical:6,borderRadius:radii.field,backgroundColor:(over()?t().danger:t().warning)+"14",borderWidth:1,borderColor:(over()?t().danger:t().warning)+"33"}}>
-           <Text style={text(11.5,500,over()?t().danger:t().warning)}>{over()?"预计超出 "+number(r().total-r().limit)+" tokens，请核对固定材料和压缩范围":"接近容量，建议精简本轮材料。"}</Text>
+           <Text style={text(11.5,500,over()?t().danger:t().warning)}>{over()?tr("预计超出 ","Estimated over by ")+number(r().total-r().limit)+tr(" tokens，请核对固定材料和压缩范围"," tokens — check pinned items"):tr("接近容量，建议精简本轮材料。","Approaching capacity — consider trimming context.")}</Text>
          </View>
        </If>
      </Card>;
    }}</Each>
-   <Text style={{...muted(11),lineHeight:17}}>用量按当前执行者估算，历史仅统计新增原文或摘录。原生线程按最近一次回执计入，实际用量以执行者为准。切换模型后重新估算。</Text>
+   <Text style={{...muted(11),lineHeight:17}}>{tr("用量按当前执行者估算，历史仅统计新增原文或摘录。原生线程按最近一次回执计入，实际用量以执行者为准。切换模型后重新估算。","Token usage is estimated for the active agent; actual usage is reported by the harness upon completion.")}</Text>
    <If when={c.budgetError()}><Text style={text(12,500,t().warning)}>{c.budgetError()}</Text></If>
  </View>;
 }

@@ -225,7 +225,7 @@ function DiffReader(p:Props&{turn:number;children:JSX.Element}){
    const next=c.resultPulse();
    if(pulse===next)return;
    pulse=next;
-   untracked(()=>{if(valid()&&!busy())void load(place().scope)});
+   queueMicrotask(()=>{if(valid()&&!busy())void load(place().scope)});
  });
  untracked(()=>void load(place().scope));
  async function update(action:string){

@@ -598,23 +598,23 @@ function createFourShapeMockDaemon() {
             return ok({
               patch: pt,
               diff_text:
-                "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,4 @@\n pub fn verify() -> bool {\n+    // narrowed lock boundary\n     true\n }\n",
+                "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,3 +1,4 @@\n pub fn verify() -> bool {\n+    // narrowed lock boundary\n     true\n }\n",
               files: [
                 {
                   path: "src/auth.rs",
                   status: "modified",
-                  additions: 2,
+                  additions: 1,
                   deletions: 0,
                   hunks: [
                     {
                       hunk_id: "src/auth.rs#0",
                       file_path: "src/auth.rs",
-                      header: "@@ -1,2 +1,4 @@",
+                      header: "@@ -1,3 +1,4 @@",
                       old_start: 1,
-                      old_lines: 2,
+                      old_lines: 3,
                       new_start: 1,
                       new_lines: 4,
-                      additions: 2,
+                      additions: 1,
                       deletions: 0,
                       lines: ["+    // narrowed lock boundary"],
                     },

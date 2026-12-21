@@ -1,10 +1,10 @@
 import {Kbd} from "nsh-longbridge";
-import { actionLayout, design, radii } from "./design";
+import { actionLayout, applyThemePreference, design, radii, themePreference, type ThemePreference } from "./design";
 import { Button as ActionButton, Switch } from "nsh-longbridge";
 import themeTokens from "./theme.json";
 
 import {InsetGroup, PageHeading, SectionEyebrow} from "./surfaces";
-import { Canvas, View, Text, Scroll, signal, linkedSignal, setColorScheme, appInfo, cleanup, type JSX, type KeyEvent, type ViewRef } from "nsh";
+import { Canvas, View, Text, Scroll, signal, linkedSignal, appInfo, cleanup, type JSX, type KeyEvent, type ViewRef } from "nsh";
 
 import {type Client} from "./client";
 import {locale, setLocale, tr} from "./i18n/index.ts";
@@ -57,8 +57,6 @@ function Option(p:{id:string;label:string;hint:string;on:boolean;disabled?:boole
    onChange={e=>p.change(e.checked)}/>
  </View>;
 }
-
-const themePref=signal<"light"|"dark"|"system">("system");
 
 type ThemePalette = typeof themeTokens.cssVars.dark;
 
@@ -528,7 +526,7 @@ function LayoutPreviewCanvas(p:{mode:"engineering"|"focus"}){
 }
 
 function Appearance(){
- const pick=(mode:"light"|"dark"|"system")=>{themePref.set(mode);setColorScheme(mode)};
+ const pick=(mode:ThemePreference)=>{applyThemePreference(mode)};
  const cards:[{id:"system"|"light"|"dark";zh:string;en:string}][0][]=[
   {id:"system",zh:"跟随系统",en:"Auto"},
   {id:"light",zh:"浅色",en:"Light"},
@@ -538,7 +536,7 @@ function Appearance(){
   <SectionEyebrow title={tr("外观主题","Appearance")}/>
   <View testID="settings-theme" style={{...row,gap:14,alignItems:"flex-start"}}>
    <Each of={cards} key={item=>item.id}>{item=>{
-    const active=()=>themePref()===item().id;
+    const active=()=>themePreference()===item().id;
     const label=()=>tr(item().zh,item().en);
     return <ActionButton variant="ghost" size="sm" testID={"appearance-"+item().id} accessibilityLabel={label()} selected={active()}
      onPress={()=>pick(item().id)}

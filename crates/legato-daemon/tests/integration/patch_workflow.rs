@@ -73,6 +73,7 @@ async fn m2_compare_cross_discuss_mix_by_file_hunk_apply_and_safe_edit()
                 rel_path: ".github/workflows/ci.yml".to_owned(),
                 content: "name: CI v2\n".to_owned(),
                 worktree_path: None,
+                expected_mtime_ms: None,
             },
         )
         .await?;

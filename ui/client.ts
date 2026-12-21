@@ -18,6 +18,7 @@ import {
   v2ThreadQueueMessage,
   v2ThreadUuidForSession,
   v2TurnNumForRun,
+  v2WorkflowPlanFromPrompt,
 } from "./v2Bridge";
 import { onSystemNotificationPress } from "./systemNotify";
 import type {
@@ -32,7 +33,7 @@ import { tr } from "./i18n/index.ts";
 export type Harness = string;
 export type Citation={kind:"session"|"file"|"node"|"answer"|"diff"|"result";session:number;id?:number;root?:string;path?:string;node?:string;run?:number};
 export type Material={review?:ReviewRef;selection?:string;originTurn?:number;originFlow?:number;originalName?:string;parent?:string;image?:string;size?:number;mime?:string;url?:string;name:string;text:string;id?:number;source?:Citation;live?:boolean;rev?:string;patch?:string;latest?:string;changed?:boolean};
-export type SourceFile={root:string;path:string;value:string;original:string;line?:number;issue?:string};
+export type SourceFile={root:string;path:string;value:string;original:string;line?:number;issue?:string;unloaded?:boolean};
 export type ReviewPolicy={enabled:boolean;developer:string;reviewer:string;command:string;approveCheck:boolean;autoFix?:boolean;limit:number;rev:number};
 export type Review={id:number;revision:number;owner:number;origin:number;state:string;stage:string;round:number;root:string;policy:ReviewPolicy;summary?:string;reason:string;test?:string;ok?:boolean;waiting?:number;issues:{message:string;path:string;line:number;version:number}[];log:{turn:number;round:number;stage:string;harness:string;reply?:string;error?:string;files:{path:string;version:number}[]}[];changes:{turn?:number;patches:{path:string;body:string}[]}[]};
 export type ProbeStep={key:string;command:string;ok:boolean;ms:number;result:string;value?:string;output?:Record<string,unknown>};
@@ -670,13 +671,14 @@ export function client() {
   effect(()=>{
     if(!ready()||page()!=="chat")return;
     modelSpace();
-    const ids=multi()?team().map(v=>v.harness):[target()];
-    // Read only the current recipients. Switching the target never waits for this.
-    untracked(()=>{for(const h of new Set(ids))void loadModels(h)});
+    const ids=[...new Set(multi()?team().map(v=>v.harness):[target()])];
+    // Defer model catalog fetch off the synchronous effect pass so signal writes never re-enter the graph.
+    queueMicrotask(()=>{if(!stopped)for(const h of ids)void loadModels(h)});
   });
   function openModels(force=false){
-    if(page()!=="chat"||target()==="auto"||pending())return;
+    if(page()!=="chat"||pending())return;
     modelOpen.set(true);
+    if(target()==="auto"&&!multi())return;
     for(const h of new Set(multi()?team().map(v=>v.harness):[target()]))void loadModels(h,force);
   }
   const materials=signal<Material[]>([]);
@@ -776,7 +778,13 @@ export function client() {
   const projects = computed(() => {
     const shown=sessions(),ids=new Set(shown.map(s=>s.session));
     const links=desk().links.filter(l=>ids.has(l.session));
-    return [...new Set([...shown.map(s=>s.cwd).filter((s):s is string=>!!s),...links.map(l=>l.path)])];
+    const active=project();
+    return [...new Set([
+      ...desk().projects,
+      ...(active?[active]:[]),
+      ...shown.map(s=>s.cwd).filter((s):s is string=>!!s),
+      ...links.map(l=>l.path),
+    ])];
   });
   // Native tail updates replace just the active turn. Keep unchanged rows stable for List.
   let lastMessages:Message[]|undefined;
@@ -823,10 +831,10 @@ export function client() {
     reading=true;
     const session=sid();
     try {
-      // During long replies, only cross the native bridge for new text.
-      // Bound this fast path so inbox items and other sessions stay fresh.
+      // During long replies, stay on the 0-RPC in-memory `tail` fast path for deltas;
+      // structural pushes (`attention`, `run_node_updated`, `run_updated`) always pass `force=true`.
       const live=current()?.turns.find(t=>t.state==="running"&&t.streamCursor);
-      if(!force&&live&&Date.now()-cross<800){
+      if(!force&&live&&Date.now()-cross<5000){
         const next=await request<{cursor:number;text:string;state:State|null;marks?:{id:number;kind:Activity["kind"];at:number;data:Activity["data"]}[]}>("tail",{session,turn:live.turn,cursor:live.streamCursor,_space:desk().id});
         if(stopped||sid()!==session)return;
         if(next.state==="running"&&(next.text||next.marks?.length)){
@@ -999,7 +1007,17 @@ export function client() {
     for(const [key,d] of Object.entries(saved))if(d.issues?.length){
       saved[key]={...d,issues:d.issues.map(({name})=>({id:0,name,message:"未导入，请重新选择或移除"}))};
     }
-    return {goalMap:goalMap(),resultPlaces:resultPlaces(),draftBook:saved,showModel:showModel(),focusMode:focusMode(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:editors(),side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
+    // Strip unchanged file contents when persisting UI state to Storage so `saveUI` stays tiny
+    // and never dumps megabytes on every keystroke; dirty unsaved drafts are still preserved.
+    const slimEditors:Record<string,SourceFile>={};
+    for(const [k,item] of Object.entries(editors())){
+      if(item.value!==item.original){
+        slimEditors[k]=item;
+      }else{
+        slimEditors[k]={root:item.root,path:item.path,original:"",value:"",unloaded:true,line:item.line,issue:item.issue};
+      }
+    }
+    return {goalMap:goalMap(),resultPlaces:resultPlaces(),draftBook:saved,showModel:showModel(),focusMode:focusMode(),path:trail(),layouts:layouts(),dockLeft:dockLeft(),dockHeight:dockHeight(),texts,attachments,panelWidth:panelWidth(),repoPage:repoPage(),line:lineDraft(),editKey:editKey(),session:sid(),project:project(),editors:slimEditors,side:side(),tab:tab(),panel:panel(),graph:wf.draft(),flow:wf.fid(),base:wf.base(),open:wf.open()};
   }
   const saveUI=(value:ReturnType<typeof state>)=>request("desk",{action:"saveUI",_space:desk().id,value});
   async function restore(){
@@ -1105,18 +1123,131 @@ export function client() {
   }
   function togglePlan(){
     if(pending())return;
-    if(multi()||policy()||staging()||planning())return;
-    if(choice().plan&&planReturn()){
-      const prev=planReturn()!;
-      select(prev.harness);configure(prev.model,prev.effort);permission(draftAccess(prev.access));return
+    clearPolicy();
+    staging.set(false);
+    if(planning())wf.intent.set(-2);
+    if(multi()){
+      const first=team()[0]?.harness||agents().find(a=>a!=="legato-demo"&&!unavailable(a))||"claude";
+      select(first);
     }
-    if(target()!=="codex"){
-      const prev={harness:target(),...config(),access:draftAccess(access())};
-      select("codex",true);planReturn.set(prev);return
+    const h=target()==="auto"?(agents().find(a=>a!=="legato-demo"&&!unavailable(a))||"claude"):target();
+    if(choice().plan){
+      const prev=planReturn();
+      const next={harness:h,plan:false};
+      targets.set(sid(),next);choice.set(next);queue.set(false);
+      if(prev&&prev.harness===h){
+        permission(draftAccess(prev.access));
+      }else if(cwd()&&access()==="read"){
+        permission("ask");
+      }
+      planReturn.set(null);
+      return;
     }
-    if(access()==="full")permission("ask");
-    const next={harness:"codex",plan:!choice().plan};
+    const prev={harness:h,...config(),access:draftAccess(access())};
+    planReturn.set(prev);
+    const next={harness:h,plan:true};
     targets.set(sid(),next);choice.set(next);queue.set(false);
+    if(cwd())permission("read");
+  }
+  function toggleStageMember(h:Harness){
+    if(pending()||h==="auto"||unavailable(h))return;
+    clearPolicy();
+    staging.set(false);
+    wf.intent.set(-2);
+    if(choice().plan){
+      const next={harness:choice().harness,plan:false};
+      targets.set(sid(),next);choice.set(next);planReturn.set(null);
+    }
+    const currentList:Instance[]=multi()
+      ?team().slice()
+      :target()&&target()!=="auto"&&!unavailable(target())
+        ?[{harness:target(),...config(),access:cwd()?draftAccess(access()):"read"}]
+        :[];
+    const existingIdx=currentList.findLastIndex(m=>m.harness===h);
+    if(existingIdx>=0){
+      if(currentList.length<=1)return;
+      applyRecipients(currentList.filter((_,i)=>i!==existingIdx));
+      return;
+    }
+    if(currentList.length>=4){
+      error.set(tr("最多同时选择 4 位执行者","You can select up to 4 agents at once"));
+      return;
+    }
+    const memberAccess=mode()==="talk"||!cwd()?"read" as const:draftAccess(access());
+    const added:Instance={...newRecipient(h),access:memberAccess};
+    if(!currentList.length){
+      select(h);
+      return;
+    }
+    applyRecipients([...currentList,added]);
+  }
+  function enterCollab(kind:"talk"|"compare"){
+    if(pending())return;
+    clearPolicy();
+    staging.set(false);
+    wf.intent.set(-2);
+    if(choice().plan){
+      const next={harness:choice().harness,plan:false};
+      targets.set(sid(),next);choice.set(next);planReturn.set(null);
+    }
+    if(multi()&&team().length>=2){
+      mode.set(kind);
+      return;
+    }
+    const readyPool=agents().filter(a=>a!=="legato-demo"&&!unavailable(a));
+    const pool=readyPool.length?readyPool:agents().filter(a=>a!=="legato-demo");
+    const lead=target()&&target()!=="auto"&&!unavailable(target())
+      ?target()
+      :(pool[0]||target()||"claude");
+    const second=pool.find(a=>a!==lead)||lead;
+    const memberAccess=kind==="talk"||!cwd()?"read" as const:draftAccess(access());
+    const members:Instance[]=[
+      target()===lead&&!multi()
+        ?{harness:lead,...config(),access:memberAccess}
+        :{...newRecipient(lead),access:memberAccess},
+      {...newRecipient(second),access:memberAccess},
+    ];
+    applyRecipients(members);
+    mode.set(kind);
+  }
+  function toggleWorkflowPlan(){
+    if(pending())return;
+    if(planning()){
+      wf.intent.set(-2);
+      return;
+    }
+    clearPolicy();
+    staging.set(false);
+    if(multi()){
+      const first=team()[0]?.harness||agents().find(a=>a!=="legato-demo"&&!unavailable(a))||"claude";
+      select(first);
+    }
+    if(choice().plan){
+      const next={harness:choice().harness,plan:false};
+      targets.set(sid(),next);choice.set(next);planReturn.set(null);
+    }
+    wf.intent.set(0);
+  }
+  function planWorkflowDraft(promptText:string){
+    const clean=promptText.trim();
+    if(!clean||pending())return;
+    pending.set(true);
+    error.set("");
+    const tid=v2ThreadUuidForSession(sid())||"";
+    void v2WorkflowPlanFromPrompt({thread_id:tid,prompt:clean})
+      .then(draftPlan=>{
+        activeLivingPlan.set(draftPlan);
+        draft.set("");
+        materials.set([]);
+        wf.intent.set(-1);
+        flowRevision.update(n=>n+1);
+      })
+      .catch((e:unknown)=>{
+        error.set((e as Error).message||tr("工作流规划失败","Failed to draft workflow plan"));
+      })
+      .finally(()=>{
+        pending.set(false);
+      });
   }
   let readSerial=0;
   function loc(){
@@ -1342,9 +1473,13 @@ export function client() {
   effect(()=>{
     if(!ready()||page()!=="chat")return;
     const media=images().length>0||historicalImages();
+    const missing:string[]=[];
     for(const {harness:h,model} of budgetTargets()){
       if((model||media||multi()||inspectVisible())&&h!=="auto"&&!unavailable(h)&&!catalog()[h]&&!catalogErrors()[h])
-        untracked(()=>void loadModels(h));
+        missing.push(h);
+    }
+    if(missing.length){
+      queueMicrotask(()=>{if(!stopped)for(const h of new Set(missing))void loadModels(h)});
     }
   });
   const imageWarning=computed(()=>{
@@ -1409,14 +1544,7 @@ export function client() {
   const issuePick=computed(()=>matchKey()===reviewKey()?resolved():null);
   function clearMatch(){matchKey.set("");candidates.set([]);resolved.set(null)}
   function chooseIssue(item:IssuePick){resolved.set(item);candidates.set([])}
-  const intentChoice=signal(false);
-  let askedDraft="";
-  effect(()=>{
-    const value=draft();
-    if(value===askedDraft)return;
-    askedDraft=value;
-    intentChoice.set(false);
-  });
+  const intentChoice=linkedSignal<boolean>(()=>{draft();return false;});
   function send(confirmed=false,immediate=false,checked=false,as?:"talk"|"compare") {
     if(pending()||!draft().trim()||missing()||!ready()||page()!=="chat"||data().draining||
         (sid()!==0 && !current())) return;
@@ -1441,26 +1569,26 @@ export function client() {
       error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return;
     }
     const seats=called().filter((seat,i,all)=>all.findIndex(item=>item.harness===seat.harness&&item.n===seat.n)===i);
-    if(seats.some(seat=>seat.ambiguous)){error.set("有多位同名执行者，请写成带号码的名字，例如 @Claude 1");return}
+    if(seats.some(seat=>seat.ambiguous)){error.set(tr("有多位同名执行者，请写成带号码的名字，例如 @Claude 1","Multiple matching agents — specify a number, e.g. @Claude 1"));return}
     const intent=as||(seats.length?seatIntent(draft()):null);
-    const withYou=!!intent&&intent!=="sequence"&&(seats.some(seat=>seat.harness===target()&&seat.n<=1)||/你|咱们|我们/.test(draft())||(intent==="talk"&&!/让/.test(draft())));
+    const withYou=!!intent&&intent!=="sequence"&&(seats.some(seat=>seat.harness===target()&&seat.n<=1)||/你|咱们|我们/.test(draft())||(intent==="talk"&&!/让/.test(draft())&&seats.length>=1));
     const guests=seats.filter(seat=>!(seat.harness===target()&&seat.n<=1));
-    const extra=guests.length>0&&(seats.length>1||guests.length>0||withYou);
-    if(extra&&(guests.length+(withYou?1:0))>4){error.set("一次最多同时发给四位执行者");return}
-    if(policy()&&extra){error.set("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。");return}
-    if(extra&&intent==="sequence"){workflow("plan",{refs:refArgs(),exclude:excluded(),text:composePrompt().text,harness:target(),...config(),reveal:false});return}
+    const participantCount=guests.length+(withYou?1:0);
+    const extra=guests.length>0&&(participantCount>=2||(intent==="sequence"&&seats.length>=1));
+    if(extra&&participantCount>4){error.set(tr("一次最多同时发给四位执行者","You can send to at most 4 agents at once"));return}
+    if(policy()&&extra){error.set(tr("本次调度需要单选 Codex 或 Claude Code，使用只读或询问权限。也可移除本次配置。","This run policy requires a single Codex or Claude Code agent."));return}
+    if(extra&&intent==="sequence"){planWorkflowDraft(composePrompt().text);return}
     if(extra&&intent==="ask"){intentChoice.set(true);return}
     intentChoice.set(false);
     if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
-    if(!stage&&!policy()&&!choice().plan&&autoIntent()&&/^\s*\/auto(?:mation)?\b/i.test(draft())&&!wf.open()&&!materials().length){propose.update(v=>v+1);return;}
-    if(!stage&&!planning()&&!policy()&&!choice().plan&&!multi()&&!inDiscussion()&&explicitFlow(draft())&&!materials().length){propose.update(v=>v+1);return;}
+    if(!stage&&!planning()&&!policy()&&!choice().plan&&!multi()&&!inDiscussion()&&explicitFlow(draft())&&!materials().length){
+      planWorkflowDraft(composePrompt().text);
+      return;
+    }
     if(planning()){
-      const id=Math.max(0,wf.intent());
-      const f=wf.items().find(f=>f.id===id);
-      if(wf.draft()&&wf.fid()===id){error.set("请先保存或放弃画布上的未保存修改");return;}
       const text=composePrompt().text;
-      workflow("plan",{refs:refArgs(),exclude:excluded(),flow:id,base:f?.versions.length||0,harness:route()?.id||target(),...config(),text});
+      planWorkflowDraft(text);
       return;
     }
     if (!stage&&jobs().some(j=>j.state==="blocked")) {organizer.set("queue");error.set("请先核对队列，或点「继续安排」加入新消息");return;}
@@ -1492,10 +1620,22 @@ export function client() {
       queue.set(true);
       return;
     }
-    const session=sid(),destination=choice(),perm=policy()?.depth==="chat"?"read":access();
+    const session=sid(),baseDest=choice(),perm=policy()?.depth==="chat"?"read":access();
     const only=seats.length===1&&!extra?seats[0]:undefined;
-    if(only&&!only.once)configure(only.model,only.effort);
-    let prefs=only?{model:only.model,effort:only.effort}:config();
+    if(only&&unavailable(only.harness)){
+      error.set(`${nameOf(only.harness)} · ${unavailable(only.harness)}`);
+      return;
+    }
+    const destination=only?{harness:only.harness,plan:baseDest.plan}:baseDest;
+    if(only&&!only.once){
+      if(only.harness!==target()||multi()){
+        teams.set({...teams(),[sid()]:[]});
+        targets.set(sid(),destination);
+        choice.set(destination);
+      }
+      configure(only.model,only.effort);
+    }
+    const prefs=only?{model:only.model,effort:only.effort}:config();
     const message=composePrompt();
     const text=message.text;
     const titleInput=current()?.turns.length?undefined:message.titleInput;
@@ -1518,13 +1658,15 @@ export function client() {
       if(next.length<2){error.set("还需要再指定一位执行者");return}
       teams.set({...teams(),[sid()]:next});mode.set(intent==="talk"?"talk":"compare");
     }
-    const batchTeam=multi()?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:target(),model:prefs.model}),harness:target(),access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:target(),model:prefs.model}),images:images(),refs:refArgs(),route:multi()?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()?mode():"side"},(v:{session:number})=>{
+    const sendTarget=only?only.harness:target();
+    const batchTeam=multi()&&!only?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:sendTarget,model:prefs.model}),harness:sendTarget,access:perm==="full"?"ask":perm}]:undefined;
+    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:sendTarget,model:prefs.model}),images:images(),refs:refArgs(),route:multi()||only?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()&&!only?mode():"side"},(v:{session:number})=>{
       clearMatch();clearPolicy();
       if(stage){organizer.set("queue");queue.set(false)}
-      excluded.set([]);receipt.set(null);wf.intent.set(-1);targets.set(v.session,destination);
+      excluded.set([]);receipt.set(null);wf.intent.set(-1);
+      if(!only||!only.once)targets.set(v.session,destination);
       book.delete(scopeKey());drafts.delete(session);savedFiles.delete(session);materials.set([]);
-      if(!session&&multi()){
+      if(!session&&multi()&&!only){
         teams.set({...teams(),[v.session]:team(),0:[]});modes.set(v.session,mode());
       }
       if(!session||perm==="full"){
@@ -1574,7 +1716,7 @@ export function client() {
     sid();
     data().active.length;
     if (!path) return;
-    void loadRepoBrief();
+    queueMicrotask(() => { if (!stopped) void loadRepoBrief(); });
   });
   async function switchBranch(name: string, create = false) {
     const path = cwd();
@@ -1618,7 +1760,7 @@ export function client() {
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
-    showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
+    showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,enterCollab,toggleStageMember,toggleWorkflowPlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
     attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
     memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
     activeRoomId,activeCompareRunId,activeCompareSubTab,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,

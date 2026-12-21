@@ -1,5 +1,5 @@
 import { Button as ActionButton, Input, Spinner, Textarea } from "nsh-longbridge";
-import { View, Text, Scroll, signal, computed, effect } from "nsh";
+import { View, Text, Scroll, signal, linkedSignal, computed } from "nsh";
 import { TextView } from "nsh/base";
 import type {
   LivingPlanDraft,
@@ -919,16 +919,14 @@ function parseYamlIntoPlan(yaml: string, base: LivingPlanDraft): LivingPlanDraft
 export function LivingPlanSourcePanel(p: { c: Client }) {
   const { c } = p;
   const plan = computed<LivingPlanDraft | null>(() => c.activeLivingPlan());
-  const yamlDraft = signal(plan()?.yaml_source ?? "");
-  const yamlDirty = signal(false);
+  const yamlDraft = linkedSignal<string>(() => plan()?.yaml_source ?? "");
+  const yamlDirty = linkedSignal<boolean>(() => {
+    plan()?.yaml_source;
+    return false;
+  });
   const parseErr = signal("");
   const starting = signal(false);
   const viewTab = signal<"split" | "yaml">("split");
-
-  effect(() => {
-    const src = plan()?.yaml_source ?? "";
-    if (!yamlDirty()) yamlDraft.set(src);
-  });
 
   function updateSteps(nextSteps: LivingPlanStep[]) {
     const cur = plan();

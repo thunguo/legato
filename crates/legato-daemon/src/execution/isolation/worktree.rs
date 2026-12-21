@@ -6,13 +6,27 @@ use std::time::Duration;
 use legato_db::Store;
 use legato_protocol::{ErrorCode, RpcError};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
+use super::pool::global_worktree_pool;
 use super::snapshot::{MAX_SNAPSHOT_FILE_BYTES, SNAPSHOT_MAX_FILES, SnapshotManifest};
+use crate::execution::git_ops::coordinator::with_repo_git_write_lock;
 use crate::execution::harness::process_group::run_std_command_with_timeout;
 use crate::infra::sandbox::{
     is_safe_workspace_rel_path, list_safe_workspace_files_for_snapshot,
     safe_remove_managed_worktree_dir,
 };
+
+const KNOWN_LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lockb",
+    "bun.lock",
+    "uv.lock",
+    "poetry.lock",
+];
 
 const DEFAULT_SYMLINK_DIRS: &[&str] = &[
     "node_modules",
@@ -57,6 +71,19 @@ pub fn load_worktree_recipe(repo_root: &Path) -> WorktreeRecipe {
     WorktreeRecipe::default()
 }
 
+/// Deterministic per-worktree port block allocator (`20000..=59900`, stride `100`) so parallel
+/// dev servers and test runners in Compare / Workflow slots never collide on port 3000/5173/8080.
+#[must_use]
+pub fn allocate_worktree_port_base(slot_id: &str) -> u16 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in slot_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let bucket = (hash % 400) as u16;
+    20_000 + bucket * 100
+}
+
 /// Environment variables injected into isolated worktree runs so compiled dependency caches
 /// (e.g. Rust `CARGO_TARGET_DIR`) are shared with the main repo instead of rebuilding from scratch.
 #[must_use]
@@ -78,12 +105,189 @@ pub fn shared_worktree_env(repo_root: &Path) -> Vec<(String, String)> {
     env
 }
 
+/// Slot-scoped variant of `shared_worktree_env` adding a deterministic `LEGATO_PORT_BASE`
+/// (`20000..=59900`, stride 100) unless explicitly overridden by `.legato/worktree.json`.
+#[must_use]
+pub fn shared_worktree_env_for_slot(repo_root: &Path, slot_id: &str) -> Vec<(String, String)> {
+    let mut env = shared_worktree_env(repo_root);
+    if !env.iter().any(|(k, _)| k == "LEGATO_PORT_BASE") {
+        env.push((
+            "LEGATO_PORT_BASE".to_owned(),
+            allocate_worktree_port_base(slot_id).to_string(),
+        ));
+    }
+    env
+}
+
+fn worktreeinclude_pattern_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches("./").trim_end_matches('/');
+    let rel = rel_path.trim().trim_start_matches("./").trim_end_matches('/');
+    if pat.is_empty() || rel.is_empty() {
+        return false;
+    }
+    if rel == pat || rel.starts_with(&format!("{pat}/")) {
+        return true;
+    }
+    glob_match_path(pat, rel)
+}
+
+fn glob_match_path(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            // Collapse consecutive `*` (including `**`) into wildcard matching across segments.
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            star_p = Some(pi);
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Two-step `.worktreeinclude` intersection:
+///
+/// 1. Read user-declared patterns from `<repo_root>/.worktreeinclude`
+/// 2. Query Git's ignored entries (`git status --ignored --porcelain -z`)
+///
+/// Only copy entries that are BOTH gitignored AND matched by `.worktreeinclude` (never tracked
+/// source files and never unmatched local secrets).
+fn hydrate_worktreeinclude_entries(repo_root: &Path, worktree_path: &Path) {
+    let include_file = repo_root.join(".worktreeinclude");
+    let Ok(raw) = std::fs::read_to_string(&include_file) else {
+        return;
+    };
+    let patterns: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .map(str::to_owned)
+        .collect();
+    if patterns.is_empty() {
+        return;
+    }
+
+    let Ok(out) = with_repo_git_write_lock(repo_root, || {
+        Command::new("git")
+            .args(["status", "--ignored", "--porcelain", "-z"])
+            .current_dir(repo_root)
+            .output()
+    }) else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.len() < 4 || rec[0] != b'!' || rec[1] != b'!' || rec[2] != b' ' {
+            continue;
+        }
+        let rel_raw = String::from_utf8_lossy(&rec[3..]).into_owned();
+        let rel = rel_raw.trim_end_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        if !patterns
+            .iter()
+            .any(|pat| worktreeinclude_pattern_matches(pat, rel))
+        {
+            continue;
+        }
+
+        let src = repo_root.join(rel_path);
+        let dst = worktree_path.join(rel_path);
+        if src.is_dir() {
+            if !dst.exists() && dst.symlink_metadata().is_err() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                clone_or_copy_dir_isolated(&src, &dst);
+            }
+        } else if src.is_file() && !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
+fn compute_lockfile_setup_fingerprint(repo_root: &Path, setup_cmd: &str) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"setup_cmd:");
+    hasher.update(setup_cmd.as_bytes());
+    let mut found_lockfile = false;
+    for name in KNOWN_LOCKFILES {
+        let p = repo_root.join(name);
+        if let Ok(bytes) = std::fs::read(&p) {
+            found_lockfile = true;
+            hasher.update(b"\0lockfile:");
+            hasher.update(name.as_bytes());
+            hasher.update(b":");
+            hasher.update(&bytes);
+        }
+    }
+    if !found_lockfile {
+        return None;
+    }
+    let digest = hasher.finalize();
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn lockfile_cache_marker_path(home_dir: &Path, repo_root: &Path) -> PathBuf {
+    let canon = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canon.to_string_lossy().as_bytes());
+    let repo_hash: String = hasher
+        .finalize()
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    home_dir
+        .join("worktree-dep-cache")
+        .join(format!("{repo_hash}.sha256"))
+}
+
 /// Apply dependency-ready setup inside a newly created worktree/sandbox:
 /// - Safely isolate dependency directories via APFS zero-copy CoW (`cp -cR` on macOS) or recursive copy
 ///   instead of writable symlinks into the main repo (prevents agents from mutating main `node_modules`/`.venv`)
-/// - Safe local copy of `.env`, `.env.local` (never uploaded, stays local)
-/// - Run optional project `.legato/worktree.json` `setup_command` under a bounded 60s process-group timeout
-fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
+/// - Safe local copy of `.env`, `.env.local` + explicit `.worktreeinclude` gitignored intersection
+/// - Lockfile-hash gated `.legato/worktree.json` `setup_command` under a bounded 60s process-group timeout
+pub(super) fn hydrate_worktree_dependencies(
+    home_dir: &Path,
+    repo_root: &Path,
+    worktree_path: &Path,
+    slot_id: &str,
+) {
     let recipe = load_worktree_recipe(repo_root);
 
     let mut dep_dirs: Vec<String> = DEFAULT_SYMLINK_DIRS
@@ -96,6 +300,7 @@ fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
         }
     }
 
+    let mut hydrated_any_dep_dir = false;
     for rel in dep_dirs {
         let rel_path = Path::new(&rel);
         if rel_path.is_absolute()
@@ -112,6 +317,9 @@ fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
                 let _ = std::fs::create_dir_all(parent);
             }
             clone_or_copy_dir_isolated(&src, &dst);
+            if dst.is_dir() {
+                hydrated_any_dep_dir = true;
+            }
         }
     }
 
@@ -144,13 +352,40 @@ fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
         }
     }
 
-    if let Some(cmd) = recipe.setup_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(cmd).current_dir(worktree_path);
-        for (k, v) in shared_worktree_env(repo_root) {
-            command.env(k, v);
+    // Two-step `.worktreeinclude` ∩ `git status --ignored` hydration.
+    hydrate_worktreeinclude_entries(repo_root, worktree_path);
+
+    if let Some(cmd) = recipe
+        .setup_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let fingerprint = compute_lockfile_setup_fingerprint(repo_root, cmd);
+        let marker_path = lockfile_cache_marker_path(home_dir, repo_root);
+        let can_skip = hydrated_any_dep_dir
+            && fingerprint.as_deref().is_some_and(|fp| {
+                std::fs::read_to_string(&marker_path)
+                    .ok()
+                    .is_some_and(|cached| cached.trim() == fp)
+            });
+
+        if !can_skip {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd).current_dir(worktree_path);
+            for (k, v) in shared_worktree_env_for_slot(repo_root, slot_id) {
+                command.env(k, v);
+            }
+            if let Ok(out) = run_std_command_with_timeout(command, Duration::from_secs(60))
+                && out.success
+                && let Some(fp) = fingerprint
+            {
+                if let Some(parent) = marker_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&marker_path, fp);
+            }
         }
-        let _ = run_std_command_with_timeout(command, Duration::from_secs(60));
     }
 }
 
@@ -214,12 +449,12 @@ fn prepare_worktree_inner(
     hydrate: bool,
 ) -> Result<WorktreeLease, RpcError> {
     let base_ref = git_head_sha(repo_root);
-    if base_ref.is_none() {
+    let Some(head_sha) = base_ref.as_deref() else {
         return Err(RpcError::new(
             ErrorCode::Conflict,
             "workspace is not a git repository with a valid HEAD commit",
         ));
-    }
+    };
 
     let worktrees_dir = home_dir.join("worktrees");
     std::fs::create_dir_all(&worktrees_dir)
@@ -229,20 +464,28 @@ fn prepare_worktree_inner(
         cleanup_worktree_path(repo_root, &worktree_path);
     }
 
-    let out = Command::new("git")
-        .args(["worktree", "add", "--detach"])
-        .arg(&worktree_path)
-        .arg("HEAD")
-        .current_dir(repo_root)
-        .output()
+    // Fast path (W1-1): acquire a pre-warmed worktree matching HEAD when available.
+    let mut already_hydrated = false;
+    if hydrate && let Some(was_hydrated) = global_worktree_pool().try_acquire(repo_root, &worktree_path, head_sha) {
+        already_hydrated = was_hydrated;
+    } else {
+        let out = with_repo_git_write_lock(repo_root, || {
+            Command::new("git")
+                .args(["worktree", "add", "--detach"])
+                .arg(&worktree_path)
+                .arg("HEAD")
+                .current_dir(repo_root)
+                .output()
+        })
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(RpcError::new(
-            ErrorCode::IoError,
-            format!("git worktree add failed: {stderr}"),
-        ));
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(RpcError::new(
+                ErrorCode::IoError,
+                format!("git worktree add failed: {stderr}"),
+            ));
+        }
     }
 
     if mirror_dirty {
@@ -264,8 +507,8 @@ fn prepare_worktree_inner(
         }
     }
 
-    if hydrate {
-        hydrate_worktree_dependencies(repo_root, &worktree_path);
+    if hydrate && !already_hydrated {
+        hydrate_worktree_dependencies(home_dir, repo_root, &worktree_path, run_id);
     }
 
     Ok(WorktreeLease {
@@ -323,7 +566,7 @@ pub fn prepare_isolated_slot(
         }
     }
 
-    hydrate_worktree_dependencies(workspace_root, &sandbox_path);
+    hydrate_worktree_dependencies(home_dir, workspace_root, &sandbox_path, slot_id);
 
     Ok(WorktreeLease {
         repo_root: workspace_root.to_path_buf(),
@@ -404,7 +647,7 @@ pub fn prepare_worktree_from_snapshot(
     }
 
     // Hydrate dependencies AFTER restoring snapshot files so restore never interferes with them.
-    hydrate_worktree_dependencies(workspace_root, &lease.worktree_path);
+    hydrate_worktree_dependencies(home_dir, workspace_root, &lease.worktree_path, slot_id);
 
     Ok(lease)
 }
@@ -441,15 +684,17 @@ pub fn cleanup_worktree_path(repo_root: &Path, worktree_path: &Path) {
         return;
     }
     if repo_root.is_dir() && git_head_sha(repo_root).is_some() {
-        let _ = Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(worktree_path)
-            .current_dir(repo_root)
-            .output();
-        let _ = Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(repo_root)
-            .output();
+        with_repo_git_write_lock(repo_root, || {
+            let _ = Command::new("git")
+                .args(["worktree", "remove", "--force"])
+                .arg(worktree_path)
+                .current_dir(repo_root)
+                .output();
+            let _ = Command::new("git")
+                .args(["worktree", "prune"])
+                .current_dir(repo_root)
+                .output();
+        });
     }
     if worktree_path.exists() {
         let _ = safe_remove_managed_worktree_dir(worktree_path, Some(repo_root));

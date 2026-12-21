@@ -150,8 +150,15 @@ impl AgentRegistry {
 
     #[must_use]
     pub fn binary_path_for(&self, agent_id: &str) -> Option<PathBuf> {
+        if let Some(slot) = super::prewarm::global_harness_standby_pool().peek(agent_id)
+            && slot.binary_path.is_file()
+        {
+            return Some(slot.binary_path);
+        }
         let spec = ALL_HARNESSES.iter().find(|s| s.id == agent_id)?;
-        binary_in_path(spec.binary_name)
+        let bin = binary_in_path(spec.binary_name)?;
+        super::prewarm::global_harness_standby_pool().record_ready(agent_id, bin.clone());
+        Some(bin)
     }
 
     #[must_use]

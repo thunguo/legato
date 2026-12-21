@@ -304,6 +304,32 @@ impl RunEngine {
              Final output excerpt:\n{output_excerpt}\n"
         );
 
+        let summary_sys_instruction = "Respond strictly with one JSON object: {\"headline\":\"...\",\"summary\":\"...\",\"outcome\":\"succeeded|partial|failed\",\"next_steps\":[]}. Do not call any tools or edit any files.";
+
+        // Fast path (W1-1): use Legato's L0 `SmallModel` directly over HTTP (0ms CLI fork overhead)
+        // when live CLIs are enabled and a SmallModel provider is available; falls back seamlessly
+        // to the session's Harness slot failover chain if SmallModel is unavailable or fails.
+        // STRICT INVARIANT: NEVER synthesize a rule-based fallback summary.
+        if !self.uses_mock_only_agents()
+            && let Ok(Ok(val)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                self.small_model
+                    .generate_json::<serde_json::Value>(summary_sys_instruction, &summary_prompt),
+            )
+            .await
+            && let Ok(mut parsed) = parse_model_summary_json(&val.to_string())
+        {
+            parsed.generated_by_agent = Some("small_model".to_owned());
+            parsed.generated_by_slot = Some("SmallModel (Fast)".to_owned());
+            let _ = self.attention.update_summary(
+                item_id,
+                AttentionSummaryState::Ready,
+                Some(&parsed),
+                None,
+            );
+            return;
+        }
+
         let mut last_err = "no available slot for summary generation".to_owned();
         for slot in slots_to_try {
             let Ok(adapter) = self
@@ -324,10 +350,7 @@ impl RunEngine {
                 model: slot.model.clone(),
                 reasoning_effort: Some("low".to_owned()),
                 prompt: summary_prompt.clone(),
-                system_context: Some(
-                    "Respond strictly with one JSON object: {\"headline\":\"...\",\"summary\":\"...\",\"outcome\":\"succeeded|partial|failed\",\"next_steps\":[]}. Do not call any tools or edit any files."
-                        .to_owned(),
-                ),
+                system_context: Some(summary_sys_instruction.to_owned()),
                 resume_session_id: None,
                 isolation_mode: IsolationMode::ReadOnly,
                 cwd: cwd.to_path_buf(),

@@ -1,3 +1,5 @@
+pub mod coordinator;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -6,11 +8,18 @@ use legato_protocol::{
     GitGenerateCommitResult, GitPushResult, GitStatusSummary, GitWorktreeEntry, RpcError,
 };
 
+pub use coordinator::{
+    read_git_object, shutdown_git_batch_readers, with_repo_git_write_lock,
+};
 use crate::execution::isolation::git_head_sha;
 use crate::infra::sandbox::is_safe_workspace_rel_path;
 
 /// Inspect minimal Git state: branch, HEAD, safe staged/unstaged files, and active worktrees.
 pub fn git_status(root: &Path) -> Result<GitStatusSummary, RpcError> {
+    with_repo_git_write_lock(root, || git_status_unlocked(root))
+}
+
+fn git_status_unlocked(root: &Path) -> Result<GitStatusSummary, RpcError> {
     if !root.is_dir() {
         return Err(RpcError::new(
             ErrorCode::NotFound,
@@ -147,12 +156,14 @@ pub fn git_diff_file(root: &Path, path: &str, staged: bool) -> Result<GitDiffRes
 
     let mut patch = String::from_utf8_lossy(&out.stdout).into_owned();
     // Only synthesize a `/dev/null` diff when the file is genuinely untracked (NOT clean tracked!).
+    // Fast path: check persistent `git cat-file --batch` reader before falling back to `git ls-files`.
     if patch.trim().is_empty() && !staged && root.join(path).is_file() {
-        let is_tracked = Command::new("git")
-            .args(["ls-files", "--error-unmatch", "--", path])
-            .current_dir(root)
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let is_tracked = read_git_object(root, &format!("HEAD:{path}")).is_some()
+            || Command::new("git")
+                .args(["ls-files", "--error-unmatch", "--", path])
+                .current_dir(root)
+                .output()
+                .is_ok_and(|o| o.status.success());
         if !is_tracked {
             let untracked = Command::new("git")
                 .args(["diff", "--no-color", "--no-index", "--", "/dev/null", path])
@@ -201,26 +212,28 @@ pub fn git_stage_paths(
         ));
     }
 
-    let mut cmd = Command::new("git");
-    if stage {
-        cmd.arg("add").arg("--");
-    } else {
-        cmd.args(["reset", "HEAD", "--"]);
-    }
-    for p in &safe_paths {
-        cmd.arg(p);
-    }
-    let out = cmd
-        .current_dir(root)
-        .output()
-        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
-    if !out.status.success() {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
-    }
-    git_status(root)
+    with_repo_git_write_lock(root, || {
+        let mut cmd = Command::new("git");
+        if stage {
+            cmd.arg("add").arg("--");
+        } else {
+            cmd.args(["reset", "HEAD", "--"]);
+        }
+        for p in &safe_paths {
+            cmd.arg(p);
+        }
+        let out = cmd
+            .current_dir(root)
+            .output()
+            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+        if !out.status.success() {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        git_status_unlocked(root)
+    })
 }
 
 /// Silently synthesize a conventional commit message from staged changes
@@ -310,21 +323,23 @@ pub fn git_commit(root: &Path, message: &str) -> Result<GitCommitResult, RpcErro
             "commit message must not be empty",
         ));
     }
-    let out = Command::new("git")
-        .args(["commit", "-m", trimmed])
-        .current_dir(root)
-        .output()
-        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
-    if !out.status.success() {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
-    }
-    let sha = git_head_sha(root).unwrap_or_else(|| "HEAD".to_owned());
-    Ok(GitCommitResult {
-        commit_sha: sha,
-        summary: trimmed.to_owned(),
+    with_repo_git_write_lock(root, || {
+        let out = Command::new("git")
+            .args(["commit", "-m", trimmed])
+            .current_dir(root)
+            .output()
+            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+        if !out.status.success() {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        let sha = git_head_sha(root).unwrap_or_else(|| "HEAD".to_owned());
+        Ok(GitCommitResult {
+            commit_sha: sha,
+            summary: trimmed.to_owned(),
+        })
     })
 }
 
@@ -334,29 +349,31 @@ pub fn git_push(
     remote: Option<&str>,
     branch: Option<&str>,
 ) -> Result<GitPushResult, RpcError> {
-    let mut cmd = Command::new("git");
-    cmd.arg("push");
-    if let Some(r) = remote {
-        cmd.arg(r);
-        if let Some(b) = branch {
-            cmd.arg(b);
+    with_repo_git_write_lock(root, || {
+        let mut cmd = Command::new("git");
+        cmd.arg("push");
+        if let Some(r) = remote {
+            cmd.arg(r);
+            if let Some(b) = branch {
+                cmd.arg(b);
+            }
         }
-    }
-    let out = cmd
-        .current_dir(root)
-        .output()
-        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if !out.status.success() {
-        return Err(RpcError::new(ErrorCode::Conflict, combined));
-    }
-    Ok(GitPushResult {
-        pushed: true,
-        output: combined.trim().to_owned(),
+        let out = cmd
+            .current_dir(root)
+            .output()
+            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() {
+            return Err(RpcError::new(ErrorCode::Conflict, combined));
+        }
+        Ok(GitPushResult {
+            pushed: true,
+            output: combined.trim().to_owned(),
+        })
     })
 }
 
