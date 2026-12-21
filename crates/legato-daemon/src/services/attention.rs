@@ -388,4 +388,50 @@ impl AttentionService {
             }
         }
     }
+
+    /// Inject a structured notification or blocking check from `legato notify` / scripts.
+    pub async fn notify(
+        &self,
+        params: legato_protocol::AttentionNotifyParams,
+    ) -> Result<AttentionItem, RpcError> {
+        if params.title.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "notification title must not be empty",
+            ));
+        }
+        let ws_id = params.workspace_id.unwrap_or_else(|| "cli".to_owned());
+        let tid = params.thread_id.unwrap_or_else(|| "cli".to_owned());
+        let kind = if params.blocking {
+            AttentionKind::HumanGate
+        } else {
+            AttentionKind::RunCompleted
+        };
+        self.bus.raise(legato_db::NewAttentionItem {
+            kind,
+            workspace_id: ws_id.clone(),
+            workspace_name: if ws_id == "cli" {
+                "CLI".to_owned()
+            } else {
+                ws_id
+            },
+            thread_id: tid,
+            thread_title: params.title.trim().to_owned(),
+            run_id: None,
+            node_id: None,
+            agent_id: Some("cli".to_owned()),
+            slot_key: None,
+            slot_label: Some("legato notify".to_owned()),
+            group_key: None,
+            title: params.title.trim().to_owned(),
+            question: params.body.trim().to_owned(),
+            consequence: String::new(),
+            evidence_json: serde_json::json!({ "source": "legato_cli_notify" }).to_string(),
+            options: Vec::new(),
+            original_input: params.body.trim().to_owned(),
+            summary: None,
+            summary_state: legato_protocol::AttentionSummaryState::None,
+            resolver_ref: None,
+        })
+    }
 }

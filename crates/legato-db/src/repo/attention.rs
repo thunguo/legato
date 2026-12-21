@@ -218,6 +218,7 @@ impl Store {
                     .clone()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty()),
+                exit_plan_action: p.exit_plan_action,
             };
             let decision_json = serde_json::to_string(&decision)?;
             let next_version = current.version + 1;

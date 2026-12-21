@@ -1,4 +1,7 @@
-use legato_protocol::{MemoryKind, MemoryScope, MemorySource, RuleListParams, RuleScope};
+use legato_protocol::{
+    MemoryKind, MemoryScope, MemorySource, PermissionMode, RuleListParams, RuleScope,
+    SubRunDelegateMode,
+};
 use serde_json::{Value, json};
 
 use super::{McpHub, RunMcpSession};
@@ -234,6 +237,88 @@ impl McpHub {
                             .map_err(|e| McpRpcError::Internal(e.to_string()))
                     })
             }
+            "legato_delegate" => {
+                let Some(active) = sess else {
+                    return Some(Err(McpRpcError::InvalidParams(
+                        "legato_delegate requires an active Legato run session".to_owned(),
+                    )));
+                };
+                if active.subrun_depth >= 3 {
+                    return Some(Err(McpRpcError::PolicyDenied(
+                        "maximum sub-run delegation depth (3) reached".to_owned(),
+                    )));
+                }
+                let Some(bridge) = self.delegate_bridge.get().and_then(std::sync::Weak::upgrade)
+                else {
+                    return Some(Err(McpRpcError::Internal(
+                        "sub-run delegate bridge is not attached".to_owned(),
+                    )));
+                };
+                let agent_id = args
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("codex")
+                    .to_owned();
+                let prompt = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if prompt.is_empty() {
+                    return Some(Err(McpRpcError::InvalidParams(
+                        "missing or empty prompt".to_owned(),
+                    )));
+                }
+                let mode = match args.get("mode").and_then(Value::as_str) {
+                    Some("plan") => SubRunDelegateMode::Plan,
+                    Some("delegate") => SubRunDelegateMode::Delegate,
+                    _ => SubRunDelegateMode::Review,
+                };
+                let model = args
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let requested_perm = match mode {
+                    SubRunDelegateMode::Review | SubRunDelegateMode::Plan => {
+                        Some(PermissionMode::ReadOnly)
+                    }
+                    SubRunDelegateMode::Delegate => args
+                        .get("permission_mode")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| match raw {
+                            "read_only" => Some(PermissionMode::ReadOnly),
+                            "ask" => Some(PermissionMode::Ask),
+                            "smart" => Some(PermissionMode::Smart),
+                            "auto" => Some(PermissionMode::Auto),
+                            _ => None,
+                        }),
+                };
+                let req = crate::infra::SubRunDelegateRequest {
+                    parent_run_id: active.run_id.clone(),
+                    thread_id: active.thread_id.clone(),
+                    workspace_id: active.workspace_id.clone(),
+                    workspace_root: active.workspace_root.clone(),
+                    agent_id,
+                    model,
+                    mode,
+                    prompt: prompt.to_owned(),
+                    parent_depth: active.subrun_depth,
+                    parent_permission_mode: active.permission_mode,
+                    requested_permission_mode: requested_perm,
+                };
+                bridge
+                    .spawn_delegated_subrun(req)
+                    .await
+                    .map_err(McpRpcError::from)
+                    .and_then(|rec| {
+                        serde_json::to_string_pretty(&rec)
+                            .map_err(|e| McpRpcError::Internal(e.to_string()))
+                    })
+            }
             _ => return None,
         };
         Some(text_res.map(|text| {
@@ -332,6 +417,21 @@ pub(super) fn builtin_legato_context_tools() -> Vec<Value> {
                     "scope": { "type": "string", "enum": ["global", "project", "thread"] },
                     "scope_id": { "type": "string" }
                 }
+            }
+        }),
+        json!({
+            "name": "legato_delegate",
+            "description": "Delegate a focused review, plan, or sub-task to another Legato Harness (e.g., codex, claude, kimi) with shared ThreadLedger context and monotonic permission attenuation (max depth 3). Returns the completed result directly; NEVER sleep or poll in a loop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Target harness id (e.g. codex, claude, agy, kimi, opencode)." },
+                    "mode": { "type": "string", "enum": ["review", "plan", "delegate"] },
+                    "prompt": { "type": "string", "description": "Focused task instructions for the delegated harness." },
+                    "model": { "type": "string", "description": "Optional explicit model override for the sub-agent." },
+                    "permission_mode": { "type": "string", "enum": ["read_only", "ask", "smart", "auto"] }
+                },
+                "required": ["agent_id", "prompt"]
             }
         }),
     ]

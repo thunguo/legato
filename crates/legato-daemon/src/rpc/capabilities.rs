@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use legato_protocol::{
     CapabilityImportParams, CapabilityKind, CapabilityScanParams, CapabilityScopeSetParams,
-    CapabilityScopeSetResult, ErrorCode, McpAuditListParams, McpBridgeRpcParams,
-    McpBridgeRpcResult, McpConfirmStdioParams, McpDeleteParams, McpImportJsonParams, McpListParams,
-    McpOAuthRevokeParams, McpOAuthStartParams, McpParseJsonParams, McpScanNativeParams,
-    McpSetScopeParams, McpSetStrictModeParams, McpSetToolPolicyParams, McpTestParams,
-    McpToolsParams, McpUpsertParams, RpcError, SkillDeleteParams, SkillHistoryParams,
-    SkillInstallParams, SkillListParams, SkillPreviewParams, SkillReadParams, SkillRollbackParams,
-    SkillSaveParams, SkillSetScopeParams, SkillUpdateParams,
+    CapabilityScopeSetResult, ErrorCode, McpApproveQuarantineParams, McpAuditListParams,
+    McpBridgeRpcParams, McpBridgeRpcResult, McpConfirmStdioParams, McpDeleteParams,
+    McpImportJsonParams, McpListParams, McpOAuthRevokeParams, McpOAuthStartParams,
+    McpParseJsonParams, McpScanNativeParams, McpSetScopeParams, McpSetStrictModeParams,
+    McpSetToolPolicyParams, McpSurfacePolicySetParams, McpTestParams, McpToolsParams,
+    McpUpsertParams, RpcError, SkillDeleteParams, SkillHistoryParams, SkillInstallParams,
+    SkillListParams, SkillPreviewParams, SkillReadParams, SkillRollbackParams, SkillSaveParams,
+    SkillSetScopeParams, SkillUpdateParams,
 };
 use serde_json::Value;
 
@@ -94,6 +95,20 @@ pub(super) async fn handle(
                 .handle_bridge_rpc(p.run_token.as_deref(), &p.request)
                 .await;
             encode_result(McpBridgeRpcResult { response })
+        }
+        "mcp.approve_quarantine" => {
+            let p: McpApproveQuarantineParams = decode_params(params)?;
+            encode_result(
+                state
+                    .mcp_hub
+                    .approve_tool_quarantine(&p.server_id, &p.tool_name)
+                    .await?,
+            )
+        }
+        "mcp.surface_policy_get" => encode_result(state.mcp_hub.surface_policy().await),
+        "mcp.surface_policy_set" => {
+            let p: McpSurfacePolicySetParams = decode_params(params)?;
+            encode_result(state.mcp_hub.set_surface_policy(p.policy).await)
         }
         "skill.list" => {
             let p: SkillListParams = decode_params_or_default(params)?;

@@ -281,6 +281,34 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    // 7. Wave 3 additive columns on `workflow_defs` for Cron 0-token fingerprint skip.
+    let has_workflows: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_defs')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_workflows {
+        let mut stmt = conn.prepare("PRAGMA table_info(workflow_defs)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "last_fingerprint") {
+            conn.execute(
+                "ALTER TABLE workflow_defs ADD COLUMN last_fingerprint TEXT",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "skip_if_unchanged") {
+            conn.execute(
+                "ALTER TABLE workflow_defs ADD COLUMN skip_if_unchanged INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+    }
+
     Ok(())
 }
 

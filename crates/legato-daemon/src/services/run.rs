@@ -1169,4 +1169,283 @@ impl RunService {
             generated_by: "deterministic_scoring".to_owned(),
         })
     }
+
+    pub async fn subruns(
+        &self,
+        params: legato_protocol::RunSubrunsParams,
+    ) -> Result<legato_protocol::RunSubrunsResult, RpcError> {
+        let subruns = self
+            .run_engine
+            .list_subruns(params.parent_run_id, params.thread_id)
+            .await?;
+        Ok(legato_protocol::RunSubrunsResult { subruns })
+    }
+
+    pub async fn subrun_steer(
+        &self,
+        params: legato_protocol::RunSubrunSteerParams,
+    ) -> Result<legato_protocol::RunSubrunSteerResult, RpcError> {
+        self.run_engine
+            .steer_subrun(&params.subrun_id, &params.prompt)
+            .await
+    }
+
+    pub async fn subrun_cancel(
+        &self,
+        params: legato_protocol::RunSubrunCancelParams,
+    ) -> Result<legato_protocol::RunSubrunCancelResult, RpcError> {
+        self.run_engine.cancel_subrun(&params.subrun_id).await
+    }
+
+    pub async fn dag_rework(
+        &self,
+        params: legato_protocol::RunDagReworkParams,
+    ) -> Result<RunStartResult, RpcError> {
+        self.run_engine.rework_dag_node(params).await
+    }
+
+    pub async fn dag_borrow(
+        &self,
+        params: legato_protocol::RunDagBorrowParams,
+    ) -> Result<legato_protocol::RunDagBorrowResult, RpcError> {
+        self.run_engine.borrow_dag_for_chat(params).await
+    }
+
+    pub async fn dag_resume_after_chat(
+        &self,
+        params: legato_protocol::RunDagResumeAfterChatParams,
+    ) -> Result<RunStartResult, RpcError> {
+        self.run_engine.resume_dag_after_chat(params).await
+    }
+
+    pub async fn plan_comment_add(
+        &self,
+        params: legato_protocol::RunPlanCommentAddParams,
+    ) -> Result<legato_protocol::PlanInlineComment, RpcError> {
+        if params.comment.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "plan comment must not be empty",
+            ));
+        }
+        self.store
+            .run_write(move |s| {
+                s.add_plan_comment(
+                    &params.run_id,
+                    &params.node_id,
+                    params.line.max(1),
+                    &params.quote,
+                    params.comment.trim(),
+                )
+            })
+            .await
+            .map_err(RpcError::from)
+    }
+
+    pub async fn plan_comments_list(
+        &self,
+        params: legato_protocol::RunPlanCommentsListParams,
+    ) -> Result<legato_protocol::RunPlanCommentsListResult, RpcError> {
+        let comments = self
+            .store
+            .run_read(move |s| s.list_plan_comments(&params.run_id, params.node_id.as_deref()))
+            .await
+            .map_err(RpcError::from)?;
+        Ok(legato_protocol::RunPlanCommentsListResult { comments })
+    }
+
+    pub fn workflow_rpi_template(
+        &self,
+        params: legato_protocol::WorkflowRpiTemplateParams,
+    ) -> Result<legato_protocol::WorkflowRpiTemplateResult, RpcError> {
+        let def = WorkflowDef::rpi_template(&params.prompt);
+        let fingerprint = def
+            .frozen_fingerprint
+            .clone()
+            .unwrap_or_else(|| def.compute_fingerprint());
+        let yaml_source = def.to_yaml()?;
+        Ok(legato_protocol::WorkflowRpiTemplateResult {
+            yaml_source,
+            fingerprint,
+        })
+    }
+
+    /// Blocking `run.wait` primitive (zero polling!) driven by `EventPublisher::subscribe_durable`.
+    pub async fn run_wait(
+        &self,
+        params: legato_protocol::RunWaitParams,
+    ) -> Result<legato_protocol::RunWaitResult, RpcError> {
+        let want_blocked = params
+            .until
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case("blocked"));
+        let timeout = std::time::Duration::from_millis(params.timeout_ms.unwrap_or(120_000).min(600_000));
+        let mut rx = self.publisher.subscribe_durable();
+
+        let check_now = || {
+            let rid = params.run_id.clone();
+            let st = self.store.clone();
+            async move {
+                let run = st.run_read(move |s| s.get_run(&rid)).await.map_err(RpcError::from)?;
+                let terminal = matches!(
+                    run.status,
+                    legato_protocol::RunStatus::Succeeded
+                        | legato_protocol::RunStatus::Failed
+                        | legato_protocol::RunStatus::Cancelled
+                );
+                let mut blocked_id = None;
+                if want_blocked {
+                    let tid = run.thread_id.clone();
+                    let rid2 = run.id.clone();
+                    if let Ok(items) = st
+                        .run_read(move |s| {
+                            s.list_attention_items(&legato_protocol::AttentionListParams {
+                                lane: Some(legato_protocol::AttentionLane::Actionable),
+                                workspace_id: None,
+                                thread_id: Some(tid),
+                                status: None,
+                                include_resolved: false,
+                            })
+                        })
+                        .await
+                    {
+                        blocked_id = items
+                            .into_iter()
+                            .find(|i| i.run_id.as_deref() == Some(rid2.as_str()))
+                            .map(|i| i.id);
+                    }
+                }
+                Ok::<_, RpcError>((run, terminal, blocked_id))
+            }
+        };
+
+        let (run, terminal, blocked_id) = check_now().await?;
+        if terminal || blocked_id.is_some() {
+            return Ok(legato_protocol::RunWaitResult {
+                run,
+                timed_out: false,
+                blocked_attention_id: blocked_id,
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let rid = params.run_id.clone();
+                let latest = self
+                    .store
+                    .run_read(move |s| s.get_run(&rid))
+                    .await
+                    .map_err(RpcError::from)?;
+                return Ok(legato_protocol::RunWaitResult {
+                    run: latest,
+                    timed_out: true,
+                    blocked_attention_id: None,
+                });
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok((_, PushEvent::RunUpdated(r)))) if r.id == params.run_id => {
+                    if matches!(
+                        r.status,
+                        legato_protocol::RunStatus::Succeeded
+                            | legato_protocol::RunStatus::Failed
+                            | legato_protocol::RunStatus::Cancelled
+                    ) {
+                        return Ok(legato_protocol::RunWaitResult {
+                            run: r,
+                            timed_out: false,
+                            blocked_attention_id: None,
+                        });
+                    }
+                }
+                Ok(Ok((_, PushEvent::AttentionChanged(it))))
+                    if want_blocked
+                        && it.blocking
+                        && it.run_id.as_deref() == Some(params.run_id.as_str())
+                        && matches!(
+                            it.status,
+                            legato_protocol::AttentionStatus::Pending
+                                | legato_protocol::AttentionStatus::NeedsRedo
+                        ) =>
+                {
+                    let rid = params.run_id.clone();
+                    let latest = self
+                        .store
+                        .run_read(move |s| s.get_run(&rid))
+                        .await
+                        .map_err(RpcError::from)?;
+                    return Ok(legato_protocol::RunWaitResult {
+                        run: latest,
+                        timed_out: false,
+                        blocked_attention_id: Some(it.id),
+                    });
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let (r, term, bid) = check_now().await?;
+                    if term || bid.is_some() {
+                        return Ok(legato_protocol::RunWaitResult {
+                            run: r,
+                            timed_out: false,
+                            blocked_attention_id: bid,
+                        });
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
+                    let rid = params.run_id.clone();
+                    let latest = self
+                        .store
+                        .run_read(move |s| s.get_run(&rid))
+                        .await
+                        .map_err(RpcError::from)?;
+                    return Ok(legato_protocol::RunWaitResult {
+                        run: latest,
+                        timed_out: true,
+                        blocked_attention_id: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Trigger a scheduled Cron workflow run inside a fresh thread for the workspace.
+    pub async fn trigger_scheduled_workflow(
+        &self,
+        wf: &WorkflowRecord,
+        ws: &legato_protocol::Workspace,
+    ) -> Result<RunStartResult, RpcError> {
+        let ws_id = ws.id.clone();
+        let title = format!("Scheduled: {}", wf.name);
+        let thread = self
+            .store
+            .run_write(move |s| {
+                s.create_thread(&ws_id, None, &title, legato_protocol::WorkspaceMode::Engineering)
+            })
+            .await
+            .map_err(RpcError::from)?;
+        self.publisher
+            .emit(PushEvent::ThreadUpdated(thread.clone()));
+        self.start(RunStartParams {
+            thread_id: thread.id,
+            prompt: if wf.description.trim().is_empty() {
+                format!("Scheduled run of workflow '{}'", wf.name)
+            } else {
+                wf.description.clone()
+            },
+            title_input: None,
+            shape: RunShape::Dag,
+            isolation_mode: IsolationMode::WorktreeCow,
+            permission_mode: Some(legato_protocol::PermissionMode::Ask),
+            agents: Vec::new(),
+            workflow_def_id: Some(wf.id.clone()),
+            workflow_yaml: Some(wf.yaml_source.clone()),
+            references: Vec::new(),
+            excluded_memory_ids: Vec::new(),
+            sandbox_auto_allow: Some(false),
+            auto_verify: Some(true),
+            verify_command: None,
+        })
+        .await
+    }
 }

@@ -14,7 +14,10 @@ use crate::capabilities::{self, McpHub, SkillHub};
 use crate::execution::engine::RunEngine;
 use crate::execution::terminal::TerminalManager;
 use crate::execution::{AgentRegistry, AuthFlowManager, SetupPtyManager};
-use crate::infra::{AttentionBus, EventPublisher, OrchestrationStore, SmallModel};
+use crate::infra::{
+    AttentionBus, BudgetGuard, EventPublisher, OrchestrationStore, SmallModel,
+    SubRunDelegateBridge,
+};
 use crate::services::{
     AttentionService, IntentService, MemoryService, OrchestrationService, PatchService, RunService,
     ThreadService, WorkspaceService,
@@ -36,6 +39,7 @@ pub struct DaemonState {
     pub orchestration: Arc<OrchestrationStore>,
     pub publisher: EventPublisher,
     pub attention: Arc<AttentionBus>,
+    pub budget_guard: Arc<BudgetGuard>,
     pub skill_hub: Arc<SkillHub>,
     pub mcp_hub: Arc<McpHub>,
     pub small_model: Arc<SmallModel>,
@@ -71,6 +75,11 @@ impl DaemonState {
         let (events_tx, _) = broadcast::channel(1024);
         let publisher = EventPublisher::new(store.clone(), events_tx.clone());
         let attention = Arc::new(AttentionBus::new(store.clone(), publisher.clone()));
+        let budget_guard = Arc::new(BudgetGuard::new(
+            store.clone(),
+            publisher.clone(),
+            Arc::clone(&attention),
+        ));
         // Reconcile non-terminal blocking items, interrupted runs, discussions, worktree leases,
         // and orphan worktree directories after restart / hot upgrade before accepting RPCs (G12).
         let _ = attention.reconcile_on_startup();
@@ -159,8 +168,14 @@ impl DaemonState {
             runtime_info.socket_path.clone(),
             publisher.clone(),
             Arc::clone(&attention),
+            Arc::clone(&budget_guard),
             Arc::clone(&mcp_hub) as Arc<dyn crate::infra::RunCapabilityBridge>,
         ));
+        // L0 dependency inversion: attach RunEngine to L3 McpHub strictly via Weak pointer
+        // so `legato_delegate` works with ZERO L3->L1 compile dependency and ZERO Arc cycles!
+        mcp_hub.attach_delegate_bridge(
+            Arc::downgrade(&run_engine) as std::sync::Weak<dyn SubRunDelegateBridge>,
+        );
         let auth_flow = Arc::new(AuthFlowManager::new(publisher.clone()));
         let setup_pty = Arc::new(SetupPtyManager::with_attention(
             publisher.clone(),
@@ -195,6 +210,8 @@ impl DaemonState {
             publisher.clone(),
             Arc::clone(&auth_flow),
             Arc::clone(&setup_pty),
+            Arc::clone(&budget_guard),
+            Arc::clone(&run_engine),
         ));
 
         Ok(Arc::new(Self {
@@ -205,6 +222,7 @@ impl DaemonState {
             orchestration,
             publisher,
             attention,
+            budget_guard,
             skill_hub,
             mcp_hub,
             auth_flow,

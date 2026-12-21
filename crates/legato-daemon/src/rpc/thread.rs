@@ -3,11 +3,12 @@ use std::sync::Arc;
 use legato_protocol::{
     ErrorCode, ProjectCreateParams, RpcError, SnapshotListParams, SnapshotRestoreParams,
     TerminalListParams, TerminalRunParams, TerminalTroubleshootParams, ThreadContextReceiptParams,
-    ThreadCreateParams, ThreadGetParams, ThreadLedgerGetParams, ThreadListParams,
-    ThreadQueueDeleteParams, ThreadQueueMessageParams, ThreadQueueReorderParams,
-    ThreadQueueUpdateParams, ThreadRenameParams, ThreadRollbackParams, ThreadSearchParams,
-    ThreadSummarizeContinueParams, WorkspaceCreateParams, WorkspaceListFilesParams,
-    WorkspaceOpenExternalParams, WorkspaceReadFileParams, WorkspaceWriteFileParams,
+    ThreadCreateParams, ThreadGetParams, ThreadGoalGetParams, ThreadGoalSetParams,
+    ThreadGoalStopParams, ThreadLedgerGetParams, ThreadListParams, ThreadQueueDeleteParams,
+    ThreadQueueMessageParams, ThreadQueueReorderParams, ThreadQueueUpdateParams,
+    ThreadRenameParams, ThreadRollbackParams, ThreadSearchParams, ThreadSummarizeContinueParams,
+    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceOpenExternalParams,
+    WorkspacePackParams, WorkspaceReadFileParams, WorkspaceWriteFileParams,
 };
 use serde_json::Value;
 
@@ -39,6 +40,10 @@ pub(super) async fn handle(
         "workspace.open_external" => {
             let p: WorkspaceOpenExternalParams = decode_params(params)?;
             encode_result(state.workspace_service.open_external(p).await?)
+        }
+        "workspace.pack" => {
+            let p: WorkspacePackParams = decode_params(params)?;
+            encode_result(state.workspace_service.pack(p).await?)
         }
         "project.create" => {
             let p: ProjectCreateParams = decode_params(params)?;
@@ -110,6 +115,18 @@ pub(super) async fn handle(
         "thread.summarize_continue" => {
             let p: ThreadSummarizeContinueParams = decode_params(params)?;
             encode_result(state.thread_service.summarize_continue(p).await?)
+        }
+        "thread.goal_set" => {
+            let p: ThreadGoalSetParams = decode_params(params)?;
+            encode_result(state.thread_service.goal_set(p).await?)
+        }
+        "thread.goal_get" => {
+            let p: ThreadGoalGetParams = decode_params(params)?;
+            encode_result(state.thread_service.goal_get(p).await?)
+        }
+        "thread.goal_stop" => {
+            let p: ThreadGoalStopParams = decode_params(params)?;
+            encode_result(state.thread_service.goal_stop(p).await?)
         }
         "thread.rollback" => {
             let p: ThreadRollbackParams = decode_params(params)?;

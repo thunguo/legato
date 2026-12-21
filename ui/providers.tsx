@@ -21,6 +21,9 @@ import { type Agent, type Client } from "./client";
 import { tr } from "./i18n/index.ts";
 import type {
   AgentBinding,
+  BillingKind,
+  BudgetScope,
+  BudgetSummary,
   GatewayStatus,
   GatewayWireProtocol,
   LocalEngineInfo,
@@ -28,15 +31,22 @@ import type {
   ProviderHealthInfo,
   ProviderPresetInfo,
   ProviderTestResult,
+  ResourceGuardSnapshot,
   RoutingGroupInfo,
   RoutingStrategy,
 } from "./generated/protocol.ts";
 import {
   onV2Push,
+  onV2ResourceUpdate,
   v2AgentBindingSet,
   v2AgentCliRollback,
   v2AgentCliSync,
+  v2BudgetDelete,
+  v2BudgetOverride,
+  v2BudgetSummary,
+  v2BudgetUpsert,
   v2CachedGatewayStatus,
+  v2CachedResourceGuard,
   v2DetectLocalEngines,
   v2GatewayStatus,
   v2ProviderDelete,
@@ -45,6 +55,7 @@ import {
   v2ProviderResetHealth,
   v2ProviderTest,
   v2ProviderUpsert,
+  v2ResourceStatus,
   v2RoutingDelete,
   v2RoutingList,
   v2RoutingUpsert,
@@ -1185,6 +1196,14 @@ export function ProvidersPanel(p: Props) {
   const showPresetCatalog = signal(false);
   const showAllAgents = signal(false);
   const notice = signal("");
+  const budgetSummary = signal<BudgetSummary | null>(null);
+  const resourceGuard = signal<ResourceGuardSnapshot | null>(v2CachedResourceGuard());
+  const showAddBudget = signal(false);
+  const budgetLabel = signal("");
+  const budgetScope = signal<BudgetScope>("global");
+  const budgetBilling = signal<BillingKind>("metered_api");
+  const budgetLimitUsd = signal("25");
+  const budgetBusy = signal(false);
 
   const healthById = computed(() => {
     const map = new Map<string, ProviderHealthInfo>();
@@ -1237,19 +1256,77 @@ export function ProvidersPanel(p: Props) {
 
   async function reload() {
     try {
-      const [gw, pre, provRes, grpList] = await Promise.all([
+      const [gw, pre, provRes, grpList, budSum, resGuard] = await Promise.all([
         v2GatewayStatus(),
         v2ProviderPresets(),
         v2ProviderList(),
         v2RoutingList(),
+        v2BudgetSummary().catch(() => null),
+        v2ResourceStatus().catch(() => null),
       ]);
       gateway.set(gw);
       presets.set(pre);
       providers.set(provRes.providers);
       health.set(provRes.health);
       groups.set(grpList);
+      if (budSum) budgetSummary.set(budSum);
+      if (resGuard) resourceGuard.set(resGuard);
     } catch (e) {
       notice.set((e as Error).message);
+    }
+  }
+
+  async function saveBudgetPolicy() {
+    const label = budgetLabel().trim();
+    const usd = Number.parseFloat(budgetLimitUsd().trim());
+    if (!label || !Number.isFinite(usd) || usd <= 0 || budgetBusy()) return;
+    budgetBusy.set(true);
+    try {
+      await v2BudgetUpsert({
+        scope: budgetScope(),
+        label,
+        billing_kind: budgetBilling(),
+        monthly_limit_cents: Math.round(usd * 100),
+        soft_warn_pct: 80,
+        hard_stop_pct: 100,
+        enabled: true,
+      });
+      budgetLabel.set("");
+      showAddBudget.set(false);
+      await reload();
+      notice.set(tr(`已保存预算护栏「${label}」`, `Saved budget cap "${label}"`));
+    } catch (e) {
+      notice.set((e as Error).message);
+    } finally {
+      budgetBusy.set(false);
+    }
+  }
+
+  async function deleteBudgetPolicy(id: string) {
+    if (budgetBusy()) return;
+    budgetBusy.set(true);
+    try {
+      await v2BudgetDelete(id);
+      await reload();
+      notice.set(tr("已删除预算护栏", "Budget policy deleted"));
+    } catch (e) {
+      notice.set((e as Error).message);
+    } finally {
+      budgetBusy.set(false);
+    }
+  }
+
+  async function overrideIncident(incidentId: string) {
+    if (budgetBusy()) return;
+    budgetBusy.set(true);
+    try {
+      const res = await v2BudgetOverride({ incident_id: incidentId, extra_cents: 500 });
+      budgetSummary.set(res.summary);
+      notice.set(tr("已临时提额 +$5.00 并允许继续运行", "Added +$5.00 temporary override"));
+    } catch (e) {
+      notice.set((e as Error).message);
+    } finally {
+      budgetBusy.set(false);
     }
   }
 
@@ -1262,7 +1339,13 @@ export function ProvidersPanel(p: Props) {
           gateway.set(cached);
           health.set(cached.health);
         }
+        void v2BudgetSummary().then((s) => budgetSummary.set(s)).catch(() => {});
       }
+    }),
+  );
+  cleanup(
+    onV2ResourceUpdate((snap) => {
+      resourceGuard.set(snap);
     }),
   );
 
@@ -1942,6 +2025,357 @@ export function ProvidersPanel(p: Props) {
                       )}
                 </Text>
               </ActionButton>
+            </If>
+          </View>
+
+          {/* Wave 3: Two-Tier Budget Guardrails & Runtime Resource Guard */}
+          <View
+            testID="budget-guardrails-section"
+            style={{
+              gap: 12,
+              paddingTop: 16,
+              borderTopWidth: 1,
+              borderColor: t().line,
+            }}
+          >
+            <View style={{ ...row, justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <View style={{ gap: 2, flex: 1 }}>
+                <Text style={text(14, 580)}>
+                  {tr("预算护栏与资源守卫", "Budget Guardrails & Resource Guard")}
+                </Text>
+                <Text style={muted(12)}>
+                  {tr(
+                    "按量 API 达 80% 预警、100% 熔断；官方订阅仅做用量观测，绝不误停。",
+                    "Metered API warns at 80% and halts at 100%; subscriptions are telemetry-only and never halted.",
+                  )}
+                </Text>
+              </View>
+              <ActionButton
+                variant="outline"
+                size="xs"
+                testID="budget-add-toggle"
+                onPress={() => showAddBudget.set(!showAddBudget())}
+              >
+                {showAddBudget() ? tr("收起表单", "Close") : tr("+ 新增护栏", "+ Add Cap")}
+              </ActionButton>
+            </View>
+
+            {/* Compact Telemetry Strip */}
+            <View
+              testID="budget-telemetry-strip"
+              style={{
+                ...row,
+                gap: 16,
+                paddingHorizontal: 14,
+                paddingVertical: 11,
+                borderRadius: radii.field,
+                borderWidth: 1,
+                borderColor: t().line,
+                backgroundColor: t().fill,
+                flexWrap: "wrap",
+                alignItems: "center",
+              }}
+            >
+              <View style={{ gap: 2 }}>
+                <Text style={muted(11)}>{tr("本月按量 API 支出", "Metered API Spend")}</Text>
+                <Text style={{ ...text(14, 600, t().ink), ...tabular }}>
+                  ${((budgetSummary()?.total_metered_spent_cents ?? 0) / 100).toFixed(2)}
+                </Text>
+              </View>
+              <View style={{ width: 1, height: 24, backgroundColor: t().line }} />
+              <View style={{ gap: 2 }}>
+                <Text style={muted(11)}>{tr("订阅观测用量（永不熔断）", "Subscription Tokens (Never Halted)")}</Text>
+                <Text style={{ ...text(14, 600, t().ink), ...tabular }}>
+                  {(budgetSummary()?.total_subscription_tokens ?? 0).toLocaleString()} tok
+                </Text>
+              </View>
+              <If when={resourceGuard()}>
+                {(rg) => (
+                  <View style={{ ...row, gap: 16, alignItems: "center", marginLeft: "auto" }}>
+                    <View style={{ gap: 2 }}>
+                      <Text style={muted(11)}>{tr("全局并发", "Concurrency")}</Text>
+                      <Text style={{ ...text(13, 560, t().ink), ...tabular }}>
+                        {rg().global_running} / {rg().global_limit}
+                      </Text>
+                    </View>
+                    <View style={{ gap: 2 }}>
+                      <Text style={muted(11)}>{tr("守护进程树内存", "Process RSS")}</Text>
+                      <Text
+                        style={{
+                          ...text(13, 560, rg().rss_paused_runs.length > 0 ? t().warning : t().ink),
+                          ...tabular,
+                        }}
+                      >
+                        {rg().process_tree_rss_mb} / {rg().rss_limit_mb} MiB
+                      </Text>
+                    </View>
+                    <If when={rg().caffeinate_active}>
+                      <Badge variant="secondary">
+                        {tr("防休眠已开启", "Awake Lock")}
+                      </Badge>
+                    </If>
+                  </View>
+                )}
+              </If>
+            </View>
+
+            {/* Active Account-Scoped Rate-Limit Holds */}
+            <If when={(resourceGuard()?.active_holds.length ?? 0) > 0}>
+              <View style={{ borderTopWidth: 1, borderColor: t().line }}>
+                <Each of={resourceGuard()!.active_holds} key={(h) => h.slot_key}>
+                  {(hold) => {
+                    const remainSec = () =>
+                      Math.max(0, Math.ceil((hold().reset_at_ms - Date.now()) / 1000));
+                    return (
+                      <View
+                        testID={"rate-limit-hold-" + hold().slot_key}
+                        style={{
+                          ...row,
+                          gap: 10,
+                          paddingVertical: 10,
+                          borderBottomWidth: 1,
+                          borderColor: t().line,
+                          alignItems: "center",
+                        }}
+                      >
+                        <Icon name="clock" size={14} color={t().warning} />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={text(13, 540, t().warning)}>
+                            {tr(
+                              `限速退避中 · ${hold().slot_key}`,
+                              `Rate-Limit Hold · ${hold().slot_key}`,
+                            )}
+                            {hold().account_scoped ? tr("（账号级隔离）", " (Account-scoped)") : ""}
+                          </Text>
+                          <Text style={muted(11.5)}>
+                            {hold().reason} ·{" "}
+                            {tr(`预计 ${remainSec()}s 后自动恢复`, `Auto-resumes in ~${remainSec()}s`)}
+                          </Text>
+                        </View>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </If>
+
+            {/* Active Budget Incidents with 1-Click +$5 Override */}
+            <If when={(budgetSummary()?.active_incidents.length ?? 0) > 0}>
+              <View style={{ borderTopWidth: 1, borderColor: t().line }}>
+                <Each of={budgetSummary()!.active_incidents} key={(inc) => inc.id}>
+                  {(inc) => (
+                    <View
+                      testID={"budget-incident-row-" + inc().id}
+                      style={{
+                        ...row,
+                        gap: 10,
+                        paddingVertical: 10,
+                        borderBottomWidth: 1,
+                        borderColor: t().line,
+                        alignItems: "center",
+                      }}
+                    >
+                      <Icon
+                        name="circle_alert"
+                        size={14}
+                        color={inc().severity === "hard_stop" ? t().danger : t().warning}
+                      />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text
+                          style={text(
+                            13,
+                            560,
+                            inc().severity === "hard_stop" ? t().danger : t().warning,
+                          )}
+                        >
+                          {inc().severity === "hard_stop"
+                            ? tr("触发按量预算硬停", "Metered Budget Hard Stop")
+                            : tr("达到按量预算预警线", "Metered Budget Warning")}
+                        </Text>
+                        <Text style={{ ...muted(12), ...tabular }}>
+                          {tr(
+                            `已消费 $${(inc().spent_cents / 100).toFixed(2)} / 上限 $${((inc().limit_cents + inc().override_cents) / 100).toFixed(2)}`,
+                            `Spent $${(inc().spent_cents / 100).toFixed(2)} / Cap $${((inc().limit_cents + inc().override_cents) / 100).toFixed(2)}`,
+                          )}
+                        </Text>
+                      </View>
+                      <ActionButton
+                        variant="outline"
+                        size="xs"
+                        testID={"budget-override-btn-" + inc().id}
+                        disabled={budgetBusy()}
+                        onPress={() => void overrideIncident(inc().id)}
+                      >
+                        {tr("+$5.00 提额续跑", "+$5.00 Override")}
+                      </ActionButton>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+
+            {/* Configured Policies List */}
+            <If when={(budgetSummary()?.policies.length ?? 0) > 0}>
+              <View style={{ borderTopWidth: 1, borderColor: t().line }}>
+                <Each of={budgetSummary()!.policies} key={(pol) => pol.id}>
+                  {(pol) => (
+                    <View
+                      testID={"budget-policy-row-" + pol().id}
+                      style={{
+                        ...row,
+                        gap: 10,
+                        paddingVertical: 10,
+                        borderBottomWidth: 1,
+                        borderColor: t().line,
+                        alignItems: "center",
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                          <Text style={text(13, 540)}>{pol().label}</Text>
+                          <Badge
+                            variant={pol().billing_kind === "metered_api" ? "outline" : "secondary"}
+                          >
+                            {pol().billing_kind === "metered_api"
+                              ? tr("按量硬顶", "Metered Cap")
+                              : tr("订阅观测", "Sub Telemetry")}
+                          </Badge>
+                        </View>
+                        <Text style={{ ...muted(11.5), ...tabular }}>
+                          {pol().scope === "global"
+                            ? tr("全局范围", "Global")
+                            : pol().scope === "workspace"
+                              ? tr("当前工作区", "Workspace")
+                              : tr("单服务商", "Provider")}
+                          {" · "}
+                          {tr(
+                            `月限 $${(pol().monthly_limit_cents / 100).toFixed(2)} · ${pol().soft_warn_pct}% 预警 / ${pol().hard_stop_pct}% 熔断`,
+                            `$${(pol().monthly_limit_cents / 100).toFixed(2)}/mo · ${pol().soft_warn_pct}% warn / ${pol().hard_stop_pct}% stop`,
+                          )}
+                        </Text>
+                      </View>
+                      <IconButton
+                        id={"budget-delete-btn-" + pol().id}
+                        icon="x"
+                        size={14}
+                        label={tr("删除护栏", "Delete Cap")}
+                        action={() => void deleteBudgetPolicy(pol().id)}
+                      />
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+
+            {/* Collapsible Add Budget Policy Form (Golden Gate size="md" uniform) */}
+            <If when={showAddBudget()}>
+              <View
+                testID="budget-add-form"
+                style={{
+                  gap: 12,
+                  paddingTop: 12,
+                  borderTopWidth: 1,
+                  borderColor: t().line,
+                }}
+              >
+                <View style={{ ...row, gap: 12, alignItems: "flex-start" }}>
+                  <View style={{ flex: 1 }}>
+                    <Field>
+                      <FieldLabel>
+                        <Text>{tr("护栏名称", "Policy Name")}</Text>
+                      </FieldLabel>
+                      <Input
+                        size="md"
+                        testID="budget-label-input"
+                        accessibilityLabel={tr("护栏名称", "Policy name")}
+                        placeholder={tr("例如：OpenRouter 月度按量上限", "e.g. OpenRouter Monthly Cap")}
+                        value={budgetLabel()}
+                        onChange={({ value }) => budgetLabel.set(value)}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ width: 132 }}>
+                    <Field>
+                      <FieldLabel>
+                        <Text>{tr("月度上限 (USD)", "Monthly Cap (USD)")}</Text>
+                      </FieldLabel>
+                      <Input
+                        size="md"
+                        testID="budget-limit-input"
+                        accessibilityLabel={tr("月度上限美元", "Monthly cap USD")}
+                        value={budgetLimitUsd()}
+                        onChange={({ value }) => budgetLimitUsd.set(value)}
+                      />
+                    </Field>
+                  </View>
+                </View>
+
+                <View style={{ ...row, gap: 12, alignItems: "flex-start" }}>
+                  <View style={{ flex: 1 }}>
+                    <Field>
+                      <FieldLabel>
+                        <Text>{tr("计费类型", "Billing Tier")}</Text>
+                      </FieldLabel>
+                      <Select
+                        size="md"
+                        style={{ width: "100%" }}
+                        triggerTestID="budget-billing-select"
+                        accessibilityLabel={tr("计费类型", "Billing tier")}
+                        value={budgetBilling()}
+                        items={[
+                          { value: "metered_api", title: tr("按量 API（可硬停）", "Metered API (Hard Stop)") },
+                          { value: "subscription_included", title: tr("官方订阅（仅观测）", "Subscription (Telemetry Only)") },
+                        ]}
+                        onChange={(e) => {
+                          if (e.value) budgetBilling.set(e.value as BillingKind);
+                        }}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Field>
+                      <FieldLabel>
+                        <Text>{tr("生效范围", "Scope")}</Text>
+                      </FieldLabel>
+                      <Select
+                        size="md"
+                        style={{ width: "100%" }}
+                        triggerTestID="budget-scope-select"
+                        accessibilityLabel={tr("生效范围", "Scope")}
+                        value={budgetScope()}
+                        items={[
+                          { value: "global", title: tr("全局所有工作区", "Global (All Workspaces)") },
+                          { value: "workspace", title: tr("当前工作区", "Current Workspace") },
+                          { value: "provider", title: tr("单个服务商", "Per Provider") },
+                        ]}
+                        onChange={(e) => {
+                          if (e.value) budgetScope.set(e.value as BudgetScope);
+                        }}
+                      />
+                    </Field>
+                  </View>
+                </View>
+
+                <View style={{ ...row, justifyContent: "flex-end", gap: 8 }}>
+                  <ActionButton
+                    variant="ghost"
+                    size="sm"
+                    onPress={() => showAddBudget.set(false)}
+                  >
+                    {tr("取消", "Cancel")}
+                  </ActionButton>
+                  <ActionButton
+                    variant="default"
+                    size="sm"
+                    testID="budget-save-btn"
+                    loading={budgetBusy()}
+                    disabled={budgetBusy() || !budgetLabel().trim()}
+                    onPress={() => void saveBudgetPolicy()}
+                  >
+                    {tr("保存护栏", "Save Cap")}
+                  </ActionButton>
+                </View>
+              </View>
             </If>
           </View>
 

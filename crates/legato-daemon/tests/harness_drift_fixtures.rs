@@ -158,6 +158,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"cl_drift_1","
                             chosen_node_id: None,
                             decided_by: Some("user".to_owned()),
                             command_override: Some("ls -la build".to_owned()),
+                            exit_plan_action: None,
                         },
                         None,
                     )

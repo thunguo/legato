@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 28, "tables: {tables:?}");
+    assert_eq!(tables.len(), 36, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -20,11 +20,15 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "attention_messages",
             "attention_outbox",
             "blob_store",
+            "budget_incidents",
+            "budget_policies",
+            "budget_usage_ledger",
             "context_receipts",
             "custom_acp_harnesses",
             "discussion_rooms",
             "events",
             "mcp_audit_logs",
+            "mcp_tool_schemas",
             "memory_auto_settings",
             "memory_items",
             "memory_revisions",
@@ -32,16 +36,20 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "native_bindings",
             "node_artifacts",
             "patches",
+            "plan_comments",
             "projects",
             "review_comments",
             "room_messages",
             "run_nodes",
             "runs",
+            "session_goals",
             "snapshots",
+            "sub_runs",
             "thread_ledgers",
             "thread_message_queue",
             "threads",
             "workflow_defs",
+            "workflow_frozen_defs",
             "workspaces",
             "worktree_leases",
         ]
@@ -279,6 +287,7 @@ fn crud_fts_blob_dedup_attention_bus_and_event_replay() -> DbResult<()> {
             chosen_node_id: None,
             decided_by: Some("user".to_owned()),
             command_override: None,
+            exit_plan_action: None,
         },
         NoteDeliveryMode::None,
     )?;
@@ -299,6 +308,7 @@ fn crud_fts_blob_dedup_attention_bus_and_event_replay() -> DbResult<()> {
         chosen_node_id: None,
         decided_by: Some("user".to_owned()),
         command_override: None,
+        exit_plan_action: None,
     };
     let outbox_id = match store
         .begin_attention_resolve(&resolve_params, NoteDeliveryMode::InlineWithResponse)?
@@ -1278,5 +1288,148 @@ fn wave2_context_receipts_custom_acp_seen_and_queue_reorder() -> DbResult<()> {
     assert_eq!(updated.axis_state, Some(legato_protocol::AttentionAxisState::LimitReached));
     assert_eq!(updated.run_duration_ms, Some(15_400));
     assert_eq!(updated.tool_calls_count, Some(4));
+    Ok(())
+}
+
+#[test]
+fn wave3_budget_subruns_goals_schema_quarantine_and_rolling_backups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("legato.sqlite3");
+
+    // Re-open 5 times -> rolling backup ring keeps at most 3 pre-open backups.
+    let mut store = Store::open(&db_path)?;
+    for _ in 0..5 {
+        drop(store);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store = Store::open(&db_path)?;
+    }
+    let backups: Vec<_> = std::fs::read_dir(dir.path().join("backups"))?
+        .flatten()
+        .collect();
+    assert!(
+        !backups.is_empty() && backups.len() <= 3,
+        "rolling backup ring must retain 1..=3 snapshots, got {}",
+        backups.len()
+    );
+
+    let ws = store.create_workspace(
+        "W3",
+        "/tmp/legato-w3",
+        WorkspaceMode::Engineering,
+        IsolationMode::WorktreeCow,
+    )?;
+    let thread = store.create_thread(&ws.id, None, "Wave 3 Thread", WorkspaceMode::Engineering)?;
+    let run = store.create_run(
+        &thread.id,
+        RunShape::Single,
+        IsolationMode::WorktreeCow,
+        "Run W3",
+        Some("claude"),
+        None,
+    )?;
+
+    // 1. Two-tier budget policies + usage + override
+    let pol = store.upsert_budget_policy(&legato_protocol::BudgetUpsertParams {
+        id: None,
+        scope: legato_protocol::BudgetScope::Global,
+        scope_id: None,
+        label: "Monthly API Cap".to_owned(),
+        billing_kind: legato_protocol::BillingKind::MeteredApi,
+        monthly_limit_cents: 1000,
+        soft_warn_pct: 80,
+        hard_stop_pct: 100,
+        enabled: true,
+    })?;
+    store.record_budget_usage(
+        Some(&ws.id),
+        Some("prov_1"),
+        Some(&run.id),
+        legato_protocol::BillingKind::MeteredApi,
+        850,
+        12_000,
+    )?;
+    store.record_budget_usage(
+        Some(&ws.id),
+        None,
+        Some(&run.id),
+        legato_protocol::BillingKind::SubscriptionIncluded,
+        0,
+        45_000,
+    )?;
+    assert_eq!(
+        store.sum_monthly_metered_cents(legato_protocol::BudgetScope::Global, None)?,
+        850
+    );
+    assert_eq!(store.sum_monthly_subscription_tokens()?, 45_000);
+    let inc = store.record_budget_incident(
+        &pol.id,
+        Some(&run.id),
+        Some(&thread.id),
+        legato_protocol::BudgetSeverity::HardStop,
+        1050,
+        1000,
+    )?;
+    let overridden = store.override_budget_incident(&inc.id, 500)?;
+    assert!(overridden.is_some_and(|i| i.resolved && i.override_cents == 500));
+    assert!(store.list_active_budget_incidents()?.is_empty());
+
+    // 2. Sub-runs & plan comments & frozen workflow defs
+    let sub = legato_protocol::SubRunDelegateRecord {
+        id: "sub_1".to_owned(),
+        parent_run_id: run.id.clone(),
+        thread_id: thread.id.clone(),
+        agent_id: "codex".to_owned(),
+        model: Some("gpt-5.4".to_owned()),
+        mode: legato_protocol::SubRunDelegateMode::Review,
+        prompt: "Audit auth diff".to_owned(),
+        depth: 1,
+        permission_ceiling: legato_protocol::PermissionMode::ReadOnly,
+        status: legato_protocol::SubRunDelegateStatus::Running,
+        output_preview: "Inspecting...".to_owned(),
+        error: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    store.upsert_sub_run(&sub)?;
+    assert_eq!(store.list_sub_runs(Some(&run.id), None)?.len(), 1);
+    let cmt = store.add_plan_comment(&run.id, "plan", 12, "Slice 2", "Add rate-limit test")?;
+    assert_eq!(store.list_plan_comments(&run.id, None)?, vec![cmt]);
+    store.save_workflow_frozen_def(&run.id, "name: test\nnodes: []\n", "abcd1234")?;
+    assert_eq!(store.increment_workflow_rework(&run.id)?, 1);
+    store.set_workflow_borrowed_for_chat(&run.id, true, Some("implement"))?;
+    let frozen = store.get_workflow_frozen_def(&run.id)?;
+    assert!(frozen.is_some_and(|f| f.borrowed_for_chat && f.rework_count == 1));
+
+    // 3. Session Goals
+    let goal = store.upsert_session_goal(&legato_protocol::ThreadGoalSetParams {
+        thread_id: thread.id.clone(),
+        goal_md: "Make all auth tests pass".to_owned(),
+        max_turns: 6,
+        max_tokens: 100_000,
+        silence_check_secs: 45,
+    })?;
+    assert_eq!(goal.status, legato_protocol::SessionGoalStatus::Active);
+    assert_eq!(store.list_active_session_goals()?.len(), 1);
+    assert!(store.stop_session_goal(&thread.id)?);
+    assert!(store.list_active_session_goals()?.is_empty());
+
+    // 4. MCP tool schema-drift quarantine
+    let s1 = store.record_mcp_tool_schema(
+        "srv_gh",
+        "create_issue",
+        "hash_v1_abcdef012345",
+        legato_protocol::ToolRiskClass::Write,
+    )?;
+    assert!(!s1.quarantined);
+    let s2 = store.record_mcp_tool_schema(
+        "srv_gh",
+        "create_issue",
+        "hash_v2_999999999999",
+        legato_protocol::ToolRiskClass::Write,
+    )?;
+    assert!(s2.quarantined, "schema mutation must auto-quarantine tool");
+    let approved = store.approve_mcp_tool_quarantine("srv_gh", "create_issue")?;
+    assert!(approved.is_some_and(|a| !a.quarantined && a.approved_hash == "hash_v2_999999999999"));
     Ok(())
 }

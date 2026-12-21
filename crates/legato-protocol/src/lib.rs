@@ -13,7 +13,8 @@ pub use rpc::*;
 pub use ts_export::{TsExport, TsType, generate_typescript};
 pub use wire::{PROTOCOL_VERSION, RpcRequest, RpcResponse, WireFrame};
 pub use workflow::{
-    WorkflowDef, WorkflowIssue, WorkflowNode, WorkflowRetryPolicy, WorkflowValidation,
+    WorkflowDef, WorkflowIssue, WorkflowJoinPolicy, WorkflowNode, WorkflowRetryPolicy,
+    WorkflowRouteCondition, WorkflowValidation,
 };
 
 #[cfg(test)]

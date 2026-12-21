@@ -125,6 +125,44 @@ impl Default for McpToolPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRiskClass {
+    #[default]
+    Read,
+    Write,
+    Destructive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSurface {
+    #[default]
+    DesktopUi,
+    AgentMcp,
+    Cron,
+}
+
+/// Surface-aware invocation guard separating visibility (Profile) from execution policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct McpSurfacePolicy {
+    pub desktop_ui_allow_destructive: bool,
+    pub agent_mcp_allow_destructive: bool,
+    pub cron_allow_write: bool,
+    pub cron_allow_destructive: bool,
+}
+
+impl Default for McpSurfacePolicy {
+    fn default() -> Self {
+        Self {
+            desktop_ui_allow_destructive: true,
+            agent_mcp_allow_destructive: false,
+            cron_allow_write: false,
+            cron_allow_destructive: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct McpToolInfo {
     pub name: String,
@@ -137,6 +175,14 @@ pub struct McpToolInfo {
     pub enabled: bool,
     #[serde(default)]
     pub approval: McpApprovalPolicy,
+    #[serde(default)]
+    pub risk_class: ToolRiskClass,
+    #[serde(default)]
+    pub quarantined: bool,
+    #[serde(default)]
+    pub quarantine_reason: Option<String>,
+    #[serde(default)]
+    pub schema_hash: String,
 }
 
 fn default_empty_schema_json() -> String {
@@ -444,6 +490,8 @@ pub struct SkillView {
     pub sync_state: CapabilitySyncState,
     #[serde(default)]
     pub source_diverged: bool,
+    #[serde(default)]
+    pub symlink_health: Option<String>,
     #[serde(default)]
     pub validation_warnings: Vec<String>,
     pub created_at: i64,

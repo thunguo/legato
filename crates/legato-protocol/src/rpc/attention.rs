@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{
     AttentionDecisionAction, AttentionItem, AttentionLane, AttentionMessage, AttentionStatus,
+    ExitPlanAction,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
@@ -50,6 +51,8 @@ pub struct AttentionResolveParams {
     pub decided_by: Option<String>,
     #[serde(default)]
     pub command_override: Option<String>,
+    #[serde(default)]
+    pub exit_plan_action: Option<ExitPlanAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -118,4 +121,16 @@ pub struct AttentionRewriteCommandParams {
 pub struct AttentionRewriteCommandResult {
     pub rewritten_command: String,
     pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AttentionNotifyParams {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub blocking: bool,
 }

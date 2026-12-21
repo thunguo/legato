@@ -3,7 +3,10 @@ use std::process::ExitCode;
 
 use legato_client::{DaemonClient, default_socket_path, mcp_stdio};
 use legato_protocol::{
-    AgentListResult, DaemonStatus, ThreadListParams, ThreadListResult, generate_typescript,
+    AgentListResult, AttentionItem, AttentionNotifyParams, DaemonStatus, DoctorParams,
+    DoctorReport, RunWaitParams, RunWaitResult, ThreadListParams, ThreadListResult,
+    WorkspacePackParams, WorkspacePackResult, WorktreeListLeasesParams, WorktreeListLeasesResult,
+    generate_typescript,
 };
 
 #[tokio::main]
@@ -54,6 +57,11 @@ async fn main() -> ExitCode {
         "agents" => handle_agents(&socket_path).await,
         "threads" => handle_threads(&socket_path).await,
         "mcp" => handle_mcp(&socket_path, &positional[1..]).await,
+        "doctor" => handle_doctor(&socket_path).await,
+        "run" => handle_run_subcmd(&socket_path, &positional[1..]).await,
+        "notify" => handle_notify(&socket_path, &positional[1..]).await,
+        "pack" => handle_pack(&socket_path, &positional[1..]).await,
+        "worktree" => handle_worktree(&socket_path, &positional[1..]).await,
         "upgrade-stop" => handle_upgrade_stop(&socket_path).await,
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -73,6 +81,11 @@ fn print_help() {
            ping                             Verify protocol handshake with legatod\n\
            agents                           List discovered agent adapters\n\
            threads                          List active threads\n\
+           doctor                           Run daemon, harness & PATH shadow diagnostics\n\
+           run wait <RUN_ID> [--until M]    Block until a run finishes or needs approval\n\
+           notify [--blocking] <T> <BODY>   Send a notification or gate to Legato Inbox\n\
+           pack [PATH]                      Pack workspace files into Markdown context\n\
+           worktree list                    List active managed worktree leases\n\
            mcp                              Run Legato MCP Hub stdio relay\n\
            upgrade-stop                     Gracefully drain and stop daemon for upgrade\n\
            export-types [--check] [--out P] Generate or verify ui/generated/protocol.ts\n",
@@ -328,6 +341,215 @@ async fn handle_upgrade_stop(socket_path: &Path) -> ExitCode {
                 "accepted={} drained_runs={}",
                 res.accepted, res.drained_runs
             );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn handle_doctor(socket_path: &Path) -> ExitCode {
+    let client = match DaemonClient::connect(socket_path).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client
+        .call::<_, DoctorReport>("orchestration.doctor", &DoctorParams::default())
+        .await
+    {
+        Ok(report) => {
+            if let Ok(pretty) = serde_json::to_string_pretty(&report) {
+                println!("{pretty}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn handle_run_subcmd(socket_path: &Path, args: &[&str]) -> ExitCode {
+    if args.first().copied() != Some("wait") || args.len() < 2 {
+        eprintln!("usage: legato run wait <RUN_ID> [--until done|blocked] [--timeout-ms MS]");
+        return ExitCode::FAILURE;
+    }
+    let run_id = args[1].to_owned();
+    let mut until: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i] {
+            "--until" => {
+                if let Some(&v) = args.get(i + 1) {
+                    until = Some(v.to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--timeout-ms" => {
+                if let Some(&v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<u64>()
+                {
+                    timeout_ms = Some(n);
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let client = match DaemonClient::connect(socket_path).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client
+        .call::<_, RunWaitResult>(
+            "run.wait",
+            &RunWaitParams {
+                run_id,
+                until,
+                timeout_ms,
+            },
+        )
+        .await
+    {
+        Ok(res) => {
+            if let Ok(pretty) = serde_json::to_string_pretty(&res) {
+                println!("{pretty}");
+            }
+            if res.timed_out {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn handle_notify(socket_path: &Path, args: &[&str]) -> ExitCode {
+    let mut blocking = false;
+    let mut parts: Vec<&str> = Vec::new();
+    for &arg in args {
+        if arg == "--blocking" {
+            blocking = true;
+        } else {
+            parts.push(arg);
+        }
+    }
+    if parts.is_empty() {
+        eprintln!("usage: legato notify [--blocking] <TITLE> [BODY...]");
+        return ExitCode::FAILURE;
+    }
+    let title = parts[0].to_owned();
+    let body = if parts.len() > 1 {
+        parts[1..].join(" ")
+    } else {
+        title.clone()
+    };
+    let client = match DaemonClient::connect(socket_path).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client
+        .call::<_, AttentionItem>(
+            "attention.notify",
+            &AttentionNotifyParams {
+                title,
+                body,
+                workspace_id: None,
+                thread_id: None,
+                blocking,
+            },
+        )
+        .await
+    {
+        Ok(item) => {
+            println!("notified: {} ({:?})", item.id, item.kind);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn handle_pack(socket_path: &Path, args: &[&str]) -> ExitCode {
+    let root_path = args
+        .first()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .map(|p| p.display().to_string());
+    let client = match DaemonClient::connect(socket_path).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client
+        .call::<_, WorkspacePackResult>(
+            "workspace.pack",
+            &WorkspacePackParams {
+                workspace_id: None,
+                root_path,
+                max_bytes: None,
+            },
+        )
+        .await
+    {
+        Ok(res) => {
+            println!("{}", res.packed_markdown);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn handle_worktree(socket_path: &Path, args: &[&str]) -> ExitCode {
+    if args.first().copied() != Some("list") {
+        eprintln!("usage: legato worktree list");
+        return ExitCode::FAILURE;
+    }
+    let client = match DaemonClient::connect(socket_path).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client
+        .call::<_, WorktreeListLeasesResult>(
+            "worktree.list_leases",
+            &WorktreeListLeasesParams::default(),
+        )
+        .await
+    {
+        Ok(res) => {
+            if let Ok(pretty) = serde_json::to_string_pretty(&res.leases) {
+                println!("{pretty}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

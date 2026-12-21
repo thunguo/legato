@@ -148,6 +148,7 @@ async fn resolve_next_attention(
                         chosen_node_id: None,
                         decided_by: None,
                         command_override: None,
+                        exit_plan_action: None,
                     },
                     None,
                 )

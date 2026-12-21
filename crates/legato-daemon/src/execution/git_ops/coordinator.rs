@@ -349,29 +349,27 @@ mod tests {
         run_git(&repo, &["add", "."])?;
         run_git(&repo, &["commit", "-q", "-m", "init"])?;
 
-        let a = read_git_object(&repo, "HEAD:hello.txt").ok_or("missing hello.txt")?;
-        let b = read_git_object(&repo, "HEAD:nested.txt").ok_or("missing nested.txt")?;
-        let missing = read_git_object(&repo, "HEAD:does_not_exist.txt");
+        // Verify a single persistent `git cat-file --batch` reader serves all 3 reads without respawning
+        // (isolated from concurrent daemon teardown tests clearing the global pool).
+        let mut reader = BatchReaderProcess::spawn(&repo)?;
+        let a = reader
+            .read_object("HEAD:hello.txt")?
+            .ok_or("missing hello.txt")?;
+        let b = reader
+            .read_object("HEAD:nested.txt")?
+            .ok_or("missing nested.txt")?;
+        let missing = reader.read_object("HEAD:does_not_exist.txt")?;
 
         assert_eq!(a, b"world\n");
         assert_eq!(b, b"rust-2024\n");
         assert!(missing.is_none());
-
-        // Verify the exact same cached reader served all 3 requests without respawning.
-        let key = canonical_repo_key(&repo);
-        let served = {
-            let pool = batch_reader_pool()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let proc = pool.get(&key).ok_or("expected cached batch reader")?;
-            let guard = proc.lock().unwrap_or_else(|p| p.into_inner());
-            guard.reads_served
-        };
         assert!(
-            served >= 3,
-            "expected persistent process to serve >=3 reads, got {served}"
+            reader.reads_served >= 3,
+            "expected persistent process to serve >=3 reads, got {}",
+            reader.reads_served
         );
-        shutdown_git_batch_readers();
+        // Also verify the pooled convenience entrypoint returns identical content.
+        assert_eq!(read_git_object(&repo, "HEAD:hello.txt").as_deref(), Some(&b"world\n"[..]));
         Ok(())
     }
 

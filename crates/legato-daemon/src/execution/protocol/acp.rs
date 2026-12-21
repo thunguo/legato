@@ -932,7 +932,7 @@ async fn configure_session_and_prompt(
         let desired_candidates: &[&str] = match perm_mode {
             PermissionMode::ReadOnly => &["plan"],
             PermissionMode::Auto => &["auto", "accept-edits", "yolo"],
-            PermissionMode::Ask => &["default"],
+            PermissionMode::Ask | PermissionMode::Smart => &["default"],
         };
         let current = session_result
             .pointer("/modes/currentModeId")
@@ -1713,7 +1713,31 @@ async fn handle_acp_permission(
         None
     };
 
-    if perm_mode == PermissionMode::Auto {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let tc_title = tool_call
+        .get("title")
+        .or_else(|| tool_call.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("执行工具操作");
+    let tc_kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let tc_cmd = tool_call
+        .pointer("/rawInput/command")
+        .or_else(|| tool_call.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or(tc_title);
+    let tc_path = tool_call
+        .pointer("/rawInput/path")
+        .or_else(|| tool_call.pointer("/rawInput/file_path"))
+        .and_then(Value::as_str);
+    let is_plan_exit = tc_title.to_lowercase().contains("exit_plan")
+        || tc_title.to_lowercase().contains("exitplan");
+    let risk_eval =
+        crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(None, tc_cmd, tc_path);
+
+    if crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, is_plan_exit) {
         let outcome = match pick_option(&["allow_once", "allow_always"]) {
             Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
             None => json!({ "outcome": "cancelled" }),
@@ -1735,17 +1759,6 @@ async fn handle_acp_permission(
         )
         .await;
     }
-
-    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-    let tc_title = tool_call
-        .get("title")
-        .or_else(|| tool_call.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("执行工具操作");
-    let tc_kind = tool_call
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("tool");
 
     let mut ui_options = Vec::new();
     for o in &raw_opts {

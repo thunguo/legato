@@ -1,10 +1,14 @@
-import { Button as ActionButton } from "nsh-longbridge";
+import { Button as ActionButton, Input } from "nsh-longbridge";
 import { View, Text, Scroll, computed, effect, linkedSignal, signal } from "nsh";
 import type {
   ContextReceiptDetail,
   DiscussionRoom,
   MemoryPreviewInjectionResult,
+  PermissionMode,
   Run,
+  SessionGoalConfig,
+  SubRunDelegateMode,
+  SubRunDelegateRecord,
   ThreadLedger,
   WorktreeLeaseRecord,
 } from "./generated/protocol.ts";
@@ -21,15 +25,79 @@ import {
   v2MemoryPreviewInjection,
   v2PatchesForRun,
   v2RunNodesForRun,
+  v2RunSubrunCancel,
+  v2RunSubruns,
+  v2RunSubrunSteer,
   v2RunsForThread,
+  v2SessionGoalForThread,
   v2SessionNumForThread,
+  v2SubrunsForThread,
   v2ThreadContextReceipt,
+  v2ThreadGoalGet,
+  v2ThreadGoalSet,
+  v2ThreadGoalStop,
   v2ThreadLedgerGet,
   v2ThreadSummarizeContinue,
   v2ThreadUuidForSession,
   v2WorkspaceForPath,
   v2WorktreeLeasesForThread,
 } from "./v2Bridge";
+
+function subrunModeLabel(mode: SubRunDelegateMode): string {
+  switch (mode) {
+    case "review":
+      return tr("审查", "Review");
+    case "plan":
+      return tr("规划", "Plan");
+    default:
+      return tr("委派", "Delegate");
+  }
+}
+
+function ceilingLabel(mode: PermissionMode): string {
+  switch (mode) {
+    case "read_only":
+      return tr("只读", "Read");
+    case "smart":
+      return tr("智能风控", "Smart");
+    case "auto":
+      return tr("自动", "Auto");
+    default:
+      return tr("询问", "Ask");
+  }
+}
+
+function subrunStatusLabel(status: SubRunDelegateRecord["status"]): string {
+  switch (status) {
+    case "running":
+      return tr("运行中", "Running");
+    case "queued":
+      return tr("排队中", "Queued");
+    case "waiting_user":
+      return tr("待确认", "Waiting");
+    case "succeeded":
+      return tr("已完成", "Done");
+    case "failed":
+      return tr("失败", "Failed");
+    case "cancelled":
+      return tr("已取消", "Cancelled");
+  }
+}
+
+function goalStatusLabel(status: SessionGoalConfig["status"]): string {
+  switch (status) {
+    case "active":
+      return tr("自主推进中", "Active");
+    case "done":
+      return tr("已达成", "Completed");
+    case "blocked":
+      return tr("需要介入", "Blocked");
+    case "paused":
+      return tr("已暂停", "Paused");
+    case "cancelled":
+      return tr("已停止", "Stopped");
+  }
+}
 
 function openAnchor(c: Client, path: string, line?: number | null) {
   const root = c.cwd();
@@ -65,6 +133,16 @@ export function SessionOverviewPanel(p: { c: Client }) {
     c.flowRevision();
     const tid = threadUuid();
     return tid ? v2WorktreeLeasesForThread(tid) : [];
+  });
+  const subruns = computed<SubRunDelegateRecord[]>(() => {
+    c.flowRevision();
+    const tid = threadUuid();
+    return tid ? v2SubrunsForThread(tid) : [];
+  });
+  const sessionGoal = computed<SessionGoalConfig | null>(() => {
+    c.flowRevision();
+    const tid = threadUuid();
+    return tid ? v2SessionGoalForThread(tid) : null;
   });
 
   const compareRuns = computed(() => runs().filter((r) => r.shape === "compare"));
@@ -111,6 +189,78 @@ export function SessionOverviewPanel(p: { c: Client }) {
   const contextReceipt = signal<ContextReceiptDetail | null>(null);
   const receiptBusy = signal(false);
   const summarizeBusy = signal(false);
+  const showGoalForm = signal(false);
+  const goalDraft = signal("");
+  const goalMaxTurns = signal("6");
+  const goalBusy = signal(false);
+  const steerTargetId = signal("");
+  const steerDraft = signal("");
+  const subrunBusyId = signal("");
+
+  async function saveSessionGoal() {
+    const tid = threadUuid();
+    const textVal = goalDraft().trim();
+    if (!tid || !textVal || goalBusy()) return;
+    goalBusy.set(true);
+    try {
+      const parsedTurns = Math.max(1, Math.min(50, Number.parseInt(goalMaxTurns().trim() || "6", 10) || 6));
+      await v2ThreadGoalSet({
+        thread_id: tid,
+        goal_md: textVal,
+        max_turns: parsedTurns,
+      });
+      goalDraft.set("");
+      showGoalForm.set(false);
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      goalBusy.set(false);
+    }
+  }
+
+  async function stopSessionGoal() {
+    const tid = threadUuid();
+    if (!tid || goalBusy()) return;
+    goalBusy.set(true);
+    try {
+      await v2ThreadGoalStop(tid);
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      goalBusy.set(false);
+    }
+  }
+
+  async function sendSubrunSteer(subrunId: string) {
+    const instruction = steerDraft().trim();
+    if (!instruction || subrunBusyId()) return;
+    subrunBusyId.set(subrunId);
+    try {
+      await v2RunSubrunSteer({ subrun_id: subrunId, prompt: instruction });
+      steerDraft.set("");
+      steerTargetId.set("");
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      subrunBusyId.set("");
+    }
+  }
+
+  async function cancelSubrun(subrunId: string) {
+    if (subrunBusyId()) return;
+    subrunBusyId.set(subrunId);
+    try {
+      await v2RunSubrunCancel({ subrun_id: subrunId });
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      subrunBusyId.set("");
+    }
+  }
 
   async function loadContextReceipt() {
     const tid = threadUuid();
@@ -172,6 +322,12 @@ export function SessionOverviewPanel(p: { c: Client }) {
       void v2ThreadLedgerGet(tid)
         .then(() => c.flowRevision.update((n) => n + 1))
         .catch(() => {});
+      void v2RunSubruns({ thread_id: tid })
+        .then(() => c.flowRevision.update((n) => n + 1))
+        .catch(() => {});
+      void v2ThreadGoalGet(tid)
+        .then(() => c.flowRevision.update((n) => n + 1))
+        .catch(() => {});
       void loadInjectionPreview();
       void loadContextReceipt();
     });
@@ -186,6 +342,8 @@ export function SessionOverviewPanel(p: { c: Client }) {
   const hasContent = computed(
     () =>
       !!goalText() ||
+      !!sessionGoal() ||
+      subruns().length > 0 ||
       rooms().length > 0 ||
       compareRuns().length > 0 ||
       workflowRuns().length > 0 ||
@@ -241,6 +399,277 @@ export function SessionOverviewPanel(p: { c: Client }) {
             {goalText()}
           </Text>
         </View>
+
+        {/* 1b. Session Goal Patrol & Bounded Autonomy */}
+        <View
+          testID="session-goal-section"
+          style={{
+            gap: 8,
+            paddingTop: 14,
+            borderTopWidth: 1,
+            borderColor: t().line,
+          }}
+        >
+          <View style={{ ...row, gap: 8, alignItems: "center" }}>
+            <Text style={muted(11.5, 600)}>{tr("自主推进目标", "SESSION GOAL")}</Text>
+            <View style={{ flex: 1 }} />
+            <If when={sessionGoal() && sessionGoal()!.status === "active"}>
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                testID="session-goal-stop-btn"
+                disabled={goalBusy()}
+                onPress={() => void stopSessionGoal()}
+                style={[actionLayout.row, { ...row, gap: 4, height: 24, paddingHorizontal: 6 }]}
+              >
+                <Text style={text(11.5, 520, t().danger)}>{tr("停止目标", "Stop Goal")}</Text>
+              </ActionButton>
+            </If>
+            <If when={!sessionGoal() || sessionGoal()!.status !== "active"}>
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                testID="session-goal-open-btn"
+                onPress={() => showGoalForm.set(!showGoalForm())}
+                style={[actionLayout.row, { ...row, gap: 4, height: 24, paddingHorizontal: 6 }]}
+              >
+                <Icon name={showGoalForm() ? "chevron_down" : "plus"} size={11.5} color={t().primary} />
+                <Text style={text(11.5, 520, t().primary)}>
+                  {showGoalForm() ? tr("收起", "Close") : tr("设定目标", "Set Goal")}
+                </Text>
+              </ActionButton>
+            </If>
+          </View>
+
+          <If when={sessionGoal()}>
+            {(g) => (
+              <View style={{ gap: 5 }}>
+                <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: radii.round,
+                      backgroundColor:
+                        g().status === "active"
+                          ? t().primary
+                          : g().status === "done"
+                            ? t().success
+                            : g().status === "blocked"
+                              ? t().warning
+                              : t().muted,
+                    }}
+                  />
+                  <Text
+                    style={text(
+                      12,
+                      560,
+                      g().status === "active"
+                        ? t().primary
+                        : g().status === "done"
+                          ? t().success
+                          : g().status === "blocked"
+                            ? t().warning
+                            : t().muted,
+                    )}
+                  >
+                    {goalStatusLabel(g().status)}
+                  </Text>
+                  <Text style={{ ...muted(11.5), ...tabular }}>
+                    {tr(
+                      `轮次 ${g().turns_used}/${g().max_turns} · 静默巡检 ${g().silence_check_secs}s`,
+                      `Turns ${g().turns_used}/${g().max_turns} · Check ${g().silence_check_secs}s`,
+                    )}
+                  </Text>
+                </View>
+                <Text style={{ ...text(12.5, 480, t().ink), lineHeight: 19 }}>
+                  {g().goal_md}
+                </Text>
+                <If when={g().last_verdict}>
+                  <Text style={{ ...muted(11.5), lineHeight: 17 }}>
+                    {tr("最近巡检：", "Last verdict: ")}
+                    {g().last_verdict!}
+                  </Text>
+                </If>
+              </View>
+            )}
+          </If>
+
+          <If when={showGoalForm()}>
+            <View style={{ gap: 8, paddingTop: 4 }}>
+              <Input
+                size="md"
+                testID="session-goal-input"
+                accessibilityLabel={tr("目标描述", "Session goal")}
+                placeholder={tr("例如：跑通全量集成测试并修复所有回归", "e.g. Pass full integration suite and fix regressions")}
+                value={goalDraft()}
+                onChange={({ value }) => goalDraft.set(value)}
+                onSubmit={() => void saveSessionGoal()}
+              />
+              <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                <Text style={muted(12)}>{tr("最大自主轮次", "Max turns")}</Text>
+                <View style={{ width: 68 }}>
+                  <Input
+                    size="md"
+                    testID="session-goal-max-turns"
+                    accessibilityLabel={tr("最大轮次", "Max turns")}
+                    value={goalMaxTurns()}
+                    onChange={({ value }) => goalMaxTurns.set(value)}
+                  />
+                </View>
+                <View style={{ flex: 1 }} />
+                <ActionButton
+                  variant="default"
+                  size="sm"
+                  testID="session-goal-save-btn"
+                  disabled={goalBusy() || !goalDraft().trim()}
+                  loading={goalBusy()}
+                  onPress={() => void saveSessionGoal()}
+                >
+                  {tr("开启巡检", "Start Goal")}
+                </ActionButton>
+              </View>
+            </View>
+          </If>
+        </View>
+
+        {/* 1c. Live Sub-Agent Roster (Cross-Harness Delegation with Monotonic Permission Attenuation) */}
+        <If when={subruns().length > 0}>
+          <View
+            testID="subagent-roster-section"
+            style={{
+              gap: 8,
+              paddingTop: 14,
+              borderTopWidth: 1,
+              borderColor: t().line,
+            }}
+          >
+            <View style={{ ...row, gap: 8, alignItems: "center" }}>
+              <Text style={muted(11.5, 600)}>
+                {tr(`并行子代理 (${subruns().length})`, `SUB-AGENTS (${subruns().length})`)}
+              </Text>
+              <View style={{ flex: 1 }} />
+              <Text style={muted(11)}>
+                {tr("权限单调收紧 · 独立引导/取消", "Attenuated · Steer or cancel individually")}
+              </Text>
+            </View>
+            <View style={{ borderTopWidth: 1, borderColor: t().line }}>
+              <Each of={subruns()} key={(sr) => sr.id}>
+                {(sr) => {
+                  const active = () => sr().status === "running" || sr().status === "queued";
+                  const steering = () => steerTargetId() === sr().id;
+                  return (
+                    <View
+                      testID={"subrun-row-" + sr().id}
+                      style={{
+                        gap: 6,
+                        paddingVertical: 10,
+                        borderBottomWidth: 1,
+                        borderColor: t().line,
+                      }}
+                    >
+                      <View style={{ ...row, gap: 7, alignItems: "center" }}>
+                        <AgentMark id={sr().agent_id} size={15} />
+                        <Text style={{ ...text(12.5, 560, t().ink), flex: 1, numberOfLines: 1 }}>
+                          {nameOf(sr().agent_id)}
+                        </Text>
+                        <Text style={muted(11)}>
+                          {subrunModeLabel(sr().mode)} · L{sr().depth} · {ceilingLabel(sr().permission_ceiling)}
+                        </Text>
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: radii.round,
+                            backgroundColor:
+                              sr().status === "running"
+                                ? t().primary
+                                : sr().status === "succeeded"
+                                  ? t().success
+                                  : sr().status === "failed"
+                                    ? t().danger
+                                    : t().muted,
+                          }}
+                        />
+                        <Text
+                          style={text(
+                            11.5,
+                            520,
+                            sr().status === "running"
+                              ? t().primary
+                              : sr().status === "succeeded"
+                                ? t().success
+                                : sr().status === "failed"
+                                  ? t().danger
+                                  : t().muted,
+                          )}
+                        >
+                          {subrunStatusLabel(sr().status)}
+                        </Text>
+                      </View>
+                      <Text style={{ ...muted(12), lineHeight: 17, numberOfLines: 2 }}>
+                        {sr().output_preview.trim() || sr().prompt}
+                      </Text>
+                      <If when={active()}>
+                        <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            testID={"subrun-steer-toggle-" + sr().id}
+                            onPress={() => {
+                              steerTargetId.set(steering() ? "" : sr().id);
+                              steerDraft.set("");
+                            }}
+                            style={[actionLayout.row, { ...row, gap: 4, height: 24, paddingHorizontal: 6 }]}
+                          >
+                            <Icon name="corner_down_right" size={11.5} color={t().primary} />
+                            <Text style={text(11.5, 520, t().primary)}>
+                              {steering() ? tr("取消引导", "Close") : tr("定向引导", "Steer")}
+                            </Text>
+                          </ActionButton>
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            testID={"subrun-cancel-" + sr().id}
+                            disabled={subrunBusyId() === sr().id}
+                            onPress={() => void cancelSubrun(sr().id)}
+                            style={[actionLayout.row, { ...row, gap: 4, height: 24, paddingHorizontal: 6 }]}
+                          >
+                            <Text style={text(11.5, 500, t().danger)}>{tr("终止子代理", "Cancel")}</Text>
+                          </ActionButton>
+                        </View>
+                      </If>
+                      <If when={steering()}>
+                        <View style={{ ...row, gap: 6, alignItems: "center", paddingTop: 2 }}>
+                          <View style={{ flex: 1 }}>
+                            <Input
+                              size="md"
+                              testID={"subrun-steer-input-" + sr().id}
+                              accessibilityLabel={tr("引导子代理", "Steer sub-agent")}
+                              placeholder={tr("输入定向纠偏指令…", "Send steering guidance…")}
+                              value={steerDraft()}
+                              onChange={({ value }) => steerDraft.set(value)}
+                              onSubmit={() => void sendSubrunSteer(sr().id)}
+                            />
+                          </View>
+                          <ActionButton
+                            variant="default"
+                            size="sm"
+                            testID={"subrun-steer-send-" + sr().id}
+                            disabled={subrunBusyId() === sr().id || !steerDraft().trim()}
+                            onPress={() => void sendSubrunSteer(sr().id)}
+                          >
+                            {tr("发送", "Send")}
+                          </ActionButton>
+                        </View>
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+        </If>
 
         {/* 2. Settled Decisions & Constraints / Pitfalls */}
         <If

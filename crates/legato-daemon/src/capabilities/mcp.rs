@@ -73,6 +73,9 @@ pub(super) struct RunMcpSession {
     pub(super) active_hub_server_ids: Vec<String>,
     pub(super) active_skills: Vec<ActiveRunSkill>,
     pub(super) allow_similar_tools: ToolGrantSet,
+    pub(super) permission_mode: legato_protocol::PermissionMode,
+    pub(super) action_surface: legato_protocol::ActionSurface,
+    pub(super) subrun_depth: u8,
 }
 
 /// Central Legato MCP Capability Hub inside `legatod`.
@@ -98,6 +101,8 @@ pub struct McpHub {
     pub(super) instances: Mutex<HashMap<InstanceKey, Arc<McpUpstreamClient>>>,
     pub(super) snapshots: RwLock<HashMap<String, McpServerRuntimeSnapshot>>,
     pub(super) run_sessions: RwLock<HashMap<String, RunMcpSession>>,
+    pub(super) delegate_bridge: std::sync::OnceLock<std::sync::Weak<dyn crate::infra::SubRunDelegateBridge>>,
+    pub(super) surface_policy: RwLock<legato_protocol::McpSurfacePolicy>,
 }
 
 impl std::fmt::Debug for McpHub {
@@ -137,7 +142,62 @@ impl McpHub {
             instances: Mutex::new(HashMap::new()),
             snapshots: RwLock::new(HashMap::new()),
             run_sessions: RwLock::new(HashMap::new()),
+            delegate_bridge: std::sync::OnceLock::new(),
+            surface_policy: RwLock::new(legato_protocol::McpSurfacePolicy::default()),
         }))
+    }
+
+    /// Attach the L1 `SubRunDelegateBridge` as a `Weak` reference from L4 composition root
+    /// so `McpHub` exposes `legato_delegate` with zero L3->L1 import or `Arc` cycle.
+    pub fn attach_delegate_bridge(
+        &self,
+        bridge: std::sync::Weak<dyn crate::infra::SubRunDelegateBridge>,
+    ) {
+        let _ = self.delegate_bridge.set(bridge);
+    }
+
+    pub async fn surface_policy(&self) -> legato_protocol::McpSurfacePolicy {
+        self.surface_policy.read().await.clone()
+    }
+
+    pub async fn set_surface_policy(
+        &self,
+        policy: legato_protocol::McpSurfacePolicy,
+    ) -> legato_protocol::McpSurfacePolicy {
+        *self.surface_policy.write().await = policy.clone();
+        policy
+    }
+
+    /// Approve a schema-drifted MCP tool so it leaves quarantine and can be invoked again.
+    pub async fn approve_tool_quarantine(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Result<McpServerView, RpcError> {
+        let rec = self.config_store.get_record(server_id).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("MCP server '{server_id}' not found"),
+            )
+        })?;
+        self.db
+            .approve_mcp_tool_quarantine(server_id, tool_name)
+            .map_err(|e| RpcError::new(ErrorCode::DatabaseError, e.to_string()))?;
+
+        // Update in-memory snapshot immediately so UI reflects cleared quarantine.
+        if let Some(snap) = self.snapshots.write().await.get_mut(server_id) {
+            for tool in &mut snap.tools {
+                if tool.name == tool_name {
+                    tool.quarantined = false;
+                    tool.quarantine_reason = None;
+                }
+            }
+        }
+        let view = self.view_for_record(&rec).await;
+        self.attention
+            .publisher()
+            .emit(PushEvent::McpStateChanged(view.clone()));
+        Ok(view)
     }
 
     #[must_use]
@@ -679,7 +739,11 @@ pub(crate) fn expand_env_indirection(raw: &str) -> String {
     out
 }
 
-pub(super) fn parse_tool_infos(rec: &McpServerRecord, raw: &[Value]) -> Vec<McpToolInfo> {
+pub(super) fn parse_tool_infos(
+    db: &Store,
+    rec: &McpServerRecord,
+    raw: &[Value],
+) -> Vec<McpToolInfo> {
     raw.iter()
         .filter_map(|t| {
             let name = t.get("name").and_then(Value::as_str)?.to_owned();
@@ -692,6 +756,17 @@ pub(super) fn parse_tool_infos(rec: &McpServerRecord, raw: &[Value]) -> Vec<McpT
                 .get("inputSchema")
                 .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "{}".to_owned()))
                 .unwrap_or_else(|| "{}".to_owned());
+            let risk_class =
+                crate::infra::classify_mcp_tool_risk(&name, &description, &input_schema_json);
+            let schema_hash = crate::infra::canonical_mcp_tool_schema_hash(
+                &name,
+                &description,
+                &input_schema_json,
+            );
+            let (quarantined, quarantine_reason) = db
+                .record_mcp_tool_schema(&rec.id, &name, &schema_hash, risk_class)
+                .map(|r| (r.quarantined, r.quarantine_reason))
+                .unwrap_or((false, None));
             let policy = rec.tool_policies.get(&name);
             Some(McpToolInfo {
                 namespaced_name: format!("{}__{name}", rec.slug),
@@ -700,6 +775,10 @@ pub(super) fn parse_tool_infos(rec: &McpServerRecord, raw: &[Value]) -> Vec<McpT
                 input_schema_json,
                 enabled: policy.is_none_or(|p| p.enabled),
                 approval: policy.map_or(rec.default_tool_approval, |p| p.approval),
+                risk_class,
+                quarantined,
+                quarantine_reason,
+                schema_hash,
             })
         })
         .collect()

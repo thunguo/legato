@@ -37,6 +37,9 @@ fn workflow_detects_cycles_and_missing_deps() {
         name: "Cyclic".to_owned(),
         description: String::new(),
         isolation: IsolationMode::DirectSnapshot,
+        clean_session_per_step: false,
+        defer_worktree_until_write: false,
+        frozen_fingerprint: None,
         nodes: vec![
             WorkflowNode {
                 id: "a".to_owned(),
@@ -50,6 +53,10 @@ fn workflow_detects_cycles_and_missing_deps() {
                 gate_prompt: None,
                 participants: Vec::new(),
                 on_fail: None,
+                join_policy: WorkflowJoinPolicy::AllSuccess,
+                routes: Vec::new(),
+                max_reworks: None,
+                read_only: false,
             },
             WorkflowNode {
                 id: "b".to_owned(),
@@ -63,6 +70,10 @@ fn workflow_detects_cycles_and_missing_deps() {
                 gate_prompt: None,
                 participants: Vec::new(),
                 on_fail: None,
+                join_policy: WorkflowJoinPolicy::AllSuccess,
+                routes: Vec::new(),
+                max_reworks: None,
+                read_only: false,
             },
         ],
     };
@@ -73,6 +84,32 @@ fn workflow_detects_cycles_and_missing_deps() {
             .issues
             .iter()
             .any(|i| i.code == ErrorCode::WorkflowCycleDetected)
+    );
+}
+
+#[test]
+fn permission_mode_monotonic_attenuation_and_rpi_template() {
+    assert_eq!(
+        PermissionMode::ReadOnly.attenuate(PermissionMode::Auto),
+        PermissionMode::ReadOnly
+    );
+    assert_eq!(
+        PermissionMode::Ask.attenuate(PermissionMode::Smart),
+        PermissionMode::Ask
+    );
+    assert_eq!(
+        PermissionMode::Auto.attenuate(PermissionMode::Smart),
+        PermissionMode::Smart
+    );
+
+    let rpi = WorkflowDef::rpi_template("Harden auth token checks");
+    let validation = rpi.validate();
+    assert!(validation.valid, "RPI template must validate cleanly");
+    assert!(rpi.clean_session_per_step);
+    assert!(rpi.defer_worktree_until_write);
+    assert_eq!(
+        rpi.frozen_fingerprint.as_deref(),
+        Some(rpi.compute_fingerprint().as_str())
     );
 }
 

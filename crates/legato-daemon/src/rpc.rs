@@ -45,12 +45,16 @@ async fn dispatch_inner(
             thread::handle(state, method, params).await
         }
         "run" | "workflow" | "discussion" => run::handle(state, method, params).await,
-        "patch" | "git" => patch_git::handle(state, method, params).await,
+        "patch" | "git" | "worktree" => patch_git::handle(state, method, params).await,
         "attention" => attention::handle(state, method, params).await,
         "rule" | "memory" | "intent" => memory::handle(state, method, params).await,
-        "agent" | "gateway" | "auto_routing" | "provider" | "routing" | "setup_pty" => {
-            orchestration::handle(state, method, params).await
-        }
+        "agent"
+        | "gateway"
+        | "auto_routing"
+        | "provider"
+        | "routing"
+        | "setup_pty"
+        | "orchestration" => orchestration::handle(state, method, params).await,
         "mcp" | "skill" | "capability" => capabilities::handle(state, method, params).await,
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

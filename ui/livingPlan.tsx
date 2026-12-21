@@ -1,10 +1,11 @@
 import { Button as ActionButton, Input, Spinner, Textarea } from "nsh-longbridge";
-import { View, Text, Scroll, signal, linkedSignal, computed } from "nsh";
+import { View, Text, Scroll, signal, linkedSignal, computed, effect } from "nsh";
 import { TextView } from "nsh/base";
 import type {
   LivingPlanDraft,
   LivingPlanStep,
   NodeArtifact,
+  PlanInlineComment,
   RunNode,
 } from "./generated/protocol.ts";
 import { actionLayout, markdownOptions, markdownStyles, radii } from "./design";
@@ -15,10 +16,16 @@ import { nameOf, type Client } from "./client";
 import {
   v2EnsureThread,
   v2NodeArtifactsForRun,
+  v2RunDagBorrow,
+  v2RunDagResumeAfterChat,
+  v2RunDagRework,
   v2RunNodesForRun,
+  v2RunPlanCommentAdd,
+  v2RunPlanCommentsList,
   v2RunStart,
   v2ThreadUuidForSession,
   v2WorkflowResumeFromNode,
+  v2WorkflowRpiTemplate,
 } from "./v2Bridge";
 
 function kindText(kind: LivingPlanStep["kind"]): string {
@@ -162,6 +169,20 @@ export function LivingPlanCard(p: { c: Client }) {
       }));
     const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
     c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
+  }
+
+  async function loadRpiTemplate() {
+    const cur = plan();
+    if (!cur || starting()) return;
+    try {
+      const res = await v2WorkflowRpiTemplate(cur.title);
+      const parsed = parseYamlIntoPlan(res.yaml_source, cur);
+      if (parsed) {
+        c.activeLivingPlan.set(parsed);
+      }
+    } catch (e) {
+      c.error.set((e as Error).message);
+    }
   }
 
   async function confirmAndStart() {
@@ -404,6 +425,18 @@ export function LivingPlanCard(p: { c: Client }) {
                 {tr("添加步骤", "Add Step")}
               </Text>
             </ActionButton>
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              testID="living-plan-rpi-btn"
+              onPress={() => void loadRpiTemplate()}
+              style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+            >
+              <Icon name="sparkles" size={12} color={t().muted} />
+              <Text style={muted(12, 500)}>
+                {tr("RPI 三段模板", "RPI Template")}
+              </Text>
+            </ActionButton>
             <Text style={{ ...muted(11.5), flex: 1, minWidth: 140 }}>
               {tr(
                 "点击步骤名或执行者可原地编辑",
@@ -563,6 +596,10 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
   const { c } = p;
   const resuming = signal(false);
   const msg = signal("");
+  const borrowedPath = signal("");
+  const planComments = signal<PlanInlineComment[]>([]);
+  const commentDraft = signal("");
+  const commentBusy = signal(false);
 
   const nodes = computed<RunNode[]>(() => {
     c.flowRevision();
@@ -583,6 +620,101 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
   const selectedArtifacts = computed(() =>
     artifacts().filter((a) => a.node_key === selectedKey()),
   );
+
+  effect(() => {
+    const node = selectedNode();
+    if (!node) return;
+    queueMicrotask(() => {
+      void v2RunPlanCommentsList({ run_id: p.runId, node_id: node.id })
+        .then((list) => planComments.set(list))
+        .catch(() => {});
+    });
+  });
+
+  async function reworkNode(nodeKey: string) {
+    if (!nodeKey || resuming()) return;
+    resuming.set(true);
+    msg.set("");
+    try {
+      await v2RunDagRework({
+        run_id: p.runId,
+        target_node_key: nodeKey,
+        rollback_workspace: true,
+      });
+      msg.set(
+        tr(
+          `已回滚快照并退回「${nodeKey}」返工（附带全部行内评注）`,
+          `Rolled back snapshot and reworking '${nodeKey}' with inline comments`,
+        ),
+      );
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      resuming.set(false);
+    }
+  }
+
+  async function borrowForChat(nodeKey: string) {
+    if (resuming()) return;
+    resuming.set(true);
+    msg.set("");
+    try {
+      const res = await v2RunDagBorrow({ run_id: p.runId, node_key: nodeKey });
+      borrowedPath.set(res.worktree_path || "active");
+      msg.set(
+        tr(
+          "已借用工作区进入对话交互排查；完成后可一键续跑 DAG。",
+          "Borrowed worktree for interactive chat; click Resume DAG when ready.",
+        ),
+      );
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      resuming.set(false);
+    }
+  }
+
+  async function resumeAfterChat(nodeKey: string) {
+    if (!nodeKey || resuming()) return;
+    resuming.set(true);
+    msg.set("");
+    try {
+      await v2RunDagResumeAfterChat({ run_id: p.runId, from_node_key: nodeKey });
+      borrowedPath.set("");
+      msg.set(
+        tr(
+          `已归还工作区并从「${nodeKey}」继续编排`,
+          `Returned worktree and resumed DAG from '${nodeKey}'`,
+        ),
+      );
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      resuming.set(false);
+    }
+  }
+
+  async function addInlineComment(nodeId: string) {
+    const body = commentDraft().trim();
+    if (!body || commentBusy()) return;
+    commentBusy.set(true);
+    try {
+      const created = await v2RunPlanCommentAdd({
+        run_id: p.runId,
+        node_id: nodeId,
+        line: 1,
+        comment: body,
+      });
+      planComments.set([...planComments(), created]);
+      commentDraft.set("");
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      commentBusy.set(false);
+    }
+  }
 
   async function resumeFromHere(nodeKey: string) {
     if (!nodeKey || resuming()) return;
@@ -729,6 +861,39 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
                   >
                     {tr("从此步断点续跑", "Resume From Here")}
                   </ActionButton>
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
+                    testID={"wf-rework-" + node().node_key}
+                    disabled={resuming()}
+                    onPress={() => void reworkNode(node().node_key)}
+                  >
+                    {tr("回滚并返工", "Rework")}
+                  </ActionButton>
+                  <If
+                    when={borrowedPath()}
+                    else={
+                      <ActionButton
+                        variant="ghost"
+                        size="xs"
+                        testID={"wf-borrow-" + node().node_key}
+                        disabled={resuming()}
+                        onPress={() => void borrowForChat(node().node_key)}
+                      >
+                        {tr("借用至对话", "Borrow in Chat")}
+                      </ActionButton>
+                    }
+                  >
+                    <ActionButton
+                      variant="default"
+                      size="xs"
+                      testID={"wf-resume-after-chat-" + node().node_key}
+                      disabled={resuming()}
+                      onPress={() => void resumeAfterChat(node().node_key)}
+                    >
+                      {tr("归还并续跑 DAG", "Resume DAG")}
+                    </ActionButton>
+                  </If>
                 </View>
 
                 <If when={selectedArtifacts().length > 0}>
@@ -810,6 +975,61 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
                     )}
                   </Each>
                 </If>
+
+                {/* Wave 3: Inline Plan Review Comments (injected into next Rework cycle) */}
+                <View
+                  testID="wf-plan-comments"
+                  style={{ gap: 8, paddingTop: 12, borderTopWidth: 1, borderColor: t().line }}
+                >
+                  <Text style={muted(11.5, 600)}>
+                    {tr(
+                      `行内评注（返工时自动注入 · ${planComments().length}）`,
+                      `INLINE COMMENTS (INJECTED ON REWORK · ${planComments().length})`,
+                    )}
+                  </Text>
+                  <If when={planComments().length > 0}>
+                    <View style={{ gap: 6 }}>
+                      <Each of={planComments()} key={(cm) => cm.id}>
+                        {(cm) => (
+                          <View
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 7,
+                              borderRadius: radii.field,
+                              backgroundColor: t().fill,
+                            }}
+                          >
+                            <Text style={{ ...text(12, 480, t().ink), lineHeight: 17 }}>
+                              {cm().comment}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                  <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                    <View style={{ flex: 1 }}>
+                      <Input
+                        size="md"
+                        testID="wf-plan-comment-input"
+                        accessibilityLabel={tr("添加行内评注", "Add inline comment")}
+                        placeholder={tr("添加审阅批注，退回返工时将自动带入…", "Add a review note for the next rework cycle…")}
+                        value={commentDraft()}
+                        onChange={({ value }) => commentDraft.set(value)}
+                        onSubmit={() => void addInlineComment(node().id)}
+                      />
+                    </View>
+                    <ActionButton
+                      variant="outline"
+                      size="sm"
+                      testID="wf-plan-comment-add"
+                      disabled={commentBusy() || !commentDraft().trim()}
+                      onPress={() => void addInlineComment(node().id)}
+                    >
+                      {tr("批注", "Add")}
+                    </ActionButton>
+                  </View>
+                </View>
               </View>
             )}
           </If>

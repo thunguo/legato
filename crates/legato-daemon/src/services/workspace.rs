@@ -443,4 +443,102 @@ impl WorkspaceService {
             .emit(PushEvent::SpotlightChanged(status.clone()));
         Ok(status)
     }
+
+    /// Pack text files from a workspace into a bounded Markdown digest for CLI `legato pack`.
+    pub async fn pack(
+        &self,
+        params: legato_protocol::WorkspacePackParams,
+    ) -> Result<legato_protocol::WorkspacePackResult, RpcError> {
+        let root = if let Some(wid) = params.workspace_id.as_deref() {
+            self.workspace_root(wid).await?
+        } else if let Some(rp) = params.root_path.as_deref() {
+            PathBuf::from(rp)
+        } else {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "workspace.pack requires workspace_id or root_path",
+            ));
+        };
+        let max_bytes = params.max_bytes.unwrap_or(128 * 1024).clamp(4096, 1024 * 1024);
+        let root_clone = root.clone();
+        tokio::task::spawn_blocking(move || pack_workspace_markdown(&root_clone, max_bytes))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn list_worktree_leases(
+        &self,
+        params: legato_protocol::WorktreeListLeasesParams,
+    ) -> Result<legato_protocol::WorktreeListLeasesResult, RpcError> {
+        let leases = self
+            .store
+            .run_read(move |s| {
+                let all = s.list_all_worktree_leases()?;
+                if let Some(wid) = params.workspace_id.as_deref()
+                    && let Ok(ws) = s.get_workspace(wid)
+                {
+                    return Ok(all
+                        .into_iter()
+                        .filter(|l| l.repo_root == ws.root_path)
+                        .collect());
+                }
+                Ok(all)
+            })
+            .await
+            .map_err(RpcError::from)?;
+        Ok(legato_protocol::WorktreeListLeasesResult { leases })
+    }
+}
+
+fn pack_workspace_markdown(
+    root: &std::path::Path,
+    max_bytes: usize,
+) -> Result<legato_protocol::WorkspacePackResult, RpcError> {
+    if !root.is_dir() {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("directory not found: {}", root.display()),
+        ));
+    }
+    let mut out = format!("# Legato Workspace Pack: {}\n\n", root.display());
+    let mut files_included = 0usize;
+    let mut truncated = false;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(8))
+        .build();
+    for entry in walker.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.display().to_string();
+        if rel_str.contains("node_modules") || rel_str.contains("target/") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        if bytes.len() > 64 * 1024 || bytes.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let section = format!("## `{rel_str}`\n```\n{text}\n```\n\n");
+        if out.len() + section.len() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push_str(&section);
+        files_included += 1;
+    }
+    Ok(legato_protocol::WorkspacePackResult {
+        root_path: root.display().to_string(),
+        files_included,
+        truncated,
+        packed_markdown: out,
+    })
 }

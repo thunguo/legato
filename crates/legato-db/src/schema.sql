@@ -360,11 +360,13 @@ CREATE TABLE IF NOT EXISTS workflow_defs (
     name             TEXT NOT NULL,
     description      TEXT NOT NULL DEFAULT '',
     yaml_source      TEXT NOT NULL,
-    schedule_cron    TEXT,
-    schedule_enabled INTEGER NOT NULL DEFAULT 0,
-    next_run_at      INTEGER,
-    created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL
+    schedule_cron     TEXT,
+    schedule_enabled  INTEGER NOT NULL DEFAULT 0,
+    next_run_at       INTEGER,
+    last_fingerprint  TEXT,
+    skip_if_unchanged INTEGER NOT NULL DEFAULT 1,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_defs_workspace ON workflow_defs(workspace_id);
 
@@ -545,4 +547,123 @@ CREATE TABLE IF NOT EXISTS custom_acp_harnesses (
     enabled                  INTEGER NOT NULL DEFAULT 1,
     created_at               INTEGER NOT NULL,
     updated_at               INTEGER NOT NULL
+);
+
+-- 29. Two-Tier Budget Policies (separates subscription_included telemetry from metered_api hard stops)
+CREATE TABLE IF NOT EXISTS budget_policies (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    scope               TEXT NOT NULL DEFAULT 'global',
+    scope_id            TEXT,
+    label               TEXT NOT NULL,
+    billing_kind        TEXT NOT NULL DEFAULT 'metered_api',
+    monthly_limit_cents INTEGER NOT NULL DEFAULT 5000,
+    soft_warn_pct       INTEGER NOT NULL DEFAULT 80,
+    hard_stop_pct       INTEGER NOT NULL DEFAULT 100,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+
+-- 30. Budget Incidents & Spend Telemetry (80% soft warn / 100% hard stop with human override)
+CREATE TABLE IF NOT EXISTS budget_incidents (
+    id             TEXT PRIMARY KEY NOT NULL,
+    policy_id      TEXT NOT NULL REFERENCES budget_policies(id) ON DELETE CASCADE,
+    run_id         TEXT,
+    thread_id      TEXT,
+    severity       TEXT NOT NULL,
+    spent_cents    INTEGER NOT NULL DEFAULT 0,
+    limit_cents    INTEGER NOT NULL DEFAULT 0,
+    override_cents INTEGER NOT NULL DEFAULT 0,
+    resolved       INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_incidents_policy ON budget_incidents(policy_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS budget_usage_ledger (
+    id           TEXT PRIMARY KEY NOT NULL,
+    policy_scope TEXT NOT NULL DEFAULT 'global',
+    workspace_id TEXT,
+    provider_id  TEXT,
+    run_id       TEXT,
+    billing_kind TEXT NOT NULL DEFAULT 'metered_api',
+    cost_cents   INTEGER NOT NULL DEFAULT 0,
+    tokens_total INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_usage_created ON budget_usage_ledger(created_at DESC);
+
+-- 31. In-Turn Cross-Harness Sub-Runs (`legato_delegate`)
+CREATE TABLE IF NOT EXISTS sub_runs (
+    id                 TEXT PRIMARY KEY NOT NULL,
+    parent_run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    thread_id          TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id           TEXT NOT NULL,
+    model              TEXT,
+    mode               TEXT NOT NULL DEFAULT 'review',
+    prompt             TEXT NOT NULL,
+    depth              INTEGER NOT NULL DEFAULT 1,
+    permission_ceiling TEXT NOT NULL DEFAULT 'read_only',
+    status             TEXT NOT NULL DEFAULT 'queued',
+    output_preview     TEXT NOT NULL DEFAULT '',
+    error              TEXT,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sub_runs_parent ON sub_runs(parent_run_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_sub_runs_thread ON sub_runs(thread_id, updated_at DESC);
+
+-- 32. Bounded Autonomous Session Goals (45s silence patrol via SmallModel)
+CREATE TABLE IF NOT EXISTS session_goals (
+    id                 TEXT PRIMARY KEY NOT NULL,
+    thread_id          TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    goal_md            TEXT NOT NULL,
+    max_turns          INTEGER NOT NULL DEFAULT 8,
+    turns_used         INTEGER NOT NULL DEFAULT 0,
+    max_tokens         INTEGER NOT NULL DEFAULT 250000,
+    tokens_used        INTEGER NOT NULL DEFAULT 0,
+    silence_check_secs INTEGER NOT NULL DEFAULT 45,
+    status             TEXT NOT NULL DEFAULT 'active',
+    last_verdict       TEXT,
+    last_checked_at    INTEGER,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_goals_thread ON session_goals(thread_id, updated_at DESC);
+
+-- 33. Markdown Plan Inline Review Comments (RPI workflow)
+CREATE TABLE IF NOT EXISTS plan_comments (
+    id         TEXT PRIMARY KEY NOT NULL,
+    run_id     TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id    TEXT NOT NULL,
+    line       INTEGER NOT NULL DEFAULT 1,
+    quote      TEXT NOT NULL DEFAULT '',
+    comment    TEXT NOT NULL,
+    resolved   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_comments_run ON plan_comments(run_id, created_at ASC);
+
+-- 34. MCP Tool Schema Fingerprints (Rug-Pull / Schema-Drift Quarantine)
+CREATE TABLE IF NOT EXISTS mcp_tool_schemas (
+    server_id           TEXT NOT NULL,
+    tool_name           TEXT NOT NULL,
+    approved_hash       TEXT NOT NULL,
+    latest_hash         TEXT NOT NULL,
+    risk_class          TEXT NOT NULL DEFAULT 'read',
+    quarantined         INTEGER NOT NULL DEFAULT 0,
+    quarantine_reason   TEXT,
+    updated_at          INTEGER NOT NULL,
+    PRIMARY KEY (server_id, tool_name)
+);
+
+-- 35. Frozen Workflow Definitions per Run (immutable snapshot + rework counter)
+CREATE TABLE IF NOT EXISTS workflow_frozen_defs (
+    run_id             TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    yaml_source        TEXT NOT NULL,
+    frozen_fingerprint TEXT NOT NULL,
+    rework_count       INTEGER NOT NULL DEFAULT 0,
+    borrowed_for_chat  INTEGER NOT NULL DEFAULT 0,
+    paused_node_key    TEXT,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
 );

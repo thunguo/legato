@@ -12,6 +12,8 @@ function accessLabel(a: Access): string {
       return tr("只读", "Read-only");
     case "ask":
       return tr("询问", "Ask");
+    case "smart":
+      return tr("智能风控", "Smart Risk");
     case "auto":
       return tr("自动编辑", "Auto Edit");
     case "full":
@@ -27,6 +29,8 @@ function accessDetail(a: Access): string {
       return tr("读取、搜索并审查项目文件", "Read, search, and review files");
     case "ask":
       return tr("修改前询问，命令可按范围授权", "Ask before edits; approve commands by scope");
+    case "smart":
+      return tr("自动放行安全读取与本地测试，高危命令和敏感路径强制拦截", "Auto-allow safe reads & local tests; block destructive commands & sensitive paths");
     case "auto":
       return tr("自动修改项目文件，命令仍需批准", "Auto-edit files; shell commands still ask");
     case "full":
@@ -34,7 +38,7 @@ function accessDetail(a: Access): string {
   }
 }
 
-const accessKeys: Access[] = ["read", "ask", "auto", "full"];
+const accessKeys: Access[] = ["read", "ask", "smart", "auto", "full"];
 
 export function Permission(props:Props){
   const {c}=props;
@@ -50,11 +54,11 @@ export function Permission(props:Props){
     onOpenChange={e=>e.open?open.set(true):close()} contentStyle={{width:328}}
     trigger={<ActionButton variant="ghost" size="sm" testID="access" accessibilityLabel={tr("本轮权限","Turn permission")}
       style={[actionLayout.row, {...row,gap:5,paddingHorizontal:props.compact?8:7,height:props.compact?26:28,borderRadius:props.compact?radii.inner:radii.button,
-        backgroundColor:c.access()==="full"?t().warning+"16":open()?t().hover:"transparent"}]}
-      hoverStyle={{backgroundColor:c.access()==="full"?t().warning+"22":t().hover}}>
-      <If when={c.chatWidth()>530||props.compact}><Icon name="shield_check" size={13.5} color={c.access()==="full"?t().warning:open()?t().primary:t().muted}/></If>
-      <Text style={c.access()==="full"?text(12.5,500,t().warning):open()?text(12.5,500,t().primary):muted(12.5,450)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessLabel(c.access())}</Text>
-      <If when={props.compact}><Icon name="chevron_down" size={11} color={c.access()==="full"?t().warning:t().muted}/></If>
+        backgroundColor:c.access()==="full"?t().warning+"16":c.access()==="smart"?t().primary+"14":open()?t().hover:"transparent"}]}
+      hoverStyle={{backgroundColor:c.access()==="full"?t().warning+"22":c.access()==="smart"?t().primary+"20":t().hover}}>
+      <If when={c.chatWidth()>530||props.compact}><Icon name="shield_check" size={13.5} color={c.access()==="full"?t().warning:c.access()==="smart"||open()?t().primary:t().muted}/></If>
+      <Text style={c.access()==="full"?text(12.5,500,t().warning):c.access()==="smart"||open()?text(12.5,500,t().primary):muted(12.5,450)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessLabel(c.access())}</Text>
+      <If when={props.compact}><Icon name="chevron_down" size={11} color={c.access()==="full"?t().warning:c.access()==="smart"?t().primary:t().muted}/></If>
     </ActionButton>}>
     <If when={confirm()}>
       <View style={{padding:10,gap:12}}>

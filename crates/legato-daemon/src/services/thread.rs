@@ -775,6 +775,60 @@ impl ThreadService {
             .await
             .map_err(RpcError::from)
     }
+
+    pub async fn goal_set(
+        &self,
+        params: legato_protocol::ThreadGoalSetParams,
+    ) -> Result<legato_protocol::SessionGoalConfig, RpcError> {
+        if params.goal_md.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "session goal must not be empty",
+            ));
+        }
+        let goal = self
+            .store
+            .run_write(move |s| s.upsert_session_goal(&params))
+            .await
+            .map_err(RpcError::from)?;
+        self.publisher
+            .emit(PushEvent::SessionGoalUpdated(goal.clone()));
+        Ok(goal)
+    }
+
+    pub async fn goal_get(
+        &self,
+        params: legato_protocol::ThreadGoalGetParams,
+    ) -> Result<legato_protocol::ThreadGoalGetResult, RpcError> {
+        let tid = params.thread_id;
+        let goal = self
+            .store
+            .run_read(move |s| s.get_session_goal(&tid))
+            .await
+            .map_err(RpcError::from)?;
+        Ok(legato_protocol::ThreadGoalGetResult { goal })
+    }
+
+    pub async fn goal_stop(
+        &self,
+        params: legato_protocol::ThreadGoalStopParams,
+    ) -> Result<legato_protocol::ThreadGoalStopResult, RpcError> {
+        let tid = params.thread_id.clone();
+        let stopped = self
+            .store
+            .run_write(move |s| s.stop_session_goal(&tid))
+            .await
+            .map_err(RpcError::from)?;
+        if stopped
+            && let Ok(Some(goal)) = self
+                .store
+                .run_read(move |s| s.get_session_goal(&params.thread_id))
+                .await
+        {
+            self.publisher.emit(PushEvent::SessionGoalUpdated(goal));
+        }
+        Ok(legato_protocol::ThreadGoalStopResult { stopped })
+    }
 }
 
 fn format_node_artifact_for_mcp(art: &NodeArtifact) -> String {

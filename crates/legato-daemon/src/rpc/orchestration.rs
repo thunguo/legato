@@ -3,14 +3,15 @@ use std::sync::Arc;
 use legato_protocol::{
     AgentAuthCancelParams, AgentAuthStartParams, AgentBindingSetParams, AgentCliSyncParams,
     AgentSetupParams, AutoRoutingPreviewParams, AutoRoutingResetCooldownParams,
-    AutoRoutingSetParams, CustomAcpDeleteParams, CustomAcpUpsertParams, ErrorCode,
-    ProviderDeleteParams, ProviderResetHealthParams, ProviderTestParams, ProviderUpsertParams,
-    RoutingDeleteParams, RoutingUpsertParams, RpcError, SetupPtyCloseParams, SetupPtyResizeParams,
-    SetupPtyStartParams, SetupPtyWriteParams,
+    AutoRoutingSetParams, BudgetDeleteParams, BudgetOverrideParams, BudgetUpsertParams,
+    CustomAcpDeleteParams, CustomAcpUpsertParams, DoctorParams, ErrorCode, ProviderDeleteParams,
+    ProviderResetHealthParams, ProviderTestParams, ProviderUpsertParams, RoutingDeleteParams,
+    RoutingUpsertParams, RpcError, SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams,
+    SetupPtyWriteParams,
 };
 use serde_json::Value;
 
-use super::{DaemonState, decode_params, encode_result};
+use super::{DaemonState, decode_params, decode_params_or_default, encode_result};
 
 pub(super) async fn handle(
     state: &Arc<DaemonState>,
@@ -116,6 +117,25 @@ pub(super) async fn handle(
         "setup_pty.close" => {
             let p: SetupPtyCloseParams = decode_params(params)?;
             encode_result(svc.setup_pty_close(p))
+        }
+        "orchestration.budget_summary" => encode_result(svc.budget_summary()?),
+        "orchestration.budget_upsert" => {
+            let p: BudgetUpsertParams = decode_params(params)?;
+            encode_result(svc.budget_upsert(p)?)
+        }
+        "orchestration.budget_delete" => {
+            let p: BudgetDeleteParams = decode_params(params)?;
+            encode_result(svc.budget_delete(p)?)
+        }
+        "orchestration.budget_override" => {
+            let p: BudgetOverrideParams = decode_params(params)?;
+            encode_result(svc.budget_override(p)?)
+        }
+        "orchestration.resource_status" => encode_result(svc.resource_status().await),
+        "orchestration.rate_limit_holds" => encode_result(svc.rate_limit_holds().await),
+        "orchestration.doctor" => {
+            let p: DoctorParams = decode_params_or_default(params)?;
+            encode_result(svc.doctor(p, state.started_at.elapsed().as_secs()).await?)
         }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

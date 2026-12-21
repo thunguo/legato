@@ -12,6 +12,7 @@ import type {
   AttentionItem,
   AttentionKind,
   AttentionMessage,
+  ExitPlanAction,
   FailoverOfferEvent,
 } from "./generated/protocol.ts";
 import { type Client, nameOf } from "./client";
@@ -25,6 +26,7 @@ import {
   v2AttentionResolve,
   v2AttentionRetrySummary,
   v2AttentionRewriteCommand,
+  v2BudgetOverride,
 } from "./v2Bridge";
 
 export function kindLabel(kind: AttentionKind): string {
@@ -97,6 +99,7 @@ interface ParsedEvidence {
   toSlot?: string;
   failureKind?: string;
   error?: string;
+  budgetIncidentId?: string;
   rawPretty: string;
 }
 
@@ -212,6 +215,12 @@ function parseEvidence(raw: string): ParsedEvidence {
       toSlot: typeof obj.to_slot === "string" ? obj.to_slot : undefined,
       failureKind: typeof obj.failure_kind === "string" ? obj.failure_kind : undefined,
       error: typeof obj.error === "string" ? obj.error : undefined,
+      budgetIncidentId:
+        typeof obj.budget_incident_id === "string"
+          ? obj.budget_incident_id
+          : typeof obj.incident_id === "string"
+            ? obj.incident_id
+            : undefined,
       rawPretty: JSON.stringify(obj, null, 2),
     };
   } catch {
@@ -305,6 +314,10 @@ export function AttentionDetail(p: AttentionDetailProps) {
   const expandPrompt = signal(false);
   const showNoteField = signal(false);
   const selectedOption = signal("");
+  const exitPlanAction = linkedSignal<ExitPlanAction>(() => {
+    itemId();
+    return "approve_switch_smart";
+  });
   const answerText = signal("");
   const noteText = signal("");
   const editingCmd = linkedSignal<boolean>(() => {
@@ -390,6 +403,10 @@ export function AttentionDetail(p: AttentionDetailProps) {
         answer_text: answerText().trim() || undefined,
         note: noteText().trim() || undefined,
         command_override,
+        exit_plan_action:
+          current.kind === "human_gate" && action === "allow"
+            ? exitPlanAction()
+            : undefined,
         chosen_node_id:
           opts?.chosenNodeId ??
           (action === "choose_candidate" ? selectedOption() || undefined : undefined),
@@ -426,6 +443,22 @@ export function AttentionDetail(p: AttentionDetailProps) {
     } finally {
       busy.set(false);
     }
+  }
+
+  async function handleBudgetOverrideAndAllow() {
+    const incId = evidence().budgetIncidentId;
+    if (!incId || busy()) return;
+    busy.set(true);
+    localError.set("");
+    try {
+      await v2BudgetOverride({ incident_id: incId, extra_cents: 500 });
+    } catch (err) {
+      localError.set(err instanceof Error ? err.message : String(err));
+      busy.set(false);
+      return;
+    }
+    busy.set(false);
+    await submitDecision("allow");
   }
 
   async function submitFollowupAsk() {
@@ -1347,8 +1380,61 @@ export function AttentionDetail(p: AttentionDetailProps) {
 
             <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               <If when={isPermissionKind()}>
+                <If when={item().kind === "human_gate"}>
+                  <View
+                    testID="attention-exit-plan-modes"
+                    style={{ ...row, gap: 6, width: "100%", flexWrap: "wrap", marginBottom: 4, alignItems: "center" }}
+                  >
+                    <Text style={muted(11.5, 520)}>{tr("批准后权限：", "Mode after approval:")}</Text>
+                    <Each
+                      of={[
+                        { id: "approve_keep_mode" as ExitPlanAction, label: tr("保持原模式", "Keep Mode") },
+                        { id: "approve_switch_smart" as ExitPlanAction, label: tr("切智能风控", "Switch Smart") },
+                        { id: "approve_switch_auto" as ExitPlanAction, label: tr("切自动执行", "Switch Auto") },
+                      ]}
+                      key={(m) => m.id}
+                    >
+                      {(m) => {
+                        const on = () => exitPlanAction() === m().id;
+                        return (
+                          <ActionButton
+                            variant={on() ? "secondary" : "ghost"}
+                            size="xs"
+                            testID={"exit-plan-mode-" + m().id}
+                            onPress={() => exitPlanAction.set(m().id)}
+                            style={[
+                              actionLayout.row,
+                              {
+                                paddingHorizontal: 8,
+                                height: 24,
+                                borderRadius: radii.tag,
+                                borderWidth: 1,
+                                borderColor: on() ? t().primaryBorder : t().line,
+                              },
+                            ]}
+                          >
+                            <Text style={text(11.5, on() ? 600 : 480, on() ? t().primary : t().muted)}>
+                              {m().label}
+                            </Text>
+                          </ActionButton>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </If>
+                <If when={evidence().budgetIncidentId}>
+                  <ActionButton
+                    variant="default"
+                    size="md"
+                    testID="attention-budget-override"
+                    disabled={busy()}
+                    onPress={() => void handleBudgetOverrideAndAllow()}
+                  >
+                    {tr("+$5.00 提额并放行", "+$5.00 Override & Continue")}
+                  </ActionButton>
+                </If>
                 <ActionButton
-                  variant="default"
+                  variant={evidence().budgetIncidentId ? "secondary" : "default"}
                   size="md"
                   testID="attention-allow"
                   disabled={busy()}

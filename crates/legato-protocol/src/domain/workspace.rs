@@ -24,15 +24,42 @@ pub enum IsolationMode {
 ///
 /// - `Ask` (default for writable runs): mutating tools & commands route to the global Attention Bus
 ///   so the user approves or denies from the Inbox without switching sessions.
-/// - `Auto`: allow workspace edits/commands automatically without prompting.
+/// - `Smart`: ConfirmRisky mode — auto-allows low-risk workspace operations while routing
+///   destructive commands, sensitive paths, scripts flagged by RiskAnalyzer, and plan exits to human approval.
+/// - `Auto`: allow workspace edits/commands automatically, while STILL enforcing hard command blacklists,
+///   sensitive-path redlines, and plan-exit gates.
 /// - `ReadOnly`: disallow mutating tools (enforced automatically when `IsolationMode::ReadOnly`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
     Ask,
+    Smart,
     Auto,
     ReadOnly,
+}
+
+impl PermissionMode {
+    /// Strict privilege rank (`ReadOnly < Ask < Smart < Auto`) for monotonic permission attenuation.
+    #[must_use]
+    pub const fn privilege_rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::Ask => 1,
+            Self::Smart => 2,
+            Self::Auto => 3,
+        }
+    }
+
+    /// Monotonic attenuation: child/sub-run permissions may NEVER exceed the parent ceiling.
+    #[must_use]
+    pub const fn attenuate(self, requested: Self) -> Self {
+        if requested.privilege_rank() <= self.privilege_rank() {
+            requested
+        } else {
+            self
+        }
+    }
 }
 
 /// Core Concept 1: Workspace / Project.

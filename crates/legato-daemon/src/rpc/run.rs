@@ -3,11 +3,13 @@ use std::sync::Arc;
 use legato_protocol::{
     DiscussionAddParticipantParams, DiscussionConvergeParams, DiscussionDecideTradeoffParams,
     DiscussionGetParams, DiscussionInterjectParams, ErrorCode, RpcError, RunCancelParams,
-    RunCompareJudgeParams, RunCrossDiscussParams, RunDiscardCompareParams,
-    RunEscalateCompareParams, RunFuseParams,
-    RunHandoffContinueParams, RunInviteAgentParams, RunReverifyCompareParams, RunStartParams,
-    RunSteerParams, WorkflowDeleteParams, WorkflowPlanParams, WorkflowRenderYamlParams,
-    WorkflowResumeParams, WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowTemplatesParams,
+    RunCompareJudgeParams, RunCrossDiscussParams, RunDagBorrowParams, RunDagResumeAfterChatParams,
+    RunDagReworkParams, RunDiscardCompareParams, RunEscalateCompareParams, RunFuseParams,
+    RunHandoffContinueParams, RunInviteAgentParams, RunPlanCommentAddParams,
+    RunPlanCommentsListParams, RunReverifyCompareParams, RunStartParams, RunSteerParams,
+    RunSubrunCancelParams, RunSubrunSteerParams, RunSubrunsParams, RunWaitParams,
+    WorkflowDeleteParams, WorkflowPlanParams, WorkflowRenderYamlParams, WorkflowResumeParams,
+    WorkflowRpiTemplateParams, WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowTemplatesParams,
     WorkflowValidateParams,
 };
 use serde_json::Value;
@@ -64,6 +66,42 @@ pub(super) async fn handle(
             let p: RunCompareJudgeParams = decode_params(params)?;
             encode_result(state.run_service.compare_judge(p).await?)
         }
+        "run.subruns" => {
+            let p: RunSubrunsParams = decode_params(params)?;
+            encode_result(state.run_service.subruns(p).await?)
+        }
+        "run.subrun_steer" => {
+            let p: RunSubrunSteerParams = decode_params(params)?;
+            encode_result(state.run_service.subrun_steer(p).await?)
+        }
+        "run.subrun_cancel" => {
+            let p: RunSubrunCancelParams = decode_params(params)?;
+            encode_result(state.run_service.subrun_cancel(p).await?)
+        }
+        "run.dag_rework" => {
+            let p: RunDagReworkParams = decode_params(params)?;
+            encode_result(state.run_service.dag_rework(p).await?)
+        }
+        "run.dag_borrow" => {
+            let p: RunDagBorrowParams = decode_params(params)?;
+            encode_result(state.run_service.dag_borrow(p).await?)
+        }
+        "run.dag_resume_after_chat" => {
+            let p: RunDagResumeAfterChatParams = decode_params(params)?;
+            encode_result(state.run_service.dag_resume_after_chat(p).await?)
+        }
+        "run.plan_comment_add" => {
+            let p: RunPlanCommentAddParams = decode_params(params)?;
+            encode_result(state.run_service.plan_comment_add(p).await?)
+        }
+        "run.plan_comments_list" => {
+            let p: RunPlanCommentsListParams = decode_params(params)?;
+            encode_result(state.run_service.plan_comments_list(p).await?)
+        }
+        "run.wait" => {
+            let p: RunWaitParams = decode_params(params)?;
+            encode_result(state.run_service.run_wait(p).await?)
+        }
         "workflow.validate" => {
             let p: WorkflowValidateParams = decode_params(params)?;
             encode_result(state.run_service.workflow_validate(p))
@@ -96,6 +134,10 @@ pub(super) async fn handle(
         "workflow.resume_from_node" => {
             let p: WorkflowResumeParams = decode_params(params)?;
             encode_result(state.run_service.workflow_resume_from_node(p).await?)
+        }
+        "workflow.rpi_template" => {
+            let p: WorkflowRpiTemplateParams = decode_params(params)?;
+            encode_result(state.run_service.workflow_rpi_template(p)?)
         }
         "discussion.get" => {
             let p: DiscussionGetParams = decode_params(params)?;

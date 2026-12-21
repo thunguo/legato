@@ -310,6 +310,7 @@ impl SkillConfigStore {
             .unwrap_or_default();
         let revision_count = self.list_revisions(&rec.id).len();
 
+        let symlink_health = compute_skill_symlink_health(&dir, source_diverged);
         SkillView {
             id: rec.id.clone(),
             slug: rec.slug.clone(),
@@ -334,10 +335,33 @@ impl SkillConfigStore {
             revision_count,
             sync_state,
             source_diverged,
+            symlink_health,
             validation_warnings,
             created_at: rec.created_at,
             updated_at: rec.updated_at,
         }
+    }
+}
+
+fn compute_skill_symlink_health(dir: &Path, source_diverged: bool) -> Option<String> {
+    if !dir.exists() {
+        return Some("broken".to_owned());
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && meta.file_type().is_symlink()
+                && !p.exists()
+            {
+                return Some("broken".to_owned());
+            }
+        }
+    }
+    if source_diverged {
+        Some("diverged".to_owned())
+    } else {
+        Some("ok".to_owned())
     }
 }
 

@@ -450,6 +450,7 @@ diff --git a/tests.rs b/tests.rs
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -532,6 +533,9 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                     name: "Parallel CI".to_owned(),
                     description: "Run two sibling commands in parallel then summarize".to_owned(),
                     isolation: IsolationMode::ReadOnly,
+                    clean_session_per_step: false,
+                    defer_worktree_until_write: false,
+                    frozen_fingerprint: None,
                     nodes: vec![
                         WorkflowNode {
                             id: "check_a".to_owned(),
@@ -545,6 +549,10 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                             gate_prompt: None,
                             participants: vec![],
                             on_fail: None,
+                            join_policy: legato_protocol::WorkflowJoinPolicy::AllSuccess,
+                            routes: vec![],
+                            max_reworks: None,
+                            read_only: true,
                         },
                         WorkflowNode {
                             id: "check_b".to_owned(),
@@ -558,6 +566,10 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                             gate_prompt: None,
                             participants: vec![],
                             on_fail: None,
+                            join_policy: legato_protocol::WorkflowJoinPolicy::AllSuccess,
+                            routes: vec![],
+                            max_reworks: None,
+                            read_only: true,
                         },
                         WorkflowNode {
                             id: "summary".to_owned(),
@@ -571,6 +583,10 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                             gate_prompt: None,
                             participants: vec![],
                             on_fail: None,
+                            join_policy: legato_protocol::WorkflowJoinPolicy::AllSuccess,
+                            routes: vec![],
+                            max_reworks: None,
+                            read_only: true,
                         },
                     ],
                 },

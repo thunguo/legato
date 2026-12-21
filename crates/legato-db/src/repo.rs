@@ -1,16 +1,20 @@
 mod artifact;
 mod attention;
+mod budget;
 mod context_receipt;
 mod custom_acp;
 mod discussion;
 mod event;
+mod goal;
 mod ledger;
 mod mcp_audit;
+mod mcp_schema;
 mod memory;
 mod memory_revisions;
 mod patch;
 mod queue;
 mod run;
+mod subrun;
 mod thread;
 mod workflow;
 mod workspace;
@@ -18,3 +22,5 @@ mod worktree_lease;
 
 pub use context_receipt::NewContextReceipt;
 pub use mcp_audit::NewMcpAuditLog;
+pub use mcp_schema::McpToolSchemaRecord;
+pub use subrun::WorkflowFrozenDefRecord;

@@ -14,29 +14,33 @@ use legato_gateway::{
 };
 use legato_protocol::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthStartParams, AgentAuthStartResult,
-    AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
-    AgentCliSyncParams, AgentCliSyncResult, AgentInfo, AgentListResult, AgentSetupParams,
-    AgentSetupResult, AutoRouteDecision, AutoRoutingGetResult, AutoRoutingPreviewParams,
-    AutoRoutingResetCooldownParams, AutoRoutingSetParams, CustomAcpDeleteParams,
-    CustomAcpDeleteResult, CustomAcpHarnessSpec, CustomAcpListResult, CustomAcpUpsertParams,
+    AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult, AgentCliSyncParams,
+    AgentCliSyncResult, AgentInfo, AgentListResult, AgentSetupParams, AgentSetupResult,
+    AutoRouteDecision, AutoRoutingGetResult, AutoRoutingPreviewParams,
+    AutoRoutingResetCooldownParams, AutoRoutingSetParams, BudgetDeleteParams, BudgetDeleteResult,
+    BudgetOverrideParams, BudgetOverrideResult, BudgetPolicy, BudgetSummary, BudgetUpsertParams,
+    CustomAcpDeleteParams, CustomAcpDeleteResult, CustomAcpHarnessSpec, CustomAcpListResult,
+    CustomAcpUpsertParams, DiagnosticMeasurement, DoctorCheckItem, DoctorParams, DoctorReport,
     ErrorCode, GatewayStatus, GatewayWireProtocol, IsolationMode, LocalEnginesResult,
-    ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo,
-    ProviderHealthState, ProviderListResult, ProviderPresetInfo, ProviderPresetsResult,
-    ProviderResetHealthParams, ProviderTestParams, ProviderTestResult, ProviderUpsertParams,
-    PushEvent, RoutingDeleteParams, RoutingDeleteResult, RoutingGroupInfo, RoutingListResult,
+    PathShadowWarning, ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult,
+    ProviderHealthInfo, ProviderHealthState, ProviderListResult, ProviderPresetInfo,
+    ProviderPresetsResult, ProviderResetHealthParams, ProviderTestParams, ProviderTestResult,
+    ProviderUpsertParams, PushEvent, RateLimitHoldsResult, ResourceGuardSnapshot,
+    RoutingDeleteParams, RoutingDeleteResult, RoutingGroupInfo, RoutingListResult,
     RoutingMemberInfo, RoutingStrategy, RoutingUpsertParams, RpcError, SetupAction,
     SetupPtyAckResult, SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams,
     SetupPtyStartResult, SetupPtyWriteParams,
 };
 use uuid::Uuid;
 
+use crate::execution::engine::RunEngine;
 use crate::execution::{
     AgentRegistry, AuthFlowManager, SetupPtyManager, run_setup_command_streaming,
 };
-use crate::infra::EventPublisher;
+use crate::infra::{BudgetGuard, EventPublisher};
 
 /// Orchestrates agents, auth flows, mini-PTY setup, gateway providers, routing groups,
-/// agent bindings, auto-routing rules, failover cooldowns, and opt-in global CLI sync.
+/// agent bindings, auto-routing rules, failover cooldowns, budget guardrails, and doctor diagnostics.
 #[derive(Debug, Clone)]
 pub struct OrchestrationService {
     store: Store,
@@ -46,6 +50,8 @@ pub struct OrchestrationService {
     publisher: EventPublisher,
     auth_flow: Arc<AuthFlowManager>,
     setup_pty: Arc<SetupPtyManager>,
+    budget_guard: Arc<BudgetGuard>,
+    run_engine: Arc<RunEngine>,
 }
 
 impl OrchestrationService {
@@ -59,6 +65,8 @@ impl OrchestrationService {
         publisher: EventPublisher,
         auth_flow: Arc<AuthFlowManager>,
         setup_pty: Arc<SetupPtyManager>,
+        budget_guard: Arc<BudgetGuard>,
+        run_engine: Arc<RunEngine>,
     ) -> Self {
         Self {
             store,
@@ -68,7 +76,154 @@ impl OrchestrationService {
             publisher,
             auth_flow,
             setup_pty,
+            budget_guard,
+            run_engine,
         }
+    }
+
+    pub fn budget_summary(&self) -> Result<BudgetSummary, RpcError> {
+        self.budget_guard.summary()
+    }
+
+    pub fn budget_upsert(&self, params: BudgetUpsertParams) -> Result<BudgetPolicy, RpcError> {
+        self.budget_guard.upsert_policy(&params)
+    }
+
+    pub fn budget_delete(&self, params: BudgetDeleteParams) -> Result<BudgetDeleteResult, RpcError> {
+        let deleted = self.budget_guard.delete_policy(&params.id)?;
+        Ok(BudgetDeleteResult { deleted })
+    }
+
+    pub fn budget_override(
+        &self,
+        params: BudgetOverrideParams,
+    ) -> Result<BudgetOverrideResult, RpcError> {
+        self.budget_guard.override_incident(&params)
+    }
+
+    pub async fn resource_status(&self) -> ResourceGuardSnapshot {
+        self.run_engine.resource_guard_snapshot().await
+    }
+
+    pub async fn rate_limit_holds(&self) -> RateLimitHoldsResult {
+        let holds = self.run_engine.resources().active_holds().await;
+        RateLimitHoldsResult { holds }
+    }
+
+    /// Run honest diagnostics (`measured / n_considered / why_unmeasured`) across daemon, SQLite,
+    /// gateway, budgets, and PATH shadowing for all 7 built-in CLI binaries.
+    pub async fn doctor(
+        &self,
+        _params: DoctorParams,
+        uptime_secs: u64,
+    ) -> Result<DoctorReport, RpcError> {
+        let agents = self.agents.list();
+        let ready_agents = agents
+            .iter()
+            .filter(|a| matches!(a.availability, legato_protocol::AgentAvailability::Ready))
+            .count();
+        let gw = self.gateway_status();
+        let res_snap = self.run_engine.resource_guard_snapshot().await;
+        let budget = self.budget_guard.summary().unwrap_or_default();
+
+        let binaries: Vec<String> = agents.iter().map(|a| a.binary_name.clone()).collect();
+        let path_shadows = tokio::task::spawn_blocking(move || scan_path_shadows(&binaries))
+            .await
+            .unwrap_or_default();
+
+        let checks = vec![
+            DoctorCheckItem {
+                id: "agents".to_owned(),
+                category: "harnesses".to_owned(),
+                status: if ready_agents > 0 { "ok" } else { "warn" }.to_owned(),
+                summary: format!("{ready_agents}/{} harnesses ready", agents.len()),
+                detail: Some(
+                    agents
+                        .iter()
+                        .map(|a| format!("{}:{:?}", a.id, a.availability))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                measurement: DiagnosticMeasurement {
+                    measured: true,
+                    n_considered: u32::try_from(agents.len()).unwrap_or(u32::MAX),
+                    why_unmeasured: None,
+                },
+            },
+            DoctorCheckItem {
+                id: "gateway".to_owned(),
+                category: "gateway".to_owned(),
+                status: if gw.running { "ok" } else { "warn" }.to_owned(),
+                summary: format!(
+                    "Loopback gateway {} ({} enabled providers)",
+                    if gw.running { "listening" } else { "stopped" },
+                    gw.enabled_provider_count
+                ),
+                detail: Some(gw.listen_url.clone()),
+                measurement: DiagnosticMeasurement {
+                    measured: true,
+                    n_considered: u32::try_from(gw.provider_count).unwrap_or(u32::MAX),
+                    why_unmeasured: None,
+                },
+            },
+            DoctorCheckItem {
+                id: "resources".to_owned(),
+                category: "runtime".to_owned(),
+                status: if res_snap.process_tree_rss_mb < res_snap.rss_limit_mb {
+                    "ok"
+                } else {
+                    "warn"
+                }
+                .to_owned(),
+                summary: format!(
+                    "Running {}/{} · RSS {} / {} MiB · Caffeinate {}",
+                    res_snap.global_running,
+                    res_snap.global_limit,
+                    res_snap.process_tree_rss_mb,
+                    res_snap.rss_limit_mb,
+                    if res_snap.caffeinate_active { "on" } else { "idle" }
+                ),
+                detail: None,
+                measurement: DiagnosticMeasurement {
+                    measured: true,
+                    n_considered: 1,
+                    why_unmeasured: None,
+                },
+            },
+            DoctorCheckItem {
+                id: "budget".to_owned(),
+                category: "governance".to_owned(),
+                status: if budget.active_incidents.is_empty() {
+                    "ok"
+                } else {
+                    "warn"
+                }
+                .to_owned(),
+                summary: format!(
+                    "Metered spend ${:.2} · {} policies · {} active alerts",
+                    budget.total_metered_spent_cents as f64 / 100.0,
+                    budget.policies.len(),
+                    budget.active_incidents.len()
+                ),
+                detail: None,
+                measurement: DiagnosticMeasurement {
+                    measured: !budget.policies.is_empty(),
+                    n_considered: u32::try_from(budget.policies.len()).unwrap_or(0),
+                    why_unmeasured: if budget.policies.is_empty() {
+                        Some("No metered budget policies configured yet.".to_owned())
+                    } else {
+                        None
+                    },
+                },
+            },
+        ];
+
+        Ok(DoctorReport {
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            uptime_secs,
+            checks,
+            path_shadows,
+        })
     }
 
     pub fn agent_list(&self) -> AgentListResult {
@@ -675,4 +830,38 @@ fn routing_group_from_gateway(g: RoutingGroupRecord) -> RoutingGroupInfo {
             })
             .collect(),
     }
+}
+
+/// Detect PATH shadowing where multiple copies of the same CLI binary exist across `$PATH`.
+fn scan_path_shadows(binaries: &[String]) -> Vec<PathShadowWarning> {
+    let Ok(raw_path) = std::env::var("PATH") else {
+        return Vec::new();
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&raw_path).collect();
+    let mut warnings = Vec::new();
+    let mut seen_bins = std::collections::HashSet::new();
+    for bin in binaries {
+        if bin.trim().is_empty() || !seen_bins.insert(bin.clone()) {
+            continue;
+        }
+        let mut hits: Vec<String> = Vec::new();
+        for dir in &dirs {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                let s = candidate.display().to_string();
+                if !hits.contains(&s) {
+                    hits.push(s);
+                }
+            }
+        }
+        if hits.len() > 1 {
+            let resolved_path = hits.remove(0);
+            warnings.push(PathShadowWarning {
+                binary: bin.clone(),
+                resolved_path,
+                shadowed_paths: hits,
+            });
+        }
+    }
+    warnings
 }

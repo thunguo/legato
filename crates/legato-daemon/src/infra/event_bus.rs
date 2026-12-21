@@ -98,7 +98,8 @@ fn is_ephemeral_stream_event(event: &PushEvent) -> bool {
         | PushEvent::TerminalOutput(_)
         | PushEvent::SetupPtyOutput(_)
         | PushEvent::PtyBlockCompleted(_)
-        | PushEvent::McpBridgeNotification(_) => true,
+        | PushEvent::McpBridgeNotification(_)
+        | PushEvent::ResourceGuardUpdated(_) => true,
         PushEvent::RunActivity(ev) => matches!(
             ev.kind,
             legato_protocol::RunActivityKind::ThinkingDelta
@@ -152,6 +153,13 @@ fn extract_event_scope(event: &PushEvent) -> (Option<String>, Option<String>, Op
             Some(f.node_id.clone()),
             Some(f.thread_id.clone()),
         ),
+        PushEvent::SubRunUpdated(s) => (
+            Some(s.parent_run_id.clone()),
+            None,
+            Some(s.thread_id.clone()),
+        ),
+        PushEvent::BudgetAlert(b) => (b.run_id.clone(), None, b.thread_id.clone()),
+        PushEvent::SessionGoalUpdated(g) => (None, None, Some(g.thread_id.clone())),
         _ => (None, None, None),
     }
 }

@@ -29,6 +29,7 @@ pub mod test_support {
     pub use crate::infra::memory_support::agents_md::{
         LEGATO_BLOCK_BEGIN_LINE, LEGATO_BLOCK_END_LINE,
     };
+    pub use crate::infra::DefaultRiskAnalyzer;
     pub use crate::infra::runtime_contracts::RunMcpRegistration;
     pub use crate::infra::sandbox::list_safe_workspace_files;
     pub use crate::services::memory::import_export::export_memory_to_cli;

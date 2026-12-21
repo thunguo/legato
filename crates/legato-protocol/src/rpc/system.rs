@@ -171,3 +171,21 @@ pub struct SnapshotRestoreResult {
     pub restored_files: usize,
     pub removed_files: usize,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspacePackParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub root_path: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspacePackResult {
+    pub root_path: String,
+    pub files_included: usize,
+    pub truncated: bool,
+    pub packed_markdown: String,
+}

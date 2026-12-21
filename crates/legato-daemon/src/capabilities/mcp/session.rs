@@ -33,6 +33,23 @@ impl RunCapabilityBridge for McpHub {
         Box::pin(McpHub::prepare_run_injection(self, reg))
     }
 
+    fn set_run_governance(
+        &self,
+        run_token: &str,
+        permission_mode: legato_protocol::PermissionMode,
+        action_surface: legato_protocol::ActionSurface,
+        subrun_depth: u8,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let tok = run_token.to_owned();
+        Box::pin(async move {
+            if let Some(sess) = self.run_sessions.write().await.get_mut(&tok) {
+                sess.permission_mode = permission_mode;
+                sess.action_surface = action_surface;
+                sess.subrun_depth = subrun_depth;
+            }
+        })
+    }
+
     fn grants_for_run(
         &self,
         run_token: &str,
@@ -247,6 +264,9 @@ impl McpHub {
             active_hub_server_ids,
             active_skills,
             allow_similar_tools: grants,
+            permission_mode: legato_protocol::PermissionMode::Ask,
+            action_surface: legato_protocol::ActionSurface::AgentMcp,
+            subrun_depth: 0,
         };
         self.run_sessions
             .write()
@@ -559,7 +579,7 @@ impl McpHub {
                         health_error: None,
                         protocol_version: init.as_ref().map(|i| i.protocol_version.clone()),
                         server_version: init.as_ref().and_then(|i| i.server_version.clone()),
-                        tools: parse_tool_infos(&rec, &raw_tools),
+                        tools: parse_tool_infos(&self.db, &rec, &raw_tools),
                         resources: parse_resource_infos(&rec, &raw_resources),
                         prompts: parse_prompt_infos(&rec, &raw_prompts),
                         oauth_status: None,

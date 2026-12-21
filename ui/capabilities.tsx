@@ -43,6 +43,7 @@ import type {
   McpParseJsonResult,
   McpReferenceWarning,
   McpServerView,
+  McpSurfacePolicy,
   McpTransportKind,
   SkillFileEntry,
   SkillPreviewResult,
@@ -51,6 +52,7 @@ import type {
   SkillSourceKind,
   SkillValidationIssue,
   SkillView,
+  ToolRiskClass,
 } from "./generated/protocol.ts";
 import {
   onV2Push,
@@ -58,6 +60,7 @@ import {
   v2CapabilityImport,
   v2WorkspaceForPath,
   v2CapabilityScan,
+  v2McpApproveQuarantine,
   v2McpAuditList,
   v2McpConfirmStdio,
   v2McpDelete,
@@ -69,6 +72,8 @@ import {
   v2McpSetScope,
   v2McpSetStrictMode,
   v2McpSetToolPolicy,
+  v2McpSurfacePolicyGet,
+  v2McpSurfacePolicySet,
   v2McpTest,
   v2McpUpsert,
   v2SkillDelete,
@@ -1631,6 +1636,32 @@ function McpDetailView(p: {
     }
   }
 
+  async function approveQuarantinedTool(toolName: string) {
+    busy.set(true);
+    try {
+      await v2McpApproveQuarantine({ server_id: srv().id, tool_name: toolName });
+      notice.set(
+        tr(`已批准「${toolName}」的新 Schema 并解除隔离`, `Approved new schema for "${toolName}" and lifted quarantine`),
+      );
+      p.onChanged();
+    } catch (e) {
+      notice.set((e as Error).message);
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  function toolRiskLabel(risk: ToolRiskClass): string {
+    switch (risk) {
+      case "destructive":
+        return tr("高危", "Destructive");
+      case "write":
+        return tr("写入", "Write");
+      default:
+        return tr("只读", "Read");
+    }
+  }
+
   async function toggleAudits() {
     const next = !showAudits();
     showAudits.set(next);
@@ -1934,35 +1965,111 @@ function McpDetailView(p: {
               {(tool) => (
                 <View
                   testID={"mcp-tool-row-" + tool().name}
-                  style={{ ...row, gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderColor: t().line }}
+                  style={{ gap: 8, paddingVertical: 10, borderBottomWidth: 1, borderColor: t().line }}
                 >
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text style={{ ...text(13, 540), fontFamily: "Menlo", numberOfLines: 1 }}>
-                      {tool().namespaced_name}
-                    </Text>
-                    <If when={tool().description}>
-                      <Text style={{ ...muted(11), numberOfLines: 1 }}>{tool().description}</Text>
-                    </If>
-                  </View>
-                  <View style={{ width: 108 }}>
-                    <Select
-                      size="sm"
-                      style={{ width: "100%" }}
-                      triggerTestID={"mcp-tool-approval-" + tool().name}
-                      accessibilityLabel={tr(`审批策略：${tool().name}`, `Approval for ${tool().name}`)}
-                      value={tool().approval}
-                      items={approvalItems}
-                      onChange={(e) => {
-                        if (e.value) void updateToolPolicy(tool().name, { approval: e.value as McpApprovalPolicy });
-                      }}
+                  <View style={{ ...row, gap: 10, alignItems: "center" }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <View style={{ ...row, gap: 7, alignItems: "center", flexWrap: "wrap" }}>
+                        <Text style={{ ...text(13, 540), fontFamily: "Menlo", numberOfLines: 1 }}>
+                          {tool().namespaced_name}
+                        </Text>
+                        <Text
+                          testID={"mcp-tool-risk-" + tool().name}
+                          style={{
+                            ...text(
+                              10.5,
+                              560,
+                              tool().risk_class === "destructive"
+                                ? t().danger
+                                : tool().risk_class === "write"
+                                  ? t().primary
+                                  : t().muted,
+                            ),
+                            paddingHorizontal: 6,
+                            paddingVertical: 1,
+                            borderRadius: radii.tag,
+                            backgroundColor:
+                              tool().risk_class === "destructive"
+                                ? t().danger + "16"
+                                : tool().risk_class === "write"
+                                  ? t().primary + "14"
+                                  : t().fill,
+                          }}
+                        >
+                          {toolRiskLabel(tool().risk_class)}
+                        </Text>
+                        <If when={tool().quarantined}>
+                          <Text
+                            style={{
+                              ...text(10.5, 600, t().warning),
+                              paddingHorizontal: 6,
+                              paddingVertical: 1,
+                              borderRadius: radii.tag,
+                              backgroundColor: t().warning + "1A",
+                            }}
+                          >
+                            {tr("Schema 变更已隔离", "Quarantined")}
+                          </Text>
+                        </If>
+                      </View>
+                      <If when={tool().description}>
+                        <Text style={{ ...muted(11), numberOfLines: 1 }}>{tool().description}</Text>
+                      </If>
+                    </View>
+                    <View style={{ width: 108 }}>
+                      <Select
+                        size="sm"
+                        style={{ width: "100%" }}
+                        triggerTestID={"mcp-tool-approval-" + tool().name}
+                        accessibilityLabel={tr(`审批策略：${tool().name}`, `Approval for ${tool().name}`)}
+                        value={tool().approval}
+                        items={approvalItems}
+                        onChange={(e) => {
+                          if (e.value) void updateToolPolicy(tool().name, { approval: e.value as McpApprovalPolicy });
+                        }}
+                      />
+                    </View>
+                    <Switch
+                      testID={"mcp-tool-enabled-" + tool().name}
+                      checked={tool().enabled}
+                      accessibilityLabel={tool().name}
+                      onChange={(e) => void updateToolPolicy(tool().name, { enabled: e.checked })}
                     />
                   </View>
-                  <Switch
-                    testID={"mcp-tool-enabled-" + tool().name}
-                    checked={tool().enabled}
-                    accessibilityLabel={tool().name}
-                    onChange={(e) => void updateToolPolicy(tool().name, { enabled: e.checked })}
-                  />
+                  <If when={tool().quarantined}>
+                    <View
+                      testID={"mcp-quarantine-banner-" + tool().name}
+                      style={{
+                        ...row,
+                        gap: 10,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: radii.field,
+                        borderWidth: 1,
+                        borderColor: t().warning + "44",
+                        backgroundColor: t().warning + "0E",
+                        alignItems: "center",
+                      }}
+                    >
+                      <Icon name="circle_alert" size={13.5} color={t().warning} />
+                      <Text style={{ ...text(11.5, 480, t().ink), flex: 1, lineHeight: 16 }}>
+                        {tool().quarantine_reason ||
+                          tr(
+                            "检测到上游工具描述或参数 Schema 发生漂移，为防工具投毒已自动隔离。",
+                            "Upstream tool description or input schema changed; quarantined to prevent tool poisoning.",
+                          )}
+                      </Text>
+                      <ActionButton
+                        variant="outline"
+                        size="xs"
+                        testID={"mcp-approve-quarantine-" + tool().name}
+                        disabled={busy()}
+                        onPress={() => void approveQuarantinedTool(tool().name)}
+                      >
+                        {tr("批准新 Schema", "Approve Schema")}
+                      </ActionButton>
+                    </View>
+                  </If>
                 </View>
               )}
             </Each>
@@ -2638,6 +2745,16 @@ function SkillDetailView(p: {
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ ...row, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <Text style={{ ...text(21, 580), letterSpacing: -0.4 }}>{sk().name}</Text>
+            <If when={sk().symlink_health === "broken"}>
+              <Badge variant="destructive" testID="skill-symlink-broken">
+                {tr("软链失效", "Broken Symlink")}
+              </Badge>
+            </If>
+            <If when={sk().symlink_health === "diverged"}>
+              <Badge variant="outline" testID="skill-symlink-diverged">
+                {tr("来源已漂移", "Source Diverged")}
+              </Badge>
+            </If>
             <If when={sk().sync_state === "both_diverged"}>
               <Badge variant="destructive">{tr("与原生有差异", "Diverged")}</Badge>
             </If>
@@ -2890,6 +3007,7 @@ export function CapabilitiesPanel(p: Props) {
   const scan = signal<CapabilityScanResult | null>(null);
   const filterQuery = signal("");
   const showStrictControls = signal(false);
+  const surfacePolicy = signal<McpSurfacePolicy | null>(null);
   const loading = signal(true);
   const notice = signal("");
 
@@ -2926,15 +3044,17 @@ export function CapabilitiesPanel(p: Props) {
     if (markBusy) loading.set(true);
     try {
       const wsRoot = currentWorkspaceRoot();
-      const [skRes, mcpRes, scanRes] = await Promise.all([
+      const [skRes, mcpRes, scanRes, surfPol] = await Promise.all([
         v2SkillList({ workspace_root: wsRoot }),
         v2McpList({}),
         v2CapabilityScan({ workspace_root: wsRoot }),
+        v2McpSurfacePolicyGet().catch(() => null),
       ]);
       skills.set(skRes.skills);
       servers.set(mcpRes.servers);
       strictHarnesses.set(mcpRes.strict_harnesses);
       scan.set(scanRes);
+      if (surfPol) surfacePolicy.set(surfPol);
     } catch (e) {
       notice.set((e as Error).message);
     } finally {
@@ -2974,6 +3094,23 @@ export function CapabilitiesPanel(p: Props) {
         enabled: on,
       });
       await reload(false);
+    } catch (e) {
+      notice.set((e as Error).message);
+    }
+  }
+
+  async function updateSurfacePolicy(patch: Partial<McpSurfacePolicy>) {
+    const cur = surfacePolicy() ?? {
+      desktop_ui_allow_destructive: true,
+      agent_mcp_allow_destructive: false,
+      cron_allow_write: false,
+      cron_allow_destructive: false,
+    };
+    const next: McpSurfacePolicy = { ...cur, ...patch };
+    try {
+      const saved = await v2McpSurfacePolicySet({ policy: next });
+      surfacePolicy.set(saved);
+      notice.set(tr("已更新 MCP 执行面安全边界", "Updated MCP action surface policy"));
     } catch (e) {
       notice.set((e as Error).message);
     }
@@ -3431,6 +3568,72 @@ export function CapabilitiesPanel(p: Props) {
               </View>
             </TabsContent>
           </Tabs>
+
+          {/* Wave 3: Action Surface Security Boundaries (Desktop / Agent MCP / Cron) */}
+          <If when={surfacePolicy()}>
+            {(pol) => (
+              <View
+                testID="mcp-surface-policy-section"
+                style={{ gap: 8, paddingTop: 14, borderTopWidth: 1, borderColor: t().line }}
+              >
+                <View style={{ gap: 2 }}>
+                  <Text style={text(13.5, 580)}>
+                    {tr("执行面安全边界（Action Surface Policy）", "Action Surface Policy")}
+                  </Text>
+                  <Text style={muted(12)}>
+                    {tr(
+                      "按调用入口区分权限，默认阻断 Agent 与定时任务静默执行高危工具。",
+                      "Enforce different boundaries by caller surface; destructive tools are blocked by default for agents and cron.",
+                    )}
+                  </Text>
+                </View>
+                <View style={{ borderTopWidth: 1, borderColor: t().line }}>
+                  <View style={{ ...row, gap: 12, paddingVertical: 10, borderBottomWidth: 1, borderColor: t().line, alignItems: "center" }}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={text(13, 520)}>{tr("Agent MCP 允许高危工具", "Agent MCP · Allow Destructive Tools")}</Text>
+                      <Text style={muted(11.5)}>
+                        {tr("关闭时，Agent 经 MCP 触发高危操作必须进入收件箱审批", "When off, destructive MCP calls from agents require Inbox approval")}
+                      </Text>
+                    </View>
+                    <Switch
+                      testID="surface-agent-destructive"
+                      checked={pol().agent_mcp_allow_destructive}
+                      accessibilityLabel={tr("Agent MCP 允许高危工具", "Agent MCP allow destructive")}
+                      onChange={(e) => void updateSurfacePolicy({ agent_mcp_allow_destructive: e.checked })}
+                    />
+                  </View>
+                  <View style={{ ...row, gap: 12, paddingVertical: 10, borderBottomWidth: 1, borderColor: t().line, alignItems: "center" }}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={text(13, 520)}>{tr("定时任务（Cron）允许写入类工具", "Cron · Allow Write Tools")}</Text>
+                      <Text style={muted(11.5)}>
+                        {tr("无人值守定时巡检默认仅限只读工具，开启后允许写入", "Unattended scheduled runs default to read-only unless enabled")}
+                      </Text>
+                    </View>
+                    <Switch
+                      testID="surface-cron-write"
+                      checked={pol().cron_allow_write}
+                      accessibilityLabel={tr("Cron 允许写入工具", "Cron allow write")}
+                      onChange={(e) => void updateSurfacePolicy({ cron_allow_write: e.checked })}
+                    />
+                  </View>
+                  <View style={{ ...row, gap: 12, paddingVertical: 10, borderBottomWidth: 1, borderColor: t().line, alignItems: "center" }}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={text(13, 520)}>{tr("定时任务（Cron）允许高危工具", "Cron · Allow Destructive Tools")}</Text>
+                      <Text style={muted(11.5)}>
+                        {tr("强烈建议保持关闭，防止夜间无人值守任务产生不可逆破坏", "Keep off to prevent unattended irreversible actions")}
+                      </Text>
+                    </View>
+                    <Switch
+                      testID="surface-cron-destructive"
+                      checked={pol().cron_allow_destructive}
+                      accessibilityLabel={tr("Cron 允许高危工具", "Cron allow destructive")}
+                      onChange={(e) => void updateSurfacePolicy({ cron_allow_destructive: e.checked })}
+                    />
+                  </View>
+                </View>
+              </View>
+            )}
+          </If>
 
           {/* Per-Harness Native Config Isolation (Advanced Disclosure) */}
           <View style={{ gap: 8, paddingTop: 14, borderTopWidth: 1, borderColor: t().line }}>

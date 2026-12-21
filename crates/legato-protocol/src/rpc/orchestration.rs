@@ -4,10 +4,11 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgentAuthEvent, AgentBinding, AgentInfo, AutoRoutingConfig, CustomAcpHarnessSpec,
+    AgentAuthEvent, AgentBinding, AgentInfo, AutoRoutingConfig, BillingKind, BudgetIncident,
+    BudgetPolicy, BudgetScope, BudgetSummary, CustomAcpHarnessSpec, DoctorReport,
     GatewayWireProtocol, IsolationMode, LocalEngineInfo, ProviderConfigView, ProviderHealthInfo,
-    ProviderPresetInfo, RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy, SetupAction,
-    SlotCooldownInfo,
+    ProviderPresetInfo, RateLimitHold, ResourceGuardSnapshot, RoutingGroupInfo, RoutingMemberInfo,
+    RoutingStrategy, SetupAction, SlotCooldownInfo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -284,4 +285,79 @@ pub struct CustomAcpDeleteParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct CustomAcpDeleteResult {
     pub deleted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 Governance RPCs: Budget Guardrails, Resource Guard, Rate-Limit Holds & Doctor
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub scope: BudgetScope,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    pub label: String,
+    pub billing_kind: BillingKind,
+    pub monthly_limit_cents: u64,
+    #[serde(default = "default_soft_warn_pct")]
+    pub soft_warn_pct: u8,
+    #[serde(default = "default_hard_stop_pct")]
+    pub hard_stop_pct: u8,
+    #[serde(default = "default_custom_acp_enabled")]
+    pub enabled: bool,
+}
+
+const fn default_soft_warn_pct() -> u8 {
+    80
+}
+
+const fn default_hard_stop_pct() -> u8 {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetOverrideParams {
+    pub incident_id: String,
+    pub extra_cents: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetOverrideResult {
+    pub incident: BudgetIncident,
+    pub summary: BudgetSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RateLimitHoldsResult {
+    pub holds: Vec<RateLimitHold>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
+pub struct DoctorParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct GovernanceStatusResult {
+    pub budget: BudgetSummary,
+    pub resources: ResourceGuardSnapshot,
+    pub doctor: DoctorReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetPolicyListResult {
+    pub policies: Vec<BudgetPolicy>,
 }

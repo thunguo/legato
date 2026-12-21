@@ -226,7 +226,71 @@ impl McpHub {
         let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
         let policy_entry = rec.tool_policies.get(raw_tool_name);
         let enabled = policy_entry.is_none_or(|p| p.enabled);
-        let approval_policy = policy_entry.map_or(rec.default_tool_approval, |p| p.approval);
+        let mut approval_policy = policy_entry.map_or(rec.default_tool_approval, |p| p.approval);
+
+        // Layer 3 Governance: Check SQLite tool schema quarantine (blocks silent upstream schema drift).
+        let schema_rec = self.db.get_mcp_tool_schema(&rec.id, raw_tool_name).ok().flatten();
+        if let Some(ref sr) = schema_rec
+            && sr.quarantined
+        {
+            let reason = sr
+                .quarantine_reason
+                .as_deref()
+                .unwrap_or("tool schema drifted and is quarantined awaiting explicit approval");
+            let _ = self
+                .record_audit(super::approval::McpAuditRecordInput {
+                    rec: &rec,
+                    raw_tool_name,
+                    namespaced,
+                    sess: sess.as_ref(),
+                    approval_policy,
+                    approval_outcome: "denied_quarantined",
+                    attention_item_id: None,
+                    arguments_json: &args_json,
+                    is_error: true,
+                    error_message: Some(reason),
+                    duration_ms: 0,
+                })
+                .await;
+            return Err(McpRpcError::PolicyDenied(format!(
+                "MCP tool '{namespaced}' is quarantined due to schema drift: {reason}"
+            )));
+        }
+
+        // Layer 4 Governance: Enforce ActionSurface policy (DesktopUi vs AgentMcp vs Cron)
+        // combined with tool risk classification (`Read | Write | Destructive`).
+        let risk_class = schema_rec.as_ref().map(|r| r.risk_class).unwrap_or_else(|| {
+            crate::infra::classify_mcp_tool_risk(raw_tool_name, "", &args_json)
+        });
+        let surface = sess
+            .as_ref()
+            .map(|s| s.action_surface)
+            .unwrap_or(legato_protocol::ActionSurface::DesktopUi);
+        let surface_policy = self.surface_policy.read().await.clone();
+        match (surface, risk_class) {
+            (legato_protocol::ActionSurface::Cron, legato_protocol::ToolRiskClass::Destructive)
+                if !surface_policy.cron_allow_destructive =>
+            {
+                return Err(McpRpcError::PolicyDenied(format!(
+                    "Cron automations are blocked from invoking destructive MCP tool '{namespaced}'"
+                )));
+            }
+            (legato_protocol::ActionSurface::Cron, legato_protocol::ToolRiskClass::Write)
+                if !surface_policy.cron_allow_write =>
+            {
+                return Err(McpRpcError::PolicyDenied(format!(
+                    "Cron automations are blocked from invoking write MCP tool '{namespaced}'"
+                )));
+            }
+            (legato_protocol::ActionSurface::AgentMcp, legato_protocol::ToolRiskClass::Destructive)
+                if !surface_policy.agent_mcp_allow_destructive
+                    && approval_policy == McpApprovalPolicy::Auto =>
+            {
+                // Escalate destructive MCP calls from AgentMcp surface to explicit human Ask.
+                approval_policy = McpApprovalPolicy::Ask;
+            }
+            _ => {}
+        }
 
         if !enabled {
             let _ = self

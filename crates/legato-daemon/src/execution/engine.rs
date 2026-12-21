@@ -6,6 +6,8 @@ mod followup;
 mod fusion;
 pub use fusion::detect_fastest_verify_command;
 pub mod planner;
+pub mod resource_guard;
+pub mod subrun;
 mod summary;
 
 use std::collections::HashMap;
@@ -26,7 +28,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use crate::execution::AgentRegistry;
 use crate::execution::routing::resolve_auto_route;
 use crate::infra::runtime_contracts::RunCapabilityBridge;
-use crate::infra::{AttentionBus, EventPublisher, SmallModel};
+use crate::infra::{AttentionBus, BudgetGuard, EventPublisher, SmallModel};
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuedSupplementaryNote {
@@ -71,9 +73,12 @@ pub struct RunEngine {
     pub(super) socket_path: PathBuf,
     pub(super) publisher: EventPublisher,
     pub(super) attention: Arc<AttentionBus>,
+    pub(super) budget_guard: Arc<BudgetGuard>,
     pub(super) mcp_hub: Arc<dyn RunCapabilityBridge>,
+    pub(super) resources: Arc<resource_guard::ResourceGuardState>,
     pub(super) active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(super) active_steers: Mutex<HashMap<String, LiveSteerHandle>>,
+    subrun_handles: Mutex<HashMap<String, subrun::SubRunLiveHandle>>,
     active_rooms: Mutex<HashMap<String, discussion::ActiveRoomHandle>>,
     dag_defs: Mutex<HashMap<String, WorkflowDef>>,
     pending_notes: Mutex<HashMap<String, Vec<QueuedSupplementaryNote>>>,
@@ -91,6 +96,7 @@ impl RunEngine {
         socket_path: PathBuf,
         publisher: EventPublisher,
         attention: Arc<AttentionBus>,
+        budget_guard: Arc<BudgetGuard>,
         mcp_hub: Arc<dyn RunCapabilityBridge>,
     ) -> Self {
         Self {
@@ -101,14 +107,27 @@ impl RunEngine {
             socket_path,
             publisher,
             attention,
+            budget_guard,
             mcp_hub,
+            resources: Arc::new(resource_guard::ResourceGuardState::new()),
             active_cancels: Mutex::new(HashMap::new()),
             active_steers: Mutex::new(HashMap::new()),
+            subrun_handles: Mutex::new(HashMap::new()),
             active_rooms: Mutex::new(HashMap::new()),
             dag_defs: Mutex::new(HashMap::new()),
             pending_notes: Mutex::new(HashMap::new()),
             run_permissions: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[must_use]
+    pub fn resources(&self) -> &Arc<resource_guard::ResourceGuardState> {
+        &self.resources
+    }
+
+    pub async fn resource_guard_snapshot(&self) -> legato_protocol::ResourceGuardSnapshot {
+        let active = self.active_run_count().await;
+        self.resources.snapshot(active).await
     }
 
     #[must_use]
@@ -615,10 +634,23 @@ impl RunEngine {
             .collect();
 
         if let Some(ref def) = dag_def {
+            let mut frozen = def.clone();
+            let fp = frozen
+                .frozen_fingerprint
+                .clone()
+                .unwrap_or_else(|| frozen.compute_fingerprint());
+            frozen.frozen_fingerprint = Some(fp.clone());
+            if let Ok(yaml_src) = frozen.to_yaml() {
+                let rid_f = run.id.clone();
+                let _ = self
+                    .store
+                    .run_write(move |s| s.save_workflow_frozen_def(&rid_f, &yaml_src, &fp))
+                    .await;
+            }
             self.dag_defs
                 .lock()
                 .await
-                .insert(run.id.clone(), def.clone());
+                .insert(run.id.clone(), frozen);
         }
 
         let ctx = RunExecutionContext {

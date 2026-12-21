@@ -2,12 +2,13 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgentAuthEvent, AgentInfo, AttentionItem, AttentionMessage, DaemonStatus, DiscussionRoom,
-    DreamingReport, FailoverOfferEvent, GatewayStatus, HandoffReceipt, McpBridgeNotificationEvent,
-    McpOAuthSessionView, McpServerView, MemoryItem, MemoryUpdatedEvent, Message, NodeArtifact,
-    OscTerminalBlock, Patch, RoomMessage, Run, RunActivityEvent, RunNode, SetupEvent,
-    SetupPtyOutputEvent, SkillView, SpotlightStatus, TerminalBlock, TerminalOutputEvent, Thread,
-    ThreadLedger, ThreadQueueEvent, WorktreeLeaseRecord,
+    AgentAuthEvent, AgentInfo, AttentionItem, AttentionMessage, BudgetIncident, DaemonStatus,
+    DiscussionRoom, DreamingReport, FailoverOfferEvent, GatewayStatus, HandoffReceipt,
+    McpBridgeNotificationEvent, McpOAuthSessionView, McpServerView, MemoryItem, MemoryUpdatedEvent,
+    Message, NodeArtifact, OscTerminalBlock, Patch, RateLimitHold, ResourceGuardSnapshot,
+    RoomMessage, Run, RunActivityEvent, RunNode, SessionGoalConfig, SetupEvent,
+    SetupPtyOutputEvent, SkillView, SpotlightStatus, SubRunDelegateRecord, TerminalBlock,
+    TerminalOutputEvent, Thread, ThreadLedger, ThreadQueueEvent, WorktreeLeaseRecord,
 };
 
 /// Unidirectional server -> client real-time push event (zero polling).
@@ -51,6 +52,11 @@ pub enum PushEvent {
     MemoryDreamingCompleted(DreamingReport),
     PtyBlockCompleted(OscTerminalBlock),
     SpotlightChanged(SpotlightStatus),
+    SubRunUpdated(SubRunDelegateRecord),
+    BudgetAlert(BudgetIncident),
+    SessionGoalUpdated(SessionGoalConfig),
+    ResourceGuardUpdated(ResourceGuardSnapshot),
+    RateLimitHoldUpdated(RateLimitHold),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

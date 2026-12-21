@@ -107,12 +107,12 @@ pub async fn run(
     .await?;
 
     let approval_policy = match perm_mode {
-        PermissionMode::Ask => "untrusted",
+        PermissionMode::Ask | PermissionMode::Smart => "untrusted",
         PermissionMode::Auto | PermissionMode::ReadOnly => "never",
     };
     let sandbox_mode = match perm_mode {
         PermissionMode::ReadOnly => "read-only",
-        PermissionMode::Ask | PermissionMode::Auto => "workspace-write",
+        PermissionMode::Ask | PermissionMode::Smart | PermissionMode::Auto => "workspace-write",
     };
     let cwd_str = req.cwd.display().to_string();
 
@@ -670,7 +670,13 @@ async fn handle_codex_server_request(
 
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            if perm_mode == PermissionMode::Auto {
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("(command)");
+            let risk_eval =
+                crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(None, command, None);
+            if crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, false) {
                 return send_rpc(
                     stdin,
                     &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
@@ -684,11 +690,6 @@ async fn handle_codex_server_request(
                 )
                 .await;
             }
-
-            let command = params
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("(command)");
             let reason = params
                 .get("reason")
                 .and_then(Value::as_str)
@@ -811,7 +812,20 @@ async fn handle_codex_server_request(
             }
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
-            if perm_mode == PermissionMode::Auto {
+            let grant_root = params
+                .get("grantRoot")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let risk_eval = crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(
+                None,
+                "apply_patch",
+                if grant_root.is_empty() {
+                    None
+                } else {
+                    Some(grant_root)
+                },
+            );
+            if crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, false) {
                 return send_rpc(
                     stdin,
                     &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
@@ -825,11 +839,6 @@ async fn handle_codex_server_request(
                 )
                 .await;
             }
-
-            let grant_root = params
-                .get("grantRoot")
-                .and_then(Value::as_str)
-                .unwrap_or("");
             let reason = params
                 .get("reason")
                 .and_then(Value::as_str)

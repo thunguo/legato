@@ -93,6 +93,20 @@ impl Store {
         })
     }
 
+    pub fn update_workflow_next_run(
+        &self,
+        workflow_id: &str,
+        next_run_at: Option<i64>,
+    ) -> DbResult<()> {
+        self.with_write(|conn| {
+            conn.execute(
+                "UPDATE workflow_defs SET next_run_at = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_run_at, now_ms(), workflow_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Scan all saved workflows to detect references to an MCP server slug, name, or id
     /// before uninstalling so the user receives an explicit warning.
     pub fn find_workflows_referencing_mcp(

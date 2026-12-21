@@ -242,7 +242,7 @@ fn prepare_bridge_env_scoped(
                     let model_id = effective_model.unwrap_or("default");
                     let v1 = format!("{base_url}/v1");
                     let perm_val = match permission_mode {
-                        PermissionMode::Ask => serde_json::json!("ask"),
+                        PermissionMode::Ask | PermissionMode::Smart => serde_json::json!("ask"),
                         PermissionMode::Auto => serde_json::json!("allow"),
                         PermissionMode::ReadOnly => serde_json::json!({
                             "*": "deny",
@@ -356,7 +356,7 @@ fn prepare_bridge_env_scoped(
     if req.agent_id == "dsh" {
         let mode_str = match permission_mode {
             PermissionMode::ReadOnly => "read-only",
-            PermissionMode::Ask => "read-only",
+            PermissionMode::Ask | PermissionMode::Smart => "read-only",
             PermissionMode::Auto => "danger-full-access",
         };
         env.push(("DSH_PERMISSION_MODE".to_owned(), mode_str.to_owned()));

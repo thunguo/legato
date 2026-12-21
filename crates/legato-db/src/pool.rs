@@ -66,6 +66,7 @@ impl Store {
     /// a dedicated write connection and a concurrent read-only connection pool.
     pub fn open(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
+        create_rolling_pre_migration_backup(path);
         let conn = Connection::open(path)?;
         initialize_schema(&conn)?;
         let read_pool = ReadPool::open(path, READ_POOL_SIZE)?;
@@ -141,5 +142,54 @@ impl Store {
         tokio::task::spawn_blocking(move || f(&store))
             .await
             .map_err(|err| DbError::Join(err.to_string()))?
+    }
+}
+
+/// Maintain a 3-slot rolling pre-migration backup ring beside persistent SQLite files
+/// so schema upgrades or power loss can never destroy historical user data.
+fn create_rolling_pre_migration_backup(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let backup_dir = parent.join("backups");
+    if std::fs::create_dir_all(&backup_dir).is_err() {
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("legato.sqlite3");
+    let ts = chrono::Utc::now().timestamp_millis();
+    let backup_path = backup_dir.join(format!("{file_name}.pre-open.{ts}.bak"));
+    let _ = std::fs::copy(path, &backup_path);
+
+    // Prune older backups, keeping strictly the newest 3.
+    let prefix = format!("{file_name}.pre-open.");
+    let Ok(entries) = std::fs::read_dir(&backup_dir) else {
+        return;
+    };
+    let mut backups: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".bak"))
+        })
+        .collect();
+    backups.sort();
+    while backups.len() > 3 {
+        if let Some(oldest) = backups.first().cloned() {
+            let _ = std::fs::remove_file(oldest);
+            backups.remove(0);
+        } else {
+            break;
+        }
     }
 }

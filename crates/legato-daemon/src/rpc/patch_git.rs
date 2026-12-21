@@ -5,11 +5,11 @@ use legato_protocol::{
     GitPushParams, GitStageParams, GitStatusParams, GitTurnDiffParams, PatchApplyHunksParams,
     PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
     PatchQuickReviewParams, PatchRevertParams, PatchVerifyParams, PatchWalkthroughParams, RpcError,
-    WorktreeSpotlightEnableParams, WorktreeSpotlightWorkspaceParams,
+    WorktreeListLeasesParams, WorktreeSpotlightEnableParams, WorktreeSpotlightWorkspaceParams,
 };
 use serde_json::Value;
 
-use super::{DaemonState, decode_params, encode_result};
+use super::{DaemonState, decode_params, decode_params_or_default, encode_result};
 
 pub(super) async fn handle(
     state: &Arc<DaemonState>,
@@ -101,6 +101,10 @@ pub(super) async fn handle(
         "worktree.spotlight_disable" => {
             let p: WorktreeSpotlightWorkspaceParams = decode_params(params)?;
             encode_result(state.workspace_service.spotlight_disable(p).await?)
+        }
+        "worktree.list_leases" => {
+            let p: WorktreeListLeasesParams = decode_params_or_default(params)?;
+            encode_result(state.workspace_service.list_worktree_leases(p).await?)
         }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

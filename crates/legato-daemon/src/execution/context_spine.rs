@@ -603,7 +603,7 @@ pub fn prepare_agent_context(
     }
 
     packet.push_str(
-        "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`, `legato_read_artifact`, `legato_recall`, `legato_list_memory`). When you discover a durable repository fact or user preference worth remembering long-term, propose it via `legato_remember` (the user will review before saving).\n",
+        "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`, `legato_read_artifact`, `legato_recall`, `legato_list_memory`, `legato_delegate`). When you discover a durable repository fact or user preference worth remembering long-term, propose it via `legato_remember` (the user will review before saving).\n",
     );
 
     // Record usage metrics without bumping memory_revisions.

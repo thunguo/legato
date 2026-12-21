@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use legato_protocol::McpTransportKind;
+use legato_protocol::{
+    ActionSurface, McpTransportKind, PermissionMode, RpcError, SubRunDelegateMode,
+    SubRunDelegateRecord,
+};
 use tokio::sync::Mutex;
 
 /// Shared thread/run-scoped `(server_id, tool_name)` approval grants carried across failover.
@@ -67,6 +70,36 @@ pub struct RunMcpRegistration {
     pub carry_over_grants: Option<ToolGrantSet>,
 }
 
+/// Request issued by `L3 capabilities::mcp::McpHub` (`legato_delegate` tool) and executed
+/// by `L1 execution::engine::RunEngine` via L0 dependency inversion (zero L3->L1 import cycle!).
+#[derive(Debug, Clone)]
+pub struct SubRunDelegateRequest {
+    pub parent_run_id: String,
+    pub thread_id: String,
+    pub workspace_id: String,
+    pub workspace_root: PathBuf,
+    pub agent_id: String,
+    pub model: Option<String>,
+    pub mode: SubRunDelegateMode,
+    pub prompt: String,
+    pub parent_depth: u8,
+    pub parent_permission_mode: PermissionMode,
+    pub requested_permission_mode: Option<PermissionMode>,
+}
+
+/// Decoupled in-turn cross-harness sub-run delegation bridge.
+///
+/// - Defined in L0 `infra/runtime_contracts.rs`
+/// - Implemented in L1 `execution/engine/` on `RunEngine`
+/// - Held as `OnceLock<Weak<dyn SubRunDelegateBridge>>` in L3 `capabilities/mcp/McpHub`
+/// - Wired once in L4 `app/context.rs` via `Arc::downgrade(&run_engine)` (zero `Arc` leak cycle!)
+pub trait SubRunDelegateBridge: Send + Sync + std::fmt::Debug {
+    fn spawn_delegated_subrun(
+        &self,
+        req: SubRunDelegateRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SubRunDelegateRecord, RpcError>> + Send + '_>>;
+}
+
 /// Decoupled capability-injection bridge invoked by `execution::engine::RunEngine` so the
 /// execution layer has zero direct compile-time dependency on `capabilities::mcp::McpHub`.
 pub trait RunCapabilityBridge: Send + Sync + std::fmt::Debug {
@@ -74,6 +107,16 @@ pub trait RunCapabilityBridge: Send + Sync + std::fmt::Debug {
         &self,
         reg: RunMcpRegistration,
     ) -> Pin<Box<dyn Future<Output = McpRunInjection> + Send + '_>>;
+
+    fn set_run_governance(
+        &self,
+        _run_token: &str,
+        _permission_mode: PermissionMode,
+        _action_surface: ActionSurface,
+        _subrun_depth: u8,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 
     fn grants_for_run(
         &self,

@@ -323,7 +323,12 @@ async fn live_context_spine_hot_resume_cross_agent_handoff_and_mcp_server()
         .pointer("/result/tools")
         .and_then(|v| v.as_array())
         .ok_or("missing tools array")?;
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("legato_delegate"))
+    );
     assert!(
         tools
             .iter()
@@ -534,6 +539,7 @@ nodes:
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -556,6 +562,7 @@ nodes:
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -577,6 +584,7 @@ nodes:
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;

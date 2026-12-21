@@ -27,6 +27,13 @@ import {
   type AutoRouteDecision,
   type AutoRoutingConfig,
   type AutoRoutingGetResult,
+  type BudgetDeleteResult,
+  type BudgetIncident,
+  type BudgetOverrideParams,
+  type BudgetOverrideResult,
+  type BudgetPolicy,
+  type BudgetSummary,
+  type BudgetUpsertParams,
   type CapabilityImportParams,
   type CapabilityImportResult,
   type CapabilityScanParams,
@@ -47,9 +54,12 @@ import {
   type DiscussionDetailResult,
   type DiscussionInterjectParams,
   type DiscussionRoom,
+  type DoctorParams,
+  type DoctorReport,
   type DreamingReport,
   type EntityReference,
   type ExecutionSlot,
+  type ExitPlanAction,
   type FailoverOfferEvent,
   type GatewayStatus,
   type GitTurnDiffParams,
@@ -59,6 +69,7 @@ import {
   type IntentAnalyzeResult,
   type IsolationMode,
   type LocalEngineInfo,
+  type McpApproveQuarantineParams,
   type McpAuditListParams,
   type McpAuditListResult,
   type McpConfirmStdioParams,
@@ -80,6 +91,8 @@ import {
   type McpSetStrictModeParams,
   type McpSetToolPolicyParams,
   type McpStrictModeResult,
+  type McpSurfacePolicy,
+  type McpSurfacePolicySetParams,
   type McpTestParams,
   type McpTestResult,
   type McpToolsParams,
@@ -113,6 +126,7 @@ import {
   type PatchWalkthroughParams,
   type PatchWalkthroughResult,
   type PermissionMode,
+  type PlanInlineComment,
   PROTOCOL_VERSION,
   type ProviderConfigView,
   type ProviderListResult,
@@ -123,6 +137,8 @@ import {
   type PushEvent,
   type QueuedThreadMessage,
   type QuickReviewResult,
+  type RateLimitHold,
+  type ResourceGuardSnapshot,
   type RollbackMode,
   type RoomMessage,
   type RoutingGroupInfo,
@@ -130,17 +146,29 @@ import {
   type Run,
   type RunActivityEvent,
   type RunCrossDiscussParams,
+  type RunDagBorrowParams,
+  type RunDagBorrowResult,
+  type RunDagResumeAfterChatParams,
+  type RunDagReworkParams,
   type RunDiscardCompareParams,
   type RunDiscardCompareResult,
   type RunEscalateCompareParams,
   type RunFuseParams,
   type RunFuseResult,
   type RunNode,
+  type RunPlanCommentAddParams,
+  type RunPlanCommentsListParams,
   type RunReverifyCompareParams,
   type RunShape,
   type RunStartParams,
   type RunStartResult,
   type RunSteerResult,
+  type RunSubrunCancelParams,
+  type RunSubrunCancelResult,
+  type RunSubrunsParams,
+  type RunSubrunSteerParams,
+  type RunSubrunSteerResult,
+  type SessionGoalConfig,
   type SetupPtyOutputEvent,
   type SetupPtyStartResult,
   type SkillDeleteParams,
@@ -164,9 +192,12 @@ import {
   type SkillView,
   type SlotCooldownInfo,
   type SpotlightStatus,
+  type SubRunDelegateRecord,
   type TerminalBlock,
   type Thread,
   type ThreadContextReceiptResult,
+  type ThreadGoalSetParams,
+  type ThreadGoalStopResult,
   type ThreadLedger,
   type ThreadLedgerGetResult,
   type ThreadQueueDeleteResult,
@@ -178,6 +209,7 @@ import {
   type WorkflowPlanParams,
   type WorkflowRecord,
   type WorkflowResumeParams,
+  type WorkflowRpiTemplateResult,
   type WorkflowTemplate,
   type Workspace,
   type WorktreeLeaseRecord,
@@ -348,6 +380,12 @@ const queuedMessagesByThread = new Map<string, QueuedThreadMessage[]>();
 const ledgerByThread = new Map<string, ThreadLedger>();
 const runsByThread = new Map<string, Run[]>();
 const nodesByRunCache = new Map<string, RunNode[]>();
+const subrunsByThread = new Map<string, SubRunDelegateRecord[]>();
+const goalByThread = new Map<string, SessionGoalConfig | null>();
+let cachedResourceGuard: ResourceGuardSnapshot | null = null;
+let cachedRateLimitHolds: RateLimitHold[] = [];
+let cachedBudgetIncidents: BudgetIncident[] = [];
+const resourceListeners = new Set<(snap: ResourceGuardSnapshot) => void>();
 const autoSavedMemories: MemoryItem[] = [];
 let lastDurableSeq = 0;
 let replaying = false;
@@ -522,6 +560,35 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
   } else if (ev.event === "spotlight_changed") {
     kind = "structural";
     spotlightByWorkspace.set(ev.data.workspace_id, ev.data);
+  } else if (ev.event === "sub_run_updated") {
+    kind = "structural";
+    const list = subrunsByThread.get(ev.data.thread_id) ?? [];
+    const idx = list.findIndex((s) => s.id === ev.data.id);
+    subrunsByThread.set(
+      ev.data.thread_id,
+      idx === -1 ? [ev.data, ...list] : list.map((s, i) => (i === idx ? ev.data : s)),
+    );
+  } else if (ev.event === "session_goal_updated") {
+    kind = "structural";
+    goalByThread.set(ev.data.thread_id, ev.data);
+  } else if (ev.event === "budget_alert") {
+    kind = "structural";
+    const idx = cachedBudgetIncidents.findIndex((i) => i.id === ev.data.id);
+    cachedBudgetIncidents =
+      idx === -1
+        ? [ev.data, ...cachedBudgetIncidents]
+        : cachedBudgetIncidents.map((item, i) => (i === idx ? ev.data : item));
+  } else if (ev.event === "rate_limit_hold_updated") {
+    kind = "structural";
+    const idx = cachedRateLimitHolds.findIndex((h) => h.slot_key === ev.data.slot_key);
+    cachedRateLimitHolds =
+      idx === -1
+        ? [ev.data, ...cachedRateLimitHolds]
+        : cachedRateLimitHolds.map((h, i) => (i === idx ? ev.data : h));
+  } else if (ev.event === "resource_guard_updated") {
+    kind = "delta";
+    cachedResourceGuard = ev.data;
+    cachedRateLimitHolds = ev.data.active_holds;
   } else {
     kind = "structural";
   }
@@ -743,6 +810,18 @@ function ensureSubscribed(): void {
         for (const fn of oscBlockListeners) {
           try {
             fn(ev.data.session_id, ev.data);
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+        return;
+      }
+      if (ev.event === "resource_guard_updated") {
+        cachedResourceGuard = ev.data;
+        cachedRateLimitHolds = ev.data.active_holds;
+        for (const fn of resourceListeners) {
+          try {
+            fn(ev.data);
           } catch {
             // Isolate listener errors.
           }
@@ -2606,9 +2685,11 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     const permissionMode: PermissionMode =
       access === "read" || planMode
         ? "read_only"
-        : access === "full" || access === "auto" || access === "write"
-          ? "auto"
-          : "ask";
+        : access === "smart"
+          ? "smart"
+          : access === "full" || access === "auto" || access === "write"
+            ? "auto"
+            : "ask";
 
     const rawExclude = Array.isArray(args.exclude) ? (args.exclude as string[]) : [];
     const excludedMemoryIds = rawExclude
@@ -4434,4 +4515,215 @@ export async function v2CustomAcpDelete(id: string): Promise<CustomAcpDeleteResu
   return res;
 }
 
-export type { ClaudeNativeMemoryMode };
+// ---------------------------------------------------------------------------
+// Wave 3 Governance, Sub-Agent Delegation, Resilient DAG & Budget Guardrails
+// ---------------------------------------------------------------------------
+
+export function v2SubrunsForThread(threadId: string): SubRunDelegateRecord[] {
+  return subrunsByThread.get(threadId) ?? [];
+}
+
+export function v2SessionGoalForThread(threadId: string): SessionGoalConfig | null {
+  return goalByThread.get(threadId) ?? null;
+}
+
+export function v2CachedResourceGuard(): ResourceGuardSnapshot | null {
+  return cachedResourceGuard;
+}
+
+export function v2CachedRateLimitHolds(): RateLimitHold[] {
+  return cachedRateLimitHolds;
+}
+
+export function onV2ResourceUpdate(listener: (snap: ResourceGuardSnapshot) => void): () => void {
+  ensureSubscribed();
+  resourceListeners.add(listener);
+  return () => {
+    resourceListeners.delete(listener);
+  };
+}
+
+export async function v2RunSubruns(params: RunSubrunsParams): Promise<SubRunDelegateRecord[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.subruns", params);
+  if (params.thread_id) {
+    subrunsByThread.set(params.thread_id, res.subruns);
+  }
+  return res.subruns;
+}
+
+export async function v2RunSubrunSteer(
+  params: RunSubrunSteerParams,
+): Promise<RunSubrunSteerResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.subrun_steer", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunSubrunCancel(
+  params: RunSubrunCancelParams,
+): Promise<RunSubrunCancelResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.subrun_cancel", params);
+  for (const [tid, list] of subrunsByThread.entries()) {
+    if (list.some((s) => s.id === params.subrun_id)) {
+      subrunsByThread.set(
+        tid,
+        list.map((s) => (s.id === params.subrun_id ? { ...s, status: "cancelled" } : s)),
+      );
+    }
+  }
+  emitPush("structural");
+  return res;
+}
+
+export async function v2ThreadGoalSet(params: ThreadGoalSetParams): Promise<SessionGoalConfig> {
+  await ensureBootstrapped();
+  const goal = await transport.call("thread.goal_set", params);
+  goalByThread.set(goal.thread_id, goal);
+  emitPush("structural");
+  return goal;
+}
+
+export async function v2ThreadGoalGet(threadId: string): Promise<SessionGoalConfig | null> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.goal_get", { thread_id: threadId });
+  const goal = res.goal ?? null;
+  goalByThread.set(threadId, goal);
+  return goal;
+}
+
+export async function v2ThreadGoalStop(threadId: string): Promise<ThreadGoalStopResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.goal_stop", { thread_id: threadId });
+  const cur = goalByThread.get(threadId);
+  if (cur && res.stopped) {
+    goalByThread.set(threadId, { ...cur, status: "cancelled" });
+  }
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunDagRework(params: RunDagReworkParams): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.dag_rework", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunDagBorrow(params: RunDagBorrowParams): Promise<RunDagBorrowResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.dag_borrow", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunDagResumeAfterChat(
+  params: RunDagResumeAfterChatParams,
+): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.dag_resume_after_chat", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunPlanCommentAdd(
+  params: RunPlanCommentAddParams,
+): Promise<PlanInlineComment> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.plan_comment_add", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunPlanCommentsList(
+  params: RunPlanCommentsListParams,
+): Promise<PlanInlineComment[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("run.plan_comments_list", params);
+  return res.comments;
+}
+
+export async function v2WorkflowRpiTemplate(
+  task?: string | null,
+): Promise<WorkflowRpiTemplateResult> {
+  await ensureBootstrapped();
+  return transport.call("workflow.rpi_template", { prompt: (task || "").trim() || "Research, plan, and implement" });
+}
+
+export async function v2BudgetSummary(): Promise<BudgetSummary> {
+  await ensureBootstrapped();
+  const sum = await transport.call("orchestration.budget_summary", {});
+  cachedBudgetIncidents = sum.active_incidents;
+  return sum;
+}
+
+export async function v2BudgetUpsert(params: BudgetUpsertParams): Promise<BudgetPolicy> {
+  await ensureBootstrapped();
+  const pol = await transport.call("orchestration.budget_upsert", params);
+  emitPush("structural");
+  return pol;
+}
+
+export async function v2BudgetDelete(id: string): Promise<BudgetDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("orchestration.budget_delete", { id });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2BudgetOverride(
+  params: BudgetOverrideParams,
+): Promise<BudgetOverrideResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("orchestration.budget_override", params);
+  cachedBudgetIncidents = res.summary.active_incidents;
+  emitPush("structural");
+  return res;
+}
+
+export async function v2ResourceStatus(): Promise<ResourceGuardSnapshot> {
+  await ensureBootstrapped();
+  const snap = await transport.call("orchestration.resource_status", {});
+  cachedResourceGuard = snap;
+  cachedRateLimitHolds = snap.active_holds;
+  return snap;
+}
+
+export async function v2RateLimitHolds(): Promise<RateLimitHold[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("orchestration.rate_limit_holds", {});
+  cachedRateLimitHolds = res.holds;
+  return res.holds;
+}
+
+export async function v2Doctor(params: DoctorParams = {}): Promise<DoctorReport> {
+  await ensureBootstrapped();
+  return transport.call("orchestration.doctor", params);
+}
+
+export async function v2McpApproveQuarantine(
+  params: McpApproveQuarantineParams,
+): Promise<McpServerView> {
+  await ensureBootstrapped();
+  const srv = await transport.call("mcp.approve_quarantine", params);
+  emitPush("structural");
+  return srv;
+}
+
+export async function v2McpSurfacePolicyGet(): Promise<McpSurfacePolicy> {
+  await ensureBootstrapped();
+  return transport.call("mcp.surface_policy_get", {});
+}
+
+export async function v2McpSurfacePolicySet(
+  params: McpSurfacePolicySetParams,
+): Promise<McpSurfacePolicy> {
+  await ensureBootstrapped();
+  const pol = await transport.call("mcp.surface_policy_set", params);
+  emitPush("structural");
+  return pol;
+}
+
+export type { ClaudeNativeMemoryMode, ExitPlanAction };

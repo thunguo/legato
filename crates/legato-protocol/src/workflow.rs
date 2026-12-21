@@ -6,9 +6,29 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{IsolationMode, NodeKind};
 use crate::error::{ErrorCode, RpcError};
 
+/// Join semantics controlling when a downstream DAG node activates across conditional branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowJoinPolicy {
+    #[default]
+    AllSuccess,
+    NoneFailedMinOneSuccess,
+    AnySuccess,
+}
+
+/// Conditional edge evaluated against an upstream node's structured artifact (`route_key` or JSON Pointer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowRouteCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_pointer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<String>,
+    pub target_node_id: String,
+}
+
 /// Declarative workflow definition serialized as YAML (bidirectional Canvas <-> YAML).
-///
-/// Only three node kinds exist: `agent`, `command`, and `gate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowDef {
     pub name: String,
@@ -16,6 +36,15 @@ pub struct WorkflowDef {
     pub description: String,
     #[serde(default)]
     pub isolation: IsolationMode,
+    /// When true, each DAG step runs in a clean native session fed strictly by prior `NodeArtifact`s.
+    #[serde(default)]
+    pub clean_session_per_step: bool,
+    /// When true, read-only research/plan steps run without creating a worktree until the first write step.
+    #[serde(default)]
+    pub defer_worktree_until_write: bool,
+    /// Deterministic fingerprint frozen at run launch to detect definition drift across resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_fingerprint: Option<String>,
     pub nodes: Vec<WorkflowNode>,
 }
 
@@ -62,6 +91,19 @@ pub struct WorkflowNode {
     /// Optional bounded retry loop back to an upstream implementation node on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_fail: Option<WorkflowRetryPolicy>,
+    /// Join semantics when multiple upstream dependencies exist.
+    #[serde(default)]
+    pub join_policy: WorkflowJoinPolicy,
+    /// Optional conditional downstream routes evaluated against this node's `NodeArtifact`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional)]
+    pub routes: Vec<WorkflowRouteCondition>,
+    /// Maximum gate-initiated upstream reworks allowed for this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reworks: Option<u32>,
+    /// Explicitly marks a research/planning node as read-only (enables deferred worktree creation).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Result of validating a DAG workflow definition.
@@ -90,6 +132,143 @@ impl WorkflowDef {
     pub fn to_yaml(&self) -> Result<String, RpcError> {
         serde_saphyr::to_string(self)
             .map_err(|err| RpcError::new(ErrorCode::WorkflowInvalid, err.to_string()))
+    }
+
+    /// Compute a deterministic 64-bit FNV-1a hex fingerprint of this workflow's executable structure.
+    #[must_use]
+    pub fn compute_fingerprint(&self) -> String {
+        let mut copy = self.clone();
+        copy.frozen_fingerprint = None;
+        let canonical = serde_json::to_string(&copy).unwrap_or_default();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in canonical.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    /// Built-in RPI (Research -> Plan -> Human Gate -> Implement -> Verify) template
+    /// with deferred worktree creation and clean sessions per phase.
+    #[must_use]
+    pub fn rpi_template(task: &str) -> Self {
+        let clean_task = if task.trim().is_empty() {
+            "Implement the requested feature with minimal, well-tested vertical slices."
+        } else {
+            task.trim()
+        };
+        let mut def = Self {
+            name: "RPI: Research -> Plan -> Implement".to_owned(),
+            description:
+                "Read-only research & concise vertical-slice plan with human gate before worktree implementation and verification."
+                    .to_owned(),
+            isolation: IsolationMode::WorktreeCow,
+            clean_session_per_step: true,
+            defer_worktree_until_write: true,
+            frozen_fingerprint: None,
+            nodes: vec![
+                WorkflowNode {
+                    id: "research".to_owned(),
+                    kind: NodeKind::Agent,
+                    label: Some("Research Codebase".to_owned()),
+                    deps: Vec::new(),
+                    agent: None,
+                    model: None,
+                    prompt: Some(format!(
+                        "Read-only codebase research for task:\n{clean_task}\n\nList exact file paths, existing invariants, edge cases, and test entrypoints. Do NOT modify files."
+                    )),
+                    command: None,
+                    gate_prompt: None,
+                    participants: Vec::new(),
+                    on_fail: None,
+                    join_policy: WorkflowJoinPolicy::AllSuccess,
+                    routes: Vec::new(),
+                    max_reworks: Some(2),
+                    read_only: true,
+                },
+                WorkflowNode {
+                    id: "plan".to_owned(),
+                    kind: NodeKind::Agent,
+                    label: Some("Write Structure Plan".to_owned()),
+                    deps: vec!["research".to_owned()],
+                    agent: None,
+                    model: None,
+                    prompt: Some(format!(
+                        "Draft a crisp <=50-line Markdown Structure Outline for:\n{clean_task}\n\nBreak into verifiable vertical slices with exact files, rollback risks, and test commands. Do NOT modify files."
+                    )),
+                    command: None,
+                    gate_prompt: None,
+                    participants: Vec::new(),
+                    on_fail: None,
+                    join_policy: WorkflowJoinPolicy::AllSuccess,
+                    routes: Vec::new(),
+                    max_reworks: Some(3),
+                    read_only: true,
+                },
+                WorkflowNode {
+                    id: "plan_gate".to_owned(),
+                    kind: NodeKind::Gate,
+                    label: Some("Review & Approve Plan".to_owned()),
+                    deps: vec!["plan".to_owned()],
+                    agent: None,
+                    model: None,
+                    prompt: None,
+                    command: None,
+                    gate_prompt: Some(
+                        "Review the Markdown plan artifact (you can add inline comments or send back to 'plan' for rework before creating a worktree)."
+                            .to_owned(),
+                    ),
+                    participants: Vec::new(),
+                    on_fail: None,
+                    join_policy: WorkflowJoinPolicy::AllSuccess,
+                    routes: Vec::new(),
+                    max_reworks: Some(3),
+                    read_only: true,
+                },
+                WorkflowNode {
+                    id: "implement".to_owned(),
+                    kind: NodeKind::Agent,
+                    label: Some("Implement Vertical Slices".to_owned()),
+                    deps: vec!["plan_gate".to_owned()],
+                    agent: None,
+                    model: None,
+                    prompt: Some(format!(
+                        "Implement the approved plan cleanly in this isolated worktree for:\n{clean_task}\n\nFollow all inline review notes and write targeted tests."
+                    )),
+                    command: None,
+                    gate_prompt: None,
+                    participants: Vec::new(),
+                    on_fail: None,
+                    join_policy: WorkflowJoinPolicy::AllSuccess,
+                    routes: Vec::new(),
+                    max_reworks: Some(2),
+                    read_only: false,
+                },
+                WorkflowNode {
+                    id: "verify".to_owned(),
+                    kind: NodeKind::Command,
+                    label: Some("Run Verification".to_owned()),
+                    deps: vec!["implement".to_owned()],
+                    agent: None,
+                    model: None,
+                    prompt: None,
+                    command: Some("git status --short".to_owned()),
+                    gate_prompt: None,
+                    participants: Vec::new(),
+                    on_fail: Some(WorkflowRetryPolicy {
+                        target_node_key: "implement".to_owned(),
+                        max_retries: 2,
+                        inject: vec!["Fix the verification error reported in the previous artifact.".to_owned()],
+                    }),
+                    join_policy: WorkflowJoinPolicy::AllSuccess,
+                    routes: Vec::new(),
+                    max_reworks: Some(2),
+                    read_only: false,
+                },
+            ],
+        };
+        def.frozen_fingerprint = Some(def.compute_fingerprint());
+        def
     }
 
     /// Validate nodes, references, required kind-specific fields, and DAG acyclicity.

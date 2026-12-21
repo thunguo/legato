@@ -258,6 +258,14 @@ impl RunEngine {
                         .await;
                     carry_over_mcp_grants = self.mcp_hub.grants_for_run(&mcp_inj.run_token).await;
                     let run_mcp_token = mcp_inj.run_token.clone();
+                    self.mcp_hub
+                        .set_run_governance(
+                            &run_mcp_token,
+                            perm_mode,
+                            legato_protocol::ActionSurface::AgentMcp,
+                            0,
+                        )
+                        .await;
 
                     // Append progressive Skill disclosure summary (names + 1-line descriptions ONLY)
                     // plus any explicitly activated `$skill` / `@mcp:` directives onto system context.

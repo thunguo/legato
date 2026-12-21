@@ -35,7 +35,7 @@ export type WorkspaceMode = "calm" | "engineering";
 
 export type IsolationMode = "direct_snapshot" | "worktree_cow" | "read_only";
 
-export type PermissionMode = "ask" | "auto" | "read_only";
+export type PermissionMode = "ask" | "smart" | "auto" | "read_only";
 
 export type RunShape = "single" | "discuss" | "compare" | "dag";
 
@@ -128,6 +128,18 @@ export type AttentionDecisionAction =
 ;
 
 export type AttentionAxisState = "input_required" | "awaiting_review" | "limit_reached" | "unknown";
+
+export type ExitPlanAction = "approve_keep_mode" | "approve_switch_smart" | "approve_switch_auto" | "request_revision";
+
+export type RiskTier = "read" | "write" | "destructive";
+
+export interface RiskEvaluation {
+  tier: RiskTier;
+  hard_blocked: boolean;
+  matched_rule?: string | null;
+  sensitive_path_hit?: string | null;
+  rationale: string;
+}
 
 export type NoteDeliveryMode = "none" | "inline_with_response" | "queued_as_next_message";
 
@@ -391,6 +403,7 @@ export interface AttentionDecision {
   chosen_node_id?: string | null;
   client_request_id?: string | null;
   command_override?: string | null;
+  exit_plan_action?: ExitPlanAction | null;
 }
 
 export interface AttentionMessage {
@@ -479,7 +492,19 @@ export interface WorkflowDef {
   name: string;
   description: string;
   isolation: IsolationMode;
+  clean_session_per_step: boolean;
+  defer_worktree_until_write: boolean;
+  frozen_fingerprint?: string;
   nodes: WorkflowNode[];
+}
+
+export type WorkflowJoinPolicy = "all_success" | "none_failed_min_one_success" | "any_success";
+
+export interface WorkflowRouteCondition {
+  route_key?: string;
+  json_pointer?: string;
+  equals?: string;
+  target_node_id: string;
 }
 
 export interface WorkflowRetryPolicy {
@@ -500,6 +525,10 @@ export interface WorkflowNode {
   gate_prompt?: string;
   participants?: string[];
   on_fail?: WorkflowRetryPolicy;
+  join_policy: WorkflowJoinPolicy;
+  routes?: WorkflowRouteCondition[];
+  max_reworks?: number;
+  read_only: boolean;
 }
 
 export interface WorkflowValidation {
@@ -885,6 +914,69 @@ export interface OscTerminalBlock {
   finished_at?: number | null;
 }
 
+export type SubRunDelegateMode = "review" | "plan" | "delegate";
+
+export type SubRunDelegateStatus =
+  | "queued"
+  | "running"
+  | "waiting_user"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+;
+
+export interface SubRunDelegateRecord {
+  id: string;
+  parent_run_id: string;
+  thread_id: string;
+  agent_id: string;
+  model?: string | null;
+  mode: SubRunDelegateMode;
+  prompt: string;
+  depth: number;
+  permission_ceiling: PermissionMode;
+  status: SubRunDelegateStatus;
+  output_preview: string;
+  error?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export type SessionGoalStatus =
+  | "active"
+  | "done"
+  | "blocked"
+  | "paused"
+  | "cancelled"
+;
+
+export interface SessionGoalConfig {
+  id: string;
+  thread_id: string;
+  goal_md: string;
+  max_turns: number;
+  turns_used: number;
+  max_tokens: number;
+  tokens_used: number;
+  silence_check_secs: number;
+  status: SessionGoalStatus;
+  last_verdict?: string | null;
+  last_checked_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PlanInlineComment {
+  id: string;
+  run_id: string;
+  node_id: string;
+  line: number;
+  quote: string;
+  comment: string;
+  resolved: boolean;
+  created_at: number;
+}
+
 export interface AgentCapabilities {
   streaming: boolean;
   native_session_resume: boolean;
@@ -1266,6 +1358,94 @@ export interface DaemonStatus {
   ready_agents: number;
 }
 
+export type BillingKind = "metered_api" | "subscription_included";
+
+export type BudgetScope = "global" | "workspace" | "provider";
+
+export type BudgetSeverity = "soft_warn" | "hard_stop";
+
+export interface BudgetPolicy {
+  id: string;
+  scope: BudgetScope;
+  scope_id?: string | null;
+  label: string;
+  billing_kind: BillingKind;
+  monthly_limit_cents: number;
+  soft_warn_pct: number;
+  hard_stop_pct: number;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BudgetIncident {
+  id: string;
+  policy_id: string;
+  run_id?: string | null;
+  thread_id?: string | null;
+  severity: BudgetSeverity;
+  spent_cents: number;
+  limit_cents: number;
+  override_cents: number;
+  resolved: boolean;
+  created_at: number;
+}
+
+export interface BudgetSummary {
+  total_metered_spent_cents: number;
+  total_subscription_tokens: number;
+  policies: BudgetPolicy[];
+  active_incidents: BudgetIncident[];
+}
+
+export interface RateLimitHold {
+  slot_key: string;
+  provider_id?: string | null;
+  reason: string;
+  account_scoped: boolean;
+  reset_at_ms: number;
+  held_run_ids: string[];
+}
+
+export interface ResourceGuardSnapshot {
+  global_running: number;
+  global_limit: number;
+  workspace_limit: number;
+  process_tree_rss_mb: number;
+  rss_limit_mb: number;
+  rss_paused_runs: string[];
+  caffeinate_active: boolean;
+  active_holds: RateLimitHold[];
+}
+
+export interface DiagnosticMeasurement {
+  measured: boolean;
+  n_considered: number;
+  why_unmeasured?: string | null;
+}
+
+export interface DoctorCheckItem {
+  id: string;
+  category: string;
+  status: string;
+  summary: string;
+  detail?: string | null;
+  measurement: DiagnosticMeasurement;
+}
+
+export interface PathShadowWarning {
+  binary: string;
+  resolved_path: string;
+  shadowed_paths: string[];
+}
+
+export interface DoctorReport {
+  daemon_version: string;
+  uptime_secs: number;
+  checks: DoctorCheckItem[];
+  path_shadows: PathShadowWarning[];
+}
+
 export type McpTransportKind = "stdio" | "streamable_http" | "sse";
 
 export type McpInstancePolicy = "global" | "workspace" | "per_run";
@@ -1313,6 +1493,17 @@ export interface McpToolPolicy {
   approval: McpApprovalPolicy;
 }
 
+export type ToolRiskClass = "read" | "write" | "destructive";
+
+export type ActionSurface = "desktop_ui" | "agent_mcp" | "cron";
+
+export interface McpSurfacePolicy {
+  desktop_ui_allow_destructive: boolean;
+  agent_mcp_allow_destructive: boolean;
+  cron_allow_write: boolean;
+  cron_allow_destructive: boolean;
+}
+
 export interface McpToolInfo {
   name: string;
   namespaced_name: string;
@@ -1320,6 +1511,10 @@ export interface McpToolInfo {
   input_schema_json: string;
   enabled: boolean;
   approval: McpApprovalPolicy;
+  risk_class: ToolRiskClass;
+  quarantined: boolean;
+  quarantine_reason?: string | null;
+  schema_hash: string;
 }
 
 export interface McpResourceInfo {
@@ -1523,6 +1718,7 @@ export interface SkillView {
   revision_count: number;
   sync_state: CapabilitySyncState;
   source_diverged: boolean;
+  symlink_health?: string | null;
   validation_warnings: string[];
   created_at: number;
   updated_at: number;
@@ -1615,6 +1811,11 @@ export type PushEvent =
   | { event: "memory_dreaming_completed"; data: DreamingReport }
   | { event: "pty_block_completed"; data: OscTerminalBlock }
   | { event: "spotlight_changed"; data: SpotlightStatus }
+  | { event: "sub_run_updated"; data: SubRunDelegateRecord }
+  | { event: "budget_alert"; data: BudgetIncident }
+  | { event: "session_goal_updated"; data: SessionGoalConfig }
+  | { event: "resource_guard_updated"; data: ResourceGuardSnapshot }
+  | { event: "rate_limit_hold_updated"; data: RateLimitHold }
 ;
 
 export type WireFrame =
@@ -1704,6 +1905,19 @@ export interface WorkspaceOpenExternalParams {
 export interface WorkspaceOpenExternalResult {
   launched: boolean;
   target_path: string;
+}
+
+export interface WorkspacePackParams {
+  workspace_id?: string | null;
+  root_path?: string | null;
+  max_bytes?: number | null;
+}
+
+export interface WorkspacePackResult {
+  root_path: string;
+  files_included: number;
+  truncated: boolean;
+  packed_markdown: string;
 }
 
 export interface ProjectCreateParams {
@@ -2094,6 +2308,130 @@ export interface RunCompareJudgeParams {
   source_run_id: string;
 }
 
+export interface RunSubrunsParams {
+  parent_run_id?: string | null;
+  thread_id?: string | null;
+}
+
+export interface RunSubrunsResult {
+  subruns: SubRunDelegateRecord[];
+}
+
+export interface RunSubrunSteerParams {
+  subrun_id: string;
+  prompt: string;
+}
+
+export interface RunSubrunSteerResult {
+  subrun_id: string;
+  accepted: boolean;
+  outcome: SteerOutcome;
+}
+
+export interface RunSubrunCancelParams {
+  subrun_id: string;
+}
+
+export interface RunSubrunCancelResult {
+  subrun_id: string;
+  cancelled: boolean;
+}
+
+export interface RunDagReworkParams {
+  run_id: string;
+  target_node_key: string;
+  feedback?: string | null;
+  rollback_workspace?: boolean;
+}
+
+export interface RunDagBorrowParams {
+  run_id: string;
+  node_key?: string | null;
+}
+
+export interface RunDagBorrowResult {
+  run_id: string;
+  thread_id: string;
+  worktree_path: string | null;
+  paused_node_key: string | null;
+}
+
+export interface RunDagResumeAfterChatParams {
+  run_id: string;
+  from_node_key: string;
+  note?: string | null;
+}
+
+export interface RunPlanCommentAddParams {
+  run_id: string;
+  node_id: string;
+  line: number;
+  quote?: string;
+  comment: string;
+}
+
+export interface RunPlanCommentsListParams {
+  run_id: string;
+  node_id?: string | null;
+}
+
+export interface RunPlanCommentsListResult {
+  comments: PlanInlineComment[];
+}
+
+export interface WorkflowRpiTemplateParams {
+  prompt: string;
+}
+
+export interface WorkflowRpiTemplateResult {
+  yaml_source: string;
+  fingerprint: string;
+}
+
+export interface ThreadGoalSetParams {
+  thread_id: string;
+  goal_md: string;
+  max_turns?: number;
+  max_tokens?: number;
+  silence_check_secs?: number;
+}
+
+export interface ThreadGoalGetParams {
+  thread_id: string;
+}
+
+export interface ThreadGoalGetResult {
+  goal?: SessionGoalConfig | null;
+}
+
+export interface ThreadGoalStopParams {
+  thread_id: string;
+}
+
+export interface ThreadGoalStopResult {
+  stopped: boolean;
+}
+
+export interface RunWaitParams {
+  run_id: string;
+  until?: string | null;
+  timeout_ms?: number | null;
+}
+
+export interface RunWaitResult {
+  run: Run;
+  timed_out: boolean;
+  blocked_attention_id?: string | null;
+}
+
+export interface WorktreeListLeasesParams {
+  workspace_id?: string | null;
+}
+
+export interface WorktreeListLeasesResult {
+  leases: WorktreeLeaseRecord[];
+}
+
 export interface AttentionListParams {
   lane?: AttentionLane | null;
   workspace_id?: string | null;
@@ -2124,6 +2462,7 @@ export interface AttentionResolveParams {
   chosen_node_id?: string | null;
   decided_by?: string | null;
   command_override?: string | null;
+  exit_plan_action?: ExitPlanAction | null;
 }
 
 export interface AttentionResolveResult {
@@ -2177,6 +2516,14 @@ export interface AttentionRewriteCommandParams {
 export interface AttentionRewriteCommandResult {
   rewritten_command: string;
   rationale: string;
+}
+
+export interface AttentionNotifyParams {
+  title: string;
+  body: string;
+  workspace_id?: string | null;
+  thread_id?: string | null;
+  blocking?: boolean;
 }
 
 export interface RuleListParams {
@@ -2707,6 +3054,54 @@ export interface CustomAcpDeleteResult {
   deleted: boolean;
 }
 
+export interface BudgetUpsertParams {
+  id?: string | null;
+  scope: BudgetScope;
+  scope_id?: string | null;
+  label: string;
+  billing_kind: BillingKind;
+  monthly_limit_cents: number;
+  soft_warn_pct?: number;
+  hard_stop_pct?: number;
+  enabled?: boolean;
+}
+
+export interface BudgetDeleteParams {
+  id: string;
+}
+
+export interface BudgetDeleteResult {
+  deleted: boolean;
+}
+
+export interface BudgetOverrideParams {
+  incident_id: string;
+  extra_cents: number;
+}
+
+export interface BudgetOverrideResult {
+  incident: BudgetIncident;
+  summary: BudgetSummary;
+}
+
+export interface BudgetPolicyListResult {
+  policies: BudgetPolicy[];
+}
+
+export interface RateLimitHoldsResult {
+  holds: RateLimitHold[];
+}
+
+export interface DoctorParams {
+  workspace_id?: string | null;
+}
+
+export interface GovernanceStatusResult {
+  budget: BudgetSummary;
+  resources: ResourceGuardSnapshot;
+  doctor: DoctorReport;
+}
+
 export interface McpListParams {
   workspace_id?: string | null;
 }
@@ -3062,6 +3457,15 @@ export interface CapabilityScopeSetResult {
   skill?: SkillView | null;
 }
 
+export interface McpApproveQuarantineParams {
+  server_id: string;
+  tool_name: string;
+}
+
+export interface McpSurfacePolicySetParams {
+  policy: McpSurfacePolicy;
+}
+
 /** Strictly typed RPC method -> params & result map for Legato v2. */
 export interface RpcMethodMap {
   "daemon.hello": { params: DaemonHelloParams; result: DaemonHelloResult };
@@ -3073,6 +3477,7 @@ export interface RpcMethodMap {
   "workspace.read_file": { params: WorkspaceReadFileParams; result: WorkspaceReadFileResult };
   "workspace.write_file": { params: WorkspaceWriteFileParams; result: WorkspaceWriteFileResult };
   "workspace.open_external": { params: WorkspaceOpenExternalParams; result: WorkspaceOpenExternalResult };
+  "workspace.pack": { params: WorkspacePackParams; result: WorkspacePackResult };
   "project.create": { params: ProjectCreateParams; result: Project };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };
   "thread.create": { params: ThreadCreateParams; result: Thread };
@@ -3086,6 +3491,9 @@ export interface RpcMethodMap {
   "thread.queue_reorder": { params: ThreadQueueReorderParams; result: ThreadQueueReorderResult };
   "thread.context_receipt": { params: ThreadContextReceiptParams; result: ThreadContextReceiptResult };
   "thread.summarize_continue": { params: ThreadSummarizeContinueParams; result: ThreadSummarizeContinueResult };
+  "thread.goal_set": { params: ThreadGoalSetParams; result: SessionGoalConfig };
+  "thread.goal_get": { params: ThreadGoalGetParams; result: ThreadGoalGetResult };
+  "thread.goal_stop": { params: ThreadGoalStopParams; result: ThreadGoalStopResult };
   "thread.ledger_get": { params: ThreadLedgerGetParams; result: ThreadLedgerGetResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
@@ -3098,6 +3506,15 @@ export interface RpcMethodMap {
   "run.discard_compare": { params: RunDiscardCompareParams; result: RunDiscardCompareResult };
   "run.reverify_compare": { params: RunReverifyCompareParams; result: WorktreeLeaseRecord };
   "run.compare_judge": { params: RunCompareJudgeParams; result: CompareJudgeResult };
+  "run.subruns": { params: RunSubrunsParams; result: RunSubrunsResult };
+  "run.subrun_steer": { params: RunSubrunSteerParams; result: RunSubrunSteerResult };
+  "run.subrun_cancel": { params: RunSubrunCancelParams; result: RunSubrunCancelResult };
+  "run.dag_rework": { params: RunDagReworkParams; result: RunStartResult };
+  "run.dag_borrow": { params: RunDagBorrowParams; result: RunDagBorrowResult };
+  "run.dag_resume_after_chat": { params: RunDagResumeAfterChatParams; result: RunStartResult };
+  "run.plan_comment_add": { params: RunPlanCommentAddParams; result: PlanInlineComment };
+  "run.plan_comments_list": { params: RunPlanCommentsListParams; result: RunPlanCommentsListResult };
+  "run.wait": { params: RunWaitParams; result: RunWaitResult };
   "discussion.get": { params: DiscussionGetParams; result: DiscussionDetailResult };
   "discussion.interject": { params: DiscussionInterjectParams; result: RoomMessage };
   "discussion.converge": { params: DiscussionConvergeParams; result: DiscussionRoom };
@@ -3112,6 +3529,7 @@ export interface RpcMethodMap {
   "attention.mark_seen": { params: AttentionMarkSeenParams; result: AttentionMarkSeenResult };
   "attention.retry_summary": { params: AttentionRetrySummaryParams; result: AttentionItem };
   "attention.rewrite_command": { params: AttentionRewriteCommandParams; result: AttentionRewriteCommandResult };
+  "attention.notify": { params: AttentionNotifyParams; result: AttentionItem };
   "events.replay": { params: EventsReplayParams; result: EventsReplayResult };
   "rule.list": { params: RuleListParams; result: RuleListResult };
   "rule.upsert": { params: RuleUpsertParams; result: RuleMemory };
@@ -3138,6 +3556,7 @@ export interface RpcMethodMap {
   "workflow.list": { params: Record<string, never>; result: WorkflowListResult };
   "workflow.plan_from_prompt": { params: WorkflowPlanParams; result: LivingPlanDraft };
   "workflow.resume_from_node": { params: WorkflowResumeParams; result: RunStartResult };
+  "workflow.rpi_template": { params: WorkflowRpiTemplateParams; result: WorkflowRpiTemplateResult };
   "workflow.delete": { params: WorkflowDeleteParams; result: WorkflowDeleteResult };
   "terminal.run": { params: TerminalRunParams; result: TerminalBlock };
   "terminal.list": { params: TerminalListParams; result: TerminalListResult };
@@ -3153,6 +3572,7 @@ export interface RpcMethodMap {
   "worktree.spotlight_status": { params: WorktreeSpotlightWorkspaceParams; result: SpotlightStatus };
   "worktree.spotlight_enable": { params: WorktreeSpotlightEnableParams; result: SpotlightStatus };
   "worktree.spotlight_disable": { params: WorktreeSpotlightWorkspaceParams; result: SpotlightStatus };
+  "worktree.list_leases": { params: WorktreeListLeasesParams; result: WorktreeListLeasesResult };
   "agent.list": { params: Record<string, never>; result: AgentListResult };
   "agent.custom_acp_list": { params: Record<string, never>; result: CustomAcpListResult };
   "agent.custom_acp_upsert": { params: CustomAcpUpsertParams; result: CustomAcpHarnessSpec };
@@ -3171,6 +3591,13 @@ export interface RpcMethodMap {
   "auto_routing.set": { params: AutoRoutingSetParams; result: AutoRoutingGetResult };
   "auto_routing.preview": { params: AutoRoutingPreviewParams; result: AutoRouteDecision };
   "auto_routing.reset_cooldown": { params: AutoRoutingResetCooldownParams; result: AutoRoutingGetResult };
+  "orchestration.budget_summary": { params: Record<string, never>; result: BudgetSummary };
+  "orchestration.budget_upsert": { params: BudgetUpsertParams; result: BudgetPolicy };
+  "orchestration.budget_delete": { params: BudgetDeleteParams; result: BudgetDeleteResult };
+  "orchestration.budget_override": { params: BudgetOverrideParams; result: BudgetOverrideResult };
+  "orchestration.resource_status": { params: Record<string, never>; result: ResourceGuardSnapshot };
+  "orchestration.rate_limit_holds": { params: Record<string, never>; result: RateLimitHoldsResult };
+  "orchestration.doctor": { params: DoctorParams; result: DoctorReport };
   "provider.presets": { params: Record<string, never>; result: ProviderPresetsResult };
   "provider.list": { params: Record<string, never>; result: ProviderListResult };
   "provider.upsert": { params: ProviderUpsertParams; result: ProviderConfigView };
@@ -3211,6 +3638,9 @@ export interface RpcMethodMap {
   "mcp.audit_list": { params: McpAuditListParams; result: McpAuditListResult };
   "mcp.scan_native": { params: McpScanNativeParams; result: McpScanNativeResult };
   "mcp.bridge_rpc": { params: McpBridgeRpcParams; result: McpBridgeRpcResult };
+  "mcp.approve_quarantine": { params: McpApproveQuarantineParams; result: McpServerView };
+  "mcp.surface_policy_get": { params: Record<string, never>; result: McpSurfacePolicy };
+  "mcp.surface_policy_set": { params: McpSurfacePolicySetParams; result: McpSurfacePolicy };
   "skill.list": { params: SkillListParams; result: SkillListResult };
   "skill.preview": { params: SkillPreviewParams; result: SkillPreviewResult };
   "skill.install": { params: SkillInstallParams; result: SkillInstallResult };

@@ -612,3 +612,96 @@ pub struct OscTerminalBlock {
     #[serde(default)]
     pub finished_at: Option<i64>,
 }
+
+// ---------------------------------------------------------------------------
+// Wave 3 Domain: Cross-Harness Sub-Run Delegation, Session Goals & Plan Comments
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum SubRunDelegateMode {
+    #[default]
+    Review,
+    Plan,
+    Delegate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum SubRunDelegateStatus {
+    #[default]
+    Queued,
+    Running,
+    WaitingUser,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// One live or completed in-turn cross-harness sub-run spawned via `legato_delegate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct SubRunDelegateRecord {
+    pub id: String,
+    pub parent_run_id: String,
+    pub thread_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub mode: SubRunDelegateMode,
+    pub prompt: String,
+    pub depth: u8,
+    pub permission_ceiling: super::workspace::PermissionMode,
+    pub status: SubRunDelegateStatus,
+    #[serde(default)]
+    pub output_preview: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionGoalStatus {
+    #[default]
+    Active,
+    Done,
+    Blocked,
+    Paused,
+    Cancelled,
+}
+
+/// Optional bounded autonomous goal loop attached to a thread (45s silence patrol via SmallModel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct SessionGoalConfig {
+    pub id: String,
+    pub thread_id: String,
+    pub goal_md: String,
+    pub max_turns: u32,
+    pub turns_used: u32,
+    pub max_tokens: u64,
+    pub tokens_used: u64,
+    pub silence_check_secs: u64,
+    pub status: SessionGoalStatus,
+    #[serde(default)]
+    pub last_verdict: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Inline review comment anchored to a line inside a Markdown plan artifact (RPI workflow).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct PlanInlineComment {
+    pub id: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub line: u32,
+    #[serde(default)]
+    pub quote: String,
+    pub comment: String,
+    #[serde(default)]
+    pub resolved: bool,
+    pub created_at: i64,
+}

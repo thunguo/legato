@@ -166,10 +166,13 @@ pub async fn generate_living_plan_draft(
         )
     };
 
-    let def = WorkflowDef {
+    let mut def = WorkflowDef {
         name: title.clone(),
         description: prompt.clone(),
         isolation: IsolationMode::WorktreeCow,
+        clean_session_per_step: false,
+        defer_worktree_until_write: steps.iter().any(|s| s.read_only),
+        frozen_fingerprint: None,
         nodes: steps
             .iter()
             .map(|s| WorkflowNode {
@@ -192,9 +195,14 @@ pub async fn generate_living_plan_draft(
                     max_retries: 2,
                     inject: vec!["stderr".to_owned(), "failing_tests".to_owned()],
                 }),
+                join_policy: legato_protocol::WorkflowJoinPolicy::AllSuccess,
+                routes: Vec::new(),
+                max_reworks: Some(2),
+                read_only: s.read_only,
             })
             .collect(),
     };
+    def.frozen_fingerprint = Some(def.compute_fingerprint());
     let yaml_source = def.to_yaml()?;
 
     Ok(LivingPlanDraft {

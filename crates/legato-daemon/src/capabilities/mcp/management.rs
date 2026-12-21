@@ -144,7 +144,7 @@ impl McpHub {
                 let raw_resources = client.list_resources().await.unwrap_or_default();
                 let raw_prompts = client.list_prompts().await.unwrap_or_default();
 
-                let tools = parse_tool_infos(&rec, &raw_tools);
+                let tools = parse_tool_infos(&self.db, &rec, &raw_tools);
                 let resources = parse_resource_infos(&rec, &raw_resources);
                 let prompts = parse_prompt_infos(&rec, &raw_prompts);
 

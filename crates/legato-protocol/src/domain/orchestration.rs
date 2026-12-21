@@ -349,6 +349,145 @@ pub struct AutoRouteDecision {
     pub fallback_chain: Vec<ExecutionSlot>,
 }
 
+// ---------------------------------------------------------------------------
+// Wave 3 Governance Domain: Two-Tier Budgets, Rate-Limit Holds, Resource Guard & Doctor
+// ---------------------------------------------------------------------------
+
+/// Strictly distinguishes included OAuth subscriptions (telemetry only, NEVER monetary stop)
+/// from metered API billing (80% soft warn / 100% hard stop with human override).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingKind {
+    #[default]
+    MeteredApi,
+    SubscriptionIncluded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetScope {
+    #[default]
+    Global,
+    Workspace,
+    Provider,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetSeverity {
+    SoftWarn,
+    HardStop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetPolicy {
+    pub id: String,
+    pub scope: BudgetScope,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    pub label: String,
+    pub billing_kind: BillingKind,
+    pub monthly_limit_cents: u64,
+    pub soft_warn_pct: u8,
+    pub hard_stop_pct: u8,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct BudgetIncident {
+    pub id: String,
+    pub policy_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    pub severity: BudgetSeverity,
+    pub spent_cents: u64,
+    pub limit_cents: u64,
+    #[serde(default)]
+    pub override_cents: u64,
+    pub resolved: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+pub struct BudgetSummary {
+    pub total_metered_spent_cents: u64,
+    pub total_subscription_tokens: u64,
+    #[serde(default)]
+    pub policies: Vec<BudgetPolicy>,
+    #[serde(default)]
+    pub active_incidents: Vec<BudgetIncident>,
+}
+
+/// Account-scoped rate-limit hold separating shared quota exhaustion from transient errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RateLimitHold {
+    pub slot_key: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    pub reason: String,
+    pub account_scoped: bool,
+    pub reset_at_ms: i64,
+    #[serde(default)]
+    pub held_run_ids: Vec<String>,
+}
+
+/// Real-time concurrency semaphore, 2s process-tree RSS guard, and sleep-prevention status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+pub struct ResourceGuardSnapshot {
+    pub global_running: u32,
+    pub global_limit: u32,
+    pub workspace_limit: u32,
+    pub process_tree_rss_mb: u64,
+    pub rss_limit_mb: u64,
+    #[serde(default)]
+    pub rss_paused_runs: Vec<String>,
+    pub caffeinate_active: bool,
+    #[serde(default)]
+    pub active_holds: Vec<RateLimitHold>,
+}
+
+/// Honest diagnostic triad preventing "unmeasured" checks from masquerading as "0 errors".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DiagnosticMeasurement {
+    pub measured: bool,
+    pub n_considered: u32,
+    #[serde(default)]
+    pub why_unmeasured: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DoctorCheckItem {
+    pub id: String,
+    pub category: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub measurement: DiagnosticMeasurement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct PathShadowWarning {
+    pub binary: String,
+    pub resolved_path: String,
+    #[serde(default)]
+    pub shadowed_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DoctorReport {
+    pub daemon_version: String,
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub checks: Vec<DoctorCheckItem>,
+    #[serde(default)]
+    pub path_shadows: Vec<PathShadowWarning>,
+}
+
 /// Server push event emitted when SmartTiered (mid-write) or ManualOnly pauses a failed run
 /// and offers a 1-click Live Context Spine handoff to the next healthy slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

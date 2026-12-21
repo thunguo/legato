@@ -66,7 +66,7 @@ pub async fn run(
     }
 
     match perm_mode {
-        PermissionMode::Ask => {
+        PermissionMode::Ask | PermissionMode::Smart => {
             cmd.args([
                 "--permission-mode",
                 "manual",
@@ -535,8 +535,32 @@ async fn handle_claude_control_request(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    // Non-interactive policies short-circuit cleanly without surfacing a prompt.
-    if perm_mode == PermissionMode::Auto && tool_name != "AskUserQuestion" {
+    let is_plan_exit = tool_name.eq_ignore_ascii_case("ExitPlanMode")
+        || tool_name.eq_ignore_ascii_case("exit_plan_mode");
+    let raw_cmd_hint = input
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_path_hint = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str);
+    let risk_eval = crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(
+        None,
+        if raw_cmd_hint.is_empty() {
+            tool_name
+        } else {
+            raw_cmd_hint
+        },
+        raw_path_hint,
+    );
+
+    // Non-interactive & Smart policies consult L0 RiskAnalyzer:
+    // - Plan-exit gates and hard-blacklisted commands / sensitive paths NEVER auto-approve!
+    // - Smart mode auto-approves safe read-only operations while escalating writes & risks.
+    if tool_name != "AskUserQuestion"
+        && crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, is_plan_exit)
+    {
         let resp = json!({
             "type": "control_response",
             "response": {

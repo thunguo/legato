@@ -20,6 +20,64 @@ impl RunEngine {
         nodes: Vec<RunNode>,
         ctx: super::RunExecutionContext,
     ) {
+        // Two-level concurrency semaphore (per-workspace + global limit) prevents laptop meltdown.
+        let _concurrency_permits = self.resources.acquire_permits(&ctx.workspace_id).await;
+
+        // L0 BudgetGuard check: strictly separates SubscriptionIncluded (never halted) vs MeteredApi.
+        let (billing_kind, provider_id) = ctx
+            .binding_map
+            .values()
+            .find_map(|b| match b.as_ref() {
+                Some(legato_protocol::AgentBinding::LegatoGateway { target_id, .. }) => Some((
+                    legato_protocol::BillingKind::MeteredApi,
+                    Some(target_id.clone()),
+                )),
+                _ => None,
+            })
+            .unwrap_or((legato_protocol::BillingKind::SubscriptionIncluded, None));
+        if let Err(budget_err) = self
+            .budget_guard
+            .check_before_run(
+                Some(&ctx.workspace_id),
+                &ctx.workspace_label,
+                provider_id.as_deref(),
+                &run.thread_id,
+                &ctx.workspace_label,
+                Some(&run.id),
+                billing_kind,
+            )
+            .await
+        {
+            let rid_fail = run.id.clone();
+            let detail = budget_err.detail.clone();
+            if let Ok(failed) = self
+                .store
+                .run_write(move |s| {
+                    s.update_run_status(
+                        &rid_fail,
+                        RunStatus::Failed,
+                        None,
+                        Some("CONFLICT"),
+                        Some(&detail),
+                    )
+                })
+                .await
+            {
+                self.emit(PushEvent::RunUpdated(failed));
+            }
+            let tid_clear = run.thread_id.clone();
+            if let Ok(thr) = self
+                .store
+                .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
+                .await
+            {
+                self.emit(PushEvent::ThreadUpdated(thr));
+            }
+            self.active_cancels.lock().await.remove(&run.id);
+            self.run_permissions.lock().await.remove(&run.id);
+            return;
+        }
+
         let rid_running = run.id.clone();
         if let Ok(running) = self
             .store

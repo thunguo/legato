@@ -48,11 +48,11 @@ export type Agent={id:string;title:string;path?:string;app?:string;args:string[]
 export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
-export type Access="read"|"ask"|"auto"|"full";
+export type Access="read"|"ask"|"smart"|"auto"|"full";
 export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;defaultEffort?:string;releaseDate?:string|null};
 export type Tab="overview"|"room"|"context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
-export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
+export const accessName={read:"只读",ask:"询问",smart:"智能风控",auto:"自动",full:"完全访问"};
 type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "memory" | "project";
 export type Scope = "personal" | "workspace";
 export type MemoryEntry = {
@@ -534,7 +534,7 @@ export function client() {
   const key=()=>[sid(),cwd(),target()].join(":");
   const projectPrefs=signal<Record<string,Access>>({});
   const overrides=signal<Record<string,Access>>({});
-  const grants=()=>target()==="pi"?["read"]:["codex","claude","auto"].includes(target())?["read","ask","full"]:["read","ask"];
+  const grants=()=>target()==="pi"?["read"]:["codex","claude","auto"].includes(target())?["read","ask","smart","full"]:["read","ask","smart"];
   const rawAccess=computed<Access>(()=>!cwd()||choice().plan||(multi()&&mode()==="talk")?"read":instance()?.access??
     overrides()[key()]??projectPrefs()[cwd()!]??data().sessions.find(s=>s.cwd===cwd())?.access??"read");
   const access=computed<Access>(()=>rawAccess()==="auto"&&grants().includes("ask")?"ask":grants().includes(rawAccess())?rawAccess():"read");

@@ -168,6 +168,39 @@ pub enum AttentionAxisState {
     Unknown,
 }
 
+/// Structured exit-plan transition action when approving a plan gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitPlanAction {
+    ApproveKeepMode,
+    ApproveSwitchSmart,
+    ApproveSwitchAuto,
+    RequestRevision,
+}
+
+/// Deterministic + model-assisted risk classification for commands, file paths, and tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskTier {
+    #[default]
+    Read,
+    Write,
+    Destructive,
+}
+
+/// Structured result produced by the L0 `RiskAnalyzer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RiskEvaluation {
+    pub tier: RiskTier,
+    /// When `true`, even `PermissionMode::Auto` MUST route to human approval (hard blacklist / sensitive path).
+    pub hard_blocked: bool,
+    #[serde(default)]
+    pub matched_rule: Option<String>,
+    #[serde(default)]
+    pub sensitive_path_hit: Option<String>,
+    pub rationale: String,
+}
+
 /// Persisted user decision on a blocking `AttentionItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct AttentionDecision {
@@ -187,6 +220,9 @@ pub struct AttentionDecision {
     /// Optional edited shell command overriding the proposed command inside a permission card.
     #[serde(default)]
     pub command_override: Option<String>,
+    /// Optional structured transition action when approving or sending back a plan gate.
+    #[serde(default)]
+    pub exit_plan_action: Option<ExitPlanAction>,
 }
 
 /// One follow-up ask Q&A exchange attached to an `AttentionItem`.

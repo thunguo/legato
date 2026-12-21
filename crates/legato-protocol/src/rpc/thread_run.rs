@@ -5,9 +5,9 @@ use crate::domain::{
     AgentSelection, AttentionItem, ContextReceiptDetail, DiscussionRoom, EntityReference,
     ExecutionSlot, FilePatchPick, FuseStrategy, HunkMixPick, IntentSuggestion, IsolationMode,
     Message, MessageSearchHit, NodeArtifact, NodeStatus, Patch, PatchApplyMode, PermissionMode,
-    QueuedThreadMessage, RollbackMode, RoomMessage, Run, RunNode, RunShape, RunStatus,
-    SteerOutcome, Thread, ThreadLedger, WorkflowRecord, WorkflowTemplate, WorkspaceMode,
-    WorktreeLeaseRecord,
+    PlanInlineComment, QueuedThreadMessage, RollbackMode, RoomMessage, Run, RunNode, RunShape,
+    RunStatus, SessionGoalConfig, SteerOutcome, SubRunDelegateRecord, Thread, ThreadLedger,
+    WorkflowRecord, WorkflowTemplate, WorkspaceMode, WorktreeLeaseRecord,
 };
 use crate::workflow::{WorkflowDef, WorkflowValidation};
 
@@ -520,4 +520,189 @@ pub struct ThreadSummarizeContinueResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct RunCompareJudgeParams {
     pub source_run_id: String,
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 RPCs: Sub-Runs, DAG Rework / Borrow, RPI Plan Comments, Session Goals & Wait
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSubrunsParams {
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSubrunsResult {
+    pub subruns: Vec<SubRunDelegateRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSubrunSteerParams {
+    pub subrun_id: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSubrunSteerResult {
+    pub subrun_id: String,
+    pub accepted: bool,
+    pub outcome: SteerOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSubrunCancelParams {
+    pub subrun_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunSubrunCancelResult {
+    pub subrun_id: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunDagReworkParams {
+    pub run_id: String,
+    pub target_node_key: String,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default = "default_rollback_before_rework")]
+    pub rollback_workspace: bool,
+}
+
+const fn default_rollback_before_rework() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunDagBorrowParams {
+    pub run_id: String,
+    #[serde(default)]
+    pub node_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunDagBorrowResult {
+    pub run_id: String,
+    pub thread_id: String,
+    pub worktree_path: Option<String>,
+    pub paused_node_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunDagResumeAfterChatParams {
+    pub run_id: String,
+    pub from_node_key: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunPlanCommentAddParams {
+    pub run_id: String,
+    pub node_id: String,
+    pub line: u32,
+    #[serde(default)]
+    pub quote: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunPlanCommentsListParams {
+    pub run_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunPlanCommentsListResult {
+    pub comments: Vec<PlanInlineComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowRpiTemplateParams {
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkflowRpiTemplateResult {
+    pub yaml_source: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadGoalSetParams {
+    pub thread_id: String,
+    pub goal_md: String,
+    #[serde(default = "default_goal_max_turns")]
+    pub max_turns: u32,
+    #[serde(default = "default_goal_max_tokens")]
+    pub max_tokens: u64,
+    #[serde(default = "default_goal_silence_secs")]
+    pub silence_check_secs: u64,
+}
+
+const fn default_goal_max_turns() -> u32 {
+    8
+}
+
+const fn default_goal_max_tokens() -> u64 {
+    250_000
+}
+
+const fn default_goal_silence_secs() -> u64 {
+    45
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadGoalGetParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadGoalGetResult {
+    #[serde(default)]
+    pub goal: Option<SessionGoalConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadGoalStopParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadGoalStopResult {
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunWaitParams {
+    pub run_id: String,
+    /// `"done"` (default) or `"blocked"` (returns early on pending attention item).
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunWaitResult {
+    pub run: Run,
+    pub timed_out: bool,
+    #[serde(default)]
+    pub blocked_attention_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
+pub struct WorktreeListLeasesParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorktreeListLeasesResult {
+    pub leases: Vec<WorktreeLeaseRecord>,
 }

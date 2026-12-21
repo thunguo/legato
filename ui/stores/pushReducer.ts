@@ -253,6 +253,11 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "thread_queue_updated":
     case "pty_block_completed":
     case "spotlight_changed":
+    case "sub_run_updated":
+    case "budget_alert":
+    case "session_goal_updated":
+    case "resource_guard_updated":
+    case "rate_limit_hold_updated":
       return state;
   }
 }

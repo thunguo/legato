@@ -444,6 +444,7 @@ impl AttentionBus {
                             chosen_node_id: None,
                             decided_by: params.decided_by.clone(),
                             command_override: None,
+                            exit_plan_action: None,
                         };
                         if let Ok(BeginResolveOutcome::Accepted {
                             item: peer_awaiting,
@@ -839,6 +840,7 @@ mod hardening_tests {
             chosen_node_id: None,
             decided_by: None,
             command_override: Some("echo hi --safe".to_owned()),
+            exit_plan_action: None,
         };
         let p2 = AttentionResolveParams {
             client_request_id: "req_2".to_owned(),

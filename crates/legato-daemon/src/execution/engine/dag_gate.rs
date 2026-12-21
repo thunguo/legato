@@ -477,6 +477,17 @@ impl RunEngine {
         if let Some(def) = self.dag_defs.lock().await.get(&run.id).cloned() {
             return Some(def);
         }
+        // Prefer immutable frozen snapshot bound at run launch (survives restart & mid-flight edits).
+        let rid_frozen = run.id.clone();
+        if let Ok(Some(frozen)) = self
+            .store
+            .run_read(move |s| s.get_workflow_frozen_def(&rid_frozen))
+            .await
+            && let Ok(mut def) = WorkflowDef::from_yaml(&frozen.yaml_source)
+        {
+            def.frozen_fingerprint = Some(frozen.frozen_fingerprint);
+            return Some(def);
+        }
         if let Some(wf_id) = run.workflow_def_id.clone() {
             let rec = self
                 .store
@@ -486,6 +497,142 @@ impl RunEngine {
             return WorkflowDef::from_yaml(&rec.yaml_source).ok();
         }
         None
+    }
+
+    /// Rework an upstream DAG node with automatic workspace snapshot rollback and inline plan-comment injection.
+    pub async fn rework_dag_node(
+        self: &Arc<Self>,
+        params: legato_protocol::RunDagReworkParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let rid = params.run_id.clone();
+        let (run, frozen, comments) = self
+            .store
+            .run_read(move |s| {
+                let run = s.get_run(&rid)?;
+                let frozen = s.get_workflow_frozen_def(&rid)?;
+                let comments = s.list_plan_comments(&rid, None)?;
+                Ok((run, frozen, comments))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        let dag_def = self.resolve_dag_def(&run).await;
+        let max_reworks = dag_def
+            .as_ref()
+            .and_then(|d| d.nodes.iter().find(|n| n.id == params.target_node_key))
+            .and_then(|n| n.max_reworks)
+            .unwrap_or(3);
+        let current_reworks = frozen.as_ref().map(|f| f.rework_count).unwrap_or(0);
+        if current_reworks >= max_reworks {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "rework limit ({max_reworks}) reached for node '{}'",
+                    params.target_node_key
+                ),
+            ));
+        }
+
+        // Automatically roll back workspace to pre-run snapshot so rework never builds on dirty remnants!
+        if params.rollback_workspace
+            && let Some(snap_id) = run.base_snapshot_id.clone()
+        {
+            let st = self.store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::execution::isolation::restore_snapshot(&st, &snap_id)
+            })
+            .await;
+        }
+
+        let rid_inc = params.run_id.clone();
+        let _ = self
+            .store
+            .run_write(move |s| s.increment_workflow_rework(&rid_inc))
+            .await;
+
+        let mut feedback_parts: Vec<String> = Vec::new();
+        if let Some(fb) = params.feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            feedback_parts.push(format!("Rework feedback:\n{fb}"));
+        }
+        if !comments.is_empty() {
+            let mut cmt_md = String::from("Inline Plan Review Comments:\n");
+            for c in comments.iter().filter(|c| !c.resolved) {
+                cmt_md.push_str(&format!("- Line {} (`{}`): {}\n", c.line, c.quote, c.comment));
+            }
+            feedback_parts.push(cmt_md);
+        }
+
+        self.resume_workflow_from_node(WorkflowResumeParams {
+            run_id: params.run_id,
+            from_node_key: params.target_node_key,
+            override_prompt: if feedback_parts.is_empty() {
+                None
+            } else {
+                Some(feedback_parts.join("\n\n"))
+            },
+        })
+        .await
+    }
+
+    /// Borrow a paused/failed DAG run's workspace for normal Chat troubleshooting without losing DAG state.
+    pub async fn borrow_dag_for_chat(
+        self: &Arc<Self>,
+        params: legato_protocol::RunDagBorrowParams,
+    ) -> Result<legato_protocol::RunDagBorrowResult, RpcError> {
+        let rid = params.run_id.clone();
+        let (run, nodes) = self
+            .store
+            .run_read(move |s| Ok((s.get_run(&rid)?, s.list_run_nodes_for_run(&rid)?)))
+            .await
+            .map_err(RpcError::from)?;
+        let paused_node_key = params.node_key.clone().or_else(|| {
+            nodes
+                .iter()
+                .find(|n| matches!(n.status, NodeStatus::Failed | NodeStatus::WaitingApproval))
+                .map(|n| n.node_key.clone())
+        });
+        let worktree_path = nodes
+            .iter()
+            .filter_map(|n| n.worktree_path.clone())
+            .find(|p| Path::new(p).is_dir());
+
+        let rid_w = run.id.clone();
+        let tid_w = run.thread_id.clone();
+        let pk_w = paused_node_key.clone();
+        let updated_thread = self
+            .store
+            .run_write(move |s| {
+                let _ = s.set_workflow_borrowed_for_chat(&rid_w, true, pk_w.as_deref());
+                s.set_thread_active_run(&tid_w, None)
+            })
+            .await
+            .map_err(RpcError::from)?;
+        self.emit(PushEvent::ThreadUpdated(updated_thread));
+
+        Ok(legato_protocol::RunDagBorrowResult {
+            run_id: run.id,
+            thread_id: run.thread_id,
+            worktree_path,
+            paused_node_key,
+        })
+    }
+
+    /// Return from ad-hoc Chat troubleshooting and resume the borrowed DAG right from `from_node_key`.
+    pub async fn resume_dag_after_chat(
+        self: &Arc<Self>,
+        params: legato_protocol::RunDagResumeAfterChatParams,
+    ) -> Result<RunStartResult, RpcError> {
+        let rid_w = params.run_id.clone();
+        let _ = self
+            .store
+            .run_write(move |s| s.set_workflow_borrowed_for_chat(&rid_w, false, None))
+            .await;
+        self.resume_workflow_from_node(WorkflowResumeParams {
+            run_id: params.run_id,
+            from_node_key: params.from_node_key,
+            override_prompt: params.note,
+        })
+        .await
     }
 
     /// Execute a DAG workflow's nodes in topological dependency order with real `NodeArtifact`
@@ -536,6 +683,7 @@ impl RunEngine {
         let mut retry_counts: HashMap<String, u32> = HashMap::new();
         let mut attempt_counts: HashMap<String, u32> = HashMap::new();
         let mut retry_feedback: HashMap<String, String> = HashMap::new();
+        let mut skipped_by_route: HashSet<String> = HashSet::new();
 
         // Persist workflow worktree anchor on nodes so checkpoint resume can reuse it.
         if ctx.cwd.is_dir() && run.isolation_mode == IsolationMode::WorktreeCow {
@@ -577,20 +725,134 @@ impl RunEngine {
                 break;
             }
 
-            // Select all nodes whose dependencies are satisfied.
+            // Skip any nodes deselected by an upstream conditional route (`routes`).
+            let mut next_remaining = Vec::with_capacity(remaining_keys.len());
+            for key in remaining_keys {
+                if skipped_by_route.contains(&key) {
+                    if let Some(node) = nodes_by_key.get(&key) {
+                        let nid = node.id.clone();
+                        if let Ok(skipped) = self
+                            .store
+                            .run_write(move |s| {
+                                s.update_run_node(
+                                    &nid,
+                                    NodeStatus::Skipped,
+                                    Some("Skipped by conditional route"),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            })
+                            .await
+                        {
+                            self.emit(PushEvent::RunNodeUpdated(skipped));
+                        }
+                    }
+                } else {
+                    next_remaining.push(key);
+                }
+            }
+            remaining_keys = next_remaining;
+            if remaining_keys.is_empty() {
+                break;
+            }
+
+            // Select all nodes whose dependencies are satisfied according to their `WorkflowJoinPolicy`.
             let (ready_keys, pending_keys): (Vec<String>, Vec<String>) =
                 remaining_keys.into_iter().partition(|k| {
-                    nodes_by_key
+                    let Some(node) = nodes_by_key.get(k) else {
+                        return false;
+                    };
+                    if node.deps.is_empty() {
+                        return true;
+                    }
+                    let join_policy = wf_nodes_by_key
                         .get(k)
-                        .is_some_and(|n| n.deps.iter().all(|d| completed.contains(d)))
+                        .map(|wn| wn.join_policy)
+                        .unwrap_or_default();
+                    match join_policy {
+                        legato_protocol::WorkflowJoinPolicy::AllSuccess => {
+                            node.deps.iter().all(|d| completed.contains(d))
+                        }
+                        legato_protocol::WorkflowJoinPolicy::NoneFailedMinOneSuccess => {
+                            let all_settled = node
+                                .deps
+                                .iter()
+                                .all(|d| completed.contains(d) || skipped_by_route.contains(d));
+                            let min_one = node.deps.iter().any(|d| completed.contains(d));
+                            all_settled && min_one
+                        }
+                        legato_protocol::WorkflowJoinPolicy::AnySuccess => {
+                            node.deps.iter().any(|d| completed.contains(d))
+                        }
+                    }
                 });
             remaining_keys = pending_keys;
 
             if ready_keys.is_empty() {
+                // If all remaining nodes depend solely on skipped branches, mark them Skipped cleanly.
+                let only_skipped_waiters = remaining_keys.iter().all(|k| {
+                    nodes_by_key.get(k).is_some_and(|n| {
+                        n.deps
+                            .iter()
+                            .all(|d| completed.contains(d) || skipped_by_route.contains(d))
+                    })
+                });
+                if only_skipped_waiters {
+                    for key in remaining_keys.drain(..) {
+                        skipped_by_route.insert(key.clone());
+                        if let Some(node) = nodes_by_key.get(&key) {
+                            let nid = node.id.clone();
+                            if let Ok(skipped) = self
+                                .store
+                                .run_write(move |s| {
+                                    s.update_run_node(
+                                        &nid,
+                                        NodeStatus::Skipped,
+                                        Some("Upstream branch skipped"),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                })
+                                .await
+                            {
+                                self.emit(PushEvent::RunNodeUpdated(skipped));
+                            }
+                        }
+                    }
+                    break;
+                }
                 return Err(RpcError::new(
                     ErrorCode::WorkflowCycleDetected,
                     "DAG execution stalled on unresolved dependencies",
                 ));
+            }
+
+            // Evaluate optional conditional route hints from already-persisted upstream artifacts.
+            for key in &ready_keys {
+                if let Some(wn) = wf_nodes_by_key.get(key)
+                    && !wn.routes.is_empty()
+                {
+                    let rid_art = run.id.clone();
+                    let k_art = key.clone();
+                    if let Ok(arts) = self
+                        .store
+                        .run_read(move |s| s.list_node_artifacts_for_run(&rid_art))
+                        .await
+                        && let Some(latest) = arts.iter().rev().find(|a| a.node_key == k_art)
+                    {
+                        for non_match in evaluate_unselected_route_targets(
+                            &wn.routes,
+                            &latest.summary_md,
+                            latest.structured_json.as_deref(),
+                        ) {
+                            skipped_by_route.insert(non_match);
+                        }
+                    }
+                }
             }
 
             // Topology-aware Worktree Isolation:
@@ -1559,4 +1821,54 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     } else {
         s.chars().skip(total - max_chars).collect()
     }
+}
+
+/// Evaluate conditional route edges declared on a completed DAG node.
+/// Returns downstream target node IDs that did NOT match and should be skipped so stale
+/// branch artifacts never pollute downstream joins.
+fn evaluate_unselected_route_targets(
+    routes: &[legato_protocol::WorkflowRouteCondition],
+    summary_md: &str,
+    structured_json: Option<&str>,
+) -> Vec<String> {
+    if routes.is_empty() {
+        return Vec::new();
+    }
+    let parsed_json = structured_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let mut matched_targets = HashSet::new();
+    for cond in routes {
+        let matched = if let Some(ptr) = cond.json_pointer.as_deref() {
+            parsed_json.as_ref().and_then(|v| v.pointer(ptr)).is_some_and(|val| {
+                let actual = match val {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                cond.equals
+                    .as_deref()
+                    .map_or(!actual.is_empty(), |exp| actual.eq_ignore_ascii_case(exp))
+            })
+        } else if let Some(key) = cond.route_key.as_deref() {
+            summary_md.to_lowercase().contains(&key.to_lowercase())
+                || parsed_json
+                    .as_ref()
+                    .and_then(|v| v.get("route"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| r.eq_ignore_ascii_case(key))
+        } else {
+            true
+        };
+        if matched {
+            matched_targets.insert(cond.target_node_id.clone());
+        }
+    }
+    // If at least one route matched, skip all non-matching targets; otherwise keep all (safe fallback).
+    if matched_targets.is_empty() {
+        return Vec::new();
+    }
+    routes
+        .iter()
+        .map(|r| r.target_node_id.clone())
+        .filter(|t| !matched_targets.contains(t))
+        .collect()
 }

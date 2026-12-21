@@ -239,8 +239,28 @@ pub async fn start_server_with_dispatcher(
         Arc::clone(&state.attention_service),
         shutdown_rx.clone(),
     ));
-    tasks.track_cooperative(spawn_process_tree_rss_guard(shutdown_rx.clone()));
+    tasks.track_cooperative(spawn_process_tree_rss_guard(
+        Arc::clone(&state.run_engine),
+        state.publisher.clone(),
+        shutdown_rx.clone(),
+    ));
     tasks.track_cooperative(spawn_pool_maintenance_worker(shutdown_rx.clone()));
+    tasks.track_cooperative(spawn_session_goals_patrol_worker(
+        Arc::clone(&state.run_engine),
+        state.store.clone(),
+        state.publisher.clone(),
+        shutdown_rx.clone(),
+    ));
+    tasks.track_cooperative(spawn_rate_limit_hold_resumer(
+        Arc::clone(&state.run_engine),
+        state.publisher.clone(),
+        shutdown_rx.clone(),
+    ));
+    tasks.track_cooperative(spawn_cron_scheduler_worker(
+        Arc::clone(&state.run_service),
+        state.store.clone(),
+        shutdown_rx.clone(),
+    ));
     #[cfg(target_os = "macos")]
     tasks.track_cooperative(spawn_active_run_sleep_guard(
         Arc::clone(&state.run_engine),
@@ -364,7 +384,11 @@ fn spawn_attention_outbox_retry_worker(
 /// L4 cooperative 2-second process-tree RSS guard (`sysinfo`, zero `unsafe`):
 /// monitors descendant processes of `legatod` and terminates any runaway child exceeding
 /// `LEGATO_MAX_CHILD_RSS_MB` (default 8192 MiB) so a leaking subprocess never OOMs the Mac.
-fn spawn_process_tree_rss_guard(mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+fn spawn_process_tree_rss_guard(
+    run_engine: Arc<crate::execution::engine::RunEngine>,
+    publisher: crate::infra::EventPublisher,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let max_child_mb: u64 = std::env::var("LEGATO_MAX_CHILD_RSS_MB")
             .ok()
@@ -418,9 +442,15 @@ fn spawn_process_tree_rss_guard(mut shutdown_rx: watch::Receiver<bool>) -> JoinH
                             }
                         }
                     }
+                    let total_mb = total_bytes / (1024 * 1024);
+                    let prev_mb = run_engine.resources().update_rss_mb(total_mb);
+                    if total_mb.abs_diff(prev_mb) >= 64 {
+                        let snap = run_engine.resource_guard_snapshot().await;
+                        publisher.emit(PushEvent::ResourceGuardUpdated(snap));
+                    }
                     if total_bytes > warn_total_bytes {
                         tracing::debug!(
-                            total_rss_mb = total_bytes / (1024 * 1024),
+                            total_rss_mb = total_mb,
                             "daemon descendant process tree memory elevated"
                         );
                     }
@@ -428,6 +458,175 @@ fn spawn_process_tree_rss_guard(mut shutdown_rx: watch::Receiver<bool>) -> JoinH
             }
         }
     })
+}
+
+/// L4 deterministic 15s patrol checking active `SessionGoalConfig` rows once quiet for `silence_check_secs`.
+fn spawn_session_goals_patrol_worker(
+    run_engine: Arc<crate::execution::engine::RunEngine>,
+    store: Store,
+    publisher: crate::infra::EventPublisher,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    crate::execution::engine::subrun::patrol_active_session_goals(
+                        &run_engine,
+                        &store,
+                        &publisher,
+                    )
+                    .await;
+                }
+            }
+        }
+    })
+}
+
+/// L4 cooperative 5s worker releasing expired account-level rate-limit holds once `now >= reset_at_ms`.
+fn spawn_rate_limit_hold_resumer(
+    run_engine: Arc<crate::execution::engine::RunEngine>,
+    publisher: crate::infra::EventPublisher,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let _ = run_engine
+                        .resources()
+                        .release_expired_holds(now, &publisher)
+                        .await;
+                }
+            }
+        }
+    })
+}
+
+/// L4 cooperative Cron scheduler with slot-overwrite anti-pileup (at most 1 catch-up after wake)
+/// and workspace Git fingerprint 0-token skip when nothing changed since the last run.
+fn spawn_cron_scheduler_worker(
+    run_service: Arc<crate::services::RunService>,
+    store: Store,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let Ok(workflows) = store.run_read(Store::list_workflows).await else {
+                        continue;
+                    };
+                    for wf in workflows {
+                        if !wf.schedule_enabled {
+                            continue;
+                        }
+                        let Some(next_at) = wf.next_run_at else {
+                            continue;
+                        };
+                        if next_at > now {
+                            continue;
+                        }
+                        let Some(ws_id) = wf.workspace_id.clone() else {
+                            continue;
+                        };
+                        // Slot-overwrite anti-pileup: immediately advance next_run_at past `now`.
+                        if let Some(ref cron_expr) = wf.schedule_cron
+                            && let Ok(upcoming) =
+                                crate::infra::workflows::next_cron_run_ms(cron_expr, now)
+                        {
+                            let wfid = wf.id.clone();
+                            let _ = store
+                                .run_write(move |s| s.update_workflow_next_run(&wfid, Some(upcoming)))
+                                .await;
+                        }
+                        let ws_id_lookup = ws_id.clone();
+                        let Ok(ws) = store
+                            .run_read(move |s| s.get_workspace(&ws_id_lookup))
+                            .await
+                        else {
+                            continue;
+                        };
+                        // Zero-token fingerprint gate: compute git HEAD + status fingerprint.
+                        let root_for_fp = ws.root_path.clone();
+                        let current_fp = tokio::task::spawn_blocking(move || {
+                            compute_workspace_cron_fingerprint(&root_for_fp)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let wfid_fp = wf.id.clone();
+                        let (last_fp, skip_unchanged) = store
+                            .run_read(move |s| s.get_workflow_last_fingerprint(&wfid_fp))
+                            .await
+                            .unwrap_or((None, true));
+                        if skip_unchanged
+                            && !current_fp.is_empty()
+                            && last_fp.as_deref() == Some(current_fp.as_str())
+                        {
+                            continue;
+                        }
+                        let wfid_save = wf.id.clone();
+                        let fp_save = current_fp.clone();
+                        let _ = store
+                            .run_write(move |s| s.set_workflow_last_fingerprint(&wfid_save, &fp_save))
+                            .await;
+                        let _ = run_service.trigger_scheduled_workflow(&wf, &ws).await;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn compute_workspace_cron_fingerprint(root: &str) -> String {
+    let head = std::process::Command::new("git")
+        .args(["-C", root, "rev-parse", "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let status = std::process::Command::new("git")
+        .args(["-C", root, "status", "--porcelain=v1"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if head.is_empty() && status.is_empty() {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in head.as_bytes().iter().chain(b"|").chain(status.as_bytes()) {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// L4 cooperative maintenance worker pruning expired warm worktrees & standby harness slots.
@@ -491,9 +690,13 @@ fn spawn_active_run_sleep_guard(
                                 .spawn()
                                 .ok();
                         }
+                        run_engine
+                            .resources()
+                            .set_caffeinate_active(caffeinate.is_some());
                     } else if let Some(mut child) = caffeinate.take() {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
+                        run_engine.resources().set_caffeinate_active(false);
                     }
                 }
             }

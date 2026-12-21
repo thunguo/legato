@@ -407,6 +407,10 @@ impl McpConfigStore {
                             input_schema_json: t.input_schema_json.clone(),
                             enabled: policy.is_none_or(|p| p.enabled),
                             approval: policy.map_or(record.default_tool_approval, |p| p.approval),
+                            risk_class: t.risk_class,
+                            quarantined: t.quarantined,
+                            quarantine_reason: t.quarantine_reason.clone(),
+                            schema_hash: t.schema_hash.clone(),
                         }
                     })
                     .collect()

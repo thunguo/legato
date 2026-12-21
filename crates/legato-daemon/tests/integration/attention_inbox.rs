@@ -241,6 +241,7 @@ async fn attention_bus_all_kinds_reserved_mcp_idempotency_conflict_security_and_
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -286,6 +287,7 @@ async fn attention_bus_all_kinds_reserved_mcp_idempotency_conflict_security_and_
                     chosen_node_id: None,
                     decided_by: None,
                     command_override: None,
+                    exit_plan_action: None,
                 },
             )
             .await?;
@@ -538,6 +540,7 @@ nodes:
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -1143,6 +1146,7 @@ async fn attention_bus_supplementary_note_inline_and_queued_as_next_message()
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -1203,6 +1207,7 @@ async fn attention_bus_supplementary_note_inline_and_queued_as_next_message()
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -1734,6 +1739,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -1753,6 +1759,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;
@@ -1772,6 +1779,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                 chosen_node_id: None,
                 decided_by: None,
                 command_override: None,
+                exit_plan_action: None,
             },
         )
         .await?;

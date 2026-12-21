@@ -46,6 +46,8 @@ export function appendDagNode(def: WorkflowDef, kind: NodeKind): WorkflowDef {
           kind: "agent",
           label: `Agent Step ${index}`,
           deps,
+          join_policy: "all_success",
+          read_only: false,
           agent: "claude",
           prompt: "Describe the task for this step",
         }
@@ -55,6 +57,8 @@ export function appendDagNode(def: WorkflowDef, kind: NodeKind): WorkflowDef {
             kind: "command",
             label: `Command Check ${index}`,
             deps,
+            join_policy: "all_success",
+            read_only: false,
             command: "cargo test --workspace",
           }
         : {
@@ -62,6 +66,8 @@ export function appendDagNode(def: WorkflowDef, kind: NodeKind): WorkflowDef {
             kind: "gate",
             label: `Approval Gate ${index}`,
             deps,
+            join_policy: "all_success",
+            read_only: false,
             gate_prompt: "Review prior outputs before continuing",
           };
 
