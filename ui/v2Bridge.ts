@@ -270,6 +270,8 @@ const ptyListenersBySession = new Map<string, Set<(ev: SetupPtyOutputEvent) => v
 const terminalBlocks = new Map<string, TerminalBlock>();
 const terminalBuffers = new Map<string, string>();
 let cachedGatewayStatus: GatewayStatus | null = null;
+let cachedProviders: ProviderConfigView[] = [];
+let cachedRoutingGroups: RoutingGroupInfo[] = [];
 let cachedMcpServers: McpServerView[] = [];
 let cachedSkills: SkillView[] = [];
 let cachedMemoryItems: MemoryItem[] = [];
@@ -753,6 +755,37 @@ export function v2CachedGatewayStatus(): GatewayStatus | null {
   return cachedGatewayStatus;
 }
 
+export function v2CachedProviders(): ProviderConfigView[] {
+  return cachedProviders;
+}
+
+export function v2CachedAgents(): AgentInfo[] {
+  return cachedAgents;
+}
+
+export function v2AgentSourceBadge(uiAgentId: string): { mode: "official" | "gateway"; name?: string } {
+  const info = cachedAgents.find((a) => a.id === daemonAgentId(uiAgentId));
+  const binding = info?.active_binding;
+  if (binding && binding.mode === "legato_gateway") {
+    const provider = cachedProviders.find((p) => p.id === binding.target_id);
+    if (provider) return { mode: "gateway", name: provider.name };
+    const group = cachedRoutingGroups.find((g) => g.id === binding.target_id);
+    if (group) return { mode: "gateway", name: group.name };
+    return { mode: "gateway", name: binding.target_id };
+  }
+  return { mode: "official" };
+}
+
+export function v2PatchesForThread(threadId: string): Patch[] {
+  const runs = runsByThread.get(threadId) ?? [];
+  const out: Patch[] = [];
+  for (const r of runs) {
+    const list = cachedPatchesByRun.get(r.id);
+    if (list?.length) out.push(...list);
+  }
+  return out;
+}
+
 export async function v2GatewayStatus(): Promise<GatewayStatus> {
   await ensureBootstrapped();
   const status = await transport.call("gateway.status", {});
@@ -768,12 +801,15 @@ export async function v2ProviderPresets(): Promise<ProviderPresetInfo[]> {
 
 export async function v2ProviderList(): Promise<ProviderListResult> {
   await ensureBootstrapped();
-  return transport.call("provider.list", {});
+  const res = await transport.call("provider.list", {});
+  if (Array.isArray(res?.providers)) cachedProviders = res.providers;
+  return res;
 }
 
 export async function v2ProviderUpsert(params: ProviderUpsertParams): Promise<ProviderConfigView> {
   await ensureBootstrapped();
   const saved = await transport.call("provider.upsert", params);
+  cachedProviders = [...cachedProviders.filter((p) => p.id !== saved.id), saved];
   emitPush("structural");
   return saved;
 }
@@ -781,6 +817,7 @@ export async function v2ProviderUpsert(params: ProviderUpsertParams): Promise<Pr
 export async function v2ProviderDelete(id: string): Promise<boolean> {
   await ensureBootstrapped();
   const res = await transport.call("provider.delete", { id });
+  if (res.deleted) cachedProviders = cachedProviders.filter((p) => p.id !== id);
   emitPush("structural");
   return res.deleted;
 }
@@ -801,12 +838,14 @@ export async function v2ProviderResetHealth(id: string): Promise<GatewayStatus> 
 export async function v2RoutingList(): Promise<RoutingGroupInfo[]> {
   await ensureBootstrapped();
   const res = await transport.call("routing.list", {});
+  if (Array.isArray(res?.groups)) cachedRoutingGroups = res.groups;
   return res.groups;
 }
 
 export async function v2RoutingUpsert(params: RoutingUpsertParams): Promise<RoutingGroupInfo> {
   await ensureBootstrapped();
   const grp = await transport.call("routing.upsert", params);
+  cachedRoutingGroups = [...cachedRoutingGroups.filter((g) => g.id !== grp.id), grp];
   emitPush("structural");
   return grp;
 }
@@ -814,6 +853,7 @@ export async function v2RoutingUpsert(params: RoutingUpsertParams): Promise<Rout
 export async function v2RoutingDelete(id: string): Promise<boolean> {
   await ensureBootstrapped();
   const res = await transport.call("routing.delete", { id });
+  if (res.deleted) cachedRoutingGroups = cachedRoutingGroups.filter((g) => g.id !== id);
   emitPush("structural");
   return res.deleted;
 }
@@ -939,11 +979,13 @@ export async function v2SetupPtyStart(
   command?: string,
   cols?: number,
   rows?: number,
+  cwd?: string,
 ): Promise<SetupPtyStartResult> {
   await ensureBootstrapped();
   return transport.call("setup_pty.start", {
-    agent_id: daemonAgentId(uiAgentId),
+    agent_id: uiAgentId === "shell" ? "shell" : daemonAgentId(uiAgentId),
     command,
+    cwd,
     cols,
     rows,
   });
@@ -1320,6 +1362,12 @@ async function ensureBootstrapped(): Promise<void> {
         }
       } catch {
         // Ignore if running against a test mock without memory.list
+      }
+      try {
+        const provRes = await transport.call("provider.list", {});
+        if (Array.isArray(provRes?.providers)) cachedProviders = provRes.providers;
+      } catch {
+        // Ignore if running against a test mock without provider.list
       }
     } finally {
       bootstrapInFlight = null;
@@ -2426,13 +2474,20 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     if (action === "search") {
       const query = String(args.query ?? "").trim();
       if (!query) return [] as unknown as T;
-      const res = await transport.call("thread.search", { query, limit: 20 });
-      return res.hits.map((h) => ({
-        session: sessionNum(h.thread_id),
-        turn: 0,
-        title: h.thread_title,
-        snippet: h.snippet,
-      })) as unknown as T;
+      const res = await transport.call("thread.search", { query, limit: 24 });
+      return res.hits.map((h) => {
+        const runs = runsByThread.get(h.thread_id) ?? [];
+        const matchedRun =
+          runs.find((r) => Math.abs(r.created_at - h.created_at) < 120_000) ?? runs[runs.length - 1];
+        const tnum = matchedRun ? turnNum(matchedRun.id) : 0;
+        return {
+          session: sessionNum(h.thread_id),
+          turn: tnum,
+          matches: tnum ? [tnum] : [],
+          title: h.thread_title || "未命名会话",
+          text: h.snippet,
+        };
+      }) as unknown as T;
     }
     if (action === "createSpace" || action === "link") {
       const path = typeof args.path === "string" ? args.path : ".";
@@ -2921,20 +2976,26 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     await transport.call("workspace.write_file", {
       workspace_id: ws.id,
       rel_path: String(args.path ?? ""),
-      content: String(args.value ?? args.content ?? ""),
+      content: String(args.text ?? args.value ?? args.content ?? ""),
     });
     return { ok: true } as unknown as T;
   }
 
   if (op === "ide") {
-    if (args.open && args.editor) {
+    const requestedEditor =
+      typeof args.editor === "string"
+        ? args.editor
+        : typeof args.app === "string"
+          ? args.app
+          : "";
+    if ((args.open || typeof args.app === "string") && requestedEditor) {
       await ensureBootstrapped();
       const ws = await resolveWorkspaceByPathOrCreate(
         typeof args.root === "string" ? args.root : null,
       );
       await transport.call("workspace.open_external", {
         workspace_id: ws.id,
-        editor: String(args.editor) as "cursor" | "vscode" | "zed" | "finder",
+        editor: requestedEditor as "cursor" | "vscode" | "zed" | "finder",
         rel_path: typeof args.path === "string" ? args.path : undefined,
       });
       return { ok: true } as unknown as T;
@@ -3043,7 +3104,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       return {
         head: st.head_sha ?? "",
         branch: st.branch ?? "HEAD",
-        files: st.files.map((f) => ({ state: f.status, path: f.path })),
+        files: st.files.map((f) => ({ state: f.status, staged: f.staged, path: f.path })),
         log: "",
         trees: st.worktrees.map((w) => `${w.branch ?? "detached"} ${w.path}`).join("\n"),
         branches: st.branch ? [st.branch] : [],
@@ -3051,20 +3112,34 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
         links: [],
       } as unknown as T;
     }
-    if (action === "stage" || action === "unstage") {
+    if (action === "diff") {
       const path = String(args.path ?? "");
-      if (args.confirm && path) {
+      if (!path) return { path: "", staged: false, patch: "" } as unknown as T;
+      return (await transport.call("git.diff", {
+        workspace_id: ws.id,
+        path,
+        staged: args.staged === true,
+      })) as unknown as T;
+    }
+    if (action === "stage" || action === "unstage") {
+      const pathList = Array.isArray(args.paths)
+        ? args.paths.map((p) => String(p)).filter(Boolean)
+        : typeof args.path === "string" && args.path
+          ? [args.path]
+          : [];
+      if (args.confirm && pathList.length > 0) {
         await transport.call("git.stage", {
           workspace_id: ws.id,
-          paths: [path],
+          paths: pathList,
           stage: action === "stage",
         });
         return { ok: true } as unknown as T;
       }
+      const label = pathList.join(", ");
       return {
         stamp: String(Date.now()),
-        title: `${action === "stage" ? "暂存" : "取消暂存"} ${path}`,
-        detail: path,
+        title: `${action === "stage" ? "暂存" : "取消暂存"} ${label}`,
+        detail: label,
         head: "",
       } as unknown as T;
     }
@@ -3188,6 +3263,21 @@ export function v2WorkspaceForPath(path?: string | null): Workspace | undefined 
 
 export function v2ThreadUuidForSession(sid: number): string | undefined {
   return threadNumToUuid.get(sid);
+}
+
+export async function v2EnsureThread(
+  cwd?: string | null,
+  title?: string,
+): Promise<{ threadId: string; sessionNum: number }> {
+  await ensureBootstrapped();
+  const ws = await resolveWorkspaceByPathOrCreate(cwd ?? null);
+  const created = await transport.call("thread.create", {
+    workspace_id: ws.id,
+    title: (title || "").trim().slice(0, 60) || "新会话",
+    mode: "engineering",
+  });
+  const num = sessionNum(created.id);
+  return { threadId: created.id, sessionNum: num };
 }
 
 export function v2RunUuidForTurn(turn: number): string | undefined {

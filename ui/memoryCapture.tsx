@@ -572,101 +572,81 @@ export function MemorySuggestionBar(p: {
     <View
       testID={"memory-suggestion-" + p.item.id}
       style={{
-        flexDirection: "row",
         borderRadius: radii.field,
         borderWidth: 1,
-        borderColor: t().line,
-        backgroundColor: t().fill,
-        overflow: "hidden",
+        borderColor: conflict() ? t().warningBorder : t().line,
+        backgroundColor: conflict() ? t().warningSubtle : t().raised,
+        paddingHorizontal: 14,
+        paddingVertical: 12,
+        gap: 8,
       }}
     >
-      <View
-        style={{
-          width: 3,
-          backgroundColor: conflict() ? t().warning : t().primary,
-          flexShrink: 0,
-        }}
-      />
-      <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 13, paddingVertical: 11, gap: 8 }}>
-        <View style={{ ...row, gap: 8, alignItems: "flex-start" }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-            <Text style={{ ...text(13.5, 500, t().ink), lineHeight: 20 }}>
-              {p.item.content_md}
+      <View style={{ ...row, gap: 8, alignItems: "flex-start" }}>
+        <View style={{ paddingTop: 5 }}>
+          <MemoryKindDot kind={p.item.kind} />
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text style={{ ...text(13, 500, t().ink), lineHeight: 20 }}>
+            {p.item.content_md}
+          </Text>
+          <Text style={muted(12)}>{originText()}</Text>
+        </View>
+        <IconButton
+          id={"suggestion-dismiss-" + p.item.id}
+          icon="x"
+          size={12}
+          label={tr("忽略", "Dismiss")}
+          action={() => void resolve(false)}
+        />
+      </View>
+
+      <If when={conflict()}>
+        {(existing) => (
+          <View style={{ ...row, gap: 6, alignItems: "center" }}>
+            <Icon name="circle_alert" size={12} color={t().warning} />
+            <Text style={{ ...text(12, 500, t().warning), flex: 1, numberOfLines: 2 }}>
+              {tr("将替换已有条目：", "Will replace: ")}
+              {existing().content_md}
             </Text>
-            <Text style={muted(11.5)}>{originText()}</Text>
           </View>
-          <IconButton
-            id={"suggestion-dismiss-" + p.item.id}
-            icon="x"
-            size={13}
-            label={tr("忽略", "Dismiss")}
-            action={() => void resolve(false)}
-          />
-        </View>
+        )}
+      </If>
 
-        <If when={conflict()}>
-          {(existing) => (
-            <View style={{ ...row, gap: 6, alignItems: "center" }}>
-              <Icon name="circle_alert" size={12} color={t().warning} />
-              <Text style={{ ...text(12, 480, t().warning), flex: 1, numberOfLines: 2 }}>
-                {tr("将替换已有条目：", "Will replace: ")}
-                {existing().content_md}
-              </Text>
-            </View>
-          )}
-        </If>
-
-        <View style={{ ...row, gap: 8, flexWrap: "wrap", alignItems: "center", paddingTop: 2 }}>
-          <ActionButton
-            variant="default"
-            size="xs"
-            testID={"suggestion-accept-ws-" + p.item.id}
-            disabled={busy()}
-            onPress={() => void resolve(true, "workspace")}
-            style={[
-              actionLayout.square,
-              {
-                height: 28,
-                paddingHorizontal: 12,
-                borderRadius: radii.round,
-                backgroundColor: t().ink,
-              },
-            ]}
-          >
-            <Text style={text(12, 520, t().paper)}>
-              {conflict()
-                ? tr("采纳并替换", "Accept & Replace")
-                : p.item.kind === "rule"
-                  ? tr("存为工作区规则", "Save as workspace rule")
-                  : tr("存为工作区记忆", "Save to workspace")}
-            </Text>
-          </ActionButton>
-          <ActionButton
-            variant="outline"
-            size="xs"
-            testID={"suggestion-accept-personal-" + p.item.id}
-            disabled={busy()}
-            onPress={() => void resolve(true, "personal")}
-            style={[
-              actionLayout.square,
-              { height: 28, paddingHorizontal: 10, borderRadius: radii.round },
-            ]}
-          >
-            <Text style={text(12, 460, t().ink)}>{tr("存为个人", "Save to personal")}</Text>
-          </ActionButton>
-          <ActionButton
-            variant="ghost"
-            size="xs"
-            testID={"suggestion-edit-" + p.item.id}
-            disabled={busy()}
-            onPress={() => {
-              if (p.onEdit) p.onEdit(p.item);
-              else c.openMemoryItem(p.item.id);
-            }}
-          >
-            <Text style={text(12, 450, t().muted)}>{tr("先编辑", "Edit first")}</Text>
-          </ActionButton>
-        </View>
+      <View style={{ ...row, gap: 8, flexWrap: "wrap", alignItems: "center", paddingTop: 2 }}>
+        <ActionButton
+          variant="default"
+          size="xs"
+          testID={"suggestion-accept-ws-" + p.item.id}
+          disabled={busy()}
+          onPress={() => void resolve(true, "workspace")}
+        >
+          {conflict()
+            ? tr("采纳并替换", "Accept & Replace")
+            : p.item.kind === "rule"
+              ? tr("存为工作区规则", "Save as workspace rule")
+              : tr("存为工作区记忆", "Save to workspace")}
+        </ActionButton>
+        <ActionButton
+          variant="outline"
+          size="xs"
+          testID={"suggestion-accept-personal-" + p.item.id}
+          disabled={busy()}
+          onPress={() => void resolve(true, "personal")}
+        >
+          {tr("存为个人", "Save to personal")}
+        </ActionButton>
+        <ActionButton
+          variant="ghost"
+          size="xs"
+          testID={"suggestion-edit-" + p.item.id}
+          disabled={busy()}
+          onPress={() => {
+            if (p.onEdit) p.onEdit(p.item);
+            else c.openMemoryItem(p.item.id);
+          }}
+        >
+          <Text style={text(12, 400, t().muted)}>{tr("先编辑", "Edit first")}</Text>
+        </ActionButton>
       </View>
     </View>
   );

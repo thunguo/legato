@@ -1,4 +1,5 @@
 import type {Activity,InteractionActivity,Turn} from "./client";
+import {tr} from "./i18n/index.ts";
 
 export type Operation=Activity&{result:"active"|"unknown"|"failed"|"success"|"retried"};
 type Run=Pick<Turn,"turn"|"state">;
@@ -198,17 +199,27 @@ export function burstIcon(items:{label:string;via?:string;kind?:string}[]){
   return "files" as const;
 }
 
-export const resultLabel={active:"执行中",unknown:"未收到结果",success:"已完成",retried:"后续重试成功",failed:"未成功"};
+export const resultLabel={
+  get active(){return tr("执行中","Running")},
+  get unknown(){return tr("未收到结果","Unknown")},
+  get success(){return tr("已完成","Done")},
+  get retried(){return tr("后续重试成功","Retried OK")},
+  get failed(){return tr("未成功","Failed")},
+};
 export function feedbackTitle(f:Feedback|undefined){
-  if(!f)return "执行详情";
-  const trouble=[f.failed?f.failed+" 项操作未成功":"",f.unknown?f.unknown+" 项未收到结果":""].filter(Boolean);
+  const fallback=tr("执行详情","Details");
+  if(!f)return fallback;
+  const trouble=[
+    f.failed?tr(`${f.failed} 项操作未成功`,`${f.failed} failed`):"",
+    f.unknown?tr(`${f.unknown} 项未收到结果`,`${f.unknown} unknown`):""
+  ].filter(Boolean);
   if(trouble.length)return trouble.join(" · ");
-  if(f.active.length)return "执行详情";
-  return "已完成 "+f.success+" 项操作";
+  if(f.active.length)return fallback;
+  return tr(`已完成 ${f.success} 项操作`,`${f.success} action(s) done`);
 }
 export function failureTitle(error?:string){
-  if(!error?.trim())return "查看错误详情";
+  if(!error?.trim())return tr("查看错误详情","View error details");
   const first=error.trim().split(/\r?\n/,1)[0];
-  if(shell.test(first)||first.length>96)return "执行者返回了错误，请展开查看原因";
+  if(shell.test(first)||first.length>96)return tr("执行者返回了错误，请展开查看原因","Agent returned an error — expand for details");
   return first;
 }

@@ -4,6 +4,7 @@ import {Transcript} from "./patterns";
 import { View, Text, Scroll, signal, computed, Clipboard, cleanup, effect, type ViewRef } from "nsh";
 import {type Client,type Turn} from "./client";
 import { Hint, Icon, IconButton, row, text, muted, theme as t } from "./common";
+import { tr } from "./i18n/index.ts";
 import {failureTitle,feedbackTitle,operationName,operationTitle,shortTitle,outputText,resultLabel,type Operation} from "./execution";
 
 export function StatusIcon(p:{op:Operation}){
@@ -17,9 +18,10 @@ export function ExecutionToggle(p:{c:Client;turn:Turn}){
   const {c}=p,id=p.turn.turn;
   const info=()=>c.feedback(id),title=()=>feedbackTitle(info()),open=()=>!!c.expanded()[id];
   const problem=()=>!!info()?.failed;
-  return <ActionButton variant="ghost" size="sm" accessibilityLabel={title()==="执行详情"?title():"执行详情 · "+title()} testID={"details-"+id} tooltip={<Hint label={open()?"收起本轮执行记录":"查看本轮执行记录"}/>} onPress={()=>c.expanded.update(all=>({...all,[id]:!all[id]}))} expanded={open()}
+  const fallback=()=>tr("执行详情","Details");
+  return <ActionButton variant="ghost" size="sm" accessibilityLabel={title()===fallback()?title():fallback()+" · "+title()} testID={"details-"+id} tooltip={<Hint label={open()?tr("收起本轮执行记录","Hide turn details"):tr("查看本轮执行记录","View turn details")}/>} onPress={()=>c.expanded.update(all=>({...all,[id]:!all[id]}))} expanded={open()}
       style={[actionLayout.row, {...row,maxWidth:"100%",gap:5,paddingHorizontal:6,minHeight:28}]}>
-    <If when={info()&&title()!=="执行详情"}>
+    <If when={info()&&title()!==fallback()}>
       <Icon name={problem()?"circle_alert":info()?.unknown?"circle_help":"check"} size={13} color={problem()?t().warning:t().muted}/>
     </If>
     <Text style={{...muted(12,500),flexShrink:1,numberOfLines:1}}>{title()}</Text>
@@ -49,7 +51,7 @@ export function OperationLine(p:{op:Operation;waiting?:boolean;onPress:()=>void;
       style={[actionLayout.row, {...row,gap:7,paddingHorizontal:4,paddingVertical:2,maxWidth:"100%"}]}>
       <StatusIcon op={p.op}/>
       <Text style={{...text(12,500,t().copy),numberOfLines:1,flexShrink:1}}>{operationTitle(p.op)}</Text>
-      <Text style={text(11,480,problem()?t().warning:t().muted)}>{p.op.kind==="diff"?"查看 Diff":p.op.result==="active"&&p.waiting?"等待审批":resultLabel[p.op.result]}</Text>
+      <Text style={text(11,480,problem()?t().warning:t().muted)}>{p.op.kind==="diff"?tr("查看 Diff","View Diff"):p.op.result==="active"&&p.waiting?tr("等待审批","Pending"):resultLabel[p.op.result]}</Text>
       <Icon name="chevron_right" size={12}/>
     </ActionButton>
   </View>;
@@ -146,11 +148,11 @@ export function Evidence(p:{id?:string;label:string;body?:string;ok?:boolean;ret
 
 export function FailureDetail(p:{error:string}){
   const visible=signal(false);
-  return <View style={{gap:6}}>
+  return <View style={{gap:6,minWidth:0,maxWidth:"100%"}}>
     <ActionButton variant="ghost" size="sm" onPress={()=>visible.update(v=>!v)} expanded={visible()}
-      style={[actionLayout.row, {...row,gap:6,padding:4}]}>
+      style={[actionLayout.row, {...row,gap:6,padding:4,maxWidth:"100%",minWidth:0,overflow:"hidden"}]}>
       <Icon name="circle_alert" color={t().warning} size={13}/>
-      <Text style={{...muted(12),numberOfLines:1,flexShrink:1}}>{failureTitle(p.error)}</Text>
+      <Text style={{...muted(12),numberOfLines:1,flex:1,minWidth:0}}>{failureTitle(p.error)}</Text>
       <Icon name={visible()?"chevron_down":"chevron_right"} size={12}/>
     </ActionButton>
     <If when={visible()}><Code label="错误详情" value={p.error}/></If>

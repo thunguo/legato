@@ -1,8 +1,12 @@
 import {
   Button as ActionButton,
   Input,
+  Kbd,
 } from "nsh-longbridge";
 import { View, Text, Scroll, signal, computed, effect } from "nsh";
+import { DiffView, TextView } from "nsh/base";
+import { AgentMark } from "./agentMark";
+import { MetricPill, RiskBadge, type RiskLevel } from "./surfaces";
 import type {
   AttentionDecisionAction,
   AttentionItem,
@@ -12,7 +16,7 @@ import type {
 } from "./generated/protocol.ts";
 import { type Client, nameOf } from "./client";
 import { tr } from "./i18n/index.ts";
-import { actionLayout, radii } from "./design";
+import { actionLayout, codeMetrics, diffStyles, markdownOptions, markdownStyles, radii } from "./design";
 import { Icon, theme as t, text, muted, row } from "./common";
 import {
   v2AttentionAsk,
@@ -85,6 +89,7 @@ interface ParsedEvidence {
   command?: string;
   toolName?: string;
   filePath?: string;
+  patch?: string;
   changedFiles?: string[];
   failover?: FailoverOfferEvent;
   fromSlot?: string;
@@ -92,6 +97,45 @@ interface ParsedEvidence {
   failureKind?: string;
   error?: string;
   rawPretty: string;
+}
+
+export function attentionRiskTier(item: AttentionItem): {
+  level: RiskLevel;
+  label: string;
+  icon: string;
+  rollbackSafe: boolean;
+} {
+  if (!item.blocking) {
+    if (item.kind === "run_failed") {
+      return { level: "write", label: tr("运行失败", "Failed"), icon: "circle_alert", rollbackSafe: false };
+    }
+    return { level: "safe", label: tr("已完成", "Done"), icon: "shield_check", rollbackSafe: false };
+  }
+  const ev = parseEvidence(item.evidence_json);
+  const cmd = (ev.command || "").toLowerCase();
+  const haystack = `${item.title} ${item.question} ${cmd}`.toLowerCase();
+  const isDestructive =
+    item.options.some((o) => o.high_impact) ||
+    /\b(rm\s+-rf|rm\s+-r|git\s+push|git\s+reset\s+--hard|drop\s+table|sudo\s+|chmod\s+-r|--force)\b/.test(
+      haystack,
+    );
+  if (isDestructive) {
+    return { level: "high", label: tr("高风险操作", "High Risk"), icon: "circle_alert", rollbackSafe: false };
+  }
+  if (
+    item.kind === "permission" ||
+    item.kind === "mcp_tool_approval" ||
+    item.kind === "mcp_sampling" ||
+    (item.kind === "human_gate" && (Boolean(ev.command) || Boolean(ev.filePath)))
+  ) {
+    return {
+      level: "write",
+      label: ev.command ? tr("执行命令", "Shell Exec") : tr("文件 / 工具写入", "Write / Tool"),
+      icon: ev.command ? "terminal" : "file_diff",
+      rollbackSafe: !ev.command || !/\b(curl|wget|ssh|scp|git\s+push)\b/.test(cmd),
+    };
+  }
+  return { level: "info", label: tr("需你决策", "Decision"), icon: "circle_help", rollbackSafe: false };
 }
 
 function parseEvidence(raw: string): ParsedEvidence {
@@ -144,6 +188,14 @@ function parseEvidence(raw: string): ParsedEvidence {
     const changedFiles = Array.isArray(obj.changed_files)
       ? obj.changed_files.filter((x): x is string => typeof x === "string")
       : undefined;
+    const patch =
+      typeof obj.patch === "string"
+        ? obj.patch
+        : typeof obj.diff === "string"
+          ? obj.diff
+          : typeof input?.patch === "string"
+            ? input.patch
+            : undefined;
     const failover =
       obj.suggested_slot && obj.from_slot
         ? (obj as unknown as FailoverOfferEvent)
@@ -152,6 +204,7 @@ function parseEvidence(raw: string): ParsedEvidence {
       command,
       toolName,
       filePath,
+      patch,
       changedFiles,
       failover,
       fromSlot: typeof obj.from_slot === "string" ? obj.from_slot : undefined,
@@ -405,10 +458,12 @@ export function AttentionDetail(p: AttentionDetailProps) {
     Boolean(
       evidence().command ||
         evidence().filePath ||
+        evidence().patch ||
         evidence().toolName ||
         evidence().failover ||
         evidence().rawPretty !== "{}",
     );
+  const risk = computed(() => attentionRiskTier(item()));
 
   const showQuestionLine = () => {
     const q = item().question.trim();
@@ -433,7 +488,12 @@ export function AttentionDetail(p: AttentionDetailProps) {
           {/* 1. Clean 3-row Semantic Header: Breadcrumb -> Hero Title -> Status & Slot */}
           <View style={{ gap: 8 }}>
             <View style={{ ...row, gap: 8, alignItems: "center" }}>
-              <Icon name={item().agent_id || "inbox"} size={15} color={t().ink} />
+              <If
+                when={item().agent_id}
+                else={<Icon name="inbox" size={14} color={t().ink} />}
+              >
+                <AgentMark id={item().agent_id!} size={16} />
+              </If>
               <Text style={{ ...muted(12.5, 400), flex: 1, numberOfLines: 1 }}>
                 {[item().workspace_name, item().thread_title].filter(Boolean).join(" / ")}
               </Text>
@@ -462,18 +522,30 @@ export function AttentionDetail(p: AttentionDetailProps) {
               >
                 {heroTitle()}
               </Text>
-              <View style={{ ...row, gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: radii.round,
-                    backgroundColor: kindAccentColor(item()),
-                  }}
-                />
-                <Text style={text(12, 500, kindAccentColor(item()))}>
-                  {kindLabel(item().kind)}
-                </Text>
+              <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <If when={item().blocking}>
+                  <RiskBadge level={risk().level} label={risk().label} icon={risk().icon} />
+                </If>
+                <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: radii.round,
+                      backgroundColor: kindAccentColor(item()),
+                    }}
+                  />
+                  <Text style={text(12, 500, kindAccentColor(item()))}>
+                    {kindLabel(item().kind)}
+                  </Text>
+                </View>
+                <If when={risk().rollbackSafe && canAct()}>
+                  <MetricPill
+                    icon="shield_check"
+                    tone="success"
+                    label={tr("已开启快照 · 随时可回滚", "Snapshot on · Reversible")}
+                  />
+                </If>
                 <If when={slotSubtitle()}>
                   <Text style={muted(12, 400)}>·</Text>
                   <Text style={muted(12, 400)}>{slotSubtitle()}</Text>
@@ -783,9 +855,22 @@ export function AttentionDetail(p: AttentionDetailProps) {
               <If when={showQuestionLine() || item().consequence.trim()}>
                 <View style={{ gap: 6 }}>
                   <If when={showQuestionLine()}>
-                    <Text style={{ ...text(14.5, 500, t().ink), lineHeight: 22 }}>
-                      {item().question}
-                    </Text>
+                    <If
+                      when={/[`*_]/.test(item().question)}
+                      else={
+                        <Text style={{ ...text(14.5, 500, t().ink), lineHeight: 22 }}>
+                          {item().question}
+                        </Text>
+                      }
+                    >
+                      <TextView
+                        markdown={item().question}
+                        selectable
+                        links="report"
+                        options={markdownOptions()}
+                        styles={markdownStyles(true)}
+                      />
+                    </If>
                   </If>
                   <If when={item().consequence.trim()}>
                     <View style={{ ...row, gap: 7, alignItems: "flex-start" }}>
@@ -875,6 +960,27 @@ export function AttentionDetail(p: AttentionDetailProps) {
                       >
                         {evidence().command!}
                       </Text>
+                    </View>
+                  </If>
+
+                  <If when={evidence().patch}>
+                    <View
+                      style={{
+                        maxHeight: 220,
+                        borderTopWidth: evidence().command ? 1 : 0,
+                        borderColor: t().line,
+                      }}
+                    >
+                      <DiffView
+                        {...codeMetrics}
+                        styles={diffStyles()}
+                        patch={evidence().patch!}
+                        language={evidence().filePath || "diff"}
+                        layout="unified"
+                        lineNumbers
+                        softWrap
+                        style={{ height: 180 }}
+                      />
                     </View>
                   </If>
 
@@ -1053,9 +1159,13 @@ export function AttentionDetail(p: AttentionDetailProps) {
                                 backgroundColor: t().fill,
                               }}
                             >
-                              <Text style={{ ...text(13, 400, t().copy), lineHeight: 20 }}>
-                                {msg().answer_md!}
-                              </Text>
+                              <TextView
+                                markdown={msg().answer_md!}
+                                selectable
+                                links="report"
+                                options={markdownOptions()}
+                                styles={markdownStyles(true)}
+                              />
                             </View>
                           </If>
                         </View>
@@ -1239,9 +1349,20 @@ export function AttentionDetail(p: AttentionDetailProps) {
               </If>
 
               <If when={wide() && isPermissionKind()}>
-                <Text style={{ ...muted(11.5, 400), marginLeft: "auto" }}>
-                  {tr("J/K 切换 · ⌘↵ 允许 · ⇧⌘↵ 同类 · R 拒绝", "J/K Nav · ⌘↵ Allow · ⇧⌘↵ Same · R Deny")}
-                </Text>
+                <View style={{ ...row, gap: 10, marginLeft: "auto", alignItems: "center" }}>
+                  <View style={{ ...row, gap: 3, alignItems: "center" }}>
+                    <Kbd>J</Kbd><Kbd>K</Kbd>
+                    <Text style={muted(11)}>{tr("切换", "Nav")}</Text>
+                  </View>
+                  <View style={{ ...row, gap: 3, alignItems: "center" }}>
+                    <Kbd>⌘↵</Kbd>
+                    <Text style={muted(11)}>{tr("允许", "Allow")}</Text>
+                  </View>
+                  <View style={{ ...row, gap: 3, alignItems: "center" }}>
+                    <Kbd>R</Kbd>
+                    <Text style={muted(11)}>{tr("拒绝", "Deny")}</Text>
+                  </View>
+                </View>
               </If>
             </View>
           </View>
@@ -1257,6 +1378,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
  */
 export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
   const item = () => p.item;
+  const evidence = computed(() => parseEvidence(item().evidence_json));
   const busy = signal(false);
   const answerText = signal("");
   const selectedOption = signal("");
@@ -1324,7 +1446,18 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
       </View>
 
       <If when={item().question.trim() && item().question.trim() !== item().title.trim()}>
-        <Text style={{ ...text(13, 400, t().copy), lineHeight: 20 }}>{item().question}</Text>
+        <If
+          when={/[`*_]/.test(item().question)}
+          else={<Text style={{ ...text(13, 400, t().copy), lineHeight: 20 }}>{item().question}</Text>}
+        >
+          <TextView
+            markdown={item().question}
+            selectable
+            links="report"
+            options={markdownOptions()}
+            styles={markdownStyles(true)}
+          />
+        </If>
       </If>
 
       <If when={item().consequence.trim()}>
@@ -1333,6 +1466,44 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
           <Text style={{ ...muted(12, 400), flex: 1, lineHeight: 18 }}>
             {item().consequence}
           </Text>
+        </View>
+      </If>
+
+      <If when={evidence().command || evidence().filePath || evidence().toolName}>
+        <View
+          testID={"inline-evidence-" + item().id}
+          style={{
+            gap: 4,
+            paddingHorizontal: 11,
+            paddingVertical: 8,
+            borderRadius: radii.field,
+            borderWidth: 1,
+            borderColor: t().line,
+            backgroundColor: t().fill,
+          }}
+        >
+          <If when={evidence().toolName || evidence().filePath}>
+            <View style={{ ...row, gap: 6, alignItems: "center" }}>
+              <Icon
+                name={evidence().filePath && !evidence().command ? "files" : "terminal"}
+                size={12}
+                color={t().muted}
+              />
+              <If when={evidence().toolName}>
+                <Text style={text(11.5, 600, t().ink)}>{evidence().toolName!}</Text>
+              </If>
+              <If when={evidence().filePath}>
+                <Text style={{ fontFamily: "Menlo", fontSize: 11.5, color: t().muted, flex: 1, numberOfLines: 1 }}>
+                  {evidence().filePath!}
+                </Text>
+              </If>
+            </View>
+          </If>
+          <If when={evidence().command}>
+            <Text style={{ fontFamily: "Menlo", fontSize: 12, lineHeight: 18, color: t().ink }}>
+              $ {evidence().command!}
+            </Text>
+          </If>
         </View>
       </If>
 

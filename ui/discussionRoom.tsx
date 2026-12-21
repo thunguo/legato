@@ -263,15 +263,28 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
         }}
       >
         <If when={packet()?.summary_md}>
-          <Text
-            style={{
-              ...text(13.5, 420, t().copy),
-              lineHeight: 21,
-              numberOfLines: isFocusedInPanel() ? 2 : undefined,
-            }}
+          <If
+            when={isFocusedInPanel()}
+            else={
+              <TextView
+                markdown={packet()!.summary_md}
+                selectable
+                links="report"
+                options={markdownOptions()}
+                styles={markdownStyles(true)}
+              />
+            }
           >
-            {packet()?.summary_md}
-          </Text>
+            <Text
+              style={{
+                ...text(13, 400, t().copy),
+                lineHeight: 20,
+                numberOfLines: 2,
+              }}
+            >
+              {packet()!.summary_md.replace(/[*`_#]/g, "")}
+            </Text>
+          </If>
         </If>
 
         <If when={isFocusedInPanel()}>

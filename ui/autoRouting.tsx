@@ -8,8 +8,8 @@ import {
 } from "nsh-longbridge";
 import { View, Text, signal, computed, effect, cleanup } from "nsh";
 import { actionLayout, radii } from "./design";
-import { center, Icon, IconButton, muted, row, text, theme as t } from "./common";
-import { PageHeading } from "./surfaces";
+import { center, Icon, IconButton, muted, row, tabular, text, theme as t } from "./common";
+import { InsetGroup, MetricPill, PageHeading, SectionEyebrow } from "./surfaces";
 import { AgentMark } from "./agentMark";
 import { type Agent, type Client } from "./client";
 import { tr } from "./i18n/index.ts";
@@ -155,8 +155,9 @@ export function AutoRoutingPanel(p: Props) {
   // Add-failover-slot picker state
   const pendingChainKey = signal<string | null>(null);
 
-  // Add-rule inline form state
+  // Add/Edit-rule inline form state
   const showAddRule = signal(false);
+  const editingRuleId = signal<string | null>(null);
   const ruleName = signal("");
   const ruleKeywords = signal("");
   const ruleAccess = signal<string>("all");
@@ -433,6 +434,23 @@ export function AutoRoutingPanel(p: Props) {
     }
   }
 
+  function startEditRule(rule: AutoRouteRule) {
+    editingRuleId.set(rule.id);
+    ruleName.set(rule.name);
+    ruleKeywords.set(rule.keywords.join(", "));
+    ruleAccess.set(rule.access_filter ?? "all");
+    const targetId = (b: AgentBinding) =>
+      b.mode === "legato_gateway" ? b.target_id : "";
+    const matched = slotCatalog().find(
+      (o) =>
+        o.slot.agent_id === rule.target.agent_id &&
+        o.slot.binding.mode === rule.target.binding.mode &&
+        targetId(o.slot.binding) === targetId(rule.target.binding),
+    );
+    ruleTargetKey.set(matched?.key ?? null);
+    showAddRule.set(true);
+  }
+
   function saveNewRule() {
     const name = ruleName().trim();
     const kws = ruleKeywords()
@@ -445,21 +463,29 @@ export function AutoRoutingPanel(p: Props) {
       notice.set(tr("请填写规则名称并选择目标槽位", "Enter a rule name and target slot"));
       return;
     }
-    const newRule: AutoRouteRule = {
-      id: `rule_${Date.now()}`,
+    const editId = editingRuleId();
+    const updatedRule: AutoRouteRule = {
+      id: editId ?? `rule_${Date.now()}`,
       name,
       keywords: kws,
       access_filter: ruleAccess() === "all" ? null : ruleAccess(),
       target: targetOpt.slot,
-      enabled: true,
+      enabled: editId ? (config().rules.find((r) => r.id === editId)?.enabled ?? true) : true,
     };
+    const nextRules = editId
+      ? config().rules.map((r) => (r.id === editId ? updatedRule : r))
+      : [...config().rules, updatedRule];
+    editingRuleId.set(null);
     ruleName.set("");
     ruleKeywords.set("");
     ruleAccess.set("all");
+    ruleTargetKey.set(null);
     showAddRule.set(false);
     void persist(
-      { ...config(), rules: [...config().rules, newRule] },
-      tr(`已添加分流规则「${name}」`, `Added routing rule "${name}"`),
+      { ...config(), rules: nextRules },
+      editId
+        ? tr(`已更新分流规则「${name}」`, `Updated routing rule "${name}"`)
+        : tr(`已添加分流规则「${name}」`, `Added routing rule "${name}"`),
     );
   }
 
@@ -525,23 +551,33 @@ export function AutoRoutingPanel(p: Props) {
       </If>
 
       {/* Section 1: Default Preferred Slot & Task Dispatch Rules */}
-      <View style={{ gap: 14, paddingTop: 16, borderTopWidth: 1, borderColor: t().line }}>
-        <Field>
-          <FieldLabel>
-            <Text>{tr("默认首选槽位（执行者 + 算力来源）", "Default Preferred Slot (Agent + Source)")}</Text>
-          </FieldLabel>
-          <Select
-            size="md"
-            style={{ width: "100%" }}
-            triggerTestID="auto-route-default-slot"
-            accessibilityLabel={tr("默认首选槽位", "Default Preferred Slot")}
-            value={currentDefaultKey()}
-            items={defaultSlotItems()}
-            onChange={(e) => {
-              if (e.value) setDefaultSlotByKey(e.value);
-            }}
-          />
-        </Field>
+      <View style={{ gap: 16 }}>
+        <SectionEyebrow title={tr("默认首选槽位","Default Preferred Slot")}/>
+        <InsetGroup>
+          <View style={{ ...row, gap: 14, paddingHorizontal: 14, paddingVertical: 13, alignItems: "center", flexWrap: "wrap" }}>
+            <View style={{ flex: 1, minWidth: 200, gap: 3 }}>
+              <Text style={text(13.5, 540, t().ink)}>
+                {tr("「自动」模式默认派发目标", "Default Target for Auto Mode")}
+              </Text>
+              <Text style={muted(12)}>
+                {tr("未命中下方分流规则时，优先交给该执行者 + 算力来源处理。", "Used whenever no dispatch rule matches the current prompt.")}
+              </Text>
+            </View>
+            <View style={{ width: 296, maxWidth: "100%" }}>
+              <Select
+                size="md"
+                style={{ width: "100%" }}
+                triggerTestID="auto-route-default-slot"
+                accessibilityLabel={tr("默认首选槽位", "Default Preferred Slot")}
+                value={currentDefaultKey()}
+                items={defaultSlotItems()}
+                onChange={(e) => {
+                  if (e.value) setDefaultSlotByKey(e.value);
+                }}
+              />
+            </View>
+          </View>
+        </InsetGroup>
 
         <View style={{ gap: 10 }}>
           <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
@@ -555,7 +591,18 @@ export function AutoRoutingPanel(p: Props) {
               variant="ghost"
               size="xs"
               testID="auto-route-add-rule-toggle"
-              onPress={() => showAddRule.set(!showAddRule())}
+              onPress={() => {
+                if (showAddRule()) {
+                  editingRuleId.set(null);
+                  ruleName.set("");
+                  ruleKeywords.set("");
+                  ruleAccess.set("all");
+                  showAddRule.set(false);
+                } else {
+                  editingRuleId.set(null);
+                  showAddRule.set(true);
+                }
+              }}
             >
               {showAddRule() ? tr("取消", "Cancel") : tr("+ 添加规则", "+ Add Rule")}
             </ActionButton>
@@ -658,6 +705,13 @@ export function AutoRoutingPanel(p: Props) {
                       checked={rule().enabled}
                       accessibilityLabel={rule().name}
                       onChange={(e) => toggleRule(rule().id, e.checked)}
+                    />
+                    <IconButton
+                      id={"rule-edit-" + rule().id}
+                      icon="square_pen"
+                      size={14}
+                      label={tr("编辑规则", "Edit rule")}
+                      action={() => startEditRule(rule())}
                     />
                     <IconButton
                       id={"rule-delete-" + rule().id}
@@ -768,9 +822,7 @@ export function AutoRoutingPanel(p: Props) {
       {/* Section 2: Unified Cross-Subscription & Gateway Failover Chain */}
       <View style={{ gap: 14, paddingTop: 16, borderTopWidth: 1, borderColor: t().line }}>
         <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
-          <Text style={muted(12, 560)}>
-            {tr("跨订阅与跨网关接力链（Failover Chain）", "Cross-Subscription & Gateway Failover Chain")}
-          </Text>
+          <SectionEyebrow title={tr("跨订阅与跨网关接力链（Failover Chain）", "Cross-Subscription & Gateway Failover Chain")} />
           <If when={cooldowns().length > 0}>
             <ActionButton
               variant="ghost"
@@ -783,23 +835,121 @@ export function AutoRoutingPanel(p: Props) {
           </If>
         </View>
 
-        <View style={{ gap: 6 }}>
-          <Field>
-            <FieldLabel><Text>{tr("限额接力策略", "Failover Policy")}</Text></FieldLabel>
-            <Select
-              size="md"
-              style={{ width: "100%" }}
-              triggerTestID="failover-policy-select"
-              accessibilityLabel={tr("限额接力策略", "Failover Policy")}
-              value={config().failover_policy}
-              items={policyItems}
-              onChange={(e) => {
-                if (e.value) setPolicy(e.value as FailoverPolicyMode);
-              }}
-            />
-          </Field>
-          <Text style={muted(12)}>{policyDescription(config().failover_policy)}</Text>
+        {/* 3 Tactile Radio Policy Cards (replaces stretched 740px dropdown) */}
+        <View testID="failover-policy-select" style={{ ...row, gap: 10 }}>
+          <Each of={policyItems} key={(it) => it.value}>
+            {(pol) => {
+              const active = () => config().failover_policy === pol().value;
+              const iconName = () =>
+                pol().value === "smart_tiered"
+                  ? "shield_check"
+                  : pol().value === "always_auto"
+                    ? "sparkles"
+                    : "inbox";
+              const shortDesc = () =>
+                pol().value === "smart_tiered"
+                  ? tr("只读/未改文件自动接力，改码中途先弹出确认条。", "Auto on read-only; confirms mid-write with diff.")
+                  : pol().value === "always_auto"
+                    ? tr("任意阶段限额均自动接力，并自动保留回滚快照。", "Always auto-failover with instant rollback snapshot.")
+                    : tr("永不自动切换，触发限额时在对话内一键确认接管。", "Never auto-switch; 1-click handoff prompt in chat.");
+              return (
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  testID={"failover-policy-" + pol().value}
+                  accessibilityLabel={pol().title}
+                  selected={active()}
+                  onPress={() => setPolicy(pol().value)}
+                  style={[
+                    actionLayout.stack,
+                    {
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: "hidden",
+                      borderRadius: radii.sheet,
+                      borderWidth: active() ? 1.5 : 1,
+                      borderColor: active() ? t().primary : t().line,
+                      backgroundColor: active() ? t().faint : t().raised,
+                    },
+                  ]}
+                  hoverStyle={{ borderColor: active() ? t().primary : t().border }}
+                >
+                  <View style={{ width: "100%", padding: 12, gap: 6, alignItems: "stretch" }}>
+                    <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                      <Icon name={iconName()} size={14} color={active() ? t().primary : t().muted} />
+                      <Text style={{ ...text(12.5, 600, t().ink), flex: 1, numberOfLines: 1 }}>
+                        {pol().title.replace("（推荐）", "").replace(" (Recommended)", "")}
+                      </Text>
+                      <If when={active()}>
+                        <Icon name="check" size={13} color={t().primary} />
+                      </If>
+                    </View>
+                    <Text style={{ ...muted(11.5), lineHeight: 16, numberOfLines: 3 }}>
+                      {shortDesc()}
+                    </Text>
+                  </View>
+                </ActionButton>
+              );
+            }}
+          </Each>
         </View>
+
+        {/* Visual Connected Failover Pipeline Strip */}
+        <If when={config().failover_chain.length > 0}>
+          <View
+            testID="failover-visual-pipeline"
+            style={{
+              ...row,
+              gap: 6,
+              flexWrap: "wrap",
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              borderRadius: radii.sheet,
+              borderWidth: 1,
+              borderColor: t().line,
+              backgroundColor: t().fill,
+              alignItems: "center",
+            }}
+          >
+            <Each of={config().failover_chain} key={(s) => s.id}>
+              {(slot, idx) => {
+                const key = () => slotCooldownKey(slot().agent_id, slot().binding);
+                const cd = () => cooldownByKey().get(key());
+                const remSecs = () => liveRemainingSecs(cd());
+                const isCooling = () => !!cd() && remSecs() > 0;
+                return (
+                  <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                    <If when={idx() > 0}>
+                      <Icon name="arrow_right" size={12} color={t().muted} />
+                    </If>
+                    <View
+                      style={{
+                        ...row,
+                        gap: 6,
+                        paddingHorizontal: 9,
+                        paddingVertical: 5,
+                        borderRadius: radii.round,
+                        borderWidth: 1,
+                        borderColor: isCooling() ? t().warning + "66" : t().border,
+                        backgroundColor: t().raised,
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text style={{ ...muted(10.5, 600), ...tabular }}>{idx() + 1}</Text>
+                      <AgentMark id={uiAgentId(slot().agent_id)} size={13} />
+                      <Text style={{ ...text(11.5, 540, t().ink), numberOfLines: 1 }}>
+                        {formatSlotTitle(slot(), allAgents(), providers(), groups())}
+                      </Text>
+                      <If when={isCooling()}>
+                        <MetricPill label={formatCountdown(remSecs())} tone="warning" mono />
+                      </If>
+                    </View>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        </If>
 
         <If when={config().failover_chain.length === 0}>
           <View

@@ -5,6 +5,7 @@ import {commandMenu,Selector,projectOptions} from "./navigationMenu";
 import { View, Text, Scroll, signal, computed, untracked, effect, cleanup } from "nsh";
 import { Editor, type EditorDiagnostic, type EditorSelection, type EditorRef, type EditorCompletionItem } from "nsh/base";
 import {type Client,type SourceFile,request,folderName,nameOf} from "./client";
+import {tr} from "./i18n/index.ts";
 import {onV2Push} from "./v2Bridge";
 import { Button, IconButton, Icon, row, theme as t, text, muted } from "./common";
 
@@ -106,33 +107,38 @@ export function Files(p:Props){
     untracked(()=>{c.jump.set(null);open(where.root,where.path,where.line,where.version,where.issue);});
   });
   return <View style={{flex:1,minWidth:0}}>
-    <View style={{...row,gap:5,paddingHorizontal:9,height:41,borderBottomWidth:1,borderColor:t().line}}>
-      <IconButton id="editor-list" icon="folder_open" label="浏览文件" action={()=>{const root=file()?.root||listRoot();c.editKey.set("");void list(root)}}/>
-      <Scroll horizontal style={{flex:1,height:31}} contentStyle={{...row,gap:4}}>
-        <Each of={tabs()} key={keyOf}>{f=>
-          <View style={{...row,borderRadius:radii.inner,paddingLeft:9,backgroundColor:keyOf(f())===c.editKey()?t().faint:t().fill}}>
-            <ActionButton variant="ghost" size="sm" tooltip={f().root+"/"+f().path} onPress={()=>c.editKey.set(keyOf(f()))}
-      style={[actionLayout.row, {...row,height:29}]}>
-              <Text style={{...text(12,500),numberOfLines:1,maxWidth:174}}>{dirty(f())?"● ":""}{roots().length>1?folderName(f().root)+"/":""}{folderName(f().path)}</Text>
-            </ActionButton>
-            <CloseFile file={f()} close={close}/>
-          </View>
-        }</Each>
-      </Scroll>
-    </View>
+    <If when={tabs().length > 0}>
+      <View style={{...row,gap:5,paddingHorizontal:9,height:38,borderBottomWidth:1,borderColor:t().line}}>
+        <IconButton id="editor-list" icon="folder_open" label={tr("浏览文件","Browse Files")} action={()=>{const root=file()?.root||listRoot();c.editKey.set("");void list(root)}}/>
+        <Scroll horizontal style={{flex:1,height:29}} contentStyle={{...row,gap:4}}>
+          <Each of={tabs()} key={keyOf}>{f=>
+            <View style={{...row,borderRadius:radii.inner,paddingLeft:9,backgroundColor:keyOf(f())===c.editKey()?t().faint:t().fill}}>
+              <ActionButton variant="ghost" size="sm" tooltip={f().root+"/"+f().path} onPress={()=>c.editKey.set(keyOf(f()))}
+        style={[actionLayout.row, {...row,height:27}]}>
+                <Text style={{...text(12,500),numberOfLines:1,maxWidth:174}}>{dirty(f())?"● ":""}{roots().length>1?folderName(f().root)+"/":""}{folderName(f().path)}</Text>
+              </ActionButton>
+              <CloseFile file={f()} close={close}/>
+            </View>
+          }</Each>
+        </Scroll>
+      </View>
+    </If>
     <If when={!file()}>
-      <View style={{...row,padding:10,gap:6}}>
-        <If when={dir()!=="."}><IconButton label="上一级" icon="chevron_left" action={()=>void list(listRoot(),dir().split("/").slice(0,-1).join("/")||".")}/></If>
-        <Selector id="files-project" plain wide title="选择项目" label={folderName(listRoot())+(dir()==="."?"":"/"+dir())} options={()=>projectOptions(roots(),listRoot(),path=>void list(path))}/>
-        <IconButton label="刷新文件" icon="rotate_ccw" size={14} action={()=>void list(listRoot(),dir())}/>
+      <View style={{...row,paddingHorizontal:12,paddingVertical:8,gap:6,borderBottomWidth:1,borderColor:t().line,alignItems:"center"}}>
+        <If when={dir()!=="."}><IconButton label={tr("上一级","Parent Folder")} icon="chevron_left" action={()=>void list(listRoot(),dir().split("/").slice(0,-1).join("/")||".")}/></If>
+        <Icon name="folder_open" size={14} color={t().primary}/>
+        <Selector id="files-project" plain title={tr("选择项目","Select Project")} label={folderName(listRoot())+(dir()==="."?"":"/"+dir())} options={()=>projectOptions(roots(),listRoot(),path=>void list(path))}/>
+        <View style={{flex:1}}/>
+        <IconButton label={tr("刷新文件","Refresh Files")} icon="rotate_ccw" size={14} action={()=>void list(listRoot(),dir())}/>
       </View>
       <If when={problem()}><Text style={{...muted(),padding:12}}>{problem()}</Text></If>
-      <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:10}}>
+      <Scroll style={{flex:1}} contentStyle={{paddingHorizontal:8,paddingVertical:6,gap:1}}>
         <Each of={entries()} key={f=>f.path}>{f=>
           <ActionButton variant="ghost" size="sm" testID={"file-"+f().path} onPress={()=>f().folder?void list(listRoot(),f().path):open(listRoot(),f().path)}
-      style={[actionLayout.row, {...row,height:33,gap:9,paddingHorizontal:9}]}>
-            <Icon name={f().folder?"folder":"file_diff"} size={15}/>
-            <Text style={{...text(13),flex:1,numberOfLines:1}}>{folderName(f().path)}</Text>
+      style={[actionLayout.row, {...row,height:32,gap:8,paddingHorizontal:8,borderRadius:radii.field}]}>
+            <Icon name={f().folder?"folder":"files"} size={14} color={f().folder?t().primary:t().muted}/>
+            <Text style={{...text(12.5,f().folder?540:440,t().ink),fontFamily:f().folder?undefined:"Menlo",flex:1,numberOfLines:1}}>{folderName(f().path)}</Text>
+            <If when={f().folder}><Icon name="chevron_right" size={12} color={t().muted}/></If>
           </ActionButton>
         }</Each>
       </Scroll>
@@ -220,29 +226,29 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
     <View ref={head.ref} style={{...row,gap:2,paddingHorizontal:9,height:41}}>
       <HeadMenu/>
       <Text tooltip={f().root+"/"+f().path} style={{...muted(12),flex:1,numberOfLines:1}}>{f().path}</Text>
-      <IconButton id="editor-find" icon="search" label="查找和替换" size={15} action={()=>finding.update(v=>!v)}/>
-      <IconButton icon="paperclip" label="引用此文件" size={15} action={()=>dirty(f())?c.attach(f().path+" · 草稿",f().value):c.pin({kind:"file",session:c.sid(),path:f().path,root:f().root})}/>
-      <IconButton id="editor-external" icon="external_link" label="在外部 IDE 打开" size={15} action={()=>dirty(f())?c.error.set("请先保存草稿，再定位外部编辑器"):ide()}/>
-      <If when={dirty(f())}><Button id="editor-save" label="保存" primary disabled={c.pending()||external()!==null||!!problem()} action={save}/></If>
+      <IconButton id="editor-find" icon="search" label={tr("查找和替换","Find & Replace")} size={15} action={()=>finding.update(v=>!v)}/>
+      <IconButton icon="paperclip" label={tr("引用此文件","Attach File")} size={15} action={()=>dirty(f())?c.attach(f().path+" · "+tr("草稿","Draft"),f().value):c.pin({kind:"file",session:c.sid(),path:f().path,root:f().root})}/>
+      <IconButton id="editor-external" icon="external_link" label={tr("在外部 IDE 打开","Open in External IDE")} size={15} action={()=>dirty(f())?c.error.set(tr("请先保存草稿，再定位外部编辑器","Save changes before opening in external IDE")):ide()}/>
+      <If when={dirty(f())}><Button id="editor-save" label={tr("保存","Save")} primary disabled={c.pending()||external()!==null||!!problem()} action={save}/></If>
     </View>
     <If when={external()!==null||problem()}>
       <View style={{...row,gap:7,padding:10,backgroundColor:t().fill}}>
-        <Text style={{...text(12,500,t().warning),flex:1}}>{problem()||"磁盘内容已变化，已保留当前编辑"}</Text>
-        <If when={external()!==null}><Button id="editor-reload" label="核对版本" action={reload}/></If>
+        <Text style={{...text(12,500,t().warning),flex:1}}>{problem()||tr("磁盘内容已变化，已保留当前编辑","File changed on disk; keeping your edits")}</Text>
+        <If when={external()!==null}><Button id="editor-reload" label={tr("核对版本","Resolve")} action={reload}/></If>
       </View>
     </If>
     <If when={finding()}>
       <View style={{padding:8,gap:6}}>
         <View style={{...row,gap:4}}>
-          <Input accessibilityLabel="查找" cleanable={false} testID="find-query" autoFocus value={query()} placeholder="查找" onChange={e=>query.set(e.value)} onSubmit={()=>editor?.run("findNext")} style={{...text(12),padding:7,flex:1,borderRadius:radii.inner,backgroundColor:t().fill}}/>
-          <Text style={muted(11)}>{count()} 处</Text>
-          <IconButton icon="arrow_up" label="上一处" action={()=>editor?.run("findPrevious")}/>
-          <IconButton icon="arrow_down" label="下一处" action={()=>editor?.run("findNext")}/>
+          <Input accessibilityLabel={tr("查找","Find")} cleanable={false} testID="find-query" autoFocus value={query()} placeholder={tr("查找","Find")} onChange={e=>query.set(e.value)} onSubmit={()=>editor?.run("findNext")} style={{...text(12),padding:7,flex:1,borderRadius:radii.inner,backgroundColor:t().fill}}/>
+          <Text style={muted(11)}>{tr(`${count()} 处`,`${count()} match`)}</Text>
+          <IconButton icon="arrow_up" label={tr("上一处","Previous")} action={()=>editor?.run("findPrevious")}/>
+          <IconButton icon="arrow_down" label={tr("下一处","Next")} action={()=>editor?.run("findNext")}/>
         </View>
         <View style={{...row,gap:4}}>
-          <Input accessibilityLabel="替换为" cleanable={false} testID="find-replace" value={replacement()} placeholder="替换为" onChange={e=>replacement.set(e.value)} style={{...text(12),padding:7,flex:1,borderRadius:radii.inner,backgroundColor:t().fill}}/>
-          <Button label="替换" disabled={!count()} action={()=>editor?.replace(replacement())}/>
-          <Button id="replace-all" label="全部替换" disabled={!count()} action={()=>void editor?.replaceAll(replacement())}/>
+          <Input accessibilityLabel={tr("替换为","Replace with")} cleanable={false} testID="find-replace" value={replacement()} placeholder={tr("替换为","Replace with")} onChange={e=>replacement.set(e.value)} style={{...text(12),padding:7,flex:1,borderRadius:radii.inner,backgroundColor:t().fill}}/>
+          <Button label={tr("替换","Replace")} disabled={!count()} action={()=>editor?.replace(replacement())}/>
+          <Button id="replace-all" label={tr("全部替换","Replace All")} disabled={!count()} action={()=>void editor?.replaceAll(replacement())}/>
         </View>
       </View>
     </If>
@@ -260,9 +266,9 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
     </ActionButton></If>
     <View ref={foot.ref} style={{...row,gap:6,padding:9,borderTopWidth:1,borderColor:t().line}}>
       <FootMenu/>
-      <Text style={{...muted(12),flex:1}}>行 {selection().head.line+1} · 列 {selection().head.column+1}</Text>
-      <IconButton label="折叠或展开" icon="layers" action={()=>foot.choose(["折叠当前块","展开当前块","全部折叠","全部展开","显示补全"],i=>editor?.run((["fold","unfold","foldAll","unfoldAll","showCompletions"] as const)[i]))}/>
-      <Button id="line-ai" label={selected().start===selected().end?"询问此行":"询问选区"} icon="activity" action={ask}/>
+      <Text style={{...muted(12),flex:1}}>{tr(`行 ${selection().head.line+1} · 列 ${selection().head.column+1}`,`Ln ${selection().head.line+1}, Col ${selection().head.column+1}`)}</Text>
+      <IconButton label={tr("折叠或展开","Fold / Unfold")} icon="layers" action={()=>foot.choose([tr("折叠当前块","Fold Block"),tr("展开当前块","Unfold Block"),tr("全部折叠","Fold All"),tr("全部展开","Unfold All"),tr("显示补全","Show Completions")],i=>editor?.run((["fold","unfold","foldAll","unfoldAll","showCompletions"] as const)[i]))}/>
+      <Button id="line-ai" label={selected().start===selected().end?tr("询问此行","Ask Line"):tr("询问选区","Ask Selection")} icon="sparkles" action={ask}/>
     </View>
   </View>;
 }

@@ -54,7 +54,9 @@ import type {
 } from "./generated/protocol.ts";
 import {
   onV2Push,
+  v2ActiveWorkspaceId,
   v2CapabilityImport,
+  v2WorkspaceForPath,
   v2CapabilityScan,
   v2McpAuditList,
   v2McpConfirmStdio,
@@ -2859,10 +2861,8 @@ export function CapabilitiesPanel(p: Props) {
   const notice = signal("");
 
   const currentWorkspaceRoot = () => c.cwd() || undefined;
-  const currentWorkspaceId = () => {
-    const deskId = c.desk().id;
-    return deskId && deskId !== "default" ? deskId : undefined;
-  };
+  const currentWorkspaceId = () =>
+    v2WorkspaceForPath(c.cwd())?.id ?? v2ActiveWorkspaceId() ?? undefined;
 
   const unimportedTotal = computed(() => {
     const s = scan();
@@ -3109,10 +3109,12 @@ export function CapabilitiesPanel(p: Props) {
                 },
               ]}
             >
-              <View testID="capabilities-detected-banner" style={{ ...row, flex: 1, minWidth: 0, gap: 12 }}>
-                <Icon name="layers" size={16} color={t().primary} />
-                <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                  <Text style={text(13, 550)}>
+              <View testID="capabilities-detected-banner" style={{ ...row, flex: 1, minWidth: 0, gap: 12, alignItems: "center" }}>
+                <View style={{ ...center, width: 32, height: 32, borderRadius: radii.field, backgroundColor: t().primarySubtle, flexShrink: 0 }}>
+                  <Icon name="layers" size={15} color={t().primary} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={{ ...text(13, 560), fontVariant: ["tabular-nums"] }}>
                     {unimportedTotal() > 0
                       ? tr(
                           `发现 ${unimportedTotal()} 项本机已有能力可导入`,
@@ -3123,14 +3125,14 @@ export function CapabilitiesPanel(p: Props) {
                           `${divergedTotal()} item(s) diverged from native config`,
                         )}
                   </Text>
-                  <Text style={muted(11)}>
+                  <Text style={{ ...muted(11.5), fontVariant: ["tabular-nums"] }}>
                     {tr(
                       `${scan()?.unimported_skill_count ?? 0} 个 Skill · ${scan()?.unimported_mcp_count ?? 0} 个 MCP${divergedTotal() > 0 ? ` · ${divergedTotal()} 项有差异` : ""} · 只读复制纳管`,
                       `${scan()?.unimported_skill_count ?? 0} Skill(s) · ${scan()?.unimported_mcp_count ?? 0} MCP(s)${divergedTotal() > 0 ? ` · ${divergedTotal()} diverged` : ""} · Read-only copy`,
                     )}
                   </Text>
                 </View>
-                <Text style={text(12, 520, t().primary)}>{tr("查看并导入", "Review")}</Text>
+                <Text style={text(12, 540, t().primary)}>{tr("查看并导入", "Review")}</Text>
                 <Icon name="chevron_right" size={13} color={t().primary} />
               </View>
             </ActionButton>
@@ -3185,13 +3187,13 @@ export function CapabilitiesPanel(p: Props) {
                 <If
                   when={skills().length > 0}
                   else={
-                    <View style={{ gap: 10, paddingVertical: 22 }}>
-                      <Text style={text(14, 540)}>
+                    <View style={{ gap: 10, padding: 20, borderRadius: radii.sheet, borderWidth: 1, borderColor: t().line, backgroundColor: t().raised }}>
+                      <Text style={text(14, 560)}>
                         {loading()
                           ? tr("正在加载 Skill 能力库…", "Loading Skills…")
                           : tr("尚未纳管任何 Skill", "No Skills Managed Yet")}
                       </Text>
-                      <Text style={muted(12)}>
+                      <Text style={{ ...muted(12.5), lineHeight: 19 }}>
                         {tr(
                           "在对话中输入 $技能名 即可按需调用。你可以新建、从 Git / Zip / 本地目录安装，或直接从本机已有工具复制导入。",
                           "Invoke any Skill in chat with $skill-name. Create new, install from Git / Zip / folder, or copy from your local agents.",
@@ -3208,7 +3210,7 @@ export function CapabilitiesPanel(p: Props) {
                         </ActionButton>
                         <If when={(scan()?.unimported_skill_count ?? 0) > 0}>
                           <ActionButton
-                            variant="ghost"
+                            variant="secondary"
                             size="sm"
                             onPress={() => view.set({ kind: "scan" })}
                           >
@@ -3280,13 +3282,13 @@ export function CapabilitiesPanel(p: Props) {
                 <If
                   when={servers().length > 0}
                   else={
-                    <View style={{ gap: 10, paddingVertical: 22 }}>
-                      <Text style={text(14, 540)}>
+                    <View style={{ gap: 10, padding: 20, borderRadius: radii.sheet, borderWidth: 1, borderColor: t().line, backgroundColor: t().raised }}>
+                      <Text style={text(14, 560)}>
                         {loading()
                           ? tr("正在加载 MCP 服务…", "Loading MCP Servers…")
                           : tr("尚未配置 MCP 服务", "No MCP Servers Configured")}
                       </Text>
-                      <Text style={muted(12)}>
+                      <Text style={{ ...muted(12.5), lineHeight: 19 }}>
                         {tr(
                           "粘贴任意 README 中的 mcpServers JSON 即可接入，支持 stdio / Streamable HTTP / SSE 与应用内 OAuth，自动分发给全部 7 个执行者。",
                           "Paste any README mcpServers JSON (stdio / Streamable HTTP / SSE + in-app OAuth) to dispatch across all 7 agents.",
@@ -3302,7 +3304,7 @@ export function CapabilitiesPanel(p: Props) {
                           {tr("粘贴 mcpServers JSON", "Paste mcpServers JSON")}
                         </ActionButton>
                         <ActionButton
-                          variant="ghost"
+                          variant="secondary"
                           size="sm"
                           onPress={() => view.set({ kind: "mcp-install", initialMode: "form" })}
                         >

@@ -410,17 +410,17 @@ export function TurnEscalationBar(p: {
           opacity: visible() ? 1 : 0,
         }}
       >
-        <View style={{ ...row, gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+        <View style={{ ...row, gap: 2, flexWrap: "nowrap", alignItems: "center" }}>
           <ActionButton
             variant="ghost"
             size="xs"
             testID={"escalate-discuss-" + p.turn.turn}
             disabled={busy()}
             onPress={() => void escalateToDiscuss()}
-            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
+            style={[actionLayout.row, { ...row, gap: 3, paddingHorizontal: 5 }]}
           >
-            <Icon name="corner_down_right" size={12} color={t().muted} />
-            <Text style={muted(12, 500)}>{tr("找人挑刺", "Critique")}</Text>
+            <Icon name="corner_down_right" size={11.5} color={t().muted} />
+            <Text style={muted(11.5, 500)}>{tr("挑刺", "Critique")}</Text>
           </ActionButton>
           <ActionButton
             variant="ghost"
@@ -428,10 +428,10 @@ export function TurnEscalationBar(p: {
             testID={"escalate-compare-" + p.turn.turn}
             disabled={busy()}
             onPress={() => void escalateToCompare()}
-            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
+            style={[actionLayout.row, { ...row, gap: 3, paddingHorizontal: 5 }]}
           >
-            <Icon name="file_diff" size={12} color={t().muted} />
-            <Text style={muted(12, 500)}>{tr("另写一版", "Alt Version")}</Text>
+            <Icon name="file_diff" size={11.5} color={t().muted} />
+            <Text style={muted(11.5, 500)}>{tr("另写一版", "Alt")}</Text>
           </ActionButton>
           <If when={p.shape !== "dag"}>
             <ActionButton
@@ -440,10 +440,10 @@ export function TurnEscalationBar(p: {
               testID={"escalate-workflow-" + p.turn.turn}
               disabled={busy()}
               onPress={() => void escalateToWorkflow()}
-              style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
+              style={[actionLayout.row, { ...row, gap: 3, paddingHorizontal: 5 }]}
             >
-              <Icon name="workflow" size={12} color={t().muted} />
-              <Text style={muted(12, 500)}>{tr("拆步执行", "Break Steps")}</Text>
+              <Icon name="workflow" size={11.5} color={t().muted} />
+              <Text style={muted(11.5, 500)}>{tr("拆步", "Steps")}</Text>
             </ActionButton>
           </If>
           <View style={{ width: 1, height: 11, backgroundColor: t().line, marginHorizontal: 2 }} />
@@ -457,15 +457,15 @@ export function TurnEscalationBar(p: {
               actionLayout.row,
               {
                 ...row,
-                gap: 4,
-                paddingHorizontal: 7,
+                gap: 3,
+                paddingHorizontal: 5,
                 backgroundColor: showRollback() ? t().faint : undefined,
                 borderRadius: radii.tag,
               },
             ]}
           >
-            <Icon name="rotate_ccw" size={12} color={showRollback() ? t().primary : t().muted} />
-            <Text style={showRollback() ? text(12, 520, t().primary) : muted(12, 480)}>
+            <Icon name="rotate_ccw" size={11.5} color={showRollback() ? t().primary : t().muted} />
+            <Text style={showRollback() ? text(11.5, 520, t().primary) : muted(11.5, 480)}>
               {tr("回滚", "Rollback")}
             </Text>
           </ActionButton>

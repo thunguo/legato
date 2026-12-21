@@ -69,40 +69,37 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
   const keycapStyle=()=>({...center,minWidth:20,height:18,paddingHorizontal:4.5,borderRadius:4.5,backgroundColor:t().fill,borderWidth:1,borderColor:t().line,flexShrink:0});
   const keycapText=()=>({fontFamily:"Menlo",fontSize:10.5,fontWeight:500,color:t().muted,lineHeight:13});
   const sectionLabel=()=>({...muted(10.5,500),paddingHorizontal:8,paddingTop:4,paddingBottom:3});
-  const showStrategies=()=>!p.clear&&!!p.strategies;
-  const hasPolicy=()=>!!c.policy();
-  const canContinue=()=>!c.planning()&&!c.multi()&&!c.choice().plan&&!c.staging()&&["codex","claude"].includes(c.target())&&["read","ask"].includes(c.access());
-  const modeDot=(color:string)=>({width:5,height:5,borderRadius:radii.round,backgroundColor:color,marginHorizontal:4.5,flexShrink:0} as const);
   const triggerItems:{id:string;sigil:TriggerSigil;icon:string;label:string}[]=[
-    {id:"trigger-hash",sigil:"#",icon:"files",label:"引用文件"},
-    {id:"trigger-at",sigil:"@",icon:"laptop",label:"提及执行者"},
-    {id:"trigger-skill",sigil:"$",icon:"layers",label:"技能与 MCP"},
-    {id:"trigger-slash",sigil:"/",icon:"terminal",label:"命令与模式"}
+    {id:"trigger-at",sigil:"@",icon:"sparkles",label:tr("调用执行者或 MCP","Agents & MCP")},
+    {id:"trigger-hash",sigil:"#",icon:"files",label:tr("引用文件与上下文","Files & Context")},
+    {id:"trigger-skill",sigil:"$",icon:"layers",label:tr("调用技能","Skills")},
+    {id:"trigger-slash",sigil:"/",icon:"terminal",label:tr("快捷命令","Slash Commands")},
+    {id:"trigger-amp",sigil:"&",icon:"book_open",label:tr("随手记住规则","Quick Remember")}
   ];
   return <View ref={v=>anchor=v}>
     <If when={p.clear} else={
-      <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel="插入材料与执行策略"
-        tooltip={<Hint label="插入图片、文件、原语或切换执行策略"/>} expanded={open()} onPress={toggle}
+      <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel={tr("插入附件与引用","Attach & Reference")}
+        tooltip={<Hint label={tr("插入图片、文件、技能或引用","Attach images, files, skills, or references")}/>} expanded={open()} onPress={toggle}
         style={[actionLayout.square, {...center,width:28,height:28,borderRadius:radii.round,backgroundColor:open()?t().hover:"transparent"}]}>
         <Icon name="plus" size={16} color={open()?t().ink:t().muted}/>
       </ActionButton>
     }>
-      <Button id="cite-picker" label="引用会话或结果…" action={toggle}/>
+      <Button id="cite-picker" label={tr("引用会话或结果…","Cite chat or result…")} action={toggle}/>
     </If>
     <If when={open()}>
       <Sheet anchor={anchor} width={276} top={!!c.sid()} close={close}>
         <View style={{padding:2,gap:1}}>
-          <Text style={sectionLabel()}>插入</Text>
+          <Text style={sectionLabel()}>{tr("插入","Insert")}</Text>
           <ActionButton variant="ghost" size="sm" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}}
             style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
             <Icon name="paperclip" size={14} color={t().muted}/>
-            <Text style={text(12.5,450)}>图片或文件…</Text>
+            <Text style={text(12.5,450)}>{tr("图片或文件…","Image or File…")}</Text>
           </ActionButton>
           <If when={c.cwd()}>
             <ActionButton variant="ghost" size="sm" testID="browse-references" onPress={()=>{open.set(false);filter.set("");p.clear?.();c.show("files")}}
               style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
               <Icon name="folder" size={14} color={t().muted}/>
-              <Text style={text(12.5,450)}>浏览项目文件…</Text>
+              <Text style={text(12.5,450)}>{tr("浏览项目文件…","Browse Project Files…")}</Text>
             </ActionButton>
           </If>
           <If when={!p.clear&&!!p.onTrigger}>
@@ -117,68 +114,9 @@ export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>
               </ActionButton>
             }</Each>
           </If>
-          <If when={showStrategies()}>
-            <View style={{height:1,backgroundColor:t().line,marginVertical:4,marginHorizontal:6}}/>
-            <Text style={sectionLabel()}>执行策略</Text>
-            <If when={!c.multi()}>
-              <ActionButton variant="ghost" size="sm" testID="plan" selected={c.choice().plan}
-                disabled={hasPolicy()||c.staging()||c.planning()}
-                onPress={()=>{close();c.togglePlan()}}
-                style={[actionLayout.row, {...itemStyle(),opacity:hasPolicy()||c.staging()||c.planning()?0.5:1,backgroundColor:c.choice().plan?t().hover:"transparent"}]}
-                hoverStyle={{backgroundColor:t().hover}}>
-                <View style={modeDot(t().primary)}/>
-                <Text style={{...text(12.5,c.choice().plan?520:450),flex:1}}>{c.choice().plan?"退出计划模式":c.target()==="codex"?"先做计划":"用 Codex 做计划"}</Text>
-                <If when={!c.choice().plan}><Text style={muted(11)}>只读</Text></If>
-                <If when={c.choice().plan}><Icon name="check" size={13} color={t().primary}/></If>
-              </ActionButton>
-            </If>
-            <If when={!c.multi()&&!c.choice().plan&&!c.staging()&&!hasPolicy()}>
-              <ActionButton variant="ghost" size="sm" testID="strategy-workflow" selected={c.planning()}
-                onPress={()=>{close();c.wf.intent.set(c.planning()?-2:0)}}
-                style={[actionLayout.row, {...itemStyle(),backgroundColor:c.planning()?t().hover:"transparent"}]}
-                hoverStyle={{backgroundColor:t().hover}}>
-                <View style={modeDot(t().success)}/>
-                <Text style={{...text(12.5,c.planning()?520:450),flex:1}}>{c.planning()?"退出工作流拟图":"拟定工作流"}</Text>
-                <If when={c.planning()}><Icon name="check" size={13} color={t().success}/></If>
-              </ActionButton>
-            </If>
-            <If when={canContinue()}>
-              <ActionButton variant="ghost" size="sm" testID="mission-settings" selected={hasPolicy()}
-                onPress={()=>{close();c.missionOpen.set(true)}}
-                style={[actionLayout.row, {...itemStyle(),backgroundColor:hasPolicy()?t().hover:"transparent"}]}
-                hoverStyle={{backgroundColor:t().hover}}>
-                <View style={modeDot(t().warning)}/>
-                <Text style={{...text(12.5,hasPolicy()?520:450),flex:1}}>{hasPolicy()?"本次运行设置…":"做到验收通过…"}</Text>
-                <If when={hasPolicy()}><Icon name="check" size={13} color={t().warning}/></If>
-              </ActionButton>
-            </If>
-            <If when={!c.multi()&&!c.choice().plan}>
-              <ActionButton variant="ghost" size="sm" testID="stage-message" selected={c.staging()}
-                disabled={hasPolicy()||c.planning()||c.access()==="full"||c.target()==="auto"}
-                onPress={()=>{close();if(c.staging()){c.staging.set(false)}else{c.staging.set(true);c.queue.set(false)}}}
-                style={[actionLayout.row, {...itemStyle(),opacity:hasPolicy()||c.planning()||c.access()==="full"||c.target()==="auto"?0.5:1,backgroundColor:c.staging()?t().hover:"transparent"}]}
-                hoverStyle={{backgroundColor:t().hover}}>
-                <View style={modeDot(t().queue)}/>
-                <Text style={{...text(12.5,c.staging()?520:450),flex:1}}>{c.staging()?"退出消息队列":"安排消息队列"}</Text>
-                <If when={c.staging()}><Icon name="check" size={13} color={t().queue}/></If>
-              </ActionButton>
-            </If>
-            <If when={!c.staging()&&!hasPolicy()&&!c.choice().plan&&!c.planning()}>
-              <ActionButton variant="ghost" size="sm" testID="send-rule"
-                tooltip={<Hint label="由所选执行者拟定工作流、自动化、项目指令、审查规则或记忆"/>}
-                disabled={!c.draft().trim()||!!c.materials().length}
-                onPress={()=>{close();c.propose.update(v=>v+1)}}
-                style={[actionLayout.row, {...itemStyle(),opacity:!c.draft().trim()||!!c.materials().length?0.5:1}]}
-                hoverStyle={{backgroundColor:t().hover}}>
-                <Icon name="workflow" size={14} color={t().muted}/>
-                <Text style={{...text(12.5,450),flex:1}}>根据输入拟定…</Text>
-                <Text style={muted(11)}>只读</Text>
-              </ActionButton>
-            </If>
-          </If>
           <View style={{height:1,backgroundColor:t().line,marginVertical:4,marginHorizontal:6}}/>
           <View style={{...row,paddingHorizontal:8,paddingTop:2,paddingBottom:3,gap:6}}>
-            <Text style={{...muted(10.5,500),flex:1}}>引用会话或结果</Text>
+            <Text style={{...muted(10.5,500),flex:1}}>{tr("引用会话或结果","Cite Chat or Result")}</Text>
             <If when={items().length}><Text style={muted(10.5)}>{items().length}</Text></If>
           </View>
           <If when={!p.query&&(allItems().length>6||!!filter())}>

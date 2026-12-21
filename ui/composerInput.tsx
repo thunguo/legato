@@ -15,11 +15,11 @@ import {Icon, theme as t} from "./common";
 import {WhisperTip, type WhisperBadge} from "./surfaces";
 import {modelLine, parseSeats} from "./workbench";
 
-export type TriggerSigil="@"|"#"|"$"|"/";
+export type TriggerSigil="@"|"#"|"$"|"/"|"&";
 export type ComposerApi={focus():void;blur():void;setSelection(start:number,end:number):void;insertTrigger(sigil:TriggerSigil):void};
 type Keys={onEnter:()=>void;onSteer?:()=>void;onTab?:()=>boolean;onArrow:(delta:number)=>boolean;onEscape:()=>boolean};
 
-const triggers=[{key:"at",tag:"@"},{key:"hash",tag:"#"},{key:"skill",tag:"$"},{key:"slash",tag:"/"}] as const;
+const triggers=[{key:"at",tag:"@"},{key:"hash",tag:"#"},{key:"skill",tag:"$"},{key:"slash",tag:"/"},{key:"remember",tag:"&"}] as const;
 const chipClass="rounded-md bg-secondary px-1.5 font-medium text-foreground";
 const streamClass={
   bold:"font-semibold",
@@ -116,6 +116,25 @@ export function ComposerField(p:{
         const base=path.split("/").pop()||path;
         return {kind:"file" as const,harness:"",label:base,sub:range,tag:"",mono:true,accent:false,icon:"files",iconColor:palette.muted,tip:{title:base,badge:{label:"FILE",color:palette.muted},detail:path!==base?full:"上下文文件引用",compact:path===base}};
       }
+      if(text==="&"){
+        return {
+          kind:"remember" as const,
+          harness:"",
+          label:tr("随手记","Remember"),
+          sub:"",
+          tag:"MEM",
+          mono:false,
+          accent:true,
+          icon:"book_open",
+          iconColor:palette.primary,
+          tip:{
+            title:tr("随手记","Quick Remember"),
+            badge:{label:"&",color:palette.primary},
+            detail:tr("回车后保存为规则或记忆，不会发送给执行者","Press Enter to save as a rule or memory instead of sending"),
+            compact:false
+          }
+        };
+      }
       if(text.startsWith("/")){
         const name=text.slice(1);
         const meta=slashMeta[name];
@@ -195,7 +214,8 @@ export function ComposerField(p:{
       suggestion({key:"at",char:"@",allowedPrefixes:[" "]}),
       suggestion({key:"hash",char:"#",allowedPrefixes:[" "]}),
       suggestion({key:"skill",char:"$",allowedPrefixes:[" "]}),
-      suggestion({key:"slash",char:"/",startOfLine:true})
+      suggestion({key:"slash",char:"/",startOfLine:true}),
+      suggestion({key:"remember",char:"&",startOfLine:true})
     ],
     content:c.draft()||undefined,
     format:c.draft()?"markdown":undefined
@@ -282,15 +302,16 @@ export function ComposerField(p:{
     insertTrigger(sigil){
       editor.focus();
       const current=read();
-      if(sigil==="/"){
+      if(sigil==="/"||sigil==="&"){
+        const lead=sigil==="&"?"& ":"/";
         if(!current){
-          editor.run({command:"insertText",text:"/"});
-        }else if(current.startsWith("/")){
-          editor.run(setTextSelection(2));
+          editor.run({command:"insertText",text:lead});
+        }else if(current.startsWith(sigil)){
+          editor.run(setTextSelection(sigil==="&"&&current.startsWith("& ")?3:2));
         }else{
           editor.run(setTextSelection(1));
-          editor.run({command:"insertText",text:"/ "});
-          editor.run(setTextSelection(2));
+          editor.run({command:"insertText",text:sigil+" "});
+          editor.run(setTextSelection(sigil==="&"?3:2));
         }
       }else{
         const sel=editor.selection;

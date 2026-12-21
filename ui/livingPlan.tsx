@@ -1,17 +1,19 @@
-import { Button as ActionButton, Input, Spinner } from "nsh-longbridge";
-import { View, Text, Scroll, signal, computed } from "nsh";
+import { Button as ActionButton, Input, Spinner, Textarea } from "nsh-longbridge";
+import { View, Text, Scroll, signal, computed, effect } from "nsh";
+import { TextView } from "nsh/base";
 import type {
   LivingPlanDraft,
   LivingPlanStep,
   NodeArtifact,
   RunNode,
 } from "./generated/protocol.ts";
-import { actionLayout, radii } from "./design";
+import { actionLayout, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
 import { Empty, Icon, IconButton, muted, row, text, theme as t } from "./common";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
 import {
+  v2EnsureThread,
   v2NodeArtifactsForRun,
   v2RunNodesForRun,
   v2RunStart,
@@ -76,6 +78,9 @@ export function LivingPlanCard(p: { c: Client }) {
   const editingText = signal("");
 
   const plan = computed<LivingPlanDraft | null>(() => c.activeLivingPlan());
+  const isOpenInCanvas = computed(
+    () => c.visiblePanel() && c.tab() === "flow" && !c.activeWorkflowRunId(),
+  );
 
   function beginEditStep(step: LivingPlanStep) {
     editingStepId.set(step.id);
@@ -161,10 +166,15 @@ export function LivingPlanCard(p: { c: Client }) {
 
   async function confirmAndStart() {
     const cur = plan();
-    const threadUuid = v2ThreadUuidForSession(c.sid());
-    if (!cur || !threadUuid || starting()) return;
+    if (!cur || starting()) return;
     starting.set(true);
     try {
+      let threadUuid = v2ThreadUuidForSession(c.sid());
+      if (!threadUuid) {
+        const created = await v2EnsureThread(c.cwd(), cur.title);
+        threadUuid = created.threadId;
+        c.switchTo(created.sessionNum);
+      }
       const started = await v2RunStart({
         thread_id: threadUuid,
         prompt: cur.description || cur.title,
@@ -186,6 +196,49 @@ export function LivingPlanCard(p: { c: Client }) {
   return (
     <If when={plan()}>
       {(draft) => (
+        <If
+          when={!isOpenInCanvas()}
+          else={
+            <View
+              testID="living-plan-card"
+              style={{
+                ...row,
+                gap: 10,
+                paddingHorizontal: 13,
+                paddingVertical: 9,
+                borderRadius: radii.field,
+                borderWidth: 1,
+                borderColor: t().primaryBorder,
+                backgroundColor: t().faint,
+                alignItems: "center",
+              }}
+            >
+              <Icon name="workflow" size={14} color={t().primary} />
+              <Text style={{ ...text(12.5, 560, t().ink), flex: 1, numberOfLines: 1 }}>
+                {tr(
+                  `活计划草案 · ${draft().steps.length} 步 · 正在右侧画布编排中`,
+                  `Living Plan · ${draft().steps.length} steps · Editing in Visual Canvas`,
+                )}
+              </Text>
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                testID="living-plan-collapse-canvas"
+                onPress={c.closePanel}
+                style={[actionLayout.row, { paddingHorizontal: 6, height: 24 }]}
+              >
+                <Text style={muted(11.5, 520)}>{tr("切回列表", "Inline List")}</Text>
+              </ActionButton>
+              <IconButton
+                id="living-plan-dismiss"
+                icon="x"
+                size={12}
+                label={tr("取消计划", "Dismiss Plan")}
+                action={() => c.activeLivingPlan.set(null)}
+              />
+            </View>
+          }
+        >
         <View
           testID="living-plan-card"
           style={{
@@ -361,9 +414,12 @@ export function LivingPlanCard(p: { c: Client }) {
               variant="outline"
               size="sm"
               testID="living-plan-open-canvas"
-              onPress={() => c.openFlow()}
+              onPress={() => {
+                c.activeWorkflowRunId.set("");
+                c.show("flow");
+              }}
             >
-              {tr("画布编辑", "Canvas")}
+              {tr("可视化画布", "Visual Canvas")}
             </ActionButton>
             <ActionButton
               variant="default"
@@ -377,6 +433,7 @@ export function LivingPlanCard(p: { c: Client }) {
             </ActionButton>
           </View>
         </View>
+        </If>
       )}
     </If>
   );
@@ -712,9 +769,13 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
                             {art().changed_files.join(", ")}
                           </Text>
                         </If>
-                        <Text style={{ ...text(13, 420, t().copy), lineHeight: 21 }}>
-                          {art().summary_md}
-                        </Text>
+                        <TextView
+                          markdown={art().summary_md}
+                          selectable
+                          links="report"
+                          options={markdownOptions()}
+                          styles={markdownStyles(true)}
+                        />
                         <If when={art().stdout_tail}>
                           <View
                             style={{
@@ -758,7 +819,472 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
   );
 }
 
-function rebuildYamlFromSteps(draft: LivingPlanDraft, steps: LivingPlanStep[]): string {
+function parseYamlIntoPlan(yaml: string, base: LivingPlanDraft): LivingPlanDraft | null {
+  const lines = yaml.split(/\r?\n/);
+  let title = base.title;
+  let description = base.description;
+  const steps: LivingPlanStep[] = [];
+  let cur: LivingPlanStep | null = null;
+  let inOnFail = false;
+
+  const unquote = (v: string) => {
+    const t = v.trim();
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+      try {
+        return String(JSON.parse(t));
+      } catch {
+        return t.slice(1, -1);
+      }
+    }
+    return t;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\s+$/, "");
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    if (/^name:\s*/.test(line)) {
+      title = unquote(line.replace(/^name:\s*/, "")) || title;
+      continue;
+    }
+    if (/^description:\s*/.test(line)) {
+      description = unquote(line.replace(/^description:\s*/, ""));
+      continue;
+    }
+    const itemStart = line.match(/^\s*-\s+id:\s*(.+)$/);
+    if (itemStart) {
+      if (cur) steps.push(cur);
+      inOnFail = false;
+      const id = unquote(itemStart[1]!);
+      cur = {
+        id,
+        kind: "agent",
+        label: id,
+        deps: [],
+        agent_id: null,
+        prompt: null,
+        command: null,
+        gate_prompt: null,
+        on_fail_target: null,
+        read_only: false,
+      };
+      continue;
+    }
+    if (!cur) continue;
+    if (/^\s+on_fail:\s*$/.test(line)) {
+      inOnFail = true;
+      continue;
+    }
+    if (inOnFail) {
+      const targetMatch = line.match(/^\s+target_node_key:\s*(.+)$/);
+      if (targetMatch) {
+        cur.on_fail_target = unquote(targetMatch[1]!);
+        continue;
+      }
+      if (/^\s{4}[a-z_]+:/.test(line)) inOnFail = false;
+      else continue;
+    }
+    const kv = line.match(/^\s+([a-z_]+):\s*(.*)$/);
+    if (!kv) continue;
+    const [, key, rawVal] = kv;
+    const val = unquote(rawVal || "");
+    if (key === "kind" && ["agent", "command", "gate", "discuss", "compare"].includes(val)) {
+      cur.kind = val as LivingPlanStep["kind"];
+    } else if (key === "label") {
+      cur.label = val;
+    } else if (key === "agent") {
+      cur.agent_id = val || null;
+    } else if (key === "prompt") {
+      cur.prompt = val || null;
+    } else if (key === "command") {
+      cur.command = val || null;
+    } else if (key === "gate_prompt") {
+      cur.gate_prompt = val || null;
+    } else if (key === "deps") {
+      const inner = rawVal.trim().replace(/^\[/, "").replace(/\]$/, "");
+      cur.deps = inner
+        .split(",")
+        .map((s) => unquote(s))
+        .filter(Boolean);
+    }
+  }
+  if (cur) steps.push(cur);
+  if (steps.length === 0) return null;
+  return { ...base, title, description, steps, yaml_source: yaml };
+}
+
+/**
+ * Decision 4A: Live 2-way synced Living Plan Topology Preview & YAML Source Inspector.
+ * Replaces the empty v1 FlowPanel trap when clicking "结构与源码" from `LivingPlanCard`.
+ */
+export function LivingPlanSourcePanel(p: { c: Client }) {
+  const { c } = p;
+  const plan = computed<LivingPlanDraft | null>(() => c.activeLivingPlan());
+  const yamlDraft = signal(plan()?.yaml_source ?? "");
+  const yamlDirty = signal(false);
+  const parseErr = signal("");
+  const starting = signal(false);
+  const viewTab = signal<"split" | "yaml">("split");
+
+  effect(() => {
+    const src = plan()?.yaml_source ?? "";
+    if (!yamlDirty()) yamlDraft.set(src);
+  });
+
+  function updateSteps(nextSteps: LivingPlanStep[]) {
+    const cur = plan();
+    if (!cur) return;
+    const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
+    yamlDirty.set(false);
+    parseErr.set("");
+    yamlDraft.set(nextYaml);
+    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
+  }
+
+  function moveStep(idx: number, delta: -1 | 1) {
+    const cur = plan();
+    if (!cur) return;
+    const to = idx + delta;
+    if (to < 0 || to >= cur.steps.length) return;
+    const copy = [...cur.steps];
+    const [moved] = copy.splice(idx, 1);
+    copy.splice(to, 0, moved!);
+    updateSteps(copy);
+  }
+
+  function cycleAgent(stepId: string) {
+    const cur = plan();
+    if (!cur) return;
+    const pool = c.agents().filter((a) => !c.unavailable(a));
+    if (!pool.length) return;
+    updateSteps(
+      cur.steps.map((s) => {
+        if (s.id !== stepId || (s.kind !== "agent" && s.kind !== "discuss" && s.kind !== "compare")) {
+          return s;
+        }
+        const i = pool.indexOf(s.agent_id || "");
+        return { ...s, agent_id: pool[(i + 1) % pool.length]! };
+      }),
+    );
+  }
+
+  function addStep() {
+    const cur = plan();
+    if (!cur) return;
+    let n = cur.steps.length + 1;
+    while (cur.steps.some((s) => s.id === `step_${n}`)) n += 1;
+    const lastId = cur.steps[cur.steps.length - 1]?.id;
+    const label = tr("补充验证与收尾", "Additional verification");
+    updateSteps([
+      ...cur.steps,
+      {
+        id: `step_${n}`,
+        kind: "agent",
+        label,
+        deps: lastId ? [lastId] : [],
+        agent_id: c.target() === "auto" ? "claude" : c.target() || "claude",
+        prompt: label,
+        command: null,
+        gate_prompt: null,
+        on_fail_target: null,
+        read_only: false,
+      },
+    ]);
+  }
+
+  function removeStep(stepId: string) {
+    const cur = plan();
+    if (!cur || cur.steps.length <= 1) return;
+    updateSteps(
+      cur.steps
+        .filter((s) => s.id !== stepId)
+        .map((s) => ({
+          ...s,
+          deps: s.deps.filter((d) => d !== stepId),
+          on_fail_target: s.on_fail_target === stepId ? null : s.on_fail_target,
+        })),
+    );
+  }
+
+  function applyYaml() {
+    const cur = plan();
+    if (!cur) return;
+    const parsed = parseYamlIntoPlan(yamlDraft(), cur);
+    if (!parsed) {
+      parseErr.set(
+        tr("未解析到有效的 nodes 列表（每步需包含 `- id: ...`）。", "Could not parse any valid `nodes:` entries (each needs `- id: ...`)."),
+      );
+      return;
+    }
+    parseErr.set("");
+    yamlDirty.set(false);
+    c.activeLivingPlan.set(parsed);
+  }
+
+  async function confirmAndRun() {
+    const cur = plan();
+    if (!cur || starting()) return;
+    if (yamlDirty()) {
+      const parsed = parseYamlIntoPlan(yamlDraft(), cur);
+      if (parsed) {
+        c.activeLivingPlan.set(parsed);
+        yamlDirty.set(false);
+      }
+    }
+    const latest = c.activeLivingPlan();
+    if (!latest) return;
+    starting.set(true);
+    try {
+      let threadUuid = v2ThreadUuidForSession(c.sid());
+      if (!threadUuid) {
+        const created = await v2EnsureThread(c.cwd(), latest.title);
+        threadUuid = created.threadId;
+        c.switchTo(created.sessionNum);
+      }
+      const started = await v2RunStart({
+        thread_id: threadUuid,
+        prompt: latest.description || latest.title,
+        shape: "dag",
+        agents: [],
+        isolation_mode: "worktree_cow",
+        workflow_yaml: latest.yaml_source,
+      });
+      c.activeLivingPlan.set(null);
+      c.openWorkflowRun(started.run.id);
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      starting.set(false);
+    }
+  }
+
+  return (
+    <If when={plan()}>
+      {(draft) => (
+        <View testID="living-plan-source-panel" style={{ flex: 1, minHeight: 0 }}>
+          {/* Sub-bar */}
+          <View
+            style={{
+              ...row,
+              gap: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+              borderBottomWidth: 1,
+              borderColor: t().line,
+              backgroundColor: t().fill,
+            }}
+          >
+            <Icon name="workflow" size={14} color={t().primary} />
+            <Text style={{ ...text(12.5, 600), flex: 1, numberOfLines: 1 }}>{draft().title}</Text>
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              selected={viewTab() === "split"}
+              onPress={() => viewTab.set("split")}
+              style={[actionLayout.row, { paddingHorizontal: 8, height: 24, backgroundColor: viewTab() === "split" ? t().raised : "transparent" }]}
+            >
+              <Text style={viewTab() === "split" ? text(11.5, 600) : muted(11.5, 500)}>
+                {tr("拓扑 + YAML", "Topology + YAML")}
+              </Text>
+            </ActionButton>
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              selected={viewTab() === "yaml"}
+              onPress={() => viewTab.set("yaml")}
+              style={[actionLayout.row, { paddingHorizontal: 8, height: 24, backgroundColor: viewTab() === "yaml" ? t().raised : "transparent" }]}
+            >
+              <Text style={viewTab() === "yaml" ? text(11.5, 600) : muted(11.5, 500)}>
+                {tr("纯源码", "YAML Only")}
+              </Text>
+            </ActionButton>
+          </View>
+
+          <Scroll style={{ flex: 1 }} contentStyle={{ padding: 14, gap: 16 }}>
+            <If when={viewTab() === "split"}>
+              <View style={{ gap: 8 }}>
+                <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                  <Text style={{ ...muted(11.5, 600), flex: 1 }}>
+                    {tr(`执行拓扑（${draft().steps.length} 步）`, `EXECUTION TOPOLOGY (${draft().steps.length})`)}
+                  </Text>
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
+                    testID="living-plan-source-add"
+                    onPress={addStep}
+                    style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+                  >
+                    <Icon name="plus" size={12} color={t().primary} />
+                    <Text style={text(11.5, 520, t().primary)}>{tr("添加步骤", "Add Step")}</Text>
+                  </ActionButton>
+                </View>
+
+                <View
+                  style={{
+                    borderRadius: radii.field,
+                    borderWidth: 1,
+                    borderColor: t().line,
+                    overflow: "hidden",
+                    backgroundColor: t().raised,
+                  }}
+                >
+                  <Each of={draft().steps} key={(s) => s.id}>
+                    {(step, idx) => (
+                      <View
+                        style={{
+                          paddingHorizontal: 12,
+                          paddingVertical: 10,
+                          gap: 6,
+                          borderTopWidth: idx() > 0 ? 1 : 0,
+                          borderColor: t().line,
+                        }}
+                      >
+                        <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                          <View
+                            style={{
+                              width: 20,
+                              height: 20,
+                              borderRadius: radii.round,
+                              backgroundColor: t().primarySubtle,
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                          >
+                            <Text style={{ fontFamily: "Menlo", fontSize: 10.5, fontWeight: 600, color: t().primary }}>
+                              {idx() + 1}
+                            </Text>
+                          </View>
+                          <Text style={{ ...text(12.5, 560), flex: 1, numberOfLines: 1 }}>{step().label}</Text>
+                          <Text style={{ ...muted(11, 520), fontFamily: "Menlo" }}>{kindText(step().kind)}</Text>
+                          <If when={idx() > 0}>
+                            <IconButton
+                              icon="arrow_up"
+                              size={11}
+                              label={tr("上移", "Move up")}
+                              action={() => moveStep(idx(), -1)}
+                            />
+                          </If>
+                          <If when={idx() < draft().steps.length - 1}>
+                            <IconButton
+                              icon="arrow_down"
+                              size={11}
+                              label={tr("下移", "Move down")}
+                              action={() => moveStep(idx(), 1)}
+                            />
+                          </If>
+                          <If when={draft().steps.length > 1}>
+                            <IconButton
+                              icon="x"
+                              size={11}
+                              label={tr("删除步骤", "Remove")}
+                              action={() => removeStep(step().id)}
+                            />
+                          </If>
+                        </View>
+                        <View style={{ ...row, gap: 8, paddingLeft: 28, flexWrap: "wrap", alignItems: "center" }}>
+                          <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().muted }}>{step().id}</Text>
+                          <If when={step().deps.length > 0}>
+                            <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().muted }}>
+                              ← {step().deps.join(", ")}
+                            </Text>
+                          </If>
+                          <If when={step().on_fail_target}>
+                            <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().warning }}>
+                              ↺ {tr("失败回退 ", "on_fail → ")}
+                              {step().on_fail_target}
+                            </Text>
+                          </If>
+                          <View style={{ flex: 1 }} />
+                          <If when={step().agent_id}>
+                            <ActionButton
+                              variant="ghost"
+                              size="xs"
+                              onPress={() => cycleAgent(step().id)}
+                              style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6, height: 22 }]}
+                            >
+                              <AgentMark id={step().agent_id!} size={12} />
+                              <Text style={text(11.5, 500, t().copy)}>{nameOf(step().agent_id!)}</Text>
+                            </ActionButton>
+                          </If>
+                        </View>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </View>
+            </If>
+
+            {/* 2-Way Synced YAML Source */}
+            <View style={{ gap: 8 }}>
+              <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                <Text style={{ ...muted(11.5, 600), flex: 1 }}>
+                  {tr("工作流 YAML 源码（双向同步）", "WORKFLOW YAML SOURCE (2-WAY SYNC)")}
+                </Text>
+                <If when={yamlDirty()}>
+                  <ActionButton
+                    variant="outline"
+                    size="xs"
+                    testID="living-plan-apply-yaml"
+                    onPress={applyYaml}
+                  >
+                    {tr("应用源码变更", "Apply YAML")}
+                  </ActionButton>
+                </If>
+              </View>
+              <If when={parseErr()}>
+                <Text style={text(12, 500, t().warning)}>{parseErr()}</Text>
+              </If>
+              <Textarea
+                testID="living-plan-yaml-editor"
+                accessibilityLabel={tr("工作流 YAML 源码", "Workflow YAML source")}
+                value={yamlDraft()}
+                onChange={({ value }) => {
+                  yamlDraft.set(value);
+                  yamlDirty.set(true);
+                  parseErr.set("");
+                }}
+                style={{
+                  minHeight: viewTab() === "yaml" ? 360 : 210,
+                }}
+              />
+            </View>
+          </Scroll>
+
+          {/* Footer */}
+          <View
+            style={{
+              ...row,
+              gap: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              borderTopWidth: 1,
+              borderColor: t().line,
+              backgroundColor: t().paper,
+            }}
+          >
+            <Text style={{ ...muted(11.5), flex: 1, numberOfLines: 1 }}>
+              {yamlDirty()
+                ? tr("有未应用的源码修改", "Unsynced YAML edits")
+                : tr("拓扑与聊天活计划卡实时同步", "Synced with inline Living Plan")}
+            </Text>
+            <ActionButton
+              variant="default"
+              size="sm"
+              testID="living-plan-source-confirm"
+              disabled={starting()}
+              loading={starting()}
+              onPress={() => void confirmAndRun()}
+            >
+              {tr("确认并开始", "Confirm & Run")}
+            </ActionButton>
+          </View>
+        </View>
+      )}
+    </If>
+  );
+}
+
+export function rebuildYamlFromSteps(draft: LivingPlanDraft, steps: LivingPlanStep[]): string {
   const lines: string[] = [
     `name: ${JSON.stringify(draft.title)}`,
     `description: ${JSON.stringify(draft.description)}`,

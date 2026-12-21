@@ -2181,6 +2181,18 @@ export interface GitStatusParams {
   workspace_id: string;
 }
 
+export interface GitDiffParams {
+  workspace_id: string;
+  path: string;
+  staged?: boolean;
+}
+
+export interface GitDiffResult {
+  path: string;
+  staged: boolean;
+  patch: string;
+}
+
 export interface GitStageParams {
   workspace_id: string;
   paths: string[];
@@ -2397,6 +2409,7 @@ export interface RoutingDeleteResult {
 export interface SetupPtyStartParams {
   agent_id: string;
   command?: string | null;
+  cwd?: string | null;
   cols?: number | null;
   rows?: number | null;
 }
@@ -2878,6 +2891,7 @@ export interface RpcMethodMap {
   "terminal.list": { params: TerminalListParams; result: TerminalListResult };
   "terminal.troubleshoot": { params: TerminalTroubleshootParams; result: RunStartResult };
   "git.status": { params: GitStatusParams; result: GitStatusSummary };
+  "git.diff": { params: GitDiffParams; result: GitDiffResult };
   "git.stage": { params: GitStageParams; result: GitStatusSummary };
   "git.generate_commit": { params: GitGenerateCommitParams; result: GitGenerateCommitResult };
   "git.commit": { params: GitCommitParams; result: GitCommitResult };

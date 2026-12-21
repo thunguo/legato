@@ -1,22 +1,13 @@
-import {setTranslator} from "nsh-longbridge";
 import {colorScheme, computed, token, type Tokens} from "nsh";
-
-const labels:Record<string,string>={
-  loading:"加载中",close:"关闭",back:"返回",search:"搜索",clear:"清除",remove:"移除",
-  "no-items":"没有符合条件的选项",cancel:"取消",apply:"应用",done:"完成",create:"创建",
-  "select-all":"全选","clear-selection":"清除选择","command-palette":"命令面板",
-  "more-tabs":"更多标签页",previous:"上一项",next:"下一项"
-};
-setTranslator(key=>labels[key]??null);
 
 // Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
 // in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
 export const design={
   reading:760, control:30,
   space:{inline:4,tight:6,row:8,block:12,panel:16,section:24},
-  radius:{mark:2,small:4,round:999,button:9,field:8,inner:6,sheet:10,composer:18,tag:6},
-  type:{caption:11,detail:12,body:13,message:15,input:16,heading:21},
-  motion:{press:75,hover:100,reveal:150,sheet:150,ease:"cubic-bezier(0,0,.2,1)"}
+  radius:{mark:2,small:4,round:999,button:8,field:8,inner:6,sheet:10,composer:16,tag:6},
+  type:{micro:11,caption:11,meta:12,detail:12,ui:13,body:13,article:14.5,message:14.5,title:16,input:15,display:22,heading:22},
+  motion:{micro:90,press:75,hover:90,surface:150,reveal:150,sheet:150,spatial:220,ease:"cubic-bezier(0.16,1,0.3,1)"}
 } as const;
 export const radii=design.radius;
 export const dark=()=>colorScheme()==="dark";
@@ -35,6 +26,13 @@ export const theme=computed(()=>{
     primary,destructiveText:color("destructive-foreground"),overlay:color("overlay"),contrast:color("button-default-foreground"),
     muted:color("muted-foreground"),border:color("input"),ring:color("ring"),
     fill,hover:accent,pressed:color("border"),faint,selected:color("sidebar-accent"),
+    primarySubtle:faint,
+    primaryBorder:primary.slice(0,7)+(dark()?"55":"44"),
+    successSubtle:success.slice(0,7)+(dark()?"20":"16"),
+    warningSubtle:warning.slice(0,7)+(dark()?"22":"16"),
+    warningBorder:warning.slice(0,7)+(dark()?"55":"44"),
+    dangerSubtle:danger.slice(0,7)+(dark()?"22":"16"),
+    dangerBorder:danger.slice(0,7)+(dark()?"55":"44"),
     side:color("sidebar"),danger,success,warning,
     dock:extra("dock",fill),
     queue:extra("queue",primary),

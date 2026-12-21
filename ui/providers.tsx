@@ -12,8 +12,8 @@ import {
 } from "nsh-longbridge";
 import { View, Text, batch, signal, computed, cleanup } from "nsh";
 import { actionLayout, design, radii } from "./design";
-import { center, Icon, IconButton, muted, row, text, theme as t } from "./common";
-import { PageHeading } from "./surfaces";
+import { center, Icon, IconButton, muted, row, tabular, text, theme as t } from "./common";
+import { MetricPill, PageHeading } from "./surfaces";
 import { NavigationMenu, menuTrigger } from "./navigationMenu";
 import { AgentMark } from "./agentMark";
 import { Quiet } from "./agentChecks";
@@ -1047,7 +1047,7 @@ function AgentSourceRow(p: {
       label: string;
       hint?: string;
       selected?: boolean;
-      divide?: boolean;
+      divider?: boolean;
       action: () => void;
     }[] = [
       {
@@ -1062,7 +1062,7 @@ function AgentSourceRow(p: {
           id: `bind-${p.agent.id}-${prov.id}`,
           label: prov.name,
           hint: protocolLabel(prov.protocol),
-          divide: idx === 0,
+          divider: idx === 0,
           selected:
             p.agent.activeBinding?.mode === "legato_gateway" &&
             p.agent.activeBinding.target_id === prov.id,
@@ -1077,7 +1077,7 @@ function AgentSourceRow(p: {
         id: `bind-${p.agent.id}-route-${grp.id}`,
         label: grp.name,
         hint: strategyLabel(grp.strategy),
-        divide: idx === 0,
+        divider: idx === 0,
         selected:
           p.agent.activeBinding?.mode === "legato_gateway" &&
           p.agent.activeBinding.target_id === `route:${grp.id}`,
@@ -1094,7 +1094,7 @@ function AgentSourceRow(p: {
       items.push({
         id: `bind-${p.agent.id}-add`,
         label: tr("添加新的 API 服务商…", "Add API Provider…"),
-        divide: true,
+        divider: true,
         action: p.onAddProvider,
       });
     }
@@ -1105,7 +1105,7 @@ function AgentSourceRow(p: {
           id: `cli-sync-${p.agent.id}`,
           label: tr("同步到本机终端 CLI 配置…", "Sync to Global CLI Config…"),
           hint: tr("自动备份", "With backup"),
-          divide: true,
+          divider: true,
           action: () => void syncGlobal(),
         },
         {
@@ -1435,28 +1435,78 @@ export function ProvidersPanel(p: Props) {
                 action={() => openNew(null)}
               />
             </View>
-            <View testID="gateway-status-strip" style={{ ...row, gap: 7, flexWrap: "wrap" }}>
+            {/* Live Gateway Topology Strip: Agents -> Scoped Local Gateway -> Active Upstreams */}
+            <View
+              testID="gateway-status-strip"
+              style={{
+                ...row,
+                gap: 10,
+                paddingHorizontal: 14,
+                paddingVertical: 11,
+                borderRadius: radii.sheet,
+                borderWidth: 1,
+                borderColor: t().line,
+                backgroundColor: t().raised,
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                <View style={{ ...row, gap: 3 }}>
+                  <Each of={activeAgents().slice(0, 3)} key={(a) => a.id}>
+                    {(a) => <AgentMark id={a().id} size={14} />}
+                  </Each>
+                </View>
+                <Text style={{ ...text(12, 540, t().ink), ...tabular }}>
+                  {tr(`${allAgents().length} 执行者`, `${allAgents().length} Agents`)}
+                </Text>
+              </View>
+              <Icon name="arrow_right" size={12} color={t().muted} />
               <View
                 style={{
-                  width: 7,
-                  height: 7,
+                  ...row,
+                  gap: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
                   borderRadius: radii.round,
-                  backgroundColor: gateway()?.running ? t().success : t().warning,
+                  borderWidth: 1,
+                  borderColor: gateway()?.running ? t().success + "44" : t().warning + "44",
+                  backgroundColor: t().fill,
+                  alignItems: "center",
                 }}
-              />
-              <Text style={muted(12, 480)}>
-                {gateway()?.running
-                  ? tr("本地网关就绪", "Local Gateway Ready")
-                  : tr("正在启动本地网关…", "Starting Local Gateway…")}
-              </Text>
-              <If when={gateway()?.running}>
-                <Text style={{ ...muted(12), fontFamily: "Menlo" }}>
-                  {gateway()!.listen_url.replace("http://", "")}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: radii.round,
+                    backgroundColor: gateway()?.running ? t().success : t().warning,
+                  }}
+                />
+                <Text style={text(12, 600, t().ink)}>
+                  {gateway()?.running
+                    ? tr("Legato 本地网关", "Legato Local Gateway")
+                    : tr("正在启动网关…", "Starting Gateway…")}
                 </Text>
-              </If>
-              <Text style={muted(12)}>
-                · {tr("本机加密 · 进程隔离", "Encrypted locally · Scoped")}
-              </Text>
+                <If when={gateway()?.running}>
+                  <Text style={{ ...muted(11), fontFamily: "Menlo", ...tabular }}>
+                    {gateway()!.listen_url.replace("http://", "")}
+                  </Text>
+                </If>
+              </View>
+              <Icon name="arrow_right" size={12} color={t().muted} />
+              <MetricPill
+                icon="shield_check"
+                tone={providers().filter((x) => x.enabled).length > 0 ? "primary" : "neutral"}
+                label={
+                  providers().filter((x) => x.enabled).length > 0
+                    ? tr(
+                        `${providers().filter((x) => x.enabled).length} 个活跃上游 · AES-256`,
+                        `${providers().filter((x) => x.enabled).length} active upstream(s) · AES-256`,
+                      )
+                    : tr("官方订阅直连 · 零污染隔离", "Official direct · Scoped isolation")
+                }
+              />
             </View>
           </View>
 
@@ -1895,70 +1945,37 @@ export function ProvidersPanel(p: Props) {
             </If>
           </View>
 
-          {/* Section 3: Failover Pools — Progressive Disclosure */}
-          <If when={providers().length >= 2 || groups().length > 0}>
-            <View style={{ gap: 8 }}>
-              <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
-                <Text style={muted(12, 560)}>
-                  {tr(`多服务商容灾池 (${groups().length})`, `Failover Pools (${groups().length})`)}
-                </Text>
-                <Quiet
-                  id="routing-add-btn"
-                  icon="plus"
-                  label={tr("新建容灾池", "New Pool")}
-                  action={() => view.set({ kind: "routing" })}
-                />
-              </View>
-
-              <If when={groups().length === 0}>
-                <View style={{ paddingVertical: 10, borderTopWidth: 1, borderColor: t().line }}>
-                  <Text style={muted(12)}>
-                    {tr(
-                      "将多个服务商编入容灾池，429 限流或异常时在首字节前自动切换备用节点。",
-                      "Combine multiple providers for automatic pre-first-byte failover on 429 or upstream errors.",
-                    )}
-                  </Text>
-                </View>
-              </If>
-
-              <If when={groups().length > 0}>
-                <View style={{ borderTopWidth: 1, borderColor: t().line }}>
-                  <Each of={groups()} key={(g) => g.id}>
-                    {(grp) => (
-                      <View
-                        testID={"routing-row-" + grp().id}
-                        style={{
-                          ...row,
-                          gap: 10,
-                          height: 48,
-                          borderBottomWidth: 1,
-                          borderColor: t().line,
-                        }}
-                      >
-                        <Icon name="git_branch" size={14} color={t().primary} />
-                        <Text style={text(13, 540)}>{grp().name}</Text>
-                        <Badge variant="secondary">{strategyLabel(grp().strategy)}</Badge>
-                        <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>
-                          {grp()
-                            .members.map(
-                              (m) => providers().find((x) => x.id === m.provider_id)?.name ?? m.provider_id,
-                            )
-                            .join(" → ")}
-                        </Text>
-                        <ActionButton
-                          variant="ghost"
-                          size="xs"
-                          onPress={() => void removeGroup(grp().id)}
-                        >
-                          {tr("删除", "Delete")}
-                        </ActionButton>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </View>
-          </If>
+          {/* Decision 3A: Decouple failover orchestration cleanly to Routing & Failover */}
+          <View
+            style={{
+              ...row,
+              gap: 12,
+              paddingTop: 14,
+              borderTopWidth: 1,
+              borderColor: t().line,
+              alignItems: "center",
+            }}
+          >
+            <Icon name="git_branch" size={14} color={t().muted} />
+            <Text style={{ ...muted(12), flex: 1, lineHeight: 18 }}>
+              {tr(
+                "多服务商容灾池与跨订阅限额接力已统一收口至「自动路由与接力」。",
+                "Multi-provider failover pools and cross-subscription relay chains are managed in Routing & Failover.",
+              )}
+            </Text>
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              testID="providers-open-routing"
+              onPress={() => c.openSettings("自动路由")}
+              style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 8 }]}
+            >
+              <Text style={text(12, 500, t().primary)}>
+                {tr("前往编排", "Configure")}
+              </Text>
+              <Icon name="chevron_right" size={12} color={t().primary} />
+            </ActionButton>
+          </View>
         </View>
       </If>
     </View>

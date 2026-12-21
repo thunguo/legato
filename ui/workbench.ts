@@ -25,11 +25,11 @@ export function toolLabel(tab:Tab){
   return tr("执行记录","Logs");
 }
 export const tools: Record<Tab,{label:string;icon:string}>={
-  overview:{label:"脉络",icon:"layers"},
+  overview:{label:"脉络",icon:"compass"},
   room:{label:"讨论室",icon:"corner_down_right"},
   flow:{label:"工作流",icon:"workflow"},files:{label:"文件",icon:"files"},
   diff:{label:"差异",icon:"file_diff"},git:{label:"Git",icon:"git_branch"},
-  context:{label:"上下文",icon:"layers"},log:{label:"执行记录",icon:"activity"}
+  context:{label:"上下文",icon:"book_open"},log:{label:"执行记录",icon:"activity"}
 };
 export type ChangeRef={flow:number;run:number;node:string;index:number};
 export type Place={change?:ChangeRef;tab:Tab;event:number;group:number;member:number;file:string;repo:string;roomId?:string;compareRunId?:string;workflowRunId?:string;workflowNodeKey?:string};
@@ -63,7 +63,7 @@ export function modelLine(p:Pick<Instance,"harness"|"model"|"effort">,catalog:Ca
   const level=p.effort||m?.defaultEffort||"";
   const local=m?.id==="default"&&/^Default/i.test(m.title);
   const raw=m?.title||p.model;
-  const name=local?(p.model?"执行者推荐":"本机默认"):raw?shortModel(raw):"";
+  const name=local?(p.model?tr("执行者推荐","Recommended"):tr("本机默认","Local Default")):raw?shortModel(raw):"";
   const effort=!level||level==="default"?"":levelName(level);
   return [name,effort].filter(Boolean).join(separator);
 }
@@ -188,9 +188,9 @@ export function resolveMentions(draft:string,names:{id:string;label:string}[],ta
 }
 export function triggerWord(value:string,end:number){
   const left=value.slice(0,end);
-  const token=left.match(/(?:^|\s)((?:[@#][^\s@#$]*(?:\s+\d+)?)|\$[^\s@#$]*)$/)?.[1]||left.match(/^\/[\w-]*$/)?.[0]||"";
+  const token=left.match(/(?:^|\s)((?:[@#][^\s@#$]*(?:\s+\d+)?)|\$[^\s@#$]*)$/)?.[1]||left.match(/^\/[\w-]*$/)?.[0]||left.match(/^&$/)?.[0]||"";
   if(!token)return null;
-  const tail=value.slice(end).match(/^[^\s@#$]*/)?.[0]||"";
+  const tail=token==="&"?"":value.slice(end).match(/^[^\s@#$]*/)?.[0]||"";
   return {tag:token[0],query:token.slice(1),start:end-token.length,end:end+tail.length};
 }
 

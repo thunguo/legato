@@ -17,6 +17,7 @@ if gallery["dependencies"][LIB] != dependency or not any(
 # These hosts need pointer capture or keyboard handlers unavailable on Button.
 gesture_hosts = {
     "graphCanvas.tsx": ["pan.panHandlers"],
+    "graphCanvasV2.tsx": ["pan.panHandlers"],
     "workflow.tsx": ["pan.panHandlers"],
     "navigation.tsx": ["...drag"],
     "references.tsx": ["...drag", 'testID={"cite-"'],

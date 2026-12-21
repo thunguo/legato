@@ -21,6 +21,7 @@ export function composeMessage(draft:string,files:readonly {name:string;text:str
 
 const primitive=/(^|\s)([@#$][^\s@#$]+(?:\s+\d+)?)(?=$|\s)/g;
 const leadingSlash=/^(\/[a-z][a-z0-9-]*)(?=\s)/;
+const leadingAmp=/^(&)(?=\s)/;
 const codeHash=/^#(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line|region|endregion|!|\[|#+$|[0-9a-fA-F]{3,8}$|\d+$)/i;
 const shellVar=/^\$(?:[A-Z_][A-Z0-9_]*$|\d[\d.,]*$|[?*@#!\-$_]$|\{|\()/;
 const scopedNpm=/^@(?:types|babel|eslint|vitejs|tsconfig|emotion|radix-ui|tanstack|testing-library|angular|nestjs|vue|sveltejs|remix-run|next|vercel|aws-sdk|google-cloud|openai|anthropic-ai)\//i;
@@ -37,13 +38,14 @@ const markToken:Record<(typeof markOrder)[number],string>={code:"`",strike:"~~",
 
 export type SlashMeta={icon:string;desc:string;accent:boolean};
 export const slashMeta:Record<string,SlashMeta>={
-  plan:{icon:"layers",desc:"计划模式 · 只读分析方案，不直接改文件",accent:true},
-  workflow:{icon:"workflow",desc:"工作流画布 · 按步骤编排多节点执行",accent:true},
+  discuss:{icon:"corner_down_right",desc:"多模型讨论 · 让多位执行者只读辩论并沉淀决议",accent:true},
+  compare:{icon:"file_diff",desc:"并行方案对比 · 独立工作树产出候选与验货矩阵",accent:true},
+  plan:{icon:"workflow",desc:"生成活计划 · 拆解步骤并在右侧查看拓扑与 YAML",accent:true},
   files:{icon:"files",desc:"打开项目文件浏览器",accent:true},
-  review:{icon:"file_diff",desc:"查看当前会话的代码变更与 Diff",accent:true},
-  context:{icon:"layers",desc:"检查本轮发送给执行者的上下文与容量",accent:true},
+  review:{icon:"file_diff",desc:"查看当前会话的代码变更与 Git 工作树",accent:true},
+  overview:{icon:"compass",desc:"打开会话脉络与产物索引",accent:true},
   inbox:{icon:"inbox",desc:"打开待处理的审批与通知收件箱",accent:true},
-  remember:{icon:"layers",desc:"随手记住一条规则或记忆（也可用 # 开头）",accent:true}
+  remember:{icon:"book_open",desc:"随手记住一条规则或记忆（也可用 & 开头）",accent:true}
 };
 
 function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[],marks:MarkPaint[]|null,lineStart=false){
@@ -55,6 +57,12 @@ function walk(node:DocNode,pos:number,inCode:boolean,head:number,chips:ChipSpan[
         if(slash){
           const from=pos,to=pos+slash[1].length;
           if(head<from||head>=to)chips.push({from,to,token:slash[1]});
+        }else{
+          const amp=leadingAmp.exec(node.text);
+          if(amp){
+            const from=pos,to=pos+amp[1].length;
+            if(head<from||head>=to)chips.push({from,to,token:amp[1]});
+          }
         }
       }
       primitive.lastIndex=0;

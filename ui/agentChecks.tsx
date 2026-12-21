@@ -12,6 +12,7 @@ import {
   v2AgentAuthStart,
   v2AgentAuthState,
   v2AgentBindingSet,
+  v2AgentSourceBadge,
   v2ProviderList,
   v2SetupLogs,
   v2SetupPtyClose,
@@ -20,7 +21,8 @@ import {
   v2SetupPtyWrite,
 } from "./v2Bridge";
 import {quotaTickColor} from "./brandPalette";
-import {center, dark, Icon, muted, row, text, theme as t} from "./common";
+import {center, dark, Icon, muted, row, tabular, text, theme as t} from "./common";
+import {MetricPill} from "./surfaces";
 import {AgentMark} from "./agentMark";
 import {Score, StatusMark} from "./agentScore";
 import {money, quotaView, windowName} from "./quota";
@@ -30,18 +32,23 @@ const accent=()=>t().warning;
 const plan=(a:Agent)=>a.id==="codex"?["path","service","initialize","account","models"]:
   a.id==="claude"?["path","environment","bridge","account","models"]:
   a.protocol==="rpc"?["path","service","state","available","models"]:["path","service","acp","session","models"];
-const titles:Record<string,string[]>={
-  path:["定位命令行工具","已找到命令行工具"],
-  service:["启动本机服务","本机服务已启动"],
-  initialize:["初始化 Codex","Codex 已响应"],
-  environment:["检查运行环境","已找到运行环境"],
-  bridge:["启动 Claude SDK","本机服务已响应"],
-  account:["检查登录状态","已登录"],
-  models:["读取模型目录",""],
-  acp:["验证 ACP 握手","连接协议兼容"],
-  session:["创建空白会话","空白会话创建成功"],
-  state:["检查 Pi RPC","Pi 已响应"],
-  available:["读取模型列表","已收到模型列表"],
+const titles:Record<string,[string,string,string,string]>={
+  path:["定位命令行工具","已找到命令行工具","Locate CLI binary","CLI binary found"],
+  service:["启动本机服务","本机服务已启动","Start local service","Local service running"],
+  initialize:["初始化 Codex","Codex 已响应","Initialize Codex","Codex responded"],
+  environment:["检查运行环境","已找到运行环境","Check runtime environment","Environment ready"],
+  bridge:["启动 Claude SDK","本机服务已响应","Start Claude SDK","Local bridge responded"],
+  account:["检查登录状态","已登录","Check authentication","Signed in"],
+  models:["读取模型目录","","Load model catalog",""],
+  acp:["验证 ACP 握手","连接协议兼容","Verify ACP handshake","Protocol compatible"],
+  session:["创建空白会话","空白会话创建成功","Create blank session","Session initialized"],
+  state:["检查 Pi RPC","Pi 已响应","Check Pi RPC","Pi responded"],
+  available:["读取模型列表","已收到模型列表","Fetch available models","Models received"],
+};
+const stepTitle=(k:string,done:boolean)=>{
+  const entry=titles[k];
+  if(!entry)return k;
+  return done?tr(entry[1],entry[3]):tr(entry[0],entry[2]);
 };
 const docs:Record<string,string>={
   codex:"https://developers.openai.com/codex/cli/",
@@ -53,24 +60,24 @@ const docs:Record<string,string>={
   dsh:"https://github.com/deepseek-ai/deepseek-harness"
 };
 function status(cap:Capabilities){
-  if(cap.state==="checking"&&cap.current==="quota")return "读取额度中";
-  if(cap.state==="checking")return "检查中";
-  if(cap.state==="ready")return "已连接";
-  if(cap.state==="login")return "待登录";
-  if(cap.issue==="timeout")return "连接超时";
-  if(cap.issue==="protocol")return "版本不兼容";
-  if(cap.issue==="missing")return "待安装";
-  if(cap.issue==="models")return "待配置";
-  return "连接受限";
+  if(cap.state==="checking"&&cap.current==="quota")return tr("读取额度中","Checking quota");
+  if(cap.state==="checking")return tr("检查中","Checking");
+  if(cap.state==="ready")return tr("已连接","Ready");
+  if(cap.state==="login")return tr("待登录","Sign In");
+  if(cap.issue==="timeout")return tr("连接超时","Timed Out");
+  if(cap.issue==="protocol")return tr("版本不兼容","Incompatible");
+  if(cap.issue==="missing")return tr("待安装","Not Installed");
+  if(cap.issue==="models")return tr("待配置","Needs Setup");
+  return tr("连接受限","Blocked");
 }
 function completed(key:string,cap:Capabilities){
-  if(key==="models")return cap.models?.length?"找到 "+cap.models.length+" 个模型":"使用默认模型";
+  if(key==="models")return cap.models?.length?tr("找到 "+cap.models.length+" 个模型",`Found ${cap.models.length} models`):tr("使用默认模型","Using default model");
   if(key==="account"&&cap.accountType){
-    if(cap.accountType==="API Key")return "已识别 API Key";
-    if(cap.accountType==="本地配置")return "已识别本地配置";
-    return "已识别 "+cap.accountType+" 账号";
+    if(cap.accountType==="API Key")return tr("已识别 API Key","API Key detected");
+    if(cap.accountType==="本地配置")return tr("已识别本地配置","Local config detected");
+    return tr("已识别 "+cap.accountType+" 账号",`${cap.accountType} account detected`);
   }
-  return titles[key][1];
+  return stepTitle(key,true);
 }
 function displayModels(models:Model[]){
   // Keep equal and undated items in the order supplied by the tool.
@@ -80,12 +87,13 @@ function displayModels(models:Model[]){
 const elapsed=(n:number)=>n<1000?n+" ms":(n/1000).toFixed(2)+" s";
 
 export function Quiet(p:{id?:string;label:string;icon?:string;action:()=>void;primary?:boolean;disabled?:boolean}){
-  const color=()=>p.primary?t().paper:t().muted;
+  // Decision 2A: Unified Legato Brand Cobalt primary actions (8px radius) instead of monochrome pills.
+  const color=()=>p.primary?t().contrast:t().muted;
   return <ActionButton variant={p.primary?"default":"ghost"} size="sm" testID={p.id} accessibilityLabel={p.label} disabled={p.disabled} onPress={()=>p.action()}
-      style={[actionLayout.square, {...row,...center,gap:6,height:p.primary?35:32,paddingHorizontal:p.primary?16:8,borderRadius:p.primary?radii.round:radii.button,
-      backgroundColor:p.primary?t().ink:"transparent",opacity:p.disabled?0.5:1}]}>
+      style={[actionLayout.square, {...row,...center,gap:6,height:32,paddingHorizontal:p.primary?14:8,borderRadius:radii.field,
+      opacity:p.disabled?0.5:1}]}>
     <If when={p.icon}><Icon name={p.icon!} size={14} color={color()}/></If>
-    <Text style={text(13,p.primary?510:430,color())}>{p.label}</Text>
+    <Text style={text(13,p.primary?500:400,color())}>{p.label}</Text>
   </ActionButton>;
 }
 
@@ -154,26 +162,45 @@ export function AgentRow(p:{agent:Agent;open:()=>void;width:number}){
   const label=()=>kind()==="blocked"&&a().cap?.state==="blocked"?status(a().cap!):agentStateLabel(kind());
   const hint=()=>kind()==="client"?"已安装桌面应用，缺少命令行工具":kind()==="found"?"已发现本机入口，点击检查连接":a().cap?.reason||label();
   const quota=liveQuota(()=>kind()==="ready"?a().cap:undefined);
+  const src=()=>v2AgentSourceBadge(a().id);
   const description=()=>[a().title,label(),quota().hint].filter(Boolean).join("，");
   return <ActionButton variant="ghost" size="sm" testID={"agent-"+a().id} accessibilityLabel={description()} onPress={()=>p.open()}
-      style={[actionLayout.row, {...row,paddingHorizontal:narrow()?7:11,height:windowSize().height<680?46:56}]}>
-    <View style={{...row,gap:narrow()?8:12,flex:1,minWidth:0}}>
+      style={[actionLayout.row, {...row,paddingHorizontal:narrow()?10:14,height:windowSize().height<680?50:58,borderRadius:0}]}>
+    <View style={{...row,gap:narrow()?8:12,flex:1,minWidth:0,alignItems:"center"}}>
       <AgentMark id={a().id} size={24}/>
-      <Text style={{...text(14,520),numberOfLines:1,flex:1}}>{a().title}</Text>
+      <View style={{flex:1,minWidth:0,gap:3}}>
+        <View style={{...row,gap:6,alignItems:"center"}}>
+          <Text style={{...text(13.5,560,t().ink),numberOfLines:1,flexShrink:1}}>{a().title}</Text>
+          <If when={a().cap?.version}>
+            <Text style={{...muted(10.5),...tabular,fontFamily:"Menlo"}}>{a().cap!.version}</Text>
+          </If>
+        </View>
+        <If when={kind()==="ready"||kind()==="limited"||kind()==="login"}>
+          <View style={{...row,gap:5,alignItems:"center"}}>
+            <MetricPill
+              label={src().mode==="gateway"?(src().name||tr("网关","Gateway")):tr("官方订阅","Official")}
+              tone={src().mode==="gateway"?"primary":"neutral"}
+            />
+            <If when={a().cap?.models?.length}>
+              <Text style={{...muted(11),...tabular}}>{tr(`${a().cap!.models!.length} 模型`,`${a().cap!.models!.length} models`)}</Text>
+            </If>
+          </View>
+        </If>
+      </View>
     </View>
-    <View tooltip={quota().hint} style={{...row,justifyContent:"center",gap:9,width:p.width>=606?314:p.width>=514?236:narrow()?132:144}}>
+    <View tooltip={quota().hint} style={{...row,justifyContent:"center",gap:9,width:p.width>=606?250:p.width>=514?196:narrow()?96:132}}>
       <If when={quota().summary[0]?.group}>
-        <Text style={{...muted(12,480),numberOfLines:1,flexShrink:1}}>{quota().summary[0]?.group}</Text>
+        <Text style={{...muted(11.5,480),numberOfLines:1,flexShrink:1}}>{quota().summary[0]?.group}</Text>
       </If>
       <If when={quota().summary.length}><Balance windows={quota().summary} listWidth={p.width}/></If>
       <If when={quota().balances.length}><Credits view={quota()} list/></If>
     </View>
-    <View style={{...row,justifyContent:"flex-end",gap:narrow()?8:12,...(narrow()?{width:102}:{flex:1})}}>
+    <View style={{...row,justifyContent:"flex-end",gap:narrow()?6:10,minWidth:narrow()?94:112}}>
       <View testID={"status-"+a().id} tooltip={hint()} style={{...row,gap:narrow()?5:7,height:32}}>
         <StatusMark kind={kind()}/>
-        <Text style={{...text(13,460,kind()==="ready"?t().success:t().muted),width:56,numberOfLines:1}}>{label()}</Text>
+        <Text style={{...text(12.5,520,kind()==="ready"?t().success:t().muted),minWidth:48,numberOfLines:1}}>{label()}</Text>
       </View>
-      <Icon name="chevron_right" size={14}/>
+      <Icon name="chevron_right" size={14} color={t().muted}/>
     </View>
   </ActionButton>;
 }
@@ -556,12 +583,12 @@ function Logs(p:{a:Agent;cap:Capabilities;back:()=>void}){
   return <View testID="agent-logs" style={{gap:17}}>
     <View style={{...row,justifyContent:"space-between",marginHorizontal:-8}}>
       <Quiet id="close-agent-logs" icon="chevron_left" label={p.a.title} action={p.back}/>
-      <Quiet id="toggle-agent-logs" label={expanded()?"收起全部":"展开全部"} action={()=>open.set(expanded()?[]:steps().map(s=>s.key))}/>
+      <Quiet id="toggle-agent-logs" label={expanded()?tr("收起全部","Collapse All"):tr("展开全部","Expand All")} action={()=>open.set(expanded()?[]:steps().map(s=>s.key))}/>
     </View>
-    <View style={{...row,gap:11}}><AgentMark id={p.a.id} size={24}/><Text style={text(23,560)}>检查日志</Text></View>
+    <View style={{...row,gap:11}}><AgentMark id={p.a.id} size={24}/><Text style={text(23,560)}>{tr("检查日志","Diagnostic Logs")}</Text></View>
     <View style={{...row,gap:18,marginTop:-9}}>
-      <Text style={muted(13)}>{steps().filter(s=>s.ok).length+" 项通过"}</Text>
-      <If when={failure}><Text style={text(13,440,accent())}>1 项未通过</Text></If>
+      <Text style={muted(13)}>{tr(steps().filter(s=>s.ok).length+" 项通过",`${steps().filter(s=>s.ok).length} passed`)}</Text>
+      <If when={failure}><Text style={text(13,440,accent())}>{tr("1 项未通过","1 failed")}</Text></If>
       <Text style={muted(13)}>{elapsed(steps().reduce((sum,s)=>sum+s.ms,0))}</Text>
     </View>
     <View>
@@ -573,8 +600,8 @@ function Logs(p:{a:Agent;cap:Capabilities;back:()=>void}){
             <If when={entry()} else={<View style={{width:15,height:1,backgroundColor:t().border}}/>}>
               <Icon name={entry()?.ok?"check":"circle_alert"} size={15} color={entry()?.ok?t().success:accent()}/>
             </If>
-            <Text style={{...text(14,510,entry()?t().ink:t().muted),flex:1}}>{titles[k()][0]}</Text>
-            <Text style={muted(12)}>{entry()?elapsed(entry()!.ms):"未执行"}</Text>
+            <Text style={{...text(14,510,entry()?t().ink:t().muted),flex:1}}>{stepTitle(k(),false)}</Text>
+            <Text style={muted(12)}>{entry()?elapsed(entry()!.ms):tr("未执行","Skipped")}</Text>
             <If when={entry()}><Icon name={shown()?"chevron_down":"chevron_right"} size={13}/></If>
           </ActionButton>
           <If when={shown()?entry():undefined}>{step=>
@@ -645,10 +672,10 @@ export function AgentChecks(p:Props){
       <If when={logs()} else={
         <View testID={"checks-"+id}>
           <View style={{...row,marginHorizontal:-8,flexWrap:"wrap"}}>
-            <Quiet id="back-to-agents" label="全部工具" icon="chevron_left" action={p.back}/>
+            <Quiet id="back-to-agents" label={tr("全部工具","All Agents")} icon="chevron_left" action={p.back}/>
             <View style={{flex:1}}/>
-            <If when={ready()}><Quiet id={"probe-"+id} label="重新检查" icon="rotate_ccw" action={()=>void check()}/></If>
-            <Quiet id="agent-logs-open" label="检查日志" icon="file_diff" disabled={busy()||!cap().steps?.length} action={()=>logs.set(true)}/>
+            <If when={ready()}><Quiet id={"probe-"+id} label={tr("重新检查","Re-check")} icon="rotate_ccw" action={()=>void check()}/></If>
+            <Quiet id="agent-logs-open" label={tr("检查日志","Logs")} icon="file_diff" disabled={busy()||!cap().steps?.length} action={()=>logs.set(true)}/>
           </View>
           <View style={{...row,gap:15,marginVertical:7}}>
             <AgentMark id={id} size={width()<470?36:44}/>
@@ -662,8 +689,8 @@ export function AgentChecks(p:Props){
             const entry=()=>cap().steps?.find(x=>x.key===k());
             const ok=()=>!!entry()?.ok,failed=()=>entry()?.ok===false;
             const running=()=>busy()&&(cap().current||"path")===k();
-            const summary=()=>ok()?completed(k(),cap()):failed()&&cap().state==="login"?"登录 "+p.agent.title:
-              failed()&&cap().issue==="missing"?"安装命令行工具":titles[k()][0];
+            const summary=()=>ok()?completed(k(),cap()):failed()&&cap().state==="login"?tr("登录 ","Sign in to ")+p.agent.title:
+              failed()&&cap().issue==="missing"?tr("安装命令行工具","Install CLI"):stepTitle(k(),false);
             return <View testID={"check-"+k()}>
               <If when={i()<stages.length-1}>
                 <View style={{position:"absolute",left:11,width:1,top:stepHeight()/2+15,bottom:15-stepHeight()/2,
@@ -711,12 +738,6 @@ export function AgentChecks(p:Props){
               <Quiet label={tr("切换 API / 网关","API / Gateway")} icon="shield_check" action={()=>c.openSettings("供应商与网关")}/>
               <Quiet label={tr("在会话中使用","Use in Chat")} action={()=>{c.select(id);c.go("chat")}}/>
               <Quiet id="checks-done" primary label={tr("完成","Done")} action={p.back}/>
-            </View>
-          </If>
-          <If when={p.agent.custom}>
-            <View style={{...row,marginTop:16,gap:12}}>
-              <Text style={{...muted(),flex:1}}>{p.agent.path}</Text>
-              <Quiet disabled={busy()} label={remove()?"确认移除入口，保留对话":"移除入口"} action={()=>remove()?void c.act("hub",{action:"remove",id},p.back):remove.set(true)}/>
             </View>
           </If>
         </View>

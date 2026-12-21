@@ -14,6 +14,7 @@ import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
 import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
+import { tr } from "./ui/i18n/index.ts";
 
 let saveOnClose:(()=>Promise<void>)|undefined;
 function App(){
@@ -33,18 +34,18 @@ function App(){
         <View role="alert" style={{...row,paddingHorizontal:22,paddingVertical:4,gap:8}}>
           <Icon name="circle_alert" color={theme().warning}/>
           <Text style={{...text(13,400,theme().warning),flex:1}}>{c.error()}</Text>
-          <IconButton icon="x" label="关闭提示" action={()=>c.error.set("")}/>
+          <IconButton icon="x" label={tr("关闭提示","Dismiss")} action={()=>c.error.set("")}/>
         </View>
       </If>
       <If when={c.ready()&&!c.data().worker&&c.data().active.some(j=>j.state!=="blocked")}>
         <View style={{...row,paddingHorizontal:22,paddingVertical:5,gap:8}}>
-          <Text style={{...text(13,400,theme().warning),flex:1}}>本地服务已停止，任务状态需要核对。</Text>
-          <Button label="启动服务" action={()=>void c.act("start")}/>
+          <Text style={{...text(13,400,theme().warning),flex:1}}>{tr("本地服务已停止，任务状态需要核对。","Local daemon stopped — restart to sync active runs.")}</Text>
+          <Button label={tr("启动服务","Start Daemon")} action={()=>void c.act("start")}/>
         </View>
       </If>
       <If when={c.page()==="chat"}><Chat c={c}/></If>
 
-      <If when={c.page()==="personal"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():"personal"]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
+      <If when={c.page()==="personal"||c.page()==="memory"||c.page()==="project"}><Each of={[c.page()==="project"?c.projectRoot():c.page()]} key={root=>root}>{_root=><MemoryPage c={c}/>}</Each></If>
       <If when={c.page()==="desk"}><Desk c={c}/></If>
       <If when={c.page()==="inbox"}><Inbox c={c}/></If>
       <If when={c.page()==="automation"||c.keepAutomation()}>

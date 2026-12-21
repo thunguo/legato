@@ -173,6 +173,7 @@ async fn gateway_provider_vault_scoped_binding_and_embedded_mini_pty_work_end_to
             &SetupPtyStartParams {
                 agent_id: "claude".to_owned(),
                 command: Some("printf 'LEGATO_PTY_OK\\n'".to_owned()),
+                cwd: None,
                 cols: Some(80),
                 rows: Some(20),
             },

@@ -21,12 +21,20 @@ function accessLabel(a: Access): string {
   }
 }
 
-const details:Record<Access,string>={
-  read:"读取、搜索并审查项目文件",
-  ask:"修改前询问，命令可按范围授权",
-  auto:"自动修改项目文件，命令仍需批准",
-  full:"本轮开放原生编辑，命令由 Legato 执行"
-};
+function accessDetail(a: Access): string {
+  switch (a) {
+    case "read":
+      return tr("读取、搜索并审查项目文件", "Read, search, and review files");
+    case "ask":
+      return tr("修改前询问，命令可按范围授权", "Ask before edits; approve commands by scope");
+    case "auto":
+      return tr("自动修改项目文件，命令仍需批准", "Auto-edit files; shell commands still ask");
+    case "full":
+      return tr("本轮开放原生编辑，命令由 Legato 执行", "Full edits and managed command execution this turn");
+  }
+}
+
+const accessKeys: Access[] = ["read", "ask", "auto", "full"];
 
 export function Permission(props:Props){
   const {c}=props;
@@ -44,10 +52,10 @@ export function Permission(props:Props){
     if(a==="full"&&!confirm()){confirm.set(true);return}
     c.permission(a);close();
   }
-  const choices=()=>(Object.keys(details) as Access[]).filter(a=>c.grants().includes(a)&&(!c.multi()||a!=="full"));
+  const choices=()=>accessKeys.filter(a=>c.grants().includes(a)&&(!c.multi()||a!=="full"));
   return <DropdownMenu open={open()} placement={c.sid()?"top":"bottom"} align="end" size="sm"
     onOpenChange={e=>e.open?open.set(true):close()} contentStyle={{width:328}}
-    trigger={<ActionButton variant="ghost" size="sm" testID="access" accessibilityLabel="本轮权限"
+    trigger={<ActionButton variant="ghost" size="sm" testID="access" accessibilityLabel={tr("本轮权限","Turn permission")}
       style={[actionLayout.row, {...row,gap:5,paddingHorizontal:props.compact?8:7,height:props.compact?26:28,borderRadius:props.compact?radii.inner:radii.button,
         backgroundColor:c.access()==="full"?t().warning+"16":open()?t().hover:"transparent"}]}
       hoverStyle={{backgroundColor:c.access()==="full"?t().warning+"22":t().hover}}>
@@ -57,14 +65,14 @@ export function Permission(props:Props){
     </ActionButton>}>
     <If when={saved()}>{list=>
       <View style={{gap:7,padding:7}}>
-        <Button label="返回权限" action={()=>saved.set(null)}/>
-        <If when={!list().length}><Text style={muted(12)}>此项目和当前会话暂无已保存授权</Text></If>
+        <Button label={tr("返回权限","Back")} action={()=>saved.set(null)}/>
+        <If when={!list().length}><Text style={muted(12)}>{tr("此项目和当前会话暂无已保存授权","No saved command grants yet")}</Text></If>
         <Scroll style={{maxHeight:230}}>
           <Each of={list()} key={g=>g.id}>{g=>
             <View style={{gap:6,paddingVertical:7}}>
               <Text style={text(13,550)}>{g().command}</Text>
-              <Text style={muted(11)}>{g().session?"本次会话":"此项目"} · {g().dir}</Text>
-              <Button label="撤销授权" id={"revoke-grant-"+g().id} action={()=>load(g().id)}/>
+              <Text style={muted(11)}>{g().session?tr("本次会话","Session"):tr("此项目","Project")} · {g().dir}</Text>
+              <Button label={tr("撤销授权","Revoke")} id={"revoke-grant-"+g().id} action={()=>load(g().id)}/>
             </View>
           }</Each>
         </Scroll>
@@ -72,31 +80,31 @@ export function Permission(props:Props){
     }</If>
     <If when={!saved()&&confirm()}>
       <View style={{padding:10,gap:12}}>
-        <Text style={{...text(13),lineHeight:20}}>下一条消息可直接修改项目、运行测试和构建。项目脚本会以你的身份运行，可能访问网络或影响项目外的文件。只对可信项目启用。</Text>
+        <Text style={{...text(13),lineHeight:20}}>{tr("下一条消息可直接修改项目、运行测试和构建。项目脚本会以你的身份运行，可能访问网络或影响项目外的文件。只对可信项目启用。","The next turn can directly modify files and run tests/builds under your user permissions. Enable only for trusted projects.")}</Text>
         <View style={{...row,justifyContent:"flex-end",gap:7}}>
-          <Button label="取消" action={close}/><Button label="仅本轮允许" action={()=>select("full")} primary/>
+          <Button label={tr("取消","Cancel")} action={close}/><Button label={tr("仅本轮允许","Allow This Turn")} action={()=>select("full")} primary/>
         </View>
       </View>
     </If>
     <If when={!saved()&&!confirm()}>
-      <DropdownMenuLabel><Text>本会话 · {c.choice().plan?"计划模式仅可读取":"项目权限"}</Text></DropdownMenuLabel>
+      <DropdownMenuLabel><Text>{tr("本会话 · ","Session · ")}{c.choice().plan?tr("计划模式仅可读取","Plan mode is read-only"):tr("项目权限","Project Permissions")}</Text></DropdownMenuLabel>
       <DropdownMenuRadioGroup value={c.access()} onChange={({value})=>select(value as Access)}>
         <Each of={choices()}>{a=>
-          <DropdownMenuRadioItem testID={"access-"+a()} value={a()} description={details[a()]} disabled={!!(c.choice().plan&&a()!=="read")} closeOnSelect={a()!=="full"}>
-            <Text>{accessName[a()]}</Text>
+          <DropdownMenuRadioItem testID={"access-"+a()} value={a()} description={accessDetail(a())} disabled={!!(c.choice().plan&&a()!=="read")} closeOnSelect={a()!=="full"}>
+            <Text>{accessLabel(a())}</Text>
           </DropdownMenuRadioItem>
         }</Each>
       </DropdownMenuRadioGroup>
       <If when={!c.multi()&&c.access()!=="full"&&!c.choice().plan}>
         <DropdownMenuSeparator/>
         <DropdownMenuItem onSelect={()=>{c.remember();close();}}>
-          <Text>将「{accessName[c.access()]}」记为此项目默认权限</Text>
+          <Text>{tr(`将「${accessLabel(c.access())}」记为此项目默认权限`,`Remember "${accessLabel(c.access())}" as default for project`)}</Text>
         </DropdownMenuItem>
       </If>
       <If when={c.sid()&&c.cwd()}>
         <If when={c.multi()||c.access()==="full"||!!c.choice().plan}><DropdownMenuSeparator/></If>
         <DropdownMenuItem testID="saved-grants" closeOnSelect={false} onSelect={()=>load()}>
-          <Text>管理命令授权</Text>
+          <Text>{tr("管理命令授权","Manage Command Grants")}</Text>
         </DropdownMenuItem>
       </If>
     </If>

@@ -109,56 +109,73 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
       });
     }else if(tag==="/"){
       const cmd=(id:string,help:string,run:()=>void)=>add(id,help,run,"/"+id+" "+id,{
-        group:"命令与模式",icon:slashMeta[id]?.icon||"terminal",iconColor:palette.copy
+        group:tr("快捷命令","Slash Commands"),icon:slashMeta[id]?.icon||"terminal",iconColor:palette.copy
       });
-      if(!c.multi()&&!c.policy()&&!c.staging())cmd("plan",c.choice().plan?"退出计划模式":slashMeta.plan.desc,()=>{
-        replace();c.togglePlan();
+      cmd("discuss",tr("多模型只读讨论 · 沉淀决议","Multi-agent discussion · settle decisions"),()=>{
+        replace(tr("让 Claude 和 Codex 一起讨论：","Have Claude and Codex discuss: "));
+      });
+      cmd("compare",tr("并行产出候选 · 对比与融合","Parallel compare · diff & fuse"),()=>{
+        replace(tr("让两个执行者并行各做一版方案并对比：","Compare parallel implementations for: "));
+      });
+      cmd("plan",tr("规划多步工作流活计划","Draft a multi-step Living Plan"),()=>{
+        replace(tr("帮我规划一个多步工作流：","Plan a multi-step workflow to: "));
       });
       if(c.cwd()){
-        cmd("files",slashMeta.files.desc,()=>{replace();c.show("files")});
-        cmd("review",slashMeta.review.desc,()=>{replace();c.show("diff")});
+        cmd("files",tr("打开项目文件浏览器","Browse project files"),()=>{replace();c.show("files")});
+        cmd("review",tr("查看代码变更与 Git 工作树","Inspect diffs & Git worktree"),()=>{replace();c.show("diff")});
       }
-      cmd("inbox",slashMeta.inbox.desc,()=>{replace();c.go("inbox")});
-      cmd("context",slashMeta.context.desc,()=>{replace();c.inspector()});
-      cmd("workflow",slashMeta.workflow.desc,()=>{replace();c.show("flow")});
-      add(tr("记住","remember"),slashMeta.remember.desc,()=>{replace(tr("/记住 ","/remember "))},"/记住 /remember remember 记住",{
-        group:"命令与模式",icon:"layers",iconColor:palette.primary
+      cmd("overview",tr("打开会话脉络与产物索引","Open Session Overview & artifacts"),()=>{replace();c.openOverviewPanel()});
+      cmd("inbox",tr("打开收件箱","Open Inbox"),()=>{replace();c.go("inbox")});
+      add(tr("记住","remember"),tr("随手记住一条规则或记忆（也可用 & 开头）","Save a rule or memory (or start with & )"),()=>{replace(tr("/记住 ","/remember "))},"/记住 /remember remember 记住",{
+        group:tr("快捷命令","Slash Commands"),icon:"book_open",iconColor:palette.primary
       });
+    }else if(tag==="&"){
+      // `& ` at start of input is quick-memory capture; ignore `&mut` / `&&` (non-empty query) so code is never hijacked.
+      if(!query&&c.draft().trimStart()==="&"){
+        add(tr("& 随手记住一条规则或记忆","& Quick Remember"),tr("输入内容后回车即可保存到规则与记忆","Type a rule or memory and press Enter to save"),()=>{replace("& ")},"",{
+          group:tr("规则与记忆","Rules & Memory"),icon:"book_open",iconColor:palette.primary
+        });
+      }
     }else if(tag==="#"){
-      if(query){
-        for(const m of (c.current()?.messages||[]).slice().reverse()){
-          if(!["user","assistant"].includes(m.role)||c.owner(m.turn)!==c.goalId()||c.excluded().includes("t:"+m.turn))continue;
-          const title=(m.role==="user"?"提问":"回答")+" #"+m.turn;
-          const preview=singleLine(m.body);
-          add(title,preview.slice(0,64)||"引用原文",()=>{
-            c.selection("reply-"+m.seq,title+" · 消息 "+m.seq,m.body,m.turn);
-            if(c.materials().some(a=>a.selection==="reply-"+m.seq))replace();
-          },title+" "+preview.slice(0,200),{group:"本会话消息",icon:"corner_down_right",iconColor:palette.muted});
+      // Pure `#` Context References: Project Files + Session Messages (+ citation picker below).
+      if(c.cwd()){
+        const use=(path:string)=>{
+          const before=c.draft();
+          c.pin({kind:"file",session:c.sid(),root:c.cwd()!,path},()=>{if(c.draft()===before)replace()});
+        };
+        const fileList=query?files():files().slice(0,12);
+        for(const path of fileList){
+          const cut=path.lastIndexOf("/");
+          const base=cut>=0?path.slice(cut+1):path;
+          const dir=cut>=0?path.slice(0,cut):tr("项目根目录","Root");
+          add(base,dir,()=>use(path),path,{group:tr("项目文件","Project Files"),icon:"files",iconColor:palette.muted});
         }
       }
-      if(!c.cwd())return rows.sort((a,b)=>a.score-b.score).slice(0,24);
-      const paths=files();
-      const use=(path:string)=>{
-        const before=c.draft();
-        c.pin({kind:"file",session:c.sid(),root:c.cwd()!,path},()=>{if(c.draft()===before)replace()});
-      };
-      for(const path of paths){
-        const cut=path.lastIndexOf("/");
-        const base=cut>=0?path.slice(cut+1):path;
-        const dir=cut>=0?path.slice(0,cut):"项目根目录";
-        add(base,dir,()=>use(path),path,{group:"项目文件",icon:"files",iconColor:palette.muted});
+      const msgs=(c.current()?.messages||[]).slice().reverse().filter(m=>
+        ["user","assistant"].includes(m.role)&&c.owner(m.turn)===c.goalId()&&!c.excluded().includes("t:"+m.turn)
+      );
+      for(const m of (query?msgs:msgs.slice(0,8))){
+        const title=(m.role==="user"?tr("提问","Prompt"):tr("回答","Reply"))+" #"+m.turn;
+        const preview=singleLine(m.body);
+        add(title,preview.slice(0,64)||tr("引用原文","Cite message"),()=>{
+          c.selection("reply-"+m.seq,title+" · "+tr("消息","Msg")+" "+m.seq,m.body,m.turn);
+          if(c.materials().some(a=>a.selection==="reply-"+m.seq))replace();
+        },title+" "+preview.slice(0,200),{group:tr("本会话消息","Session Messages"),icon:"corner_down_right",iconColor:palette.muted});
       }
-      if(!rows.length&&query)add(query,"按路径引用",()=>use(query),query,{group:"项目文件",icon:"files",iconColor:palette.muted});
-      if(!paths.length&&!query)add("选择项目文件","在侧栏浏览项目文件",()=>{replace();c.show("files")},"",{group:"项目文件",icon:"folder",iconColor:palette.muted});
+      if(!c.cwd()&&!rows.length){
+        add(tr("选择项目以引用文件","Select Project to Reference Files"),tr("打开本地目录后即可用 # 快速检索代码文件","Pick a workspace folder to search files with #"),()=>{replace();c.pick()},"",{
+          group:tr("上下文引用","Context References"),icon:"folder",iconColor:palette.primary
+        });
+      }
     }else if(tag==="@"){
-      // Surface currently available Harnesses + enabled Legato MCP servers (@mcp:<slug>).
+      // Pure `@` Actors: Available Harnesses + Enabled MCP Servers.
       const ready=c.agents().filter(id=>!c.unavailable(id));
       const pool=ready.length?ready:c.agents();
       const names=pool.map(id=>({id,label:nameOf(id)}));
       for(const seat of seatChoices(names,c.target(),c.team(),c.draft(),{},query)){
         const member=c.multi()?c.team().find(m=>m.harness===seat.harness):seat.harness===c.target()?c.config():undefined;
         const spec=modelLine({harness:seat.harness,model:member?.model||"",effort:member?.effort||""},c.catalog()," ");
-        const cleanSpec=spec&&spec!=="本机默认"&&spec!=="执行者推荐"?spec:"";
+        const cleanSpec=spec&&spec!=="本机默认"&&spec!=="执行者推荐"&&spec!=="Local Default"&&spec!=="Recommended"?spec:"";
         const help=[cleanSpec,seat.help].filter(Boolean).join(" · ");
         add(seat.label,help,()=>{
           replace(seat.token);
@@ -172,7 +189,7 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
           ?tr(`${srv.tools.length} 个工具 · ${proto}`,`${srv.tools.length} tools · ${proto}`)
           :`${proto} · ${srv.command||srv.url||tr("Legato 中枢","Legato Hub")}`;
         add(srv.name,help,()=>replace("@mcp:"+srv.slug+" "),`mcp:${srv.slug} mcp ${srv.slug} ${srv.name}`,{
-          group:tr("MCP 服务","MCP Servers"),icon:"terminal",iconColor:palette.primary,badge:{label:"MCP",color:palette.primary}
+          group:tr("MCP 服务","MCP Servers"),icon:"plug",iconColor:palette.primary,badge:{label:"MCP",color:palette.primary}
         });
       }
       if(!enabledMcps.length&&query.toLowerCase().startsWith("mcp")){
@@ -237,7 +254,7 @@ export function suggestions(c:Client,input:()=>Field|undefined,focused:()=>boole
   const from=()=>Math.max(0,Math.min(current()-3,options().length-maxRows));
   const slice=computed(()=>options().slice(from(),from()+maxRows));
   function Choices(){
-    return <If when={open()&&(options().length||word()?.tag==="#"||word()?.tag==="@")}>
+    return <If when={open()&&(options().length>0||word()?.tag==="#")}>
       <View style={{gap:1,paddingVertical:5,paddingHorizontal:4,borderRadius:13,backgroundColor:t().raised,borderWidth:1,borderColor:t().line,boxShadow:t().floatShadow}}>
         <Each of={slice()}>{(v,i)=>{
           const showGroup=()=>{

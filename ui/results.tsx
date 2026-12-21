@@ -6,6 +6,7 @@ import { linkedSignal, View, Text, Scroll, List, type ListRef, signal, computed,
 import { DiffView, type DiffViewRef } from "nsh/base";
 import {Selector} from "./navigationMenu";
 import { Icon, Button, IconButton, text, muted, row, theme as t } from "./common";
+import { tr } from "./i18n/index.ts";
 import {type Client,type Turn,nameOf,request} from "./client";
 import {field,Note} from "./deliveryControls";
 import {Summary} from "./dispatch";
@@ -42,33 +43,42 @@ export function ResultSummary(p:Props&{turn:Turn}){
    if(r.reviewActive)return "审查中";
    return r.incomplete?"审查待核对":r.issues?r.issues+" 条待处理":r.reviewers?"查看审查":"审查…";
  };
- const files=computed(()=>new Set(c.changes().filter(e=>e.turn===v().turn).map(e=>e.data.path)).size||v().written||0);
+ const touchedList=computed(()=>[...new Set(c.changes().filter(e=>e.turn===v().turn).map(e=>e.data.path).filter(Boolean))]);
+ const files=computed(()=>touchedList().length||v().written||0);
  const count=computed(()=>{
   let plus=0,minus=0;
   for(const a of c.changes().filter(e=>e.turn===v().turn)){
-   for(const l of (a.data.body||"").split("\n").slice(3)){if(l.startsWith("+"))plus++;if(l.startsWith("-"))minus++}
+   for(const l of (a.data.body||"").split("\n").slice(3)){
+    if(l.startsWith("+")&&!l.startsWith("+++"))plus++;
+    else if(l.startsWith("-")&&!l.startsWith("---"))minus++;
+   }
   }
   return {plus,minus};
  });
- return <View style={{...row,gap:6,flexWrap:"wrap",paddingVertical:5}}>
-   <ActionButton variant="ghost" size="sm" testID={"turn-changes-"+v().turn} accessibilityLabel="查看修改和检查记录" onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
-      style={[actionLayout.row, {...row,gap:6,paddingVertical:5,paddingHorizontal:6}]}>
-    <Icon name={files()?"file_diff":"terminal"} size={14}/>
-    <ActionButton variant="ghost" size="sm" testID={"diff-"+v().turn} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
-      style={actionLayout.stack}><Text style={text(12,550,t().copy)}>{files()?files()+" 个文件":v().checks?v().checks+" 条命令":"任务 #"+v().turn}</Text></ActionButton>
-    <If when={count().plus+count().minus>0}>
-      <Text style={text(12,550,t().success)}>+{count().plus}</Text><Text style={text(12,550,t().warning)}>−{count().minus}</Text>
+ const summaryTitle=()=>{
+  if(touchedList().length===1)return touchedList()[0]!;
+  if(files()>0)return tr(`${files()} 个文件已修改`,`${files()} files changed`);
+  if(v().checks)return tr(`${v().checks} 条命令`,`${v().checks} command(s)`);
+  return tr(`任务 #${v().turn}`,`Turn #${v().turn}`);
+ };
+ return <View style={{...row,gap:8,paddingHorizontal:12,paddingVertical:7,borderRadius:radii.field,borderWidth:1,borderColor:t().line,backgroundColor:t().fill,alignItems:"center",flexWrap:"wrap"}}>
+   <ActionButton variant="ghost" size="sm" testID={"turn-changes-"+v().turn} accessibilityLabel={tr("查看修改和检查记录","Inspect changes")} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
+      style={[actionLayout.row, {...row,gap:7,paddingVertical:2,paddingHorizontal:2,flex:1,minWidth:120}]}>
+    <Icon name={files()?"file_diff":"terminal"} size={13.5} color={t().muted}/>
+    <Text style={{...text(12.5,540,t().ink),fontFamily:touchedList().length===1?"Menlo":undefined,numberOfLines:1,flexShrink:1}}>{summaryTitle()}</Text>
+    <If when={count().plus>0}>
+      <Text style={{fontFamily:"Menlo",fontSize:11.5,fontWeight:600,fontVariant:["tabular-nums"],color:t().success}}>+{count().plus}</Text>
+    </If>
+    <If when={count().minus>0}>
+      <Text style={{fontFamily:"Menlo",fontSize:11.5,fontWeight:600,fontVariant:["tabular-nums"],color:t().danger}}>−{count().minus}</Text>
     </If>
    </ActionButton>
    <If when={c.cwd()}>
-    <ActionButton variant="ghost" size="sm" testID={"outcome-"+v().turn} onPress={()=>c.openResult(v().turn,"验收")}
-      style={[actionLayout.row, {...row,gap:4,padding:5}]}>
-      <Text style={text(12,500,totals()?.expired||totals()?.failed||v().checks&&v().passed!==v().checks?t().warning:t().muted)}>{[v().checks?"当时 "+v().passed+"/"+v().checks+" 条命令成功":"",validation()].filter(Boolean).join(" · ")}</Text>
-    </ActionButton>
-    <ActionButton variant="ghost" size="sm" testID={"audit-"+v().turn} onPress={()=>c.openResult(v().turn,"审查")}
-      style={[actionLayout.row, {...row,padding:5,gap:3}]}>
-     <Text style={muted(12,500)}>{reviewLabel()}</Text><Icon name="chevron_right" size={11}/>
-    </ActionButton>
+     <ActionButton variant="ghost" size="xs" testID={"diff-"+v().turn} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
+       style={[actionLayout.row,{...row,gap:4,paddingHorizontal:6,height:24}]}>
+       <Text style={text(12,520,t().primary)}>{tr("查看差异","View Diff")}</Text>
+       <Icon name="external_link" size={11.5} color={t().primary}/>
+     </ActionButton>
    </If>
  </View>;
 }

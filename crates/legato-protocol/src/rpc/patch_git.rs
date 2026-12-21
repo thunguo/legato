@@ -34,6 +34,21 @@ pub struct GitStatusParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct GitDiffParams {
+    pub workspace_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct GitDiffResult {
+    pub path: String,
+    pub staged: bool,
+    pub patch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct GitStageParams {
     pub workspace_id: String,
     pub paths: Vec<String>,

@@ -49,7 +49,7 @@ function ProjectControl(p: { c: Client; focus: () => void }) {
   const open = signal(false);
   let anchor!: ViewRef;
   const close = () => { fadeOut(); open.set(false); p.focus(); };
-  const label = () => c.cwd() ? folderName(c.cwd()!) : (c.sid() ? "独立会话" : "选择项目");
+  const label = () => c.cwd() ? folderName(c.cwd()!) : (c.sid() ? tr("独立会话","Standalone") : tr("选择项目","Select Project"));
   const paths = computed(() => [...new Set([...c.projects(), ...(c.cwd() ? [c.cwd()!] : [])])]);
   const toggle = () => {
     if (!c.sid() && !c.projects().length && !c.project()) {
@@ -73,14 +73,14 @@ function ProjectControl(p: { c: Client; focus: () => void }) {
     <If when={open()}>
       <Sheet anchor={anchor} width={238} top={!!c.sid()} close={close}>
         <View style={{ padding: 2, gap: 1 }}>
-          <Text style={menuLabel()}>项目</Text>
+          <Text style={menuLabel()}>{tr("项目", "Projects")}</Text>
           <ActionButton variant="ghost" size="sm" testID="project-independent"
             selected={!c.cwd()}
             onPress={() => { close(); c.chooseProject(null); }}
             style={[actionLayout.row, { ...menuItem(), backgroundColor: !c.cwd() ? t().hover : "transparent" }]}
             hoverStyle={{ backgroundColor: t().hover }}>
             <Icon name="square_pen" size={13.5} color={!c.cwd() ? t().primary : t().muted}/>
-            <Text style={{ ...text(12.5, !c.cwd() ? 520 : 450), flex: 1, numberOfLines: 1 }}>独立会话</Text>
+            <Text style={{ ...text(12.5, !c.cwd() ? 520 : 450), flex: 1, numberOfLines: 1 }}>{tr("独立会话", "Standalone Chat")}</Text>
             <If when={!c.cwd()}><Icon name="check" size={13} color={t().primary}/></If>
           </ActionButton>
           <Each of={paths()}>{(path, i) => {
@@ -105,7 +105,7 @@ function ProjectControl(p: { c: Client; focus: () => void }) {
             style={[actionLayout.row, menuItem()]}
             hoverStyle={{ backgroundColor: t().hover }}>
             <Icon name="folder_open" size={13.5} color={t().muted}/>
-            <Text style={{ ...text(12.5, 450), flex: 1 }}>打开文件夹…</Text>
+            <Text style={{ ...text(12.5, 450), flex: 1 }}>{tr("打开文件夹…", "Open Folder…")}</Text>
           </ActionButton>
         </View>
       </Sheet>
@@ -144,9 +144,9 @@ function BranchControl(p: { c: Client; focus: () => void }) {
     if (ok) close();
   }
   return <View ref={v => anchor = v} style={{ flexShrink: 1, minWidth: 0 }}>
-    <WhisperTip title={dirty() ? "本地分支 · 有未提交更改" : "本地分支"} detail={current()} disabled={open()}>
+    <WhisperTip title={dirty() ? tr("本地分支 · 有未提交更改", "Local Branch · Uncommitted changes") : tr("本地分支", "Local Branch")} detail={current()} disabled={open()}>
       <ActionButton variant="ghost" size="sm" testID="dock-branch"
-        accessibilityLabel={"分支 " + current()}
+        accessibilityLabel={tr("分支 ", "Branch ") + current()}
         expanded={open()} disabled={c.repoBusy()} onPress={toggle}
         style={[actionLayout.row, { ...dockBtn(), maxWidth: c.chatWidth() < 560 ? 132 : 216, backgroundColor: open() ? t().hover : "transparent" }]}
         hoverStyle={{ backgroundColor: t().hover }}>
@@ -161,7 +161,7 @@ function BranchControl(p: { c: Client; focus: () => void }) {
           <View style={{ ...row, gap: 6, height: 28, marginHorizontal: 4, marginBottom: 4, paddingLeft: 8, paddingRight: 4, borderRadius: radii.inner, backgroundColor: t().fill }}>
             <Icon name="search" size={12} color={t().muted}/>
             <Input cleanable={false} variant="unstyled" testID="branch-search"
-              accessibilityLabel="搜索或新建分支" placeholder="搜索或新建分支…"
+              accessibilityLabel={tr("搜索或新建分支", "Search or create branch")} placeholder={tr("搜索或新建分支…", "Search or create branch…")}
               autoFocus autoCorrect={false} value={query()}
               onChange={e => query.set(e.value)}
               onSubmit={() => {
@@ -169,9 +169,9 @@ function BranchControl(p: { c: Client; focus: () => void }) {
                 else if (filtered().length) void pickBranch(filtered()[0]!, false);
               }}
               style={searchText(24, 12)}/>
-            <If when={query()}><IconButton label="清空" icon="x" size={11} action={() => query.set("")}/></If>
+            <If when={query()}><IconButton label={tr("清空", "Clear")} icon="x" size={11} action={() => query.set("")}/></If>
           </View>
-          <Text style={menuLabel()}>本地分支</Text>
+          <Text style={menuLabel()}>{tr("本地分支", "Local Branches")}</Text>
           <If when={filtered().length}>
             <Scroll style={{ maxHeight: 224 }}>
               <Each of={filtered()}>{(b, i) => {
@@ -179,21 +179,21 @@ function BranchControl(p: { c: Client; focus: () => void }) {
                 const inWt = () => wtSet().has(b());
                 return <ActionButton variant="ghost" size="sm" testID={"branch-option-" + i()}
                   disabled={c.repoBusy() || inWt()}
-                  tooltip={inWt() ? "该分支已在另一工作树检出" : b()}
+                  tooltip={inWt() ? tr("该分支已在另一工作树检出", "Checked out in another worktree") : b()}
                   selected={active()}
                   onPress={() => void pickBranch(b(), false)}
                   style={[actionLayout.row, { ...menuItem(), opacity: inWt() ? 0.55 : 1, backgroundColor: active() ? t().hover : "transparent" }]}
                   hoverStyle={{ backgroundColor: t().hover }}>
                   <GitBranchMark kind="branch" dirty={active() && dirty()} size={13.5}/>
                   <Text style={{ ...text(12.5, active() ? 520 : 450), flex: 1, numberOfLines: 1 }}>{b()}</Text>
-                  <If when={inWt()}><Text style={muted(10.5)}>工作树</Text></If>
+                  <If when={inWt()}><Text style={muted(10.5)}>{tr("工作树", "Worktree")}</Text></If>
                   <If when={active()}><Icon name="check" size={13} color={t().primary}/></If>
                 </ActionButton>;
               }}</Each>
             </Scroll>
           </If>
           <If when={!filtered().length && !canCreate()}>
-            <Text style={{ ...muted(12), paddingHorizontal: 9, paddingVertical: 8 }}>暂无本地分支</Text>
+            <Text style={{ ...muted(12), paddingHorizontal: 9, paddingVertical: 8 }}>{tr("暂无本地分支", "No local branches")}</Text>
           </If>
           <If when={canCreate()}>
             <View style={{ height: 1, backgroundColor: t().line, marginVertical: 4, marginHorizontal: 6 }}/>
@@ -203,7 +203,7 @@ function BranchControl(p: { c: Client; focus: () => void }) {
               style={[actionLayout.row, menuItem()]}
               hoverStyle={{ backgroundColor: t().hover }}>
               <Icon name="plus" size={13.5} color={t().primary}/>
-              <Text style={{ ...text(12.5, 500, t().primary), flex: 1, numberOfLines: 1 }}>创建并切换到 {needle()}</Text>
+              <Text style={{ ...text(12.5, 500, t().primary), flex: 1, numberOfLines: 1 }}>{tr("创建并切换到 ", "Create & switch to ")}{needle()}</Text>
             </ActionButton>
           </If>
         </View>
@@ -238,10 +238,10 @@ function WorktreeControl(p: { c: Client; focus: () => void }) {
       <ActionButton variant="ghost" size="sm" testID="dock-worktree"
         accessibilityLabel={isWt() ? tr("工作树", "Worktree") : tr("本地", "Local")}
         expanded={open()} disabled={c.repoBusy()} onPress={toggle}
-        style={[actionLayout.row, { ...dockBtn(), backgroundColor: open() ? t().hover : "transparent" }]}
+        style={[actionLayout.row, { ...dockBtn(), paddingHorizontal: c.chatWidth() < 480 ? 6 : 8, backgroundColor: open() ? t().hover : "transparent" }]}
         hoverStyle={{ backgroundColor: t().hover }}>
         <Icon name={isWt() ? "octicon_git_branch" : "laptop"} size={13.5} color={t().muted}/>
-        <Text style={muted(12.5, 450)}>{isWt() ? tr("工作树", "Worktree") : tr("本地", "Local")}</Text>
+        <If when={c.chatWidth() >= 480}><Text style={muted(12.5, 450)}>{isWt() ? tr("工作树", "Worktree") : tr("本地", "Local")}</Text></If>
         <Icon name="chevron_down" size={11} color={t().muted}/>
       </ActionButton>
     </WhisperTip>
@@ -297,7 +297,7 @@ export function WorkspaceDock(p: { c: Client; focus: () => void }) {
       <ProjectControl c={c} focus={focus}/>
       <If when={isRepo()}>
         <BranchControl c={c} focus={focus}/>
-        <If when={c.chatWidth() >= 480}><WorktreeControl c={c} focus={focus}/></If>
+        <WorktreeControl c={c} focus={focus}/>
       </If>
     </View>
     <View style={{ ...row, gap: 2, flexShrink: 0 }}>

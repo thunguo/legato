@@ -82,7 +82,10 @@ if pid == 0:
     shell = env.get("SHELL", "/bin/zsh")
     if not os.path.exists(shell):
         shell = "/bin/sh"
-    os.execvpe(shell, [shell, "-lc", cmd], env)
+    if cmd:
+        os.execvpe(shell, [shell, "-lc", cmd], env)
+    else:
+        os.execvpe(shell, [shell, "-l"], env)
 
 os.close(slave)
 os.set_blocking(master, False)
@@ -240,6 +243,7 @@ impl SetupPtyManager {
         &self,
         agent_id: String,
         command: String,
+        cwd: Option<String>,
         cols: u16,
         rows: u16,
         agents: Arc<AgentRegistry>,
@@ -247,7 +251,11 @@ impl SetupPtyManager {
         let session_id = format!("pty_{}", Uuid::new_v4().simple());
         let cols_s = cols.clamp(20, 400).to_string();
         let rows_s = rows.clamp(6, 120).to_string();
-        let cwd = home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let cwd = cwd
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
 
         let mut child: Child = Command::new("/usr/bin/python3")
             .args(["-u", "-c", PTY_BRIDGE_PY, &command, &cols_s, &rows_s])
@@ -320,10 +328,13 @@ impl SetupPtyManager {
                 exit_code,
             }));
 
-            // Automatically re-probe agents on PTY completion so the UI flips to Ready immediately!
-            std::thread::sleep(Duration::from_millis(120));
-            for info in agents.refresh() {
-                publisher.emit(PushEvent::AgentStatusChanged(info));
+            // Automatically re-probe agents on setup PTY completion so the UI flips to Ready immediately.
+            // Skip re-probing for ordinary workspace interactive shell sessions.
+            if aid != "shell" {
+                std::thread::sleep(Duration::from_millis(120));
+                for info in agents.refresh() {
+                    publisher.emit(PushEvent::AgentStatusChanged(info));
+                }
             }
         });
 
@@ -404,5 +415,56 @@ mod tests {
             extract_https_url(&clean),
             Some("https://claude.ai/oauth/authorize?code=abc123".to_owned())
         );
+    }
+
+    #[test]
+    fn interactive_shell_pty_respects_workspace_cwd() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("legato_pty_cwd_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let canonical = std::fs::canonicalize(&dir)?;
+
+        let store = legato_db::Store::open_in_memory()?;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+        let publisher = EventPublisher::new(store, tx);
+        let mgr = SetupPtyManager::new(publisher);
+        let agents = Arc::new(AgentRegistry::discover(
+            true,
+            false,
+            Duration::ZERO,
+            None,
+            None,
+        ));
+        let res = mgr.start(
+            "shell".to_owned(),
+            "pwd".to_owned(),
+            Some(canonical.to_string_lossy().into_owned()),
+            80,
+            24,
+            agents,
+        )?;
+        assert_eq!(res.agent_id, "shell");
+
+        let mut collected = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok((_, PushEvent::SetupPtyOutput(ev))) if ev.session_id == res.session_id => {
+                    collected.push_str(&ev.chunk);
+                    if ev.exited {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let clean = strip_ansi(&collected);
+        assert!(
+            clean.contains(&canonical.to_string_lossy().into_owned()),
+            "expected PTY output to contain cwd {}, got: {clean:?}",
+            canonical.display()
+        );
+        Ok(())
     }
 }

@@ -5,8 +5,8 @@ import {
 import { View, Text, Scroll, signal, effect, computed, keymap, windowSize } from "nsh";
 import type { AttentionItem } from "./generated/protocol.ts";
 import { actionLayout, radii } from "./design";
-import { reveal } from "./surfaces";
-import { AttentionDetail, kindAccentColor, kindLabel } from "./attentionCard";
+import { RiskBadge, reveal } from "./surfaces";
+import { AttentionDetail, attentionRiskTier, kindAccentColor, kindLabel } from "./attentionCard";
 import { Segments } from "./controls";
 import { pendingLabel } from "./interaction";
 import { type Client, jobDestination, jobName, states, letter } from "./client";
@@ -17,8 +17,14 @@ import {
   moveInboxCursor,
   type InboxEntryGroup,
 } from "./stores/inboxLogic.ts";
-import { v2AttentionResolve } from "./v2Bridge";
+import {
+  v2AttentionMarkRead,
+  v2AttentionResolve,
+  v2Workspaces,
+} from "./v2Bridge";
+import { menuTrigger, NavigationMenu } from "./navigationMenu";
 import { Button, Empty, Icon, IconButton, column, row, theme as t, muted, text } from "./common";
+import type { IconName } from "./icons";
 
 type Props = { c: Client };
 
@@ -200,6 +206,54 @@ export function Inbox(p: Props) {
   });
 
   const wide = () => windowSize().width - (c.visibleSide() ? 244 : 0) >= 786;
+  const inboxSpaces = menuTrigger();
+
+  const workspaceMenuItems = computed(() => {
+    const items = c.attentionItems();
+    const inLane = (i: AttentionItem) =>
+      lane() === "actionable"
+        ? i.blocking && (showHistory() ? true : isActionableAttention(i))
+        : !i.blocking;
+    const seen = new Map<string, string>();
+    for (const w of v2Workspaces()) seen.set(w.id, w.name);
+    for (const it of items) {
+      if (it.workspace_id && !seen.has(it.workspace_id)) {
+        seen.set(it.workspace_id, it.workspace_name || it.workspace_id);
+      }
+    }
+    const total = items.filter(inLane).length;
+    return [
+      {
+        id: "inbox-ws-all",
+        label: tr("全部工作空间", "All Workspaces"),
+        icon: "layers" as IconName,
+        selected: workspaceFilter() === "__all__",
+        hint: total ? String(total) : undefined,
+        action: () => workspaceFilter.set("__all__"),
+      },
+      ...[...seen.entries()].map(([id, name]) => {
+        const count = items.filter((i) => i.workspace_id === id && inLane(i)).length;
+        return {
+          id: "inbox-ws-" + id,
+          label: name,
+          icon: "folder" as IconName,
+          selected: workspaceFilter() === id,
+          hint: count ? String(count) : undefined,
+          action: () => workspaceFilter.set(id),
+        };
+      }),
+    ];
+  });
+
+  const workspaceLabel = () => {
+    const cur = workspaceFilter();
+    if (cur === "__all__") return tr("全部工作空间", "All Workspaces");
+    return workspaceMenuItems().find((i) => i.id === "inbox-ws-" + cur)?.label || cur;
+  };
+
+  const unreadInScope = computed(() =>
+    activityList().filter((i) => i.read_at == null),
+  );
 
   function ReceiptBanner() {
     const appear = reveal(140, 3);
@@ -237,10 +291,218 @@ export function Inbox(p: Props) {
 
   return (
     <View testID="inbox-root" style={{ flex: 1, minHeight: 0 }}>
+      {/* Self-Contained Single-Row Inbox Toolbar (Lane Switcher + Workspace Scope + History/Mark Read) */}
+      <View
+        style={{
+          ...row,
+          gap: 10,
+          paddingHorizontal: 16,
+          paddingVertical: 9,
+          borderBottomWidth: 1,
+          borderColor: t().line,
+          backgroundColor: t().paper,
+          alignItems: "center",
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ width: wide() ? 276 : 220, flexShrink: 0 }}>
+          <Segments
+            id="inbox-lane-tabs"
+            label={tr("收件箱分栏", "Inbox lanes")}
+            tabs
+            compact
+            selected={lane() === "actionable" ? 0 : 1}
+            testId={(i) => (i === 0 ? "inbox-tab-actionable" : "inbox-tab-activity")}
+            options={[actionableTabLabel(), activityTabLabel()]}
+            change={(i) => {
+              lane.set(i === 0 ? "actionable" : "activity");
+              lastAutoNavigatedKey = "";
+              c.inboxKey.set("");
+              c.inboxResult.set("");
+            }}
+          />
+        </View>
+        <View style={{ width: 1, height: 14, backgroundColor: t().line }} />
+        <View ref={inboxSpaces.ref}>
+          <ActionButton
+            variant="ghost"
+            size="sm"
+            testID="inbox-workspace-filter"
+            onPress={inboxSpaces.toggle}
+            expanded={inboxSpaces.open()}
+            accessibilityLabel={tr("按工作空间筛选", "Filter by workspace")}
+            style={[
+              actionLayout.row,
+              {
+                ...row,
+                height: 28,
+                paddingHorizontal: 8,
+                gap: 6,
+                borderRadius: radii.field,
+                backgroundColor:
+                  workspaceFilter() !== "__all__"
+                    ? t().faint
+                    : inboxSpaces.open()
+                      ? t().hover
+                      : "transparent",
+              },
+            ]}
+          >
+            <Icon
+              name="layers"
+              size={13}
+              color={workspaceFilter() !== "__all__" ? t().primary : t().muted}
+            />
+            <Text
+              style={{
+                ...text(12.5, 500, workspaceFilter() !== "__all__" ? t().primary : t().copy),
+                maxWidth: 168,
+                numberOfLines: 1,
+              }}
+            >
+              {workspaceLabel()}
+            </Text>
+            <Icon
+              name="chevron_down"
+              size={11}
+              color={workspaceFilter() !== "__all__" ? t().primary : t().muted}
+            />
+          </ActionButton>
+        </View>
+        <If when={inboxSpaces.open()}>
+          <NavigationMenu
+            trigger={inboxSpaces}
+            width={224}
+            title={tr("工作空间范围", "Workspace Scope")}
+            items={workspaceMenuItems()}
+          />
+        </If>
+        <View style={{ flex: 1 }} />
+        <If when={lane() === "actionable"}>
+          <ActionButton
+            variant="ghost"
+            size="sm"
+            testID="inbox-toggle-history"
+            onPress={() => showHistory.update((v) => !v)}
+            accessibilityLabel={
+              showHistory()
+                ? tr("仅显示待处理", "Show open items only")
+                : tr("显示已处理历史", "Include resolved history")
+            }
+            style={[
+              actionLayout.row,
+              {
+                ...row,
+                height: 28,
+                paddingHorizontal: 8,
+                gap: 5,
+                borderRadius: radii.field,
+                backgroundColor: showHistory() ? t().faint : "transparent",
+              },
+            ]}
+          >
+            <Icon name="clock_3" size={13} color={showHistory() ? t().primary : t().muted} />
+            <Text style={text(12.5, 500, showHistory() ? t().primary : t().muted)}>
+              {showHistory() ? tr("含已处理", "History On") : tr("含已处理", "History")}
+            </Text>
+          </ActionButton>
+        </If>
+        <If when={lane() === "activity" && unreadInScope().length > 0}>
+          <ActionButton
+            variant="ghost"
+            size="sm"
+            testID="inbox-mark-all-read"
+            onPress={() =>
+              void v2AttentionMarkRead(unreadInScope().map((i) => i.id)).catch(() => {})
+            }
+            accessibilityLabel={tr("全部标为已读", "Mark all as read")}
+            style={[actionLayout.row, { ...row, height: 28, paddingHorizontal: 8, gap: 5, borderRadius: radii.field }]}
+          >
+            <Icon name="check" size={13} color={t().muted} />
+            <Text style={muted(12.5, 500)}>{tr("全部已读", "Mark all read")}</Text>
+          </ActionButton>
+        </If>
+      </View>
+
       <If when={c.inboxResult()}>
         <ReceiptBanner />
       </If>
 
+      {/* Single Serene Inbox Zero Canvas when empty — NEVER twin empty icons side-by-side! */}
+      <If
+        when={entries().length > 0}
+        else={
+          <View style={{ flex: 1, minHeight: 0, alignItems: "center", justifyContent: "center", padding: 32 }}>
+            <View style={{ maxWidth: 420, alignItems: "center", gap: 12 }}>
+              <Empty
+                title={
+                  lane() === "actionable"
+                    ? tr("全部处理完毕", "All caught up")
+                    : tr("暂无运行动态", "No activity yet")
+                }
+                icon="inbox"
+                detail={
+                  lane() === "actionable"
+                    ? tr(
+                        "并行会话中的权限确认、执行者提问、工作流审批和接力确认都会汇总到这里，无需来回切换会话。",
+                        "Permissions, agent questions, workflow gates, and failover offers from all parallel sessions appear here.",
+                      )
+                    : tr(
+                        "会话完成后的结构化结果摘要和自动接力回执会展示在这里。",
+                        "Structured model summaries of finished runs and automatic handoff receipts appear here.",
+                      )
+                }
+              />
+              <If when={lane() === "actionable" && activityList().length > 0}>
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  testID="inbox-zero-fleet-pulse"
+                  onPress={() => {
+                    lane.set("activity");
+                    lastAutoNavigatedKey = "";
+                    c.inboxKey.set("");
+                  }}
+                  style={[
+                    actionLayout.row,
+                    {
+                      ...row,
+                      gap: 8,
+                      height: 32,
+                      paddingHorizontal: 12,
+                      borderRadius: radii.round,
+                      borderWidth: 1,
+                      borderColor: t().line,
+                      backgroundColor: t().raised,
+                    },
+                  ]}
+                  hoverStyle={{ backgroundColor: t().hover }}
+                >
+                  <View style={{ width: 6, height: 6, borderRadius: radii.round, backgroundColor: t().success }} />
+                  <Text style={text(12, 500, t().copy)}>
+                    {tr(
+                      `舰队动态：${activityList().length} 条摘要${activityUnread() > 0 ? ` · ${activityUnread()} 条未读` : ""}`,
+                      `Fleet Pulse: ${activityList().length} update(s)${activityUnread() > 0 ? ` · ${activityUnread()} unread` : ""}`,
+                    )}
+                  </Text>
+                  <Text style={text(12, 560, t().primary)}>{tr("查看 →", "View →")}</Text>
+                </ActionButton>
+              </If>
+              <If when={lane() === "actionable" && !showHistory()}>
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => showHistory.set(true)}
+                >
+                  <Text style={text(12.5, 500, t().primary)}>
+                    {tr("查看历史已处理记录", "View resolved history")}
+                  </Text>
+                </ActionButton>
+              </If>
+            </View>
+          </View>
+        }
+      >
       <View style={{ flex: 1, minHeight: 0, flexDirection: wide() ? "row" : "column" }}>
         {/* Left Master List Pane — serene full-height source list with single hairline divider */}
         <View
@@ -253,42 +515,8 @@ export function Inbox(p: Props) {
             flexDirection: "column",
           }}
         >
-          {/* Clean single-row Lane Switcher — parent workspace filter lives in the macOS window toolbar */}
-          <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 10 }}>
-            <Segments
-              id="inbox-lane-tabs"
-              label={tr("收件箱分栏", "Inbox lanes")}
-              tabs
-              compact
-              selected={lane() === "actionable" ? 0 : 1}
-              testId={(i) => (i === 0 ? "inbox-tab-actionable" : "inbox-tab-activity")}
-              options={[actionableTabLabel(), activityTabLabel()]}
-              change={(i) => {
-                lane.set(i === 0 ? "actionable" : "activity");
-                lastAutoNavigatedKey = "";
-                c.inboxKey.set("");
-                c.inboxResult.set("");
-              }}
-            />
-          </View>
-
-          <View style={{ height: 1, backgroundColor: t().line }} />
-
           <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 8, paddingVertical: 8, gap: 2 }}>
-            <If
-              when={entries().length > 0}
-              else={
-                <View style={{ paddingVertical: 36, paddingHorizontal: 16, gap: 8, alignItems: "center" }}>
-                  <Icon name="inbox" size={20} color={t().muted} />
-                  <Text style={muted(13, 500)}>
-                    {lane() === "actionable"
-                      ? tr("暂无待处理项", "All caught up")
-                      : tr("暂无动态通知", "No recent activity")}
-                  </Text>
-                </View>
-              }
-            >
-              <Each of={entries()} key={(e) => e.key}>
+            <Each of={entries()} key={(e) => e.key}>
                 {(entry) => {
                   const isSel = () => selectedKey() === entry().key;
                   const head = () => entry().primary;
@@ -382,15 +610,26 @@ export function Inbox(p: Props) {
                             {rowTitle()}
                           </Text>
                           <View style={{ ...row, gap: 6, alignItems: "center", paddingTop: 1 }}>
-                            <View
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: radii.round,
-                                backgroundColor: kindAccentColor(head()),
-                              }}
-                            />
-                            <Text style={{ ...muted(11.5, 400), numberOfLines: 1 }}>
+                            <If
+                              when={head().blocking}
+                              else={
+                                <View
+                                  style={{
+                                    width: 6,
+                                    height: 6,
+                                    borderRadius: radii.round,
+                                    backgroundColor: kindAccentColor(head()),
+                                  }}
+                                />
+                              }
+                            >
+                              <RiskBadge
+                                level={attentionRiskTier(head()).level}
+                                label={attentionRiskTier(head()).label}
+                                icon={attentionRiskTier(head()).icon}
+                              />
+                            </If>
+                            <Text style={{ ...muted(11.5, 400), numberOfLines: 1, flex: 1 }}>
                               {statusNote()}
                             </Text>
                           </View>
@@ -400,7 +639,6 @@ export function Inbox(p: Props) {
                   );
                 }}
               </Each>
-            </If>
           </Scroll>
         </View>
 
@@ -528,7 +766,7 @@ export function Inbox(p: Props) {
                     </View>
                   </If>
 
-                  <If when={activeItem()}>
+                  <Each of={activeItem() ? [activeItem()!] : []} key={(it) => it.id}>
                     {(it) => (
                       <AttentionDetail
                         c={c}
@@ -537,13 +775,14 @@ export function Inbox(p: Props) {
                         onResolved={(msg) => c.inboxResult.set(msg)}
                       />
                     )}
-                  </If>
+                  </Each>
                 </View>
               );
             }}
           </If>
         </View>
       </View>
+      </If>
     </View>
   );
 }

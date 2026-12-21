@@ -8,7 +8,7 @@ import kimi from "./icons/kimi.svg";
 import opencode from "./icons/opencode.svg";
 import pi from "./icons/pi.svg";
 
-const marks = { antigravity, claude, codex, deepseek, dsh: deepseek, kimi, opencode, pi };
+const marks = { antigravity, agy: antigravity, claude, codex, deepseek, dsh: deepseek, kimi, opencode, pi };
 export type AgentMarkId = keyof typeof marks;
 
 export function AgentMark(p: { id: string; size: number; rotate?: number; opacity?: number }) {

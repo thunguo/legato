@@ -7,12 +7,19 @@ import {
   parseQuickMemoryInput,
 } from "../ui/memoryLogic.ts";
 
-test("parseQuickMemoryInput captures # <text>, /记住 <text>, /remember <text> without intercepting #file or #include", () => {
-  assert.equal(parseQuickMemoryInput("# 用 pnpm 不要用 npm"), "用 pnpm 不要用 npm");
+test("parseQuickMemoryInput captures & <text>, /记住 <text>, /remember <text> without intercepting &&, &mut, URLs, or # refs", () => {
+  assert.equal(parseQuickMemoryInput("& 用 pnpm 不要用 npm"), "用 pnpm 不要用 npm");
   assert.equal(parseQuickMemoryInput("/记住 测试命令是 cargo test -p legato-daemon"), "测试命令是 cargo test -p legato-daemon");
   assert.equal(parseQuickMemoryInput("/remember Always reply in Chinese"), "Always reply in Chinese");
-  // Must NOT intercept file refs or C directives
+  // Must NOT intercept Rust borrows, shell &&, URL query params, or `#` context references
+  assert.equal(parseQuickMemoryInput("&mut state"), null);
+  assert.equal(parseQuickMemoryInput("&str lifetime"), null);
+  assert.equal(parseQuickMemoryInput("&& cargo test"), null);
+  assert.equal(parseQuickMemoryInput("https://example.com?a=1&b=2"), null);
+  assert.equal(parseQuickMemoryInput("检查 &mut 借用"), null);
+  assert.equal(parseQuickMemoryInput("&"), null);
   assert.equal(parseQuickMemoryInput("#README.md 请帮我看这个文件"), null);
+  assert.equal(parseQuickMemoryInput("# 用 pnpm 不要用 npm"), null);
   assert.equal(parseQuickMemoryInput("#include <stdio.h>"), null);
   assert.equal(parseQuickMemoryInput("#"), null);
   assert.equal(parseQuickMemoryInput("normal message"), null);

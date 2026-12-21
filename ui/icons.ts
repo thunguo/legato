@@ -53,8 +53,16 @@ import octicon_git_pr_closed from "./icons/octicon-git-pull-request-closed.svg";
 import shield_check from "./icons/shield-check.svg";
 import paperclip from "./icons/paperclip.svg";
 import rotate_ccw from "./icons/rotate-ccw.svg";
+import minus from "./icons/minus.svg";
+import chevron_up from "./icons/chevron-up.svg";
+import book_open from "./icons/book-open.svg";
+import sparkles from "./icons/sparkles.svg";
+import plug from "./icons/plug.svg";
+import compass from "./icons/compass.svg";
+import globe from "./icons/globe.svg";
 export const icons = { deepseek, opencode, antigravity, kimi, clock_3, settings, sliders_horizontal, shrink, expand, files, workflow,
   panel_right,file_diff,archive,terminal,external_link,git_branch,octicon_git_branch,octicon_git_pr,octicon_git_merge,octicon_git_pr_closed,shield_check,paperclip,rotate_ccw,
+  minus,chevron_up,book_open,sparkles,plug,compass,globe,
   bell,timer,layers, square_pen, search, panel_left, inbox, activity, folder, folder_open, plus, laptop, settings_2, sun, moon, ellipsis, check, chevron_down, chevron_right, chevron_left, x, arrow_up, arrow_down, copy, circle_alert, arrow_right, corner_down_right, circle_help, codex, claude
 };
 export type IconName = keyof typeof icons;

@@ -320,7 +320,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             size="sm"
             testID={"compare-fuse-" + p.runId}
             disabled={busy()}
-            onPress={() => c.openComparePanel(p.runId)}
+            onPress={() => c.openComparePanel(p.runId, 2)}
           >
             {tr("智能融合", "Smart Fuse")}
           </ActionButton>
@@ -399,15 +399,20 @@ export function CompareLimboBar(p: { c: Client }) {
  */
 export function CompareDetailPanel(p: { c: Client; runId: string }) {
   const { c } = p;
-  const subTab = signal(0);
+  const subTab = signal(c.activeCompareSubTab());
   const splitMode = signal(false);
   const selectedPatchId = signal("");
   const diffCache = signal<Record<string, PatchGetDiffResult>>({});
   const selectedHunks = signal<Record<string, string[]>>({});
+  const expandedHunks = signal<Record<string, boolean>>({});
   const chefAgent = signal<string>("");
   const fusionNote = signal("");
   const busy = signal(false);
   const statusMsg = signal("");
+
+  effect(() => {
+    subTab.set(c.activeCompareSubTab());
+  });
 
   const nodes = computed(() => {
     c.flowRevision();
@@ -573,20 +578,21 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
           borderColor: t().line,
         }}
       >
-        <Segments
-          id="compare-detail-tabs"
-          label={tr("对比视图", "Compare view")}
-          tabs
-          compact
-          options={[
-            tr("候选 Diff", "Candidate Diff"),
-            tr("Hunk 混选", "Hunk Mix"),
-            tr("智能融合", "Smart Fuse"),
-          ]}
-          selected={subTab()}
-          change={subTab.set}
-        />
-        <View style={{ flex: 1 }} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Segments
+            id="compare-detail-tabs"
+            label={tr("对比视图", "Compare view")}
+            tabs
+            compact
+            options={[
+              tr("候选 Diff", "Candidate Diff"),
+              tr("Hunk 混选", "Hunk Mix"),
+              tr("智能融合", "Smart Fuse"),
+            ]}
+            selected={subTab()}
+            change={subTab.set}
+          />
+        </View>
         <If when={subTab() === 0}>
           <ActionButton
             variant="ghost"
@@ -653,6 +659,10 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                   <Each of={patches()} key={(pt) => pt.id}>
                     {(pt) => {
                       const active = () => pt().id === patch().id;
+                      const matchNode = () => nodes().find((n) => n.id === pt().node_id);
+                      const matchLease = () => leases().find((l) => l.node_id === pt().node_id);
+                      const add = () => pt().files_changed.reduce((s, f) => s + (f.additions || 0), 0);
+                      const del = () => pt().files_changed.reduce((s, f) => s + (f.deletions || 0), 0);
                       return (
                         <ActionButton
                           variant="ghost"
@@ -661,6 +671,8 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                           style={[
                             actionLayout.row,
                             {
+                              ...row,
+                              gap: 5,
                               paddingHorizontal: 9,
                               paddingVertical: 4,
                               borderRadius: radii.tag,
@@ -668,9 +680,39 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                             },
                           ]}
                         >
+                          <If when={matchNode()?.agent_id}>
+                            <AgentMark id={matchNode()!.agent_id!} size={13} />
+                          </If>
                           <Text style={active() ? text(12, 600) : muted(12, 500)}>
                             {formatCandidateTitle(pt().title)}
                           </Text>
+                          <If when={matchLease()}>
+                            {(l) => (
+                              <View
+                                style={{
+                                  width: 5,
+                                  height: 5,
+                                  borderRadius: radii.round,
+                                  backgroundColor:
+                                    l().verify_status === "passed"
+                                      ? t().success
+                                      : l().verify_status === "failed"
+                                        ? t().danger
+                                        : t().muted,
+                                }}
+                              />
+                            )}
+                          </If>
+                          <If when={add() > 0}>
+                            <Text style={{ fontFamily: "Menlo", fontSize: 10.5, fontVariant: ["tabular-nums"], color: t().success }}>
+                              +{add()}
+                            </Text>
+                          </If>
+                          <If when={del() > 0}>
+                            <Text style={{ fontFamily: "Menlo", fontSize: 10.5, fontVariant: ["tabular-nums"], color: t().danger }}>
+                              −{del()}
+                            </Text>
+                          </If>
                         </ActionButton>
                       );
                     }}
@@ -802,9 +844,13 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                               {(h) => {
                                 const checked = () =>
                                   (selectedHunks()[pt().id] ?? []).includes(h().hunk_id);
-                                const previewLines = () => (h().lines ?? []).slice(0, 10);
+                                const hunkKey = () => `${pt().id}:${h().hunk_id}`;
+                                const isExpanded = () => !!expandedHunks()[hunkKey()];
+                                const allLines = () => h().lines ?? [];
+                                const previewLines = () =>
+                                  isExpanded() ? allLines() : allLines().slice(0, 10);
                                 const hiddenCount = () =>
-                                  Math.max(0, (h().lines ?? []).length - previewLines().length);
+                                  Math.max(0, allLines().length - previewLines().length);
                                 return (
                                   <View style={{ gap: 5, paddingTop: 4 }}>
                                     <View style={{ ...row, gap: 8, alignItems: "center" }}>
@@ -880,21 +926,36 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                                             );
                                           }}
                                         </Each>
-                                        <If when={hiddenCount() > 0}>
-                                          <Text
-                                            style={{
-                                              fontFamily: "Menlo",
-                                              fontSize: 10.5,
-                                              color: t().muted,
-                                              paddingHorizontal: 8,
-                                              paddingTop: 2,
-                                            }}
+                                        <If when={hiddenCount() > 0 || (isExpanded() && allLines().length > 10)}>
+                                          <ActionButton
+                                            variant="ghost"
+                                            size="xs"
+                                            onPress={() =>
+                                              expandedHunks.update((prev) => ({
+                                                ...prev,
+                                                [hunkKey()]: !prev[hunkKey()],
+                                              }))
+                                            }
+                                            style={[
+                                              actionLayout.row,
+                                              { paddingHorizontal: 8, paddingTop: 2 },
+                                            ]}
                                           >
-                                            {tr(
-                                              `… 其余 ${hiddenCount()} 行`,
-                                              `… ${hiddenCount()} more lines`,
-                                            )}
-                                          </Text>
+                                            <Text
+                                              style={{
+                                                fontFamily: "Menlo",
+                                                fontSize: 11,
+                                                color: t().primary,
+                                              }}
+                                            >
+                                              {isExpanded()
+                                                ? tr("收起代码行", "Collapse lines")
+                                                : tr(
+                                                    `展开其余 ${hiddenCount()} 行`,
+                                                    `Show ${hiddenCount()} more lines`,
+                                                  )}
+                                            </Text>
+                                          </ActionButton>
                                         </If>
                                       </View>
                                     </If>

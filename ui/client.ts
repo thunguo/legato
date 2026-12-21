@@ -51,7 +51,7 @@ export type Model={window?:number;modalities?:string[];id:string;title:string;le
 export type Tab="overview"|"room"|"context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
-type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
+type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "memory" | "project";
 export type Scope = "personal" | "workspace";
 export type MemoryEntry = {
   id: number;
@@ -251,6 +251,7 @@ export function client() {
   const hasRequests = computed(() => badge() > 0);
   const activeRoomId = signal<string>("");
   const activeCompareRunId = signal<string>("");
+  const activeCompareSubTab = signal<number>(0);
   const activeWorkflowRunId = signal<string>("");
   const focusedWorkflowNodeKey = signal<string>("");
   const activeLivingPlan = signal<LivingPlanDraft | null>(null);
@@ -271,12 +272,13 @@ export function client() {
       .catch(() => {});
   }
 
-  function openComparePanel(runId: string) {
+  function openComparePanel(runId: string, subTab = 0) {
     if (!runId) return;
+    show("diff");
     activeCompareRunId.set(runId);
+    activeCompareSubTab.set(subTab);
     nodeChange.set(undefined);
     compareId.set(0);
-    show("diff");
   }
 
   function openWorkflowRun(runId: string, nodeKey = "") {
@@ -483,7 +485,7 @@ export function client() {
     const prev=panel()||tab()===next?trail():[],prior=prev.find(p=>p.tab===next);
     trail.set(panel()?pushTrail(prev,position(),next):prev);
     if(prior&&!event)restorePlace(prior);else visit(next);
-    if(next==="diff"&&(!prior||event)){nodeChange.set(undefined);compareId.set(0)}
+    if(next==="diff"&&(!prior||event)){nodeChange.set(undefined);compareId.set(0);activeCompareRunId.set("")}
     if(event){
       focusEvent.set(event);compareId.set(0);
       const e=next==="diff"?changes().find(a=>a.id===event):undefined;
@@ -512,7 +514,12 @@ export function client() {
     const old=views.get(id);
     closePanel();terminalWindow.set(false);modelOpen.set(false);consoleOpen.set(!!old?.dock);trail.set(old?.stack||[]);
     nodeChange.set(old?.place.change);editKey.set(old?.file||"");wf.version.set(0);wf.runId.set(0);
-    if(!old){tab.set(cwd()?"files":"flow");return}
+    activeLivingPlan.set(null);
+    if(!old){
+      activeRoomId.set("");activeCompareRunId.set("");activeWorkflowRunId.set("");focusedWorkflowNodeKey.set("");
+      tab.set(cwd()?"overview":"overview");
+      return;
+    }
     wf.select(old.flow,old.run,old.version,true);wf.selection.set(old.node);wf.intent.set(old.intent);
     wf.tab.set(old.sub==="impact"?"map":old.sub);wf.open.set(false);
     excluded.set(old.excluded);receipt.set(old.receipt);
@@ -1173,6 +1180,7 @@ export function client() {
     go("inbox");
   }
   function openSettings(section?:string) {
+    if(section==="记忆"){go("memory");return}
     settingsSection.set(section||"通用");
     settingsTarget.update(v=>({section:section||"",seq:v.seq+1}));
     go("personal");
@@ -1623,7 +1631,7 @@ export function client() {
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
     attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
     memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
-    activeRoomId,activeCompareRunId,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
+    activeRoomId,activeCompareRunId,activeCompareSubTab,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
     openOverviewPanel,openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};
 }
 export type Client = ReturnType<typeof client>;

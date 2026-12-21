@@ -2,8 +2,8 @@ use std::path::Path;
 use std::process::Command;
 
 use legato_protocol::{
-    ErrorCode, ForgeContextItem, ForgeKind, GitCommitResult, GitFileEntry, GitGenerateCommitResult,
-    GitPushResult, GitStatusSummary, GitWorktreeEntry, RpcError,
+    ErrorCode, ForgeContextItem, ForgeKind, GitCommitResult, GitDiffResult, GitFileEntry,
+    GitGenerateCommitResult, GitPushResult, GitStatusSummary, GitWorktreeEntry, RpcError,
 };
 
 use crate::execution::isolation::git_head_sha;
@@ -95,6 +95,56 @@ pub fn git_status(root: &Path) -> Result<GitStatusSummary, RpcError> {
         head_sha,
         files,
         worktrees,
+    })
+}
+
+/// Read-only unified diff for a single safe workspace file (supports staged, unstaged, and untracked).
+pub fn git_diff_file(root: &Path, path: &str, staged: bool) -> Result<GitDiffResult, RpcError> {
+    if !is_safe_workspace_rel_path(Path::new(path)) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("unsafe workspace path: {path}"),
+        ));
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["diff", "--no-color", "--no-ext-diff"]);
+    if staged {
+        cmd.arg("--cached");
+    }
+    cmd.arg("--").arg(path);
+    let out = cmd
+        .current_dir(root)
+        .output()
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+
+    let mut patch = String::from_utf8_lossy(&out.stdout).into_owned();
+    // Untracked files produce empty stdout from regular `git diff -- <path>`; synthesize a clean unified diff.
+    if patch.trim().is_empty() && !staged && root.join(path).is_file() {
+        let untracked = Command::new("git")
+            .args(["diff", "--no-color", "--no-index", "--", "/dev/null", path])
+            .current_dir(root)
+            .output()
+            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+        let candidate = String::from_utf8_lossy(&untracked.stdout).into_owned();
+        if !candidate.trim().is_empty() {
+            patch = candidate;
+        }
+    }
+
+    const MAX_DIFF_BYTES: usize = 256 * 1024;
+    if patch.len() > MAX_DIFF_BYTES {
+        let mut end = MAX_DIFF_BYTES;
+        while end > 0 && !patch.is_char_boundary(end) {
+            end -= 1;
+        }
+        patch.truncate(end);
+        patch.push_str("\n... (diff truncated at 256 KiB)\n");
+    }
+
+    Ok(GitDiffResult {
+        path: path.to_owned(),
+        staged,
+        patch,
     })
 }
 

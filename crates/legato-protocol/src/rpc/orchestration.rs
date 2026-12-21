@@ -180,6 +180,8 @@ pub struct SetupPtyStartParams {
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,

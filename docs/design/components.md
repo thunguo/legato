@@ -43,8 +43,10 @@
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
 | [Score](../../ui/agentScore.tsx#L17) | — | Canvas、brandPalette | 独立 · 音乐五线谱连音线与品牌渐变 |
-| [Levels](../../ui/agentScore.tsx#L92) | — | Canvas | 主界面、Gallery |
-| [StatusMark](../../ui/agentScore.tsx#L111) | — | Canvas、Levels | 主界面、Gallery |
+| [MiniLevels](../../ui/agentScore.tsx#L92) | — | Canvas | 主界面、Fleet 侧栏实时动态音量脉冲 |
+| [LegatoSlur](../../ui/agentScore.tsx#L112) | — | Canvas、brandPalette | 跨执行者接力回执专属音乐连音弧 |
+| [Levels](../../ui/agentScore.tsx#L144) | — | MiniLevels | 主界面、Gallery |
+| [StatusMark](../../ui/agentScore.tsx#L150) | — | Canvas、Levels | 主界面、Gallery |
 
 ## [ui/assessment.tsx](../../ui/assessment.tsx)
 
@@ -274,6 +276,15 @@
 | [MoveNode](../../ui/graphCanvas.tsx#L32) | — | NodeFace | 路径 |
 | [GraphCanvas](../../ui/graphCanvas.tsx#L56) | Button | MoveNode、IconButton、Button、Canvas | 路径 |
 
+## [ui/graphCanvasV2.tsx](../../ui/graphCanvasV2.tsx)
+
+v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排、失败自愈虚线环路、YAML 双向同步与节点产物续跑
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [CanvasNodeCard](../../ui/graphCanvasV2.tsx#L140) | — | AgentMark、MiniLevels、Icon | 主界面 |
+| [GraphCanvasV2](../../ui/graphCanvasV2.tsx#L252) | Button、Input、Select | CanvasNodeCard、MetricPill、AgentMark、Icon、IconButton、Canvas、TextView、LivingPlanSourcePanel、WorkflowStepPanel | 主界面 |
+
 ## [ui/harnessCallout.tsx](../../ui/harnessCallout.tsx)
 
 紧凑窗口、配置入口、关闭与减少动态效果
@@ -288,10 +299,9 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Help](../../ui/hub.tsx#L15) | — | 主题排版与布局 | 主界面 |
-| [Agents](../../ui/hub.tsx#L17) | — | AgentList、AgentChecks | 主界面 |
-| [AgentList](../../ui/hub.tsx#L25) | — | PageHeading、Quiet、FormEntry、Help、Button、QuietButton、AgentRow | 主界面 |
-| [HubSection](../../ui/hub.tsx#L54) | — | Agents | 设置页 · 本机执行者管理 |
+| [Agents](../../ui/hub.tsx#L12) | — | AgentList、AgentChecks | 主界面 |
+| [AgentList](../../ui/hub.tsx#L20) | — | PageHeading、Quiet、AgentRow | 主界面 |
+| [HubSection](../../ui/hub.tsx#L34) | — | Agents | 设置页 · 本机执行者管理 |
 
 ## [ui/imageViewer.tsx](../../ui/imageViewer.tsx)
 
@@ -339,7 +349,7 @@
 
 ## [ui/memoryCapture.tsx](../../ui/memoryCapture.tsx)
 
-工作流内随手记（`# ` / `/记住` / 选中即记）、每轮「用到 N 条记忆」标签与本轮排除、执行者提议条与冲突替换提示
+工作流内随手记（`& ` / `/记住` / 选中即记）、每轮「用到 N 条记忆」标签与本轮排除、执行者提议条与冲突替换提示
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
@@ -407,7 +417,7 @@
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
 | [Outline](../../ui/outline.tsx#L9) | Button | Icon | 路径 |
-| [OutlinePanel](../../ui/outline.tsx#L17) | Input、Button | Icon、List | 独立 · 大纲筛选、键盘定位与退出 |
+| [OutlinePanel](../../ui/outline.tsx#L27) | Dialog、DialogContent、Input、Button | Icon、List | 独立 · 大纲筛选、焦点陷阱、键盘定位与退出 |
 
 ## [ui/panel.tsx](../../ui/panel.tsx)
 
@@ -417,7 +427,7 @@
 |---|---|---|---|
 | [Changes](../../ui/panel.tsx#L26) | Button、Checkbox | Empty、IconButton、Button、DiffView | 独立 · 按文件选择修改并送审 |
 | [Log](../../ui/panel.tsx#L73) | — | Button、ExecutionLog | 路径 |
-| [Contents](../../ui/panel.tsx#L84) | Button | Icon、NavigationMenu、IconButton、FlowPanel、Inspector、Results、Changes、ComparisonPanel、Empty、Button、Log、Files、Git、DiffView | 路径、主界面 |
+| [Contents](../../ui/panel.tsx#L118) | Button | Icon、NavigationMenu、IconButton、SessionOverviewPanel、DiscussionRoomPanel、LivingPlanSourcePanel、WorkflowStepPanel、Inspector、Results、Changes、ComparisonPanel、CompareDetailPanel、Empty、Button、Log、Files、Git、DiffView | 路径、主界面 |
 | [Panel](../../ui/panel.tsx#L135) | — | Contents、Window | 路径、主界面 |
 
 ## [ui/patterns.tsx](../../ui/patterns.tsx)
@@ -487,7 +497,7 @@
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
 | [Git](../../ui/repository.tsx#L16) | — | Selector、Repository | 独立 · 多个项目间切换仓库 |
-| [Repository](../../ui/repository.tsx#L25) | Button、Input | IconButton、Button、Note、Forge、Icon、Option、Selector、DiffView | 独立 · 暂存、提交与分支操作的确认 |
+| [Repository](../../ui/repository.tsx#L25) | Button、Input、Spinner | IconButton、Button、Note、Icon、Option、Selector、DiffView、InsetGroup、MetricPill | 独立 · 实时内联 Diff 预览、一键全暂存、结构化 Worktree 列表与提交推送确认 |
 
 ## [ui/requests.tsx](../../ui/requests.tsx)
 
@@ -534,7 +544,7 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [SearchPanel](../../ui/searchPanel.tsx#L41) | Input、Button | Icon、IconButton、Selector、Button、Result | 主界面、Gallery |
+| [SearchPanel](../../ui/searchPanel.tsx#L41) | Input、Button、Kbd | Icon、IconButton、Selector、Button、AgentMark、Result | 主界面、Gallery · 品牌执行者图标、Kbd 键帽与作用域筛选 |
 | [SearchPanel.Result](../../ui/searchPanel.tsx#L85) | — | Hint、Icon | 主界面、Gallery |
 
 ## [ui/seats.tsx](../../ui/seats.tsx)
@@ -560,12 +570,13 @@
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
 | [Option](../../ui/settings.tsx#L38) | Switch | 主题排版与布局 | 路径、主界面 |
-| [Appearance](../../ui/settings.tsx#L49) | Button | Icon、NavigationMenu | 路径、主界面 |
-| [General](../../ui/settings.tsx#L70) | — | PageHeading、Appearance、Option | 路径、主界面 |
-| [Shortcuts](../../ui/settings.tsx#L138) | Kbd | PageHeading | 路径 |
-| [StoragePanel](../../ui/settings.tsx#L151) | — | Button | 独立 · 计算占用、刷新与二次确认 |
-| [About](../../ui/settings.tsx#L180) | — | PageHeading | 路径 |
-| [Settings](../../ui/settings.tsx#L200) | Input、Button | Icon、IconButton、General、HubSection、ProvidersPanel、CapabilitiesPanel、AutoRoutingPanel、Spaces、StoragePanel、Shortcuts、About | 路径、主界面 |
+| [ThemePreviewCanvas](../../ui/settings.tsx#L301) | — | Canvas 高保真微缩窗口主题预览（斜切系统双态/浅色/深色） | 路径、主界面 |
+| [LayoutPreviewCanvas](../../ui/settings.tsx#L337) | — | Canvas 高保真微缩工作台布局预览（工程三栏+终端+画布 / 专注宽屏） | 路径、主界面 |
+| [Appearance](../../ui/settings.tsx#L350) | Button | ThemePreviewCanvas、SectionEyebrow | 路径、主界面 |
+| [General](../../ui/settings.tsx#L384) | Button、Switch | PageHeading、Appearance、LayoutPreviewCanvas、InsetGroup、SectionEyebrow、Option | 路径、主界面 |
+| [Shortcuts](../../ui/settings.tsx#L140) | Kbd | PageHeading | 路径 |
+| [About](../../ui/settings.tsx#L152) | — | PageHeading | 路径 |
+| [Settings](../../ui/settings.tsx#L172) | — | General、HubSection、ProvidersPanel、CapabilitiesPanel、AutoRoutingPanel、Shortcuts、About | 路径、主界面 · 单侧栏切入模式（导航集成至 Sidebar） |
 
 ## [ui/suggestions.tsx](../../ui/suggestions.tsx)
 
@@ -587,6 +598,11 @@
 | [CapacityRing](../../ui/surfaces.tsx#L98) | — | Canvas | 路径、主界面、Gallery |
 | [StateLine](../../ui/surfaces.tsx#L114) | Spinner | Icon | 路径、Gallery |
 | [PageHeading](../../ui/surfaces.tsx#L128) | — | Icon | 路径、主界面、Gallery |
+| [SectionEyebrow](../../ui/surfaces.tsx#L139) | — | — | 全站统一 11px 眉标原语 |
+| [InsetGroup](../../ui/surfaces.tsx#L147) | — | SectionEyebrow | macOS 27 Golden Gate 极细线分组表面 |
+| [MetricPill](../../ui/surfaces.tsx#L160) | — | — | 等宽数字状态与指标微胶囊 |
+| [RiskBadge](../../ui/surfaces.tsx#L173) | — | Icon | 收件箱四级风险影响指示灯 |
+| [TokenBudgetBar](../../ui/surfaces.tsx#L185) | — | — | 规则与记忆上下文 Token 预算进度条 |
 
 ## [ui/team.tsx](../../ui/team.tsx)
 
@@ -609,9 +625,9 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Dock](../../ui/terminal.tsx#L18) | — | ProjectConsole、Window | 路径、主界面 |
-| [ProjectConsole](../../ui/terminal.tsx#L30) | Button | Icon、IconButton、CloseMenu、Button、Console | 路径 |
-| [Console](../../ui/terminal.tsx#L88) | Textarea、Input、Button | Button、Terminal | 路径 |
+| [Dock](../../ui/terminal.tsx#L38) | — | ProjectConsole、Window | 路径、主界面 |
+| [ProjectConsole](../../ui/terminal.tsx#L61) | Button | Icon、IconButton、Button、ShellPtyPane | 路径 |
+| [ShellPtyPane](../../ui/terminal.tsx#L254) | Badge | Icon、Button、Terminal | 路径 |
 
 ## [ui/turnActions.tsx](../../ui/turnActions.tsx)
 
@@ -689,7 +705,8 @@
 |---|---|---|---|
 | [LivingPlanCard](../../ui/livingPlan.tsx#L72) | Button、Input | AgentMark、Icon、IconButton | D10 会话流内活计划卡：原地编辑步骤名、新增/移除步骤、换执行者、一步确认开跑与画布展开 |
 | [WorkflowCompactProgress](../../ui/livingPlan.tsx#L204) | Button、Spinner | Icon | 主会话内工作流折叠进度条与单步下钻入口 |
-| [WorkflowStepPanel](../../ui/livingPlan.tsx#L287) | Badge、Button | Empty、Icon | 右侧工作流步骤产物（NodeArtifact）下钻与一键断点续跑 |
+| [WorkflowStepPanel](../../ui/livingPlan.tsx#L514) | Button | Empty、Icon、TextView | 右侧工作流步骤产物（NodeArtifact）下钻与一键断点续跑 |
+| [LivingPlanSourcePanel](../../ui/livingPlan.tsx#L868) | Button、Textarea | AgentMark、Icon、IconButton | 4A 活计划可视化拓扑与双向同步 YAML 源码编辑器 |
 
 ## [ui/workspaceDock.tsx](../../ui/workspaceDock.tsx)
 

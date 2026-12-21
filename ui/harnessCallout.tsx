@@ -1,6 +1,7 @@
 import { Button, Card } from "nsh-longbridge";
 import { Text, View, cleanup, computed, createAnimatedValue, reduceMotion, signal, type MouseEvent, type TimingConfig } from "nsh";
 import { center, column, Icon, row, text, theme } from "./common";
+import { tr } from "./i18n/index.ts";
 import { AgentMark, type AgentMarkId } from "./agentMark";
 
 // Positions and diameters are relative to the illustration, independent of installed tools.
@@ -50,16 +51,16 @@ export function HarnessCallout(p: { width: number; open: () => void; dismiss: ()
   }
 
   return <Card style={{...column,marginTop:calloutGap,height:height(),padding:0,gap:0}}>
-    <Button variant="ghost" testID="harness-callout" accessibilityLabel="接入常用 AI" onPress={p.open}
+    <Button variant="ghost" testID="harness-callout" accessibilityLabel={tr("连接你的第一个执行者","Connect your first agent")} onPress={p.open}
       onMouseEnter={e => { hover.set(true); move(e) }} onMouseMove={move} onMouseLeave={leave}
       style={{
         flex: 1, flexDirection:"column",height:"auto", cursor: "pointer", justifyContent: "center",
         alignItems: compact() ? "center" : "flex-start", paddingLeft: compact() ? 0 : 24, paddingTop: compact() ? 86 : 0, gap: 11
       }}
       activeStyle={{ opacity: .75 }}>
-      <Text style={text(20, 600)}>一段对话，<Text style={{ color: theme().primary }}>多种视角</Text></Text>
+      <Text style={text(20, 600)}>{tr("一段对话，","One thread, ")}<Text style={{ color: theme().primary }}>{tr("多种视角","many perspectives")}</Text></Text>
       <View style={{ ...row, gap: 6 }}>
-        <Text testID="harness-callout-link" style={text(14, 450, entryColor())}>配置可用 Harness</Text>
+        <Text testID="harness-callout-link" style={text(14, 450, entryColor())}>{tr("连接你的第一个执行者","Connect your first agent")}</Text>
         <View style={{ transform: [{ translateX: hover() && !reduceMotion() ? 2 : 0 }], transitionProperty: "transform", transitionDuration: 160 }}>
           <Icon name="arrow_right" size={15} color={entryColor()} />
         </View>
@@ -84,7 +85,7 @@ export function HarnessCallout(p: { width: number; open: () => void; dismiss: ()
         }}</Each>
       </View>
     </Button>
-    <Button variant="ghost" iconOnly testID="dismiss-harness-callout" accessibilityLabel="关闭引导" onPress={p.dismiss}
+    <Button variant="ghost" iconOnly testID="dismiss-harness-callout" accessibilityLabel={tr("关闭引导","Dismiss")} onPress={p.dismiss}
       style={{ position:"absolute",right:8,top:8 }}>
       <Icon name="x" size={15}/>
     </Button>

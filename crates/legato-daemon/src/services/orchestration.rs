@@ -520,15 +520,20 @@ impl OrchestrationService {
         &self,
         params: SetupPtyStartParams,
     ) -> Result<SetupPtyStartResult, RpcError> {
-        let command = match params.command.filter(|s| !s.trim().is_empty()) {
-            Some(c) => c,
-            None => self
-                .agents
-                .setup_command(&params.agent_id, SetupAction::Login)?,
+        let command = if params.agent_id == "shell" {
+            params.command.unwrap_or_default()
+        } else {
+            match params.command.filter(|s| !s.trim().is_empty()) {
+                Some(c) => c,
+                None => self
+                    .agents
+                    .setup_command(&params.agent_id, SetupAction::Login)?,
+            }
         };
         self.setup_pty.start(
             params.agent_id,
             command,
+            params.cwd,
             params.cols.unwrap_or(96),
             params.rows.unwrap_or(24),
             Arc::clone(&self.agents),

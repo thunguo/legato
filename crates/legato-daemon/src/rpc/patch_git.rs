@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use legato_protocol::{
-    ErrorCode, GitCommitParams, GitFetchForgeParams, GitGenerateCommitParams, GitPushParams,
-    GitStageParams, GitStatusParams, PatchApplyHunksParams, PatchApplyParams, PatchCommentParams,
-    PatchDispatchFixParams, PatchGetDiffParams, PatchRevertParams, PatchVerifyParams, RpcError,
+    ErrorCode, GitCommitParams, GitDiffParams, GitFetchForgeParams, GitGenerateCommitParams,
+    GitPushParams, GitStageParams, GitStatusParams, PatchApplyHunksParams, PatchApplyParams,
+    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams, PatchRevertParams,
+    PatchVerifyParams, RpcError,
 };
 use serde_json::Value;
 
@@ -51,6 +52,10 @@ pub(super) async fn handle(
         "git.status" => {
             let p: GitStatusParams = decode_params(params)?;
             encode_result(state.workspace_service.git_status(p).await?)
+        }
+        "git.diff" => {
+            let p: GitDiffParams = decode_params(params)?;
+            encode_result(state.workspace_service.git_diff(p).await?)
         }
         "git.stage" => {
             let p: GitStageParams = decode_params(params)?;

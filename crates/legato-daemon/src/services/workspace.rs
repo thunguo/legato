@@ -3,20 +3,21 @@ use std::sync::Arc;
 
 use legato_db::Store;
 use legato_protocol::{
-    ErrorCode, ForgeContextItem, GitCommitParams, GitCommitResult, GitFetchForgeParams,
-    GitGenerateCommitParams, GitGenerateCommitResult, GitPushParams, GitPushResult, GitStageParams,
-    GitStatusParams, GitStatusSummary, IsolationMode, Project, ProjectCreateParams, RpcError,
-    RunShape, RunStartParams, RunStartResult, SnapshotListResult, SnapshotRestoreResult,
-    TerminalBlock, TerminalListResult, TerminalRunParams, TerminalTroubleshootParams, Workspace,
-    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
-    WorkspaceOpenExternalParams, WorkspaceOpenExternalResult, WorkspaceReadFileParams,
-    WorkspaceReadFileResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+    ErrorCode, ForgeContextItem, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
+    GitFetchForgeParams, GitGenerateCommitParams, GitGenerateCommitResult, GitPushParams,
+    GitPushResult, GitStageParams, GitStatusParams, GitStatusSummary, IsolationMode, Project,
+    ProjectCreateParams, RpcError, RunShape, RunStartParams, RunStartResult, SnapshotListResult,
+    SnapshotRestoreResult, TerminalBlock, TerminalListResult, TerminalRunParams,
+    TerminalTroubleshootParams, Workspace, WorkspaceCreateParams, WorkspaceListFilesParams,
+    WorkspaceListFilesResult, WorkspaceListResult, WorkspaceOpenExternalParams,
+    WorkspaceOpenExternalResult, WorkspaceReadFileParams, WorkspaceReadFileResult,
+    WorkspaceWriteFileParams, WorkspaceWriteFileResult,
 };
 
 use crate::execution::engine::RunEngine;
 use crate::execution::git_ops::{
-    git_commit, git_fetch_forge_context, git_generate_commit_message, git_push, git_stage_paths,
-    git_status,
+    git_commit, git_diff_file, git_fetch_forge_context, git_generate_commit_message, git_push,
+    git_stage_paths, git_status,
 };
 use crate::execution::isolation::{
     open_in_external_editor, read_safe_workspace_file, restore_snapshot, write_safe_workspace_file,
@@ -224,6 +225,15 @@ impl WorkspaceService {
     pub async fn git_status(&self, params: GitStatusParams) -> Result<GitStatusSummary, RpcError> {
         let root = self.workspace_root(&params.workspace_id).await?;
         tokio::task::spawn_blocking(move || git_status(&root))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn git_diff(&self, params: GitDiffParams) -> Result<GitDiffResult, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let path = params.path;
+        let staged = params.staged;
+        tokio::task::spawn_blocking(move || git_diff_file(&root, &path, staged))
             .await
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
     }

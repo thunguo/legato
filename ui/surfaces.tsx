@@ -129,8 +129,78 @@ export function PageHeading(p:{title:string;subtitle?:string;icon?:string}){
   return <View style={{gap:5,flexShrink:1}}>
     <View style={{...row,gap:9}}>
       <If when={p.icon}><Icon name={p.icon!} size={19}/></If>
-      <Text style={{...text(21,610),letterSpacing:-.4,flexShrink:1}}>{p.title}</Text>
+      <Text style={{...text(22,600),letterSpacing:-.4,flexShrink:1}}>{p.title}</Text>
     </View>
     <If when={p.subtitle}><Text style={{...muted(13),lineHeight:20}}>{p.subtitle}</Text></If>
+  </View>;
+}
+
+/** Uppercase / tracked section eyebrow label adhering to the 6-step optical type ramp. */
+export function SectionEyebrow(p:{label?:string;title?:string;right?:JSX.Element|string}){
+  return <View style={{...row,gap:8,alignItems:"center",marginBottom:6}}>
+    <Text style={{...muted(11,600),letterSpacing:.3,flex:1}}>{p.label??p.title??""}</Text>
+    <If when={p.right}>
+      {typeof p.right==="string"?<Text style={muted(11,500)}>{p.right}</Text>:p.right!}
+    </If>
+  </View>;
+}
+
+/** macOS 27 Golden Gate grouped inset surface with crisp moonlight hairline and zero nested cages. */
+export function InsetGroup(p:{title?:string;right?:JSX.Element|string;padding?:number;gap?:number;children:JSX.Element}){
+  return <View style={{gap:0}}>
+    <If when={p.title}><SectionEyebrow label={p.title!} right={p.right}/></If>
+    <View style={{
+      borderRadius:radii.sheet,borderWidth:1,borderColor:t().line,
+      backgroundColor:t().raised,overflow:"hidden",
+      padding:p.padding??0,gap:p.gap??0
+    }}>
+      {p.children}
+    </View>
+  </View>;
+}
+
+/** Compact tabular-nums pill for metrics (+48 −12, 200K, 42ms, Official, etc.). */
+export function MetricPill(p:{label:string;icon?:string;tone?:"neutral"|"primary"|"success"|"warning"|"danger";mono?:boolean;monoFont?:boolean}){
+  const color=()=>p.tone==="primary"?t().primary:p.tone==="success"?t().success:p.tone==="warning"?t().warning:p.tone==="danger"?t().danger:t().muted;
+  const bg=()=>p.tone==="primary"?t().primarySubtle:p.tone==="success"?t().successSubtle:p.tone==="warning"?t().warningSubtle:p.tone==="danger"?t().dangerSubtle:t().fill;
+  const useMono=()=>!!(p.mono||p.monoFont);
+  return <View style={{...row,gap:4,paddingHorizontal:6,paddingVertical:2,borderRadius:radii.tag,backgroundColor:bg(),flexShrink:0}}>
+    <If when={p.icon}><Icon name={p.icon!} size={11} color={color()}/></If>
+    <Text style={{
+      ...(useMono()?{fontFamily:"Menlo",fontSize:11}:{fontSize:11}),
+      fontWeight:560,fontVariant:["tabular-nums"],color:color(),lineHeight:14
+    }}>{p.label}</Text>
+  </View>;
+}
+
+export type RiskTier="safe"|"info"|"write"|"high";
+export type RiskLevel=RiskTier;
+/** Four-level Commander Inbox risk badge enabling 0.4s triage without reading raw JSON. */
+export function RiskBadge(p:{tier?:RiskTier;level?:RiskTier;label:string;icon?:string}){
+  const tier=()=>p.tier??p.level??"info";
+  const color=()=>tier()==="safe"?t().success:tier()==="info"?t().primary:tier()==="write"?t().warning:t().danger;
+  const bg=()=>tier()==="safe"?t().successSubtle:tier()==="info"?t().primarySubtle:tier()==="write"?t().warningSubtle:t().dangerSubtle;
+  const icon=()=>p.icon||(tier()==="safe"?"shield_check":tier()==="info"?"circle_help":tier()==="write"?"file_diff":"circle_alert");
+  return <View style={{...row,gap:4,paddingHorizontal:7,paddingVertical:2.5,borderRadius:radii.round,backgroundColor:bg(),flexShrink:0}}>
+    <Icon name={icon()} size={11} color={color()}/>
+    <Text style={{fontSize:11,fontWeight:580,color:color(),lineHeight:14}}>{p.label}</Text>
+  </View>;
+}
+
+/** Crisp hairline Token Budget Bar for Rules & Memory context transparency. */
+export function TokenBudgetBar(p:{used:number;limit:number;label:string;meta?:string;detail?:string}){
+  const ratio=()=>p.limit>0?Math.min(1,Math.max(0,p.used/p.limit)):0;
+  const barColor=()=>ratio()>0.9?t().danger:ratio()>0.7?t().warning:t().primary;
+  const metaText=()=>p.meta??p.detail;
+  return <View style={{gap:6}}>
+    <View style={{...row,gap:8,alignItems:"center"}}>
+      <Text style={{...text(12,540,t().ink),flex:1}}>{p.label}</Text>
+      <If when={metaText()}>
+        <Text style={{fontFamily:"Menlo",fontSize:11,fontVariant:["tabular-nums"],color:t().muted}}>{metaText()!}</Text>
+      </If>
+    </View>
+    <View style={{height:4,borderRadius:radii.round,backgroundColor:t().fill,overflow:"hidden"}}>
+      <View style={{height:4,borderRadius:radii.round,backgroundColor:barColor(),width:`${Math.max(ratio()>0?3:0,Math.round(ratio()*100))}%`}}/>
+    </View>
   </View>;
 }

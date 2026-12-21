@@ -1,16 +1,16 @@
 import type { MemoryItem, MemoryKind, MemoryScope } from "./generated/protocol.ts";
 
 /**
- * Parse composer quick-remember syntax (§5.1.1):
- * - `# <text>` (requires whitespace after `#` so `#file` and `#include` are never intercepted)
+ * Parse composer quick-remember syntax:
+ * - `& <text>` at start of input (requires whitespace after a single `&` so `&&`, `&mut`, `&str`, and URL query params are never intercepted)
  * - `/记住 <text>` or `/remember <text>`
  */
 export function parseQuickMemoryInput(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const hashMatch = /^#\s+([\s\S]+)$/.exec(trimmed);
-  if (hashMatch) {
-    const body = hashMatch[1].trim();
+  const ampMatch = /^&\s+([\s\S]+)$/.exec(trimmed);
+  if (ampMatch) {
+    const body = ampMatch[1].trim();
     return body.length > 0 ? body : null;
   }
   const slashMatch = /^\/(?:记住|remember)\s+([\s\S]+)$/i.exec(trimmed);

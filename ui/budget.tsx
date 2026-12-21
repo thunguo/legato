@@ -3,6 +3,7 @@ import { Button as ActionButton, Progress, Card } from "nsh-longbridge";
 import {CapacityRing,WhisperTip} from "./surfaces";
 import { Text, View, computed } from "nsh";
 import {type Client,nameOf,letter} from "./client";
+import {tr} from "./i18n/index.ts";
 import {modelFor} from "./workbench";
 import { text, muted, theme as t, row, center } from "./common";
 
@@ -41,27 +42,31 @@ function readings(c:Client){
 export function ContextButton(p:{c:Client}){
  const {c}=p,rows=readings(c);
  const high=computed(()=>rows().reduce((a,b)=>b.total/b.fallbackLimit>a.total/a.fallbackLimit?b:a,rows()[0]));
+ const total=()=>high()?.total||0;
  const pct=()=>high()?high()!.displayPercent:0;
+ const visible=()=>total()>0||c.inspectVisible()||c.materials().length>0;
  const over=()=>!!high()?.limit&&high()!.total>high()!.limit;
  const warn=()=>!!high()?.limit&&high()!.percent>=85;
  const showText=()=>c.chatWidth()>=480;
  const badge=()=>pct()+"%";
- const tipTitle=()=>"本轮上下文 · "+pct()+"%";
+ const tipTitle=()=>tr("本轮上下文 · ","Context · ")+pct()+"%";
  const tipDetail=()=>high()
-   ?("约 "+compactTokens(high()!.total)+" / "+compactTokens(high()!.fallbackLimit)+" tokens"+(high()!.limit?"":"（估算）")+" · ⌘⇧I")
-   :"⌘⇧I";
+   ?(tr("约 ","~")+compactTokens(high()!.total)+" / "+compactTokens(high()!.fallbackLimit)+" tokens"+(high()!.limit?"":tr("（估算）"," (est.)")))
+   :tr("点击查看上下文构成","Click to inspect context breakdown");
  const fg=()=>over()?t().danger:warn()?t().warning:c.inspectVisible()?t().primary:t().muted;
  const bg=()=>over()?t().danger+"16":warn()?t().warning+"16":c.inspectVisible()?t().faint:"transparent";
- return <WhisperTip title={tipTitle()} detail={tipDetail()} align="end" offset={10}>
-   <ActionButton variant="ghost" size="sm" testID="context" accessibilityLabel={tipTitle()} onPress={c.inspector}
-        style={[actionLayout.square, {...row,...center,minHeight:0,gap:6,height:28,paddingHorizontal:showText()?7:6,paddingVertical:0,borderRadius:radii.button,backgroundColor:bg()}]}
-        hoverStyle={{backgroundColor:over()?t().danger+"22":warn()?t().warning+"22":t().hover}}>
-     <CapacityRing total={high()?.total||0} limit={high()?.fallbackLimit||200000} unknown={false} highlight={c.inspectVisible()}/>
-     <If when={showText()}>
-       <Text style={{...text(11.5,over()||warn()||c.inspectVisible()?540:450,fg()),lineHeight:14,fontVariant:["tabular-nums"]}}>{badge()}</Text>
-     </If>
-   </ActionButton>
- </WhisperTip>;
+ return <If when={visible()}>
+   <WhisperTip title={tipTitle()} detail={tipDetail()} align="end" offset={10}>
+     <ActionButton variant="ghost" size="sm" testID="context" accessibilityLabel={tipTitle()} onPress={c.inspector}
+          style={[actionLayout.square, {...row,...center,minHeight:0,gap:6,height:28,paddingHorizontal:showText()?7:6,paddingVertical:0,borderRadius:radii.button,backgroundColor:bg()}]}
+          hoverStyle={{backgroundColor:over()?t().danger+"22":warn()?t().warning+"22":t().hover}}>
+       <CapacityRing total={total()} limit={high()?.fallbackLimit||200000} unknown={false} highlight={c.inspectVisible()}/>
+       <If when={showText()}>
+         <Text style={{...text(11.5,over()||warn()||c.inspectVisible()?540:450,fg()),lineHeight:14,fontVariant:["tabular-nums"]}}>{badge()}</Text>
+       </If>
+     </ActionButton>
+   </WhisperTip>
+ </If>;
 }
 export function Budget(p:{c:Client}){
  const {c}=p,rows=readings(c);

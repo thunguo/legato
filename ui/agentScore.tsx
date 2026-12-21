@@ -89,21 +89,64 @@ export function Score(p: { id: string }) {
   }} />;
 }
 
-function Levels() {
+export function MiniLevels(p?: { color?: string; active?: boolean }) {
   const beat = clock(950);
-  return <Canvas style={{ width: 12, height: 16 }} draw={g => {
-    g.strokeStyle = t().primary;
-    g.lineWidth = 2;
+  return <Canvas style={{ width: 12, height: 14, flexShrink: 0 }} draw={g => {
+    g.strokeStyle = p?.color ?? t().primary;
+    g.lineWidth = 1.85;
     g.lineCap = "round";
     for (let i = 0; i < 3; i++) {
-      const amp = [1.5, 4.8, 2.3, 1.5].map((_, j) => [1.5, 4.8, 2.3][(i + j) % 3]);
-      const y = (d: number) => beat.interpolate({ inputRange: [0, .33, .66, 1], outputRange: amp.map(x => 8 + d * x) });
+      const amp = [1.4, 4.4, 2.2, 1.4].map((_, j) => [1.4, 4.4, 2.2][(i + j) % 3]);
+      const y = (d: number) => p?.active === false ? 7 + d * 1.6 : beat.interpolate({ inputRange: [0, .33, .66, 1], outputRange: amp.map(x => 7 + d * x) });
       g.beginPath();
       g.moveTo(i * 4 + 2, y(-1));
       g.lineTo(i * 4 + 2, y(1));
       g.stroke();
     }
   }} />;
+}
+
+/**
+ * Signature Legato musical slur (<Canvas>) connecting two Harness instruments
+ * during cross-agent Handoff / Failover transitions (Decision 4A).
+ */
+export function LegatoSlur(p: { fromId: string; toId: string; width?: number; height?: number }) {
+  const w = () => p.width ?? 44;
+  const h = () => p.height ?? 16;
+  return <Canvas style={{ width: w(), height: h(), flexShrink: 0 }} draw={(g, { width, height }) => {
+    const [lead] = agentScoreColors(p.fromId, dark());
+    const [tail] = agentScoreColors(p.toId, dark());
+    const grad = g.createLinearGradient(0, 0, width, 0);
+    grad.addColorStop(0, lead);
+    grad.addColorStop(1, tail);
+    g.strokeStyle = grad;
+    g.fillStyle = grad;
+    g.lineWidth = 1.65;
+    g.lineCap = "round";
+    // Upper musical legato slur arc
+    const pad = 4;
+    const midY = height * 0.68;
+    const peakY = height * 0.16;
+    g.beginPath();
+    g.moveTo(pad, midY);
+    g.bezierCurveTo(width * 0.3, peakY, width * 0.7, peakY, width - pad - 2, midY);
+    g.stroke();
+    // Subtle directional arrowhead at destination note
+    const ex = width - pad;
+    g.beginPath();
+    g.moveTo(ex - 4.5, midY - 3.5);
+    g.lineTo(ex, midY);
+    g.lineTo(ex - 4.5, midY + 2.8);
+    g.stroke();
+    // Tiny origin note head
+    g.beginPath();
+    g.ellipse(pad, midY, 2.1, 1.5, -0.35, 0, Math.PI * 2);
+    g.fill();
+  }} />;
+}
+
+function Levels() {
+  return <MiniLevels />;
 }
 
 // Paired notes are reserved for an established connection. Different contours

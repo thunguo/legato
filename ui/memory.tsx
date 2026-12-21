@@ -16,7 +16,7 @@ import { actionLayout, radii } from "./design";
 import { QuietButton as Link } from "./formControls";
 import { Quiet } from "./agentChecks";
 import { DecisionPanel } from "./mission";
-import { PageHeading, WhisperTip, reveal } from "./surfaces";
+import { MetricPill, PageHeading, TokenBudgetBar, WhisperTip, reveal } from "./surfaces";
 import { Budget } from "./budget";
 import { Settings } from "./settings";
 import { ReviewSettings } from "./review";
@@ -490,12 +490,6 @@ function MemoryRow(p: {
     }
     const src = sourceCaption(p.item);
     if (src) parts.push(src);
-    if (p.item.category === "orchestration_pref") {
-      parts.push(tr("编排习惯", "Orchestration habit"));
-    }
-    if (p.item.freshness_state === "stale_suspect") {
-      parts.push(tr("代码锚点变更 · 建议复核", "Code anchor changed · review"));
-    }
     parts.push(formatRelativeTime(p.item.last_used_at));
     return parts.join(" · ");
   });
@@ -570,16 +564,25 @@ function MemoryRow(p: {
         <View style={{ paddingTop: 6 }}>
           <MemoryKindDot kind={p.item.kind} />
         </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text
-            style={{
-              ...text(13.5, 480, t().ink),
-              lineHeight: 20,
-              numberOfLines: 2,
-            }}
-          >
-            {p.item.content_md}
-          </Text>
+        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+          <View style={{ ...row, gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <Text
+              style={{
+                ...text(13.5, 480, t().ink),
+                lineHeight: 20,
+                numberOfLines: 2,
+                flexShrink: 1,
+              }}
+            >
+              {p.item.content_md}
+            </Text>
+            <If when={p.item.category === "orchestration_pref"}>
+              <MetricPill label={tr("编排习惯", "Orchestration Habit")} tone="primary" />
+            </If>
+            <If when={p.item.freshness_state === "stale_suspect"}>
+              <MetricPill label={tr("锚点变更", "Anchor Changed")} tone="warning" />
+            </If>
+          </View>
           <Text style={{ ...muted(11.5), numberOfLines: 1 }}>{metaLine()}</Text>
         </View>
       </ActionButton>
@@ -590,6 +593,7 @@ function MemoryRow(p: {
           gap: 2,
           alignItems: "center",
           opacity: hovered() ? 1 : 0,
+          pointerEvents: hovered() ? "auto" : "none",
           ...motion(110, "opacity"),
         }}
       >
@@ -603,8 +607,8 @@ function MemoryRow(p: {
         >
           <IconButton
             id={"memory-toggle-kind-" + p.item.id}
-            icon="layers"
-            size={13}
+            icon="rotate_ccw"
+            size={12}
             label={p.item.kind === "rule" ? tr("转为记忆", "Make memory") : tr("转为规则", "Make rule")}
             action={() => void toggleKind()}
           />
@@ -1398,8 +1402,8 @@ function UnifiedMemoryView(p: Props) {
                 >
                   <Text style={text(12.5, 520, t().ink)}>
                     {dreamingBusy()
-                      ? tr("整理中…", "Dreaming…")
-                      : tr("立即整理保鲜 (Dreaming)", "Run Dreaming Now")}
+                      ? tr("整理中…", "Consolidating…")
+                      : tr("立即整理与去重", "Consolidate & Deduplicate")}
                   </Text>
                 </ActionButton>
               </View>
@@ -1464,6 +1468,19 @@ function UnifiedMemoryView(p: Props) {
               />
             </View>
           </If>
+
+          {/* Live Token Budget Gauge for Rules & On-Demand Memories */}
+          <View testID="memory-token-budget-gauge">
+            <TokenBudgetBar
+              used={rulesTokensEst()}
+              limit={2000}
+              label={tr("常驻规则上下文预算", "Always-On Rules Budget")}
+              detail={tr(
+                `约 ${rulesTokensEst()} / 2,000 tok · ${freshRules().length} 条常驻规则 · ${freshMemories().length} 条按需记忆`,
+                `~${rulesTokensEst()} / 2,000 tok · ${freshRules().length} rules · ${freshMemories().length} on-demand`,
+              )}
+            />
+          </View>
 
           {/* Token budget advisory for rules (never silently truncated!) */}
           <If when={rulesOverBudget()}>
@@ -1677,8 +1694,8 @@ function UnifiedMemoryView(p: Props) {
                 >
                   <Text style={{ ...muted(12.5), lineHeight: 19 }}>
                     {tr(
-                      "还没有规则。点击右上角「新建」，或在对话输入框输入「# 用 pnpm 不要用 npm」随手记下。",
-                      'No rules yet. Click "New" above, or type "# Use pnpm instead of npm" in chat.',
+                      "还没有规则。点击右上角「新建」，或在对话输入框输入「& 用 pnpm 不要用 npm」随手记下。",
+                      'No rules yet. Click "New" above, or type "& Use pnpm instead of npm" in chat.',
                     )}
                   </Text>
                 </View>
@@ -1799,12 +1816,17 @@ function UnifiedMemoryView(p: Props) {
 
 export function MemoryPage(p: Props) {
   const { c } = p;
-  if (c.page() === "personal") {
+  if (c.page() === "memory") {
     return (
-      <Settings c={c}>
-        <UnifiedMemoryView c={c} />
-      </Settings>
+      <Scroll keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 36, paddingTop: 24, paddingBottom: 48 }}>
+        <View style={{ width: "100%", maxWidth: 760, alignSelf: "center" }}>
+          <UnifiedMemoryView c={c} />
+        </View>
+      </Scroll>
     );
+  }
+  if (c.page() === "personal") {
+    return <Settings c={c} />;
   }
 
   // Project Overview page (§6.1): "项目指令" and "记忆" removed; only "执行规范" & "持续审查" remain under 项目设置.
@@ -2119,8 +2141,8 @@ function Inputs(p: Props) {
             <CopyText
               small
               body={tr(
-                "当前没有匹配的规则或记忆。可在输入框以「# 内容」随手记下。",
-                'No matching rules or memories yet. Type "# note" in chat to save one.',
+                "当前没有匹配的规则或记忆。可在输入框以「& 内容」随手记下。",
+                'No matching rules or memories yet. Type "& note" in chat to save one.',
               )}
             />
           }

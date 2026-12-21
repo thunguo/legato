@@ -1,177 +1,523 @@
 import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
 import { Button as ActionButton, Checkbox } from "nsh-longbridge";
 
-import {ExecutionLog} from "./executionView";
-import {reveal} from "./surfaces";
-import { Button, Icon, IconButton, Empty, row, theme as t, text, muted } from "./common";
-import {Results} from "./results";
-import {barHeight,controlsInset} from "./windowBar";
-import {FlowPanel} from "./workflow";
-import {DiscussionRoomPanel} from "./discussionRoom";
-import {CompareDetailPanel} from "./compareView";
-import {WorkflowStepPanel} from "./livingPlan";
-import {SessionOverviewPanel} from "./sessionOverview";
-import {Inspector} from "./memory";
-import {toolLabel,tools} from "./workbench";
-import {tr} from "./i18n/index.ts";
-import {menuTrigger,NavigationMenu,type MenuRow} from "./navigationMenu";
+import { ExecutionLog } from "./executionView";
+import { reveal } from "./surfaces";
+import { Button, Icon, IconButton, Empty, row, theme as t, text, muted, tabular } from "./common";
+import { barHeight, controlsInset } from "./windowBar";
+import { DiscussionRoomPanel } from "./discussionRoom";
+import { CompareDetailPanel } from "./compareView";
+import { GraphCanvasV2 } from "./graphCanvasV2";
+import { SessionOverviewPanel } from "./sessionOverview";
+import { Inspector } from "./memory";
+import { toolLabel, tools } from "./workbench";
+import { locale, tr } from "./i18n/index.ts";
+import { menuTrigger, NavigationMenu, type MenuRow } from "./navigationMenu";
 import { View, Text, Scroll, signal, computed, PanResponder } from "nsh";
 import { ComparisonPanel } from "./team";
 import { Files } from "./editor";
+import { Git } from "./repository";
 import { DiffView } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { type Client, type Activity, type Tab, nameOf, folderName } from "./client";
+import type { IconName } from "./icons";
 
-type Props={c:Client};
-const patchOf=(a:Activity)=>a.data.body.slice(a.data.body.indexOf("\n")+1);
-const stats=(s:string)=>{
-  const lines=s.split("\n").slice(2);
-  return "+"+lines.filter(l=>l.startsWith("+")).length+"  −"+lines.filter(l=>l.startsWith("-")).length;
+type Props = { c: Client };
+const patchOf = (a: Activity) => a.data.body.slice(a.data.body.indexOf("\n") + 1);
+const diffCounts = (s: string) => {
+  const lines = s.split("\n").slice(2);
+  let add = 0;
+  let del = 0;
+  for (const l of lines) {
+    if (l.startsWith("+") && !l.startsWith("+++")) add++;
+    else if (l.startsWith("-") && !l.startsWith("---")) del++;
+  }
+  return { add, del };
 };
-function Changes(props:Props){
-  const {c}=props;
-  const focus=c.focusEvent,checked=signal<number[]>([]),split=signal(false);
-  const current=computed(()=>c.changes().find(a=>a.id===focus())??c.changes().at(-1));
-  const chosen=computed(()=>checked().length?c.changes().filter(a=>checked().includes(a.id)):current()?[current()!]:[]);
-  const other=computed(()=>c.stream().find(x=>x.turn===current()?.turn)?.harness==="codex"?"claude":"codex");
-  function review(){
-    if(c.draft().trim()||c.materials().length){c.error.set("请先处理输入框中的草稿和附件");return;}
-    if(chosen().reduce((sum,a)=>sum+patchOf(a).length,0)>260000){c.error.set("补丁总长度超限，请减少选择");return;}
-    c.select(other());c.permission("read");
-    c.pin(chosen().map(a=>({kind:"diff",session:c.sid(),id:a.id})));
-    c.draft.set("Review 刚才的实现，重点审查所选变更。请按严重程度列出问题、位置和修复建议。");
+
+function Changes(props: Props) {
+  const { c } = props;
+  const focus = c.focusEvent,
+    checked = signal<number[]>([]),
+    split = signal(false);
+  const current = computed(() => c.changes().find((a) => a.id === focus()) ?? c.changes().at(-1));
+  const chosen = computed(() => (checked().length ? c.changes().filter((a) => checked().includes(a.id)) : current() ? [current()!] : []));
+  const other = computed(() => (c.stream().find((x) => x.turn === current()?.turn)?.harness === "codex" ? "claude" : "codex"));
+  function review() {
+    if (c.draft().trim() || c.materials().length) {
+      c.error.set(tr("请先处理输入框中的草稿和附件", "Clear your draft and attachments first"));
+      return;
+    }
+    if (chosen().reduce((sum, a) => sum + patchOf(a).length, 0) > 260000) {
+      c.error.set(tr("补丁总长度超限，请减少选择", "Selected patches exceed size limit"));
+      return;
+    }
+    c.select(other());
+    c.permission("read");
+    c.pin(chosen().map((a) => ({ kind: "diff", session: c.sid(), id: a.id })));
+    c.draft.set(
+      tr(
+        "Review 刚才的实现，重点审查所选变更。请按严重程度列出问题、位置和修复建议。",
+        "Review the selected changes. List issues by severity with file locations and suggested fixes.",
+      ),
+    );
     c.floating.set(false);
   }
-  return <If when={current()} else={<Empty icon="file_diff" title="暂无变更" detail="这里会保留本会话每次工具写入的实际补丁。"/>}>{file=>
-    <View style={{flex:1,minHeight:0}}>
-      <View style={{...row,paddingHorizontal:17,paddingVertical:10}}>
-        <Text style={{...muted(12,500),flex:1}}>本会话 · {c.changes().length} 次修改</Text>
-        <ActionButton variant="ghost" size="sm" onPress={()=>split.update(v=>!v)}
-      style={[actionLayout.stack, {padding:4}]}>
-          <Text style={muted(12)}>{split()?"切换到单栏":"并排查看"}</Text>
-        </ActionButton>
-      </View>
-      <Scroll style={{maxHeight:142,flexShrink:0}} contentStyle={{paddingHorizontal:9,paddingBottom:10}}>
-        <Each of={c.changes()} key={a=>a.id}>{a=>
-          <View style={{...row,height:34,gap:6,borderRadius:radii.field,paddingHorizontal:7,backgroundColor:a().id===file().id?t().faint:"transparent"}}>
-            <Checkbox checked={checked().includes(a().id)} accessibilityLabel={"选择 "+a().data.path}
-              onChange={({checked:on})=>checked.update(items=>on?[...items,a().id]:items.filter(x=>x!==a().id))}/>
-            <ActionButton variant="ghost" size="sm" onPress={()=>focus.set(a().id)} tooltip={a().data.path}
-      style={[actionLayout.row, {...row,gap:6,flex:1,height:32}]}>
-              <Text style={{...text(12,500),flex:1,numberOfLines:1}}>{a().data.path}</Text>
-              <Text style={muted(11)}>#{a().turn}</Text><Text style={text(11,550,t().success)}>{stats(patchOf(a()))}</Text>
+  return (
+    <If
+      when={current()}
+      else={
+        <Empty
+          icon="file_diff"
+          title={tr("暂无会话变更", "No session changes yet")}
+          detail={tr("这里会保留本会话每次工具写入的实际补丁。", "Patches written during this session will appear here.")}
+        />
+      }
+    >
+      {(file) => (
+        <View style={{ flex: 1, minHeight: 0 }}>
+          <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 8 }}>
+            <Text style={{ ...muted(12, 500), flex: 1 }}>
+              {tr(`本会话 · ${c.changes().length} 次修改`, `Session · ${c.changes().length} edit(s)`)}
+            </Text>
+            <ActionButton variant="ghost" size="sm" onPress={() => split.update((v) => !v)} style={[actionLayout.stack, { padding: 4 }]}>
+              <Text style={muted(12)}>{split() ? tr("切换到单栏", "Unified") : tr("并排查看", "Split")}</Text>
             </ActionButton>
           </View>
-        }</Each>
-      </Scroll>
-      <View style={{height:1,backgroundColor:t().line}}/>
-      <DiffView {...codeMetrics} styles={diffStyles()} testID="patch" patch={patchOf(file())} language={file().data.path} layout={split()?"split":"unified"} lineNumbers softWrap style={{flex:1}}/>
-      <View style={{...row,padding:14,borderTopWidth:1,borderColor:t().line,gap:8}}>
-        <Text style={{...muted(),flex:1}}>{chosen().length} 份补丁 · 只读</Text>
-        <IconButton label="打开对应文件" icon="square_pen" action={()=>c.locate(file().data.root||c.cwd()!,file().data.path)}/>
-        <Button icon={other()} label={"交给 "+nameOf(other())+" 审查"} id="review" action={review} disabled={c.busy()||c.pending()}/>
-      </View>
-    </View>
-  }</If>;
+          <Scroll style={{ maxHeight: 142, flexShrink: 0 }} contentStyle={{ paddingHorizontal: 9, paddingBottom: 10 }}>
+            <Each of={c.changes()} key={(a) => a.id}>
+              {(a) => {
+                const counts = () => diffCounts(patchOf(a()));
+                return (
+                  <View style={{ ...row, height: 34, gap: 6, borderRadius: radii.field, paddingHorizontal: 7, backgroundColor: a().id === file().id ? t().faint : "transparent" }}>
+                    <Checkbox
+                      checked={checked().includes(a().id)}
+                      accessibilityLabel={tr("选择 ", "Select ") + a().data.path}
+                      onChange={({ checked: on }) => checked.update((items) => (on ? [...items, a().id] : items.filter((x) => x !== a().id)))}
+                    />
+                    <ActionButton variant="ghost" size="sm" onPress={() => focus.set(a().id)} tooltip={a().data.path} style={[actionLayout.row, { ...row, gap: 6, flex: 1, height: 32 }]}>
+                      <Text style={{ ...text(12, 500), fontFamily: "Menlo", flex: 1, numberOfLines: 1 }}>{a().data.path}</Text>
+                      <Text style={{ ...muted(11), ...tabular }}>#{a().turn}</Text>
+                      <If when={counts().add > 0}>
+                        <Text style={{ ...text(11, 560, t().success), ...tabular }}>+{counts().add}</Text>
+                      </If>
+                      <If when={counts().del > 0}>
+                        <Text style={{ ...text(11, 560, t().danger), ...tabular }}>−{counts().del}</Text>
+                      </If>
+                    </ActionButton>
+                  </View>
+                );
+              }}
+            </Each>
+          </Scroll>
+          <View style={{ height: 1, backgroundColor: t().line }} />
+          <DiffView {...codeMetrics} styles={diffStyles()} testID="patch" patch={patchOf(file())} language={file().data.path} layout={split() ? "split" : "unified"} lineNumbers softWrap style={{ flex: 1 }} />
+          <View style={{ ...row, padding: 12, borderTopWidth: 1, borderColor: t().line, gap: 8 }}>
+            <Text style={{ ...muted(12), flex: 1 }}>
+              {tr(`${chosen().length} 份补丁 · 只读`, `${chosen().length} patch(es) · read-only`)}
+            </Text>
+            <IconButton label={tr("打开对应文件", "Open File")} icon="square_pen" action={() => c.locate(file().data.root || c.cwd()!, file().data.path)} />
+            <Button icon={other()} label={tr("交给 " + nameOf(other()) + " 审查", "Review with " + nameOf(other()))} id="review" action={review} disabled={c.busy() || c.pending()} />
+          </View>
+        </View>
+      )}
+    </If>
+  );
 }
 
-function Log(props:Props){
-  const {c}=props;
-  return <View style={{flex:1}}>
-    <View style={{...row,padding:14}}>
-      <Text style={{...muted(12,500),flex:1}}>本会话 · {c.events().length} 条记录</Text>
-      <Button icon="terminal" label="打开系统终端" action={()=>void c.act("terminal",{session:c.sid(),cwd:c.cwd()})}/>
+function Log(props: Props) {
+  const { c } = props;
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1, borderColor: t().line }}>
+        <Text style={{ ...muted(12, 500), flex: 1 }}>
+          {tr(`本会话 · ${c.events().length} 条执行记录`, `Session · ${c.events().length} event(s)`)}
+        </Text>
+        <If when={c.cwd()}>
+          <Button
+            icon="terminal"
+            label={tr("打开终端", "Open Terminal")}
+            action={() => {
+              c.consoleOpen.set(true);
+            }}
+          />
+        </If>
+      </View>
+      <ExecutionLog c={c} />
     </View>
-    <ExecutionLog c={c}/>
-  </View>;
+  );
 }
-import {Git} from "./repository";
-function Contents(props:Props){
-  const {c}=props;
-  const menu=menuTrigger(),appear=reveal(220);
-  function toolsMenu():MenuRow[]{
-    const items:MenuRow[]=(Object.keys(tools) as Tab[]).map(k=>({
-      id:"tab-"+k,label:toolLabel(k),icon:tools[k].icon,selected:c.tab()===k,
-      disabled:!c.cwd()&&["files","git"].includes(k),hint:!c.cwd()&&["files","git"].includes(k)?tr("先关联项目","Link a project first"):undefined,action:()=>c.show(k)
-    }));
-    if(!c.floating())items.push({id:"move-panel",label:c.dockLeft()?tr("停靠到右侧","Dock Right"):tr("停靠到左侧","Dock Left"),divider:true,icon:"panel_left",action:()=>c.dockLeft.update(v=>!v)});
-    items.push({id:"detach",label:c.floating()?tr("放回主窗口","Dock to Window"):tr("移至独立窗口","Pop Out Window"),icon:"external_link",divider:c.floating(),action:()=>{c.maximized.set(false);c.floating.update(v=>!v)}});
+
+type SlotId = "overview" | "collab" | "files" | "changes" | "log";
+
+function Contents(props: Props) {
+  const { c } = props;
+  const menu = menuTrigger(),
+    appear = reveal(220);
+
+  const activeSlot = computed<SlotId>(() => {
+    const tab = c.tab();
+    if (tab === "overview" || tab === "context") return "overview";
+    if (tab === "room" || tab === "flow" || (tab === "diff" && !!c.activeCompareRunId())) return "collab";
+    if (tab === "files") return "files";
+    if (tab === "diff" || tab === "git") return "changes";
+    return "log";
+  });
+
+  const collabLabel = computed(() => {
+    if (c.tab() === "room" || (!c.activeCompareRunId() && !c.activeWorkflowRunId() && !c.activeLivingPlan() && c.activeRoomId())) {
+      return tr("讨论", "Room");
+    }
+    if (c.activeCompareRunId()) return tr("对比", "Compare");
+    if (c.activeWorkflowRunId() || c.activeLivingPlan()) return tr("画布", "Canvas");
+    return tr("协同", "Collab");
+  });
+
+  function openCollab() {
+    if (c.activeRoomId()) c.show("room");
+    else if (c.activeCompareRunId()) c.openComparePanel(c.activeCompareRunId());
+    else c.show("flow");
+  }
+
+  function openSlot(slot: SlotId) {
+    if (slot === "overview") c.show("overview");
+    else if (slot === "collab") openCollab();
+    else if (slot === "files") {
+      if (c.cwd()) c.show("files");
+    } else if (slot === "changes") {
+      if (c.tab() === "git") c.show("git");
+      else if (c.changes().length > 0 || !c.cwd()) c.show("diff");
+      else c.show("git");
+    } else c.show("log");
+  }
+
+  const slotDefs = computed<{ id: SlotId; icon: IconName; label: string; count?: number; disabled?: boolean }[]>(() => {
+    const changesCount = c.changes().length;
+    const list: { id: SlotId; icon: IconName; label: string; count?: number; disabled?: boolean }[] = [
+      { id: "overview", icon: "compass", label: tr("脉络", "Overview") },
+      { id: "collab", icon: "workflow", label: collabLabel() },
+      { id: "files", icon: "files", label: tr("文件", "Files"), disabled: !c.cwd() },
+      { id: "changes", icon: "file_diff", label: tr("审查", "Review"), count: changesCount || undefined },
+      { id: "log", icon: "activity", label: tr("日志", "Log") },
+    ];
+    return list;
+  });
+
+  function toolsMenu(): MenuRow[] {
+    const items: MenuRow[] = [
+      { id: "tab-overview", label: toolLabel("overview"), icon: tools.overview.icon, selected: c.tab() === "overview", action: () => c.show("overview") },
+      { id: "tab-room", label: toolLabel("room"), icon: tools.room.icon, selected: c.tab() === "room", action: () => c.show("room") },
+      { id: "tab-flow", label: toolLabel("flow"), icon: tools.flow.icon, selected: c.tab() === "flow", action: () => c.show("flow") },
+      { id: "tab-files", label: toolLabel("files"), icon: tools.files.icon, selected: c.tab() === "files", disabled: !c.cwd(), hint: !c.cwd() ? tr("先关联项目", "Link a project first") : undefined, action: () => c.show("files") },
+      { id: "tab-diff", label: toolLabel("diff"), icon: tools.diff.icon, selected: c.tab() === "diff" && !c.activeCompareRunId(), action: () => c.show("diff") },
+      { id: "tab-git", label: toolLabel("git"), icon: tools.git.icon, selected: c.tab() === "git", disabled: !c.cwd(), hint: !c.cwd() ? tr("先关联项目", "Link a project first") : undefined, action: () => c.show("git") },
+      { id: "tab-context", label: toolLabel("context"), icon: tools.context.icon, selected: c.tab() === "context", action: () => c.show("context") },
+      { id: "tab-log", label: toolLabel("log"), icon: tools.log.icon, selected: c.tab() === "log", action: () => c.show("log") },
+    ];
+    if (!c.floating()) {
+      items.push({
+        id: "move-panel",
+        label: c.dockLeft() ? tr("停靠到右侧", "Dock Right") : tr("停靠到左侧", "Dock Left"),
+        divider: true,
+        icon: "panel_left",
+        action: () => c.dockLeft.update((v) => !v),
+      });
+    }
+    items.push({
+      id: "detach",
+      label: c.floating() ? tr("放回主窗口", "Dock to Window") : tr("移至独立窗口", "Pop Out Window"),
+      icon: "external_link",
+      divider: c.floating(),
+      action: () => {
+        c.maximized.set(false);
+        c.floating.update((v) => !v);
+      },
+    });
     return items;
   }
-  const last=computed(()=>c.trail().at(-1)?.tab);
-  const active=()=>tools[c.tab()];
-  const previous=()=>last()==="flow"?tr("画布","Canvas"):last()?toolLabel(last()!):"";
-  return <View style={{...appear(),flex:1,minWidth:0,backgroundColor:t().paper}}>
-    <View desktop={{windowDrag:true}} style={{...row,height:c.floating()?44:barHeight,
-      paddingLeft:!c.floating()&&!c.visibleSide()&&(c.compactPanel()||c.dockLeft())?controlsInset(88):10,paddingRight:9,gap:2,borderBottomWidth:1,borderColor:t().line}}>
-      <If when={last()}><ActionButton variant="ghost" size="sm" testID="tool-back" accessibilityLabel={tr("返回","Back to ")+previous()} onPress={c.returnTool}
-      style={[actionLayout.row, {...row,padding:5,gap:4}]}>
-        <Icon name="chevron_left" size={15}/><Text style={muted(12,500)}>{tr("返回","Back ")}{previous()}</Text>
-      </ActionButton></If>
-      <ActionButton variant="ghost" size="sm" testID="tool-switch" ref={menu.ref} onPress={menu.toggle} accessibilityLabel={tr("切换工具","Switch Tool")} expanded={menu.open()}
-      style={[actionLayout.row, {...row,height:32,gap:6,paddingHorizontal:8,backgroundColor:menu.open()?t().faint:"transparent"}]}>
-        <Icon name={active().icon} color={t().ink}/><Text style={text(13,550)}>{c.tab()==="diff"&&!c.nodePatch()&&c.resultPlace().turn?tr("任务结果","Result"):toolLabel(c.tab())}</Text><Icon name="chevron_down" size={12}/>
-      </ActionButton>
-      <If when={menu.open()}><NavigationMenu trigger={menu} items={toolsMenu()} width={224}/></If>
-      <View style={{flex:1}}/>
-      <If when={c.tab()==="flow"&&!!c.activeWorkflowRunId()}>
-        <ActionButton variant="ghost" size="xs" testID="wf-switch-canvas" onPress={()=>c.activeWorkflowRunId.set("")}
-          style={[actionLayout.row,{paddingHorizontal:8}]}>
-          <Text style={muted(12,500)}>{tr("切换画布","Canvas")}</Text>
-        </ActionButton>
-      </If>
-      <If when={!c.floating()}><IconButton id="expand-panel" icon={c.maximized()?"shrink":"expand"} label={c.maximized()?tr("还原工作面板","Restore Panel"):tr("放大工作面板","Maximize Panel")} action={()=>c.maximized.update(v=>!v)}/></If>
-      <IconButton id="close-panel" icon="x" label={tr("收起工作面板","Close Panel")} action={c.closePanel}/>
-    </View>
-    <If when={c.tab()==="overview"}><SessionOverviewPanel c={c}/></If>
-    <If when={c.tab()==="room"}><DiscussionRoomPanel c={c}/></If>
-    <If when={c.tab()==="flow"}>
-      <If when={c.activeWorkflowRunId()} else={<FlowPanel c={c}/>}>
-        {rid=><WorkflowStepPanel c={c} runId={rid()}/>}
-      </If>
-    </If>
-    <If when={c.tab()==="context"}><Inspector c={c}/></If>
-    <If when={c.tab()==="diff"}>
-      <If when={c.activeCompareRunId()} else={
-        <If when={c.nodeChange()} else={<If when={c.compareGroup()} else={<Results c={c}><Changes c={c}/></Results>}>{g=><ComparisonPanel c={c} g={g()}/>}</If>}>
-          <If when={c.nodePatch()} else={<Empty title="无法读取这份差异" icon="file_diff" detail="请返回画布核对运行记录。"/>}>{change=>
-            <View style={{flex:1}}>
-              <View style={{...row,gap:9,padding:12}}>
-                <Text style={{...text(13,540),flex:1,numberOfLines:1}}>{change().title} · {change().path}</Text>
-                <If when={change().path&&change().root}><Button id="patch-file" label="打开文件" action={()=>c.locate(change().root!,change().path)}/></If>
-              </View>
-              <DiffView {...codeMetrics} styles={diffStyles()} testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers softWrap style={{flex:1}}/>
-            </View>
-          }</If>
+
+  const last = computed(() => c.trail().at(-1)?.tab);
+  const previous = () => (last() ? toolLabel(last()!) : "");
+  // Keep all 5 inspector slot labels readable without colliding with right controls in English when back button is visible.
+  const tightEn = () => locale() === "en-US" && !c.floating() && c.paneSize() < (last() ? 510 : 460);
+  const wideHeader = () => c.floating() || c.paneSize() >= 360;
+  const showChangesSubSwitch = () => (c.tab() === "diff" && !c.activeCompareRunId()) || c.tab() === "git";
+
+  return (
+    <View style={{ ...appear(), flex: 1, minWidth: 0, backgroundColor: t().paper }}>
+      {/* Explicit 5-Slot Horizontal Inspector Tab Bar */}
+      <View
+        desktop={{ windowDrag: true }}
+        style={{
+          ...row,
+          height: c.floating() ? 44 : barHeight,
+          paddingLeft: !c.floating() && !c.visibleSide() && (c.compactPanel() || c.dockLeft()) ? controlsInset(88) : 8,
+          paddingRight: 7,
+          gap: 2,
+          borderBottomWidth: 1,
+          borderColor: t().line,
+        }}
+      >
+        <If when={last()}>
+          <IconButton
+            id="tool-back"
+            icon="chevron_left"
+            size={14}
+            label={tr("返回 ", "Back to ") + previous()}
+            action={c.returnTool}
+          />
         </If>
-      }>{rid=><CompareDetailPanel c={c} runId={rid()}/>}</If>
-    </If>
-    <If when={c.tab()==="log"}><Log c={c}/></If>
-    <If when={c.tab()==="files"}><Files c={c}/></If>
-    <If when={c.tab()==="git"}><Git c={c}/></If>
-  </View>;
-}
-export function Panel(props:Props){
-  const {c}=props;
-  const width=c.panelWidth;
-  const actual=c.paneSize;
-  let start=412;
-  const pan=PanResponder.create({onStartShouldSetPanResponder:()=>true,onPanResponderGrant:()=>{start=actual()},
-    onPanResponderMove:(_,s)=>{
-      const {minPanel,maxPanel}=c.splitRoom();
-      width.set(Math.min(maxPanel,Math.max(minPanel,start+(c.dockLeft()?s.dx:-s.dx))));
-    }});
-  return <View style={{display:c.visiblePanel()?"flex":"none",width:actual(),flexDirection:c.dockLeft()?"row-reverse":"row"}}>
-    <If when={c.visiblePanel()}>
-      <If when={!c.compactPanel()}><View {...pan.panHandlers} style={{width:6,cursor:"col-resize",alignItems:"center",backgroundColor:t().paper}} hoverStyle={{backgroundColor:t().faint}}>
-        <View style={{width:1,flex:1,backgroundColor:t().border}}/>
-      </View></If>
-      <Contents c={c}/>
-    </If>
-    <If when={c.floating()}>
-      <Window id="workspace" title={"Legato · "+folderName(c.cwd()||"")} defaultSize={{width:700,height:690}} minSize={{width:412,height:450}}
-        onClosePress={()=>c.floating.set(false)}>{()=><Contents c={c}/>}</Window>
-    </If>
-  </View>;
+        <View style={{ ...row, gap: 2, flexShrink: 1 }}>
+          <Each of={slotDefs()} key={(s) => s.id}>
+            {(slot) => {
+              const selected = () => activeSlot() === slot().id;
+              return (
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  testID={"inspector-tab-" + slot().id}
+                  accessibilityLabel={slot().label}
+                  tooltip={slot().disabled ? tr("先关联项目文件夹", "Link a project folder first") : slot().label}
+                  disabled={slot().disabled}
+                  selected={selected()}
+                  onPress={() => openSlot(slot().id)}
+                    style={[
+                      actionLayout.row,
+                      {
+                        ...row,
+                        height: 27,
+                        gap: tightEn() ? 2 : 3,
+                        paddingHorizontal: tightEn() ? 4 : 5,
+                        borderRadius: radii.inner,
+                        opacity: slot().disabled ? 0.45 : 1,
+                        backgroundColor: selected() ? t().faint : "transparent",
+                      },
+                    ]}
+                    hoverStyle={{ backgroundColor: selected() ? t().faint : t().hover }}
+                  >
+                    <If when={selected() || !tightEn()}>
+                      <Icon name={slot().icon} size={12.5} color={selected() ? t().primary : t().muted} />
+                    </If>
+                    <If when={selected() || wideHeader()}>
+                      <Text style={selected() ? text(11.5, 600, t().primary) : muted(11.5, 500)}>
+                        {slot().label}
+                      </Text>
+                    </If>
+                    <If when={slot().count}>
+                      <Text style={text(10.5, 600, selected() ? t().primary : t().muted)}>
+                        {slot().count}
+                      </Text>
+                    </If>
+                  </ActionButton>
+              );
+            }}
+          </Each>
+        </View>
+        <View style={{ flex: 1 }} />
+        <View ref={menu.ref}>
+          <IconButton
+            id="tool-switch"
+            icon="ellipsis"
+            size={14}
+            label={tr("面板选项与停靠", "Panel Options & Dock")}
+            action={menu.toggle}
+          />
+        </View>
+        <If when={menu.open()}>
+          <NavigationMenu trigger={menu} items={toolsMenu()} width={224} align="end" />
+        </If>
+        <If when={!c.floating()}>
+          <IconButton
+            id="expand-panel"
+            icon={c.maximized() ? "shrink" : "expand"}
+            label={c.maximized() ? tr("还原工作面板", "Restore Panel") : tr("放大工作面板", "Maximize Panel")}
+            action={() => c.maximized.update((v) => !v)}
+          />
+        </If>
+        <IconButton id="close-panel" icon="x" label={tr("收起工作面板", "Close Panel")} action={c.closePanel} />
+      </View>
+
+      {/* Unified Changes / Git Worktree Sub-Switcher */}
+      <If when={showChangesSubSwitch() && !!c.cwd()}>
+        <View
+          style={{
+            ...row,
+            gap: 4,
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            borderBottomWidth: 1,
+            borderColor: t().line,
+            backgroundColor: t().fill,
+          }}
+        >
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="changes-sub-diff"
+            selected={c.tab() === "diff"}
+            onPress={() => c.show("diff")}
+            style={[
+              actionLayout.row,
+              {
+                ...row,
+                gap: 5,
+                paddingHorizontal: 9,
+                height: 24,
+                borderRadius: radii.tag,
+                backgroundColor: c.tab() === "diff" ? t().raised : "transparent",
+              },
+            ]}
+          >
+            <Icon name="file_diff" size={12} color={c.tab() === "diff" ? t().primary : t().muted} />
+            <Text style={c.tab() === "diff" ? text(12, 600) : muted(12, 500)}>
+              {tr("本会话差异", "Session Diffs")}
+              {c.changes().length > 0 ? ` · ${c.changes().length}` : ""}
+            </Text>
+          </ActionButton>
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="changes-sub-git"
+            selected={c.tab() === "git"}
+            onPress={() => c.show("git")}
+            style={[
+              actionLayout.row,
+              {
+                ...row,
+                gap: 5,
+                paddingHorizontal: 9,
+                height: 24,
+                borderRadius: radii.tag,
+                backgroundColor: c.tab() === "git" ? t().raised : "transparent",
+              },
+            ]}
+          >
+            <Icon name="git_branch" size={12} color={c.tab() === "git" ? t().primary : t().muted} />
+            <Text style={c.tab() === "git" ? text(12, 600) : muted(12, 500)}>
+              {tr("Git 工作树", "Git Worktree")}
+            </Text>
+          </ActionButton>
+        </View>
+      </If>
+
+      {/* Active Tab Content */}
+      <If when={c.tab() === "overview"}>
+        <SessionOverviewPanel c={c} />
+      </If>
+      <If when={c.tab() === "room"}>
+        <DiscussionRoomPanel c={c} />
+      </If>
+      <If when={c.tab() === "flow"}>
+        <If
+          when={c.activeWorkflowRunId() || c.activeLivingPlan()}
+          else={
+            <Empty
+              icon="workflow"
+              title={tr("尚无进行中的协同任务", "No active collaboration")}
+              detail={tr(
+                "在对话中发起多模型讨论、并行方案对比或工作流活计划后，这里会实时呈现可视化画布与产物。",
+                "Start a discussion, parallel compare, or living workflow plan from chat to inspect the visual canvas here.",
+              )}
+            />
+          }
+        >
+          <GraphCanvasV2 c={c} />
+        </If>
+      </If>
+      <If when={c.tab() === "context"}>
+        <Inspector c={c} />
+      </If>
+      <If when={c.tab() === "diff"}>
+        <If
+          when={c.activeCompareRunId()}
+          else={
+            <If
+              when={c.nodeChange()}
+              else={
+                <If when={c.compareGroup()} else={<Changes c={c} />}>
+                  {(g) => <ComparisonPanel c={c} g={g()} />}
+                </If>
+              }
+            >
+              <If
+                when={c.nodePatch()}
+                else={
+                  <Empty
+                    title={tr("无法读取这份差异", "Cannot read this diff")}
+                    icon="file_diff"
+                    detail={tr("请返回步骤产物列表核对运行记录。", "Return to step artifacts to inspect this run.")}
+                  />
+                }
+              >
+                {(change) => (
+                  <View style={{ flex: 1 }}>
+                    <View style={{ ...row, gap: 9, padding: 12 }}>
+                      <Text style={{ ...text(13, 540), flex: 1, numberOfLines: 1 }}>
+                        {change().title} · {change().path}
+                      </Text>
+                      <If when={change().path && change().root}>
+                        <Button id="patch-file" label={tr("打开文件", "Open File")} action={() => c.locate(change().root!, change().path)} />
+                      </If>
+                    </View>
+                    <DiffView {...codeMetrics} styles={diffStyles()} testID="node-patch" patch={change().patch} language={change().path} layout="unified" lineNumbers softWrap style={{ flex: 1 }} />
+                  </View>
+                )}
+              </If>
+            </If>
+          }
+        >
+          {(rid) => <CompareDetailPanel c={c} runId={rid()} />}
+        </If>
+      </If>
+      <If when={c.tab() === "log"}>
+        <Log c={c} />
+      </If>
+      <If when={c.tab() === "files"}>
+        <Files c={c} />
+      </If>
+      <If when={c.tab() === "git"}>
+        <Git c={c} />
+      </If>
+    </View>
+  );
 }
 
+export function Panel(props: Props) {
+  const { c } = props;
+  const width = c.panelWidth;
+  const actual = c.paneSize;
+  let start = 412;
+  const pan = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderGrant: () => {
+      start = actual();
+    },
+    onPanResponderMove: (_, s) => {
+      const { minPanel, maxPanel } = c.splitRoom();
+      width.set(Math.min(maxPanel, Math.max(minPanel, start + (c.dockLeft() ? s.dx : -s.dx))));
+    },
+  });
+  return (
+    <View style={{ display: c.visiblePanel() ? "flex" : "none", width: actual(), flexDirection: c.dockLeft() ? "row-reverse" : "row" }}>
+      <If when={c.visiblePanel()}>
+        <If when={!c.compactPanel()}>
+          <View {...pan.panHandlers} style={{ width: 6, cursor: "col-resize", alignItems: "center", backgroundColor: t().paper }} hoverStyle={{ backgroundColor: t().faint }}>
+            <View style={{ width: 1, flex: 1, backgroundColor: t().border }} />
+          </View>
+        </If>
+        <Contents c={c} />
+      </If>
+      <If when={c.floating()}>
+        <Window
+          id="workspace"
+          title={"Legato · " + folderName(c.cwd() || "")}
+          defaultSize={{ width: 720, height: 690 }}
+          minSize={{ width: 412, height: 450 }}
+          onClosePress={() => c.floating.set(false)}
+        >
+          {() => <Contents c={c} />}
+        </Window>
+      </If>
+    </View>
+  );
+}
