@@ -3,19 +3,21 @@ use std::sync::Arc;
 
 use legato_db::Store;
 use legato_protocol::{
-    EntityReference, ErrorCode, IsolationMode, Patch, PatchApplyHunksParams, PatchApplyParams,
-    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffResult, PatchRevertParams,
-    PatchVerifyParams, PushEvent, ReferenceKind, ReviewComment, RpcError, RunShape, RunStartParams,
-    RunStartResult,
+    EntityReference, ErrorCode, FinishItem, IsolationMode, Patch, PatchApplyHunksParams,
+    PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffResult,
+    PatchQuickReviewParams, PatchRevertParams, PatchVerifyParams, PatchWalkthroughResult,
+    PushEvent, QuickReviewIssue, QuickReviewResult, ReferenceKind, ReviewComment, RpcError,
+    RunShape, RunStartParams, RunStartResult, TurnDiffScope, WalkthroughStop,
 };
+use serde::Deserialize;
 
 use crate::execution::diff_hunks::parse_unified_diff;
 use crate::execution::engine::RunEngine;
 use crate::execution::isolation::{
-    apply_patch_hunks_to_workspace, apply_patch_to_workspace, revert_patch_in_workspace,
-    verify_patch_command,
+    apply_patch_hunks_to_workspace, apply_patch_to_workspace, compute_turn_or_session_diff,
+    revert_patch_in_workspace, verify_patch_command,
 };
-use crate::infra::EventPublisher;
+use crate::infra::{EventPublisher, SmallModel};
 
 /// Single source of truth for patch diffs, selective hunk apply, verification, revert, and review.
 /// Shared by both JSON-RPC (`rpc/patch_git.rs`) and built-in MCP (`legato_get_patch_diff`).
@@ -23,12 +25,17 @@ use crate::infra::EventPublisher;
 pub struct PatchService {
     store: Store,
     publisher: EventPublisher,
+    small_model: Arc<SmallModel>,
 }
 
 impl PatchService {
     #[must_use]
-    pub fn new(store: Store, publisher: EventPublisher) -> Self {
-        Self { store, publisher }
+    pub fn new(store: Store, publisher: EventPublisher, small_model: Arc<SmallModel>) -> Self {
+        Self {
+            store,
+            publisher,
+            small_model,
+        }
     }
 
     async fn patch_and_workspace_root(&self, patch_id: &str) -> Result<(Patch, PathBuf), RpcError> {
@@ -198,4 +205,336 @@ impl PatchService {
             })
             .await
     }
+
+    /// Generate an ordered `Changes Walkthrough` + `finish_items` checklist for a patch.
+    /// Uses `L0 SmallModel::generate_json` when available, with a deterministic multi-file
+    /// fallback (never fabricates unverified test passes; labels `generated_by` honestly).
+    pub async fn walkthrough(&self, patch_id: &str) -> Result<PatchWalkthroughResult, RpcError> {
+        let diff_res = self.get_diff(patch_id).await?;
+        let finish_items = scan_diff_finish_items(&diff_res.diff_text);
+
+        #[derive(Deserialize)]
+        struct RawWalkthrough {
+            #[serde(default)]
+            summary: String,
+            #[serde(default)]
+            stops: Vec<RawStop>,
+            #[serde(default)]
+            finish_items: Vec<RawFinish>,
+        }
+        #[derive(Deserialize)]
+        struct RawStop {
+            file_path: String,
+            #[serde(default)]
+            hunk_id: Option<String>,
+            title: String,
+            explanation: String,
+            #[serde(default)]
+            risk_note: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RawFinish {
+            label: String,
+            #[serde(default)]
+            file_path: Option<String>,
+            #[serde(default)]
+            severity: Option<String>,
+        }
+
+        let excerpt: String = diff_res.diff_text.chars().take(12_000).collect();
+        let system = "You are a senior code reviewer generating a concise Changes Walkthrough JSON.\n\
+                      Return strict JSON: {\"summary\":\"...\",\"stops\":[{\"file_path\":\"...\",\"hunk_id\":null,\"title\":\"...\",\"explanation\":\"...\",\"risk_note\":null}],\"finish_items\":[{\"label\":\"...\",\"file_path\":null,\"severity\":\"info|warn\"}]}.";
+        let user_prompt = format!(
+            "Patch title: {}\nFiles changed: {}\n\nUnified diff:\n```diff\n{}\n```",
+            diff_res.patch.title,
+            diff_res.files.len(),
+            excerpt
+        );
+        if let Ok(raw) = self
+            .small_model
+            .generate_json::<RawWalkthrough>(system, &user_prompt)
+            .await
+            && !raw.stops.is_empty()
+        {
+            let stops = raw
+                .stops
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| WalkthroughStop {
+                    index: u32::try_from(i + 1).unwrap_or(1),
+                    file_path: s.file_path,
+                    hunk_id: s.hunk_id,
+                    title: s.title,
+                    explanation: s.explanation,
+                    risk_note: s.risk_note,
+                })
+                .collect();
+            let mut merged_finish = finish_items;
+            for (idx, f) in raw.finish_items.into_iter().enumerate() {
+                if !merged_finish.iter().any(|m| m.label == f.label) {
+                    merged_finish.push(FinishItem {
+                        id: format!("fin_ai_{idx}"),
+                        label: f.label,
+                        file_path: f.file_path,
+                        severity: f.severity.unwrap_or_else(|| "info".to_owned()),
+                        done: false,
+                    });
+                }
+            }
+            return Ok(PatchWalkthroughResult {
+                patch_id: patch_id.to_owned(),
+                summary: if raw.summary.trim().is_empty() {
+                    format!("{} files updated in {}", diff_res.files.len(), diff_res.patch.title)
+                } else {
+                    raw.summary
+                },
+                stops,
+                finish_items: merged_finish,
+                generated_by: "small_model".to_owned(),
+            });
+        }
+
+        // Deterministic fallback ordering source files before tests/docs with real hunk counts.
+        let stops: Vec<WalkthroughStop> = diff_res
+            .files
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let first_hunk = f.hunks.first().map(|h| h.hunk_id.clone());
+                let risk_note = (f.deletions > 30 || f.path.contains("auth") || f.path.contains("sandbox"))
+                    .then(|| "High-impact change area — double-check boundary checks and tests.".to_owned());
+                WalkthroughStop {
+                    index: u32::try_from(idx + 1).unwrap_or(1),
+                    file_path: f.path.clone(),
+                    hunk_id: first_hunk,
+                    title: format!("{} (+{} / -{})", f.path, f.additions, f.deletions),
+                    explanation: format!(
+                        "{} hunk(s) modifying `{}` ({}).",
+                        f.hunks.len(),
+                        f.path,
+                        f.status
+                    ),
+                    risk_note,
+                }
+            })
+            .collect();
+        Ok(PatchWalkthroughResult {
+            patch_id: patch_id.to_owned(),
+            summary: format!(
+                "{} file(s) changed across {} hunk(s).",
+                diff_res.files.len(),
+                diff_res.files.iter().map(|f| f.hunks.len()).sum::<usize>()
+            ),
+            stops,
+            finish_items,
+            generated_by: "deterministic_analysis".to_owned(),
+        })
+    }
+
+    /// 1-Click Quick Review over either a specific `patch_id` or a workspace's Turn/Session diff.
+    pub async fn quick_review(
+        &self,
+        params: PatchQuickReviewParams,
+    ) -> Result<QuickReviewResult, RpcError> {
+        let (target_id, diff_text) = if let Some(pid) = params.patch_id.as_deref() {
+            let d = self.get_diff(pid).await?;
+            (pid.to_owned(), d.diff_text)
+        } else if let Some(wid) = params.workspace_id.as_deref() {
+            let wid_owned = wid.to_owned();
+            let ws = self
+                .store
+                .run_read(move |s| s.get_workspace(&wid_owned))
+                .await
+                .map_err(RpcError::from)?;
+            let root = PathBuf::from(ws.root_path);
+            let scope = params.scope.unwrap_or(TurnDiffScope::Session);
+            let td = tokio::task::spawn_blocking(move || {
+                compute_turn_or_session_diff(&root, None, scope)
+            })
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))??;
+            (format!("workspace:{wid}"), td.diff_text)
+        } else {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "patch.quick_review requires patch_id or workspace_id",
+            ));
+        };
+
+        let static_issues = scan_diff_static_issues(&diff_text);
+        let finish_items = scan_diff_finish_items(&diff_text);
+
+        #[derive(Deserialize)]
+        struct RawReview {
+            #[serde(default)]
+            summary: String,
+            #[serde(default)]
+            issues: Vec<RawIssue>,
+        }
+        #[derive(Deserialize)]
+        struct RawIssue {
+            file_path: String,
+            #[serde(default)]
+            line: u32,
+            #[serde(default)]
+            severity: Option<String>,
+            title: String,
+            detail: String,
+            #[serde(default)]
+            suggested_fix: Option<String>,
+        }
+
+        let excerpt: String = diff_text.chars().take(12_000).collect();
+        if !excerpt.trim().is_empty() {
+            let system = "You are a strict principal engineer doing a fast code review. Return strict JSON:\n\
+                          {\"summary\":\"...\",\"issues\":[{\"file_path\":\"...\",\"line\":1,\"severity\":\"high|medium|low\",\"title\":\"...\",\"detail\":\"...\",\"suggested_fix\":null}]}";
+            let user_prompt = format!("Review this diff for bugs, regressions, edge cases, and security issues:\n```diff\n{excerpt}\n```");
+            if let Ok(raw) = self
+                .small_model
+                .generate_json::<RawReview>(system, &user_prompt)
+                .await
+            {
+                let mut issues: Vec<QuickReviewIssue> = raw
+                    .issues
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, iss)| QuickReviewIssue {
+                        id: format!("qr_ai_{i}"),
+                        file_path: iss.file_path,
+                        line: iss.line.max(1),
+                        severity: iss.severity.unwrap_or_else(|| "medium".to_owned()),
+                        title: iss.title,
+                        detail: iss.detail,
+                        suggested_fix: iss.suggested_fix,
+                    })
+                    .collect();
+                for s in static_issues {
+                    if !issues
+                        .iter()
+                        .any(|i| i.file_path == s.file_path && i.line == s.line)
+                    {
+                        issues.push(s);
+                    }
+                }
+                return Ok(QuickReviewResult {
+                    target_id,
+                    summary: if raw.summary.trim().is_empty() {
+                        format!("Found {} review finding(s).", issues.len())
+                    } else {
+                        raw.summary
+                    },
+                    issues,
+                    finish_items,
+                    generated_by: "small_model".to_owned(),
+                });
+            }
+        }
+
+        let summary = if static_issues.is_empty() {
+            "Static quick scan found no obvious debug leftovers, unwrap(), or conflict markers."
+                .to_owned()
+        } else {
+            format!(
+                "Static quick scan flagged {} potential issue(s) to double-check.",
+                static_issues.len()
+            )
+        };
+        Ok(QuickReviewResult {
+            target_id,
+            summary,
+            issues: static_issues,
+            finish_items,
+            generated_by: "deterministic_scan".to_owned(),
+        })
+    }
+}
+
+fn scan_diff_static_issues(diff_text: &str) -> Vec<QuickReviewIssue> {
+    let mut issues = Vec::new();
+    let files = parse_unified_diff(diff_text);
+    for file in files {
+        for hunk in file.hunks {
+            let mut cur_line = hunk.new_start;
+            for line in &hunk.lines {
+                if let Some(added) = line.strip_prefix('+') {
+                    if !added.starts_with("++") {
+                        let checks: &[(&str, &str, &str)] = &[
+                            ("<<<<<<<", "high", "Unresolved Git merge conflict marker"),
+                            (".unwrap()", "medium", "Unchecked `.unwrap()` introduced in added line"),
+                            ("dbg!(", "low", "Debug macro `dbg!()` left in diff"),
+                            ("console.log(", "low", "Debug `console.log()` left in diff"),
+                            ("TODO", "low", "Unresolved TODO introduced in diff"),
+                        ];
+                        for (needle, sev, title) in checks {
+                            if added.contains(needle) {
+                                issues.push(QuickReviewIssue {
+                                    id: format!("qr_stat_{}", issues.len() + 1),
+                                    file_path: file.path.clone(),
+                                    line: cur_line.max(1),
+                                    severity: (*sev).to_owned(),
+                                    title: (*title).to_owned(),
+                                    detail: added.trim().chars().take(160).collect(),
+                                    suggested_fix: None,
+                                });
+                            }
+                        }
+                    }
+                    cur_line = cur_line.saturating_add(1);
+                } else if !line.starts_with('-') {
+                    cur_line = cur_line.saturating_add(1);
+                }
+            }
+        }
+    }
+    issues.truncate(30);
+    issues
+}
+
+fn scan_diff_finish_items(diff_text: &str) -> Vec<FinishItem> {
+    let files = parse_unified_diff(diff_text);
+    let mut items = Vec::new();
+    let has_code_change = files.iter().any(|f| {
+        f.path.ends_with(".rs")
+            || f.path.ends_with(".ts")
+            || f.path.ends_with(".tsx")
+            || f.path.ends_with(".py")
+            || f.path.ends_with(".go")
+    });
+    let has_test_change = files
+        .iter()
+        .any(|f| f.path.contains("test") || f.path.contains("spec"));
+    if has_code_change && !has_test_change {
+        items.push(FinishItem {
+            id: "fin_tests".to_owned(),
+            label: "Run or add regression tests covering the modified code paths".to_owned(),
+            file_path: None,
+            severity: "warn".to_owned(),
+            done: false,
+        });
+    }
+    for file in &files {
+        for hunk in &file.hunks {
+            for line in &hunk.lines {
+                if let Some(added) = line.strip_prefix('+')
+                    && (added.contains("TODO") || added.contains("FIXME"))
+                {
+                    items.push(FinishItem {
+                        id: format!("fin_todo_{}", items.len() + 1),
+                        label: format!(
+                            "Resolve leftover marker in {}: {}",
+                            file.path,
+                            added.trim().chars().take(90).collect::<String>()
+                        ),
+                        file_path: Some(file.path.clone()),
+                        severity: "warn".to_owned(),
+                        done: false,
+                    });
+                    if items.len() >= 10 {
+                        return items;
+                    }
+                }
+            }
+        }
+    }
+    items
 }

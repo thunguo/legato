@@ -323,7 +323,7 @@ impl UnifiedDiffPrinter for GitUnifiedDiffPrinter<'_> {
     }
 }
 
-fn unified_diff_file(
+pub fn unified_diff_file(
     rel_path: &str,
     old_text: &str,
     new_text: &str,

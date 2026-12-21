@@ -36,8 +36,12 @@ pub struct McpRunInjection {
     pub direct_servers: Vec<DirectMcpSpec>,
     pub strict_mode: bool,
     pub deduped_native_names: Vec<String>,
-    /// Compact progressive-disclosure Skills system prompt (names + 1-line summaries ONLY).
+    /// Compact progressive-disclosure Skills system prompt + explicitly activated `$skill` / `@mcp:` sections.
     pub skill_prompt_section: Option<String>,
+    /// Skill slugs explicitly activated by `$skill` directives in the user's prompt.
+    pub activated_skills: Vec<String>,
+    /// MCP server slugs/names explicitly prioritized by `@mcp:` directives in the user's prompt.
+    pub prioritized_mcps: Vec<String>,
 }
 
 /// Metadata passed by `RunEngine` when registering an active run with the Capability Hub.

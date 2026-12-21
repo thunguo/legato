@@ -1,6 +1,6 @@
 import { radii, actionLayout, terminalPalette } from "./design";
 import { Badge, Button as ActionButton } from "nsh-longbridge";
-import { View, Text, signal, effect, cleanup, PanResponder, windowSize } from "nsh";
+import { View, Text, Clipboard, signal, effect, cleanup, PanResponder, windowSize } from "nsh";
 import { Terminal, type TerminalRef } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { Icon, IconButton, Button, text, muted, row, theme as t } from "./common";
@@ -8,8 +8,11 @@ import { MetricPill } from "./surfaces";
 import { type Client, folderName, nameOf } from "./client";
 import { tr } from "./i18n/index.ts";
 import { setCodeSurfaceFocused } from "./shortcuts";
+import type { OscTerminalBlock } from "./generated/protocol.ts";
 import {
   onSetupPtyOutput,
+  onV2OscBlockCompleted,
+  v2OscBlocksForSession,
   v2SetupPtyClose,
   v2SetupPtyResize,
   v2SetupPtyStart,
@@ -84,6 +87,9 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
   const buffers = new Map<string, string>();
   const restartTick = signal<Record<string, number>>({});
   const exitedCodes = signal<Record<string, number | null>>({});
+  const oscBlocksByTab = signal<Record<string, OscTerminalBlock[]>>({});
+  const sessionIdsByTab = new Map<string, string>();
+  const showBlocks = signal(true);
   const troubleNotice = signal("");
   let start = 0;
 
@@ -147,6 +153,28 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
     );
     setTimeout(() => troubleNotice.set(""), 2400);
   }
+
+  function sendBlockToChat(blk: OscTerminalBlock) {
+    const cleaned = redactSecrets(stripAnsi(blk.output || "")).trim();
+    const target = c.target() === "auto" ? "claude" : c.target();
+    const cmdLine = blk.command.trim() || "(shell)";
+    const prompt = tr(
+      `终端命令 \`${cmdLine}\` 退出码 ${blk.exit_code ?? "?"}，请帮我分析输出并处理：\n\n\`\`\`text\n${cleaned.slice(-2400)}\n\`\`\``,
+      `Terminal command \`${cmdLine}\` exited with ${blk.exit_code ?? "?"}. Please diagnose and help fix:\n\n\`\`\`text\n${cleaned.slice(-2400)}\n\`\`\``,
+    );
+    c.compose(prompt, target);
+    c.terminalWindow.set(false);
+    troubleNotice.set(tr("已将脱敏命令块发送到输入框", "Redacted command block sent to composer"));
+    setTimeout(() => troubleNotice.set(""), 2400);
+  }
+
+  function rerunBlock(blk: OscTerminalBlock) {
+    const sid = sessionIdsByTab.get(activeId());
+    if (!sid || !blk.command.trim()) return;
+    void v2SetupPtyWrite(sid, blk.command.trim() + "\r");
+  }
+
+  const activeOscBlocks = () => oscBlocksByTab()[activeId()] ?? [];
 
   const targetAgent = () => (c.target() === "auto" ? "claude" : c.target());
   const activeExitFailed = () => {
@@ -282,6 +310,108 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
         />
       </View>
 
+      {/* Interactive OSC-133 Command Blocks Strip (Copy / Re-run / Send Redacted to Chat) */}
+      <If when={activeOscBlocks().length > 0}>
+        <View
+          testID="terminal-osc-blocks"
+          style={{
+            gap: 4,
+            paddingHorizontal: 12,
+            paddingVertical: 5,
+            borderBottomWidth: 1,
+            borderColor: t().line,
+            backgroundColor: t().fill,
+          }}
+        >
+          <View style={{ ...row, gap: 6, alignItems: "center" }}>
+            <Icon name="terminal" size={11.5} color={t().muted} />
+            <Text style={muted(11, 560)}>
+              {tr(`最近命令块 (${activeOscBlocks().length})`, `Recent Blocks (${activeOscBlocks().length})`)}
+            </Text>
+            <View style={{ flex: 1 }} />
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              onPress={() => showBlocks.update((v) => !v)}
+              style={[actionLayout.row, { height: 20, paddingHorizontal: 5 }]}
+            >
+              <Text style={muted(11, 500)}>
+                {showBlocks() ? tr("收起", "Collapse") : tr("展开", "Expand")}
+              </Text>
+            </ActionButton>
+          </View>
+          <If when={showBlocks()}>
+            <View style={{ gap: 3 }}>
+              <Each of={activeOscBlocks().slice(-3).reverse()} key={(b) => b.id}>
+                {(blk) => {
+                  const ok = () => (blk().exit_code ?? 0) === 0;
+                  return (
+                    <View
+                      testID={"osc-block-" + blk().id}
+                      style={{
+                        ...row,
+                        gap: 6,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: radii.inner,
+                        backgroundColor: t().raised,
+                        borderWidth: 1,
+                        borderColor: t().line,
+                        alignItems: "center",
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: radii.round,
+                          backgroundColor: ok() ? t().success : t().danger,
+                        }}
+                      />
+                      <Text style={{ fontFamily: "Menlo", fontSize: 11.5, color: t().ink, flex: 1, numberOfLines: 1 }}>
+                        {blk().command || "(command)"}
+                      </Text>
+                      <Text style={{ fontFamily: "Menlo", fontSize: 10.5, color: ok() ? t().success : t().danger }}>
+                        {ok() ? "0" : `exit ${blk().exit_code}`}
+                      </Text>
+                      <IconButton
+                        id={"osc-copy-" + blk().id}
+                        icon="copy"
+                        size={11}
+                        label={tr("复制脱敏输出", "Copy Redacted Output")}
+                        action={() => {
+                          void Clipboard.writeText(
+                            redactSecrets(stripAnsi(blk().output || blk().command)),
+                          );
+                          troubleNotice.set(tr("已复制脱敏命令块", "Copied redacted block"));
+                          setTimeout(() => troubleNotice.set(""), 1800);
+                        }}
+                      />
+                      <IconButton
+                        id={"osc-rerun-" + blk().id}
+                        icon="rotate_ccw"
+                        size={11}
+                        label={tr("重新运行此命令", "Re-run Command")}
+                        action={() => rerunBlock(blk())}
+                      />
+                      <ActionButton
+                        variant="ghost"
+                        size="xs"
+                        testID={"osc-ask-" + blk().id}
+                        onPress={() => sendBlockToChat(blk())}
+                        style={[actionLayout.row, { height: 20, paddingHorizontal: 5 }]}
+                      >
+                        <Text style={text(11, 520, t().primary)}>{tr("发给 AI", "To Chat")}</Text>
+                      </ActionButton>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
+
       {/* Live Interactive GPU PTY Surface per Tab */}
       <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
         <Each of={tabs()} key={(tb) => `${tb.id}:${restartTick()[tb.id] ?? 0}`}>
@@ -290,6 +420,13 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
               tabId={tb().id}
               root={root}
               visible={p.visible && activeId() === tb().id}
+              onSessionReady={(sid) => sessionIdsByTab.set(tb().id, sid)}
+              onBlock={(blk) =>
+                oscBlocksByTab.update((prev) => {
+                  const list = prev[tb().id] ?? [];
+                  return { ...prev, [tb().id]: [...list.slice(-11), blk] };
+                })
+              }
               onOutput={(chunk) => {
                 const prev = buffers.get(tb().id) ?? "";
                 const combined = prev + chunk;
@@ -314,6 +451,8 @@ function ShellPtyPane(p: {
   tabId: string;
   root: string;
   visible: boolean;
+  onSessionReady?: (sid: string) => void;
+  onBlock?: (blk: OscTerminalBlock) => void;
   onOutput: (chunk: string) => void;
   onExit: (code: number | null) => void;
   onRestart: () => void;
@@ -330,6 +469,7 @@ function ShellPtyPane(p: {
   };
   cleanup(() => setTermFocused(false));
   let unsub: (() => void) | undefined;
+  let unsubOsc: (() => void) | undefined;
   let alive = true;
 
   async function boot() {
@@ -339,6 +479,8 @@ function ShellPtyPane(p: {
     }
     unsub?.();
     unsub = undefined;
+    unsubOsc?.();
+    unsubOsc = undefined;
     exited.set(null);
     p.onExit(null);
     err.set("");
@@ -350,6 +492,13 @@ function ShellPtyPane(p: {
         return;
       }
       sessionId.set(started.session_id);
+      p.onSessionReady?.(started.session_id);
+      for (const existing of v2OscBlocksForSession(started.session_id)) {
+        p.onBlock?.(existing);
+      }
+      unsubOsc = onV2OscBlockCompleted((sid, blk) => {
+        if (sid === started.session_id) p.onBlock?.(blk);
+      });
       unsub = onSetupPtyOutput(started.session_id, (ev) => {
         if (ev.chunk) {
           termRef?.write(ev.chunk);
@@ -381,6 +530,7 @@ function ShellPtyPane(p: {
   cleanup(() => {
     alive = false;
     unsub?.();
+    unsubOsc?.();
     if (sessionId()) void v2SetupPtyClose(sessionId()!);
   });
 

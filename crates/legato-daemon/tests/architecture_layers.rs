@@ -382,3 +382,68 @@ fn workspace_strict_lints_preserved() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn mcp_builtin_tools_match_context_spine_prompts() -> Result<(), String> {
+    let root = workspace_root()?;
+    let builtins = fs::read_to_string(
+        root.join("crates/legato-daemon/src/capabilities/mcp/builtins.rs"),
+    )
+    .map_err(|e| format!("read builtins.rs: {e}"))?;
+    let spine = fs::read_to_string(
+        root.join("crates/legato-daemon/src/execution/context_spine.rs"),
+    )
+    .map_err(|e| format!("read context_spine.rs: {e}"))?;
+
+    // Extract every `"name": "legato_..."` registered in `builtin_legato_context_tools()`.
+    let mut registered = std::collections::BTreeSet::new();
+    for line in builtins.lines() {
+        if let Some(idx) = line.find("\"name\": \"legato_") {
+            let rest = &line[idx + "\"name\": \"".len()..];
+            if let Some(end) = rest.find('"') {
+                registered.insert(rest[..end].to_owned());
+            }
+        }
+    }
+    if registered.is_empty() {
+        return Err("no built-in legato_* MCP tools found in builtins.rs".into());
+    }
+
+    // Verify every registered tool has a matching dispatch arm in `try_dispatch_builtin_tool`.
+    for tool in &registered {
+        let arm = format!("\"{tool}\" =>");
+        if !builtins.contains(&arm) {
+            return Err(format!(
+                "MCP tool `{tool}` is advertised in builtin_legato_context_tools() but missing dispatch arm `{arm}`"
+            ));
+        }
+    }
+
+    // Verify every backticked `legato_*` tool name documented in context_spine.rs exists in builtins.rs.
+    let mut missing_in_builtins = Vec::new();
+    let mut cursor = spine.as_str();
+    while let Some(pos) = cursor.find("`legato_") {
+        let after = &cursor[pos + 1..];
+        if let Some(end) = after.find('`') {
+            let token = &after[..end];
+            if token != "legato_context"
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && !registered.contains(token)
+            {
+                missing_in_builtins.push(token.to_owned());
+            }
+            cursor = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    if !missing_in_builtins.is_empty() {
+        return Err(format!(
+            "context_spine.rs references unregistered MCP tool(s): {}",
+            missing_in_builtins.join(", ")
+        ));
+    }
+    Ok(())
+}

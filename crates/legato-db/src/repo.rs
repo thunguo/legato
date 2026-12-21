@@ -1,5 +1,7 @@
 mod artifact;
 mod attention;
+mod context_receipt;
+mod custom_acp;
 mod discussion;
 mod event;
 mod ledger;
@@ -14,4 +16,5 @@ mod workflow;
 mod workspace;
 mod worktree_lease;
 
+pub use context_receipt::NewContextReceipt;
 pub use mcp_audit::NewMcpAuditLog;

@@ -5,13 +5,14 @@ use legato_db::Store;
 use legato_protocol::{
     ErrorCode, ForgeContextItem, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
     GitFetchForgeParams, GitGenerateCommitParams, GitGenerateCommitResult, GitPushParams,
-    GitPushResult, GitStageParams, GitStatusParams, GitStatusSummary, IsolationMode, Project,
-    ProjectCreateParams, RpcError, RunShape, RunStartParams, RunStartResult, SnapshotListResult,
-    SnapshotRestoreResult, TerminalBlock, TerminalListResult, TerminalRunParams,
-    TerminalTroubleshootParams, Workspace, WorkspaceCreateParams, WorkspaceListFilesParams,
-    WorkspaceListFilesResult, WorkspaceListResult, WorkspaceOpenExternalParams,
-    WorkspaceOpenExternalResult, WorkspaceReadFileParams, WorkspaceReadFileResult,
-    WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+    GitPushResult, GitStageParams, GitStatusParams, GitStatusSummary, GitTurnDiffParams,
+    GitTurnDiffResult, IsolationMode, Project, ProjectCreateParams, PushEvent, RpcError, RunShape,
+    RunStartParams, RunStartResult, SnapshotListResult, SnapshotRestoreResult, SpotlightStatus,
+    TerminalBlock, TerminalListResult, TerminalRunParams, TerminalTroubleshootParams, Workspace,
+    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
+    WorkspaceOpenExternalParams, WorkspaceOpenExternalResult, WorkspaceReadFileParams,
+    WorkspaceReadFileResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+    WorktreeSpotlightEnableParams, WorktreeSpotlightWorkspaceParams,
 };
 
 use crate::execution::engine::RunEngine;
@@ -20,17 +21,20 @@ use crate::execution::git_ops::{
     git_stage_paths, git_status,
 };
 use crate::execution::isolation::{
-    open_in_external_editor, read_safe_workspace_file_with_meta, restore_snapshot,
+    compute_turn_or_session_diff, disable_spotlight, enable_spotlight, open_in_external_editor,
+    read_safe_workspace_file_with_meta, restore_snapshot, spotlight_status,
     write_safe_workspace_file_checked,
 };
 use crate::execution::terminal::{TerminalManager, redact_secrets};
+use crate::infra::EventPublisher;
 use crate::infra::sandbox::list_safe_workspace_files;
 
-/// Workspace, project, safe file I/O, snapshots, Git operations, and integrated terminal blocks.
+/// Workspace, project, safe file I/O, snapshots, Git operations, Spotlight mirror, and terminal blocks.
 #[derive(Debug, Clone)]
 pub struct WorkspaceService {
     store: Store,
     home_dir: PathBuf,
+    publisher: EventPublisher,
     terminals: Arc<TerminalManager>,
     run_engine: Arc<RunEngine>,
 }
@@ -40,12 +44,14 @@ impl WorkspaceService {
     pub fn new(
         store: Store,
         home_dir: PathBuf,
+        publisher: EventPublisher,
         terminals: Arc<TerminalManager>,
         run_engine: Arc<RunEngine>,
     ) -> Self {
         Self {
             store,
             home_dir,
+            publisher,
             terminals,
             run_engine,
         }
@@ -348,5 +354,93 @@ impl WorkspaceService {
                 verify_command: None,
             })
             .await
+    }
+
+    pub async fn git_turn_diff(
+        &self,
+        params: GitTurnDiffParams,
+    ) -> Result<GitTurnDiffResult, RpcError> {
+        let root = self.workspace_root(&params.workspace_id).await?;
+        let run_id = params.run_id;
+        let scope = params.scope;
+        tokio::task::spawn_blocking(move || {
+            compute_turn_or_session_diff(&root, run_id.as_deref(), scope)
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    pub async fn spotlight_status(
+        &self,
+        params: WorktreeSpotlightWorkspaceParams,
+    ) -> Result<SpotlightStatus, RpcError> {
+        let home = self.home_dir.clone();
+        let wid = params.workspace_id;
+        tokio::task::spawn_blocking(move || spotlight_status(&home, &wid))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))
+    }
+
+    pub async fn spotlight_enable(
+        &self,
+        params: WorktreeSpotlightEnableParams,
+    ) -> Result<SpotlightStatus, RpcError> {
+        let main_root = self.workspace_root(&params.workspace_id).await?;
+        let (wt_path, lease_id, label) = if let Some(lid) = params.lease_id.clone() {
+            let lid_c = lid.clone();
+            let lease = self
+                .store
+                .run_read(move |s| s.get_worktree_lease(&lid_c))
+                .await
+                .map_err(RpcError::from)?;
+            (
+                PathBuf::from(lease.worktree_path),
+                Some(lid),
+                params.label.or(lease.strategy_summary),
+            )
+        } else if let Some(raw_wt) = params.worktree_path.clone() {
+            let wt = self
+                .resolve_workspace_or_worktree(&params.workspace_id, Some(&raw_wt))
+                .await?;
+            (wt, None, params.label)
+        } else {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "worktree.spotlight_enable requires lease_id or worktree_path",
+            ));
+        };
+
+        let home = self.home_dir.clone();
+        let wid = params.workspace_id.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            enable_spotlight(
+                &home,
+                &wid,
+                &main_root,
+                &wt_path,
+                lease_id.as_deref(),
+                label.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        self.publisher
+            .emit(PushEvent::SpotlightChanged(status.clone()));
+        Ok(status)
+    }
+
+    pub async fn spotlight_disable(
+        &self,
+        params: WorktreeSpotlightWorkspaceParams,
+    ) -> Result<SpotlightStatus, RpcError> {
+        let main_root = self.workspace_root(&params.workspace_id).await?;
+        let home = self.home_dir.clone();
+        let wid = params.workspace_id.clone();
+        let status = tokio::task::spawn_blocking(move || disable_spotlight(&home, &wid, &main_root))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        self.publisher
+            .emit(PushEvent::SpotlightChanged(status.clone()));
+        Ok(status)
     }
 }

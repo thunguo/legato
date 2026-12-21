@@ -22,6 +22,7 @@ export const DEFAULT_SHORTCUTS: readonly ShortcutEntry[] = [
   { id: "search_chats", zh: "全文搜索会话", en: "Search Chats", binding: "mod+shift+f", kbd: "⇧ ⌘ F", group: "navigation", configurable: true },
   { id: "quick_file", zh: "快速打开文件", en: "Quick Open File", binding: "mod+p", kbd: "⌘ P", group: "navigation", configurable: true },
   { id: "inbox", zh: "打开收件箱", en: "Open Inbox", binding: "mod+i", kbd: "⌘ I", group: "navigation", configurable: true },
+  { id: "jump_oldest_blocking", zh: "跳到最久等待阻塞项", en: "Jump to Oldest Blocking", binding: "mod+shift+u", kbd: "⇧ ⌘ U", group: "inbox", configurable: true },
   { id: "memory", zh: "规则与记忆", en: "Rules & Memory", binding: "mod+shift+m", kbd: "⇧ ⌘ M", group: "navigation", configurable: true },
   { id: "settings", zh: "设置与偏好", en: "Settings…", binding: "mod+,", kbd: "⌘ ,", group: "navigation", configurable: true },
 

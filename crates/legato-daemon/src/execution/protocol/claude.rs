@@ -11,11 +11,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use std::sync::atomic::Ordering;
+
 use crate::execution::harness::process_group::{
     graceful_terminate_tokio, spawn_tokio_process_group,
 };
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
+use super::watchdog::OrphanWatchdog;
 use super::{
     BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
     request_attention_decision, wait_for_cancel,
@@ -150,10 +153,25 @@ pub async fn run(
     let mut is_result_error = false;
     let mut saw_result = false;
     let mut result_error_text = String::new();
+    let mut watchdog = OrphanWatchdog::new();
 
     loop {
+        let wd_deadline = watchdog.next_deadline();
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            _ = tokio::time::sleep_until(wd_deadline) => {
+                if watchdog.check_stalled(child.id()) {
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(600)).await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!(
+                            "claude stalled with no stream or OS I/O activity (watchdog tier {})",
+                            watchdog.current_tier().label()
+                        ),
+                    ));
+                }
+                continue;
+            }
             Some(steer_text) = recv_steer(ctx) => {
                 let steer_frame = json!({
                     "type": "user",
@@ -190,7 +208,10 @@ pub async fn run(
         };
 
         let line = match next_line {
-            Ok(Some(l)) => l,
+            Ok(Some(l)) => {
+                watchdog.mark_activity();
+                l
+            }
             Ok(None) => break,
             Err(err) => {
                 graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
@@ -216,8 +237,27 @@ pub async fn run(
         }
 
         match val.get("type").and_then(Value::as_str) {
+            Some("system") => {
+                let sub = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+                let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+                let is_compacting = sub == "status" && status == "compacting";
+                let finished_compacting = sub == "compact_boundary"
+                    || (sub == "status" && !status.is_empty() && status != "compacting");
+                if is_compacting {
+                    watchdog.set_compacting_or_subagent(true);
+                    if let Some(ref flag) = ctx.compacting {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                } else if finished_compacting {
+                    watchdog.set_compacting_or_subagent(false);
+                    if let Some(ref flag) = ctx.compacting {
+                        flag.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
             Some("control_request") => {
                 handle_claude_control_request(&val, ctx, perm_mode, &mut stdin).await?;
+                watchdog.mark_activity();
             }
             Some("stream_event") => {
                 if let Some(delta) = val
@@ -649,16 +689,38 @@ async fn handle_claude_control_request(
         }
     } else {
         match decision.action {
-            AttentionDecisionAction::Allow => (
-                json!({ "behavior": "allow", "updatedInput": input }),
-                if has_note {
-                    NoteDeliveryMode::QueuedAsNextMessage
-                } else {
-                    NoteDeliveryMode::None
-                },
-            ),
+            AttentionDecisionAction::Allow => {
+                let mut effective_input = input.clone();
+                if let Some(cmd_override) = decision
+                    .command_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(map) = effective_input.as_object_mut()
+                {
+                    map.insert("command".to_owned(), Value::String(cmd_override.to_owned()));
+                }
+                (
+                    json!({ "behavior": "allow", "updatedInput": effective_input }),
+                    if has_note {
+                        NoteDeliveryMode::QueuedAsNextMessage
+                    } else {
+                        NoteDeliveryMode::None
+                    },
+                )
+            }
             AttentionDecisionAction::AllowSimilar => {
-                let mut body = json!({ "behavior": "allow", "updatedInput": input });
+                let mut effective_input = input.clone();
+                if let Some(cmd_override) = decision
+                    .command_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(map) = effective_input.as_object_mut()
+                {
+                    map.insert("command".to_owned(), Value::String(cmd_override.to_owned()));
+                }
+                let mut body = json!({ "behavior": "allow", "updatedInput": effective_input });
                 if let Some(sug) = suggestions.filter(|v| v.is_array())
                     && let Some(map) = body.as_object_mut()
                 {

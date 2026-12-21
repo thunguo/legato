@@ -251,6 +251,8 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "worktree_lease_updated":
     case "node_artifact_created":
     case "thread_queue_updated":
+    case "pty_block_completed":
+    case "spotlight_changed":
       return state;
   }
 }

@@ -215,6 +215,10 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
     if(c.lineDraft())items.push(tr("行级请求 · 已保留原草稿","Line request · draft preserved"));
     if(c.sid()&&c.budgetTargets().some(a=>!["codex","claude","auto"].includes(a.harness)))items.push(tr("不能回读历史，可手动引用","Cannot read back native history; cite manually"));
     if(c.transfer())items.push(handoffSentence(c.willCompact()?"pending-compressed":"pending-verbatim",c.transfer())+(c.target()==="claude"?tr(" · 按来源标注"," · attributed"):""));
+    const lastTurnAgent=c.stream().at(-1)?.harness;
+    if(c.sid()&&!c.multi()&&!c.draft().trim()&&lastTurnAgent&&c.target()!=="auto"&&c.target()!==lastTurnAgent&&!c.transfer()){
+      items.push(tr(`已预加载上下文 · 下一轮将无损交接给 ${nameOf(c.target())}`,`Context preloaded · next turn hands off seamlessly to ${nameOf(c.target())}`));
+    }
     if(c.target()==="auto"&&c.draft().trim()){
       const route=c.route();
       items.push(route?nameOf(route.id)+(route.by?" · "+nameOf(route.by)+tr(" 推荐"," suggested"):"")+" · "+route.reason:tr("正在匹配本机规则","Matching routing rules"));

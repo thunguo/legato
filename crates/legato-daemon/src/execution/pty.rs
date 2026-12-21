@@ -2,24 +2,34 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use legato_protocol::{ErrorCode, PushEvent, RpcError, SetupPtyOutputEvent, SetupPtyStartResult};
+use chrono::Utc;
+use legato_db::NewAttentionItem;
+use legato_protocol::{
+    AttentionKind, AttentionSummaryState, ErrorCode, OscTerminalBlock, PushEvent, RpcError,
+    SetupPtyOutputEvent, SetupPtyStartResult,
+};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use uuid::Uuid;
 
 use crate::execution::AgentRegistry;
-use crate::infra::EventPublisher;
 use crate::infra::sandbox::home_dir;
+use crate::infra::{AttentionBus, EventPublisher};
 
 /// Maximum circular replay buffer retained per active PTY session (128 KiB).
 pub const PTY_RING_BUFFER_MAX: usize = 128 * 1024;
+/// Suppress terminal emulator auto-reply query sequences (DA/CPR/OSC color responses)
+/// for the first 50 ms after attach so shells never echo garbage `^[[?1;2c`.
+pub const ATTACH_QUERY_SUPPRESS_MS: u64 = 50;
+const MAX_OSC_BLOCK_OUTPUT_CHARS: usize = 8_192;
 
 struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     ring: Arc<Mutex<VecDeque<u8>>>,
+    attached_at: Instant,
 }
 
 impl std::fmt::Debug for PtySession {
@@ -186,13 +196,197 @@ fn resolve_interactive_shell() -> String {
     "/bin/sh".to_owned()
 }
 
+/// Detect automatic terminal emulator query responses (DA1/DA2 `\x1b[?...c`, CPR `\x1b[R;C`,
+/// OSC color reports `\x1b]10;rgb:...`) emitted by `<Terminal>` during initial attach.
+#[must_use]
+pub fn is_terminal_query_reply(input: &str) -> bool {
+    let s = input.trim();
+    if s.is_empty() || !s.starts_with('\x1b') {
+        return false;
+    }
+    // Primary/secondary Device Attributes (`\x1b[?1;2c`, `\x1b[>0;10;1c`) or Cursor Position Report (`\x1b[1;1R`)
+    if let Some(rest) = s.strip_prefix("\x1b[")
+        && let Some(last) = rest.chars().last()
+        && matches!(last, 'c' | 'R')
+        && rest[..rest.len() - 1]
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, ';' | '?' | '>'))
+    {
+        return true;
+    }
+    // OSC 10/11/12 foreground/background color report (`\x1b]10;rgb:...`)
+    s.starts_with("\x1b]10;") || s.starts_with("\x1b]11;") || s.starts_with("\x1b]12;")
+}
+
+/// Structured event parsed out of a PTY byte stream (`OSC-133` command blocks + `OSC 7501` protocol).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedOscEvent {
+    CommandBlock(OscTerminalBlock),
+    Protocol7501 {
+        kind: String,
+        title: String,
+        body: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc133Phase {
+    Idle,
+    CommandInput,
+    CommandOutput,
+}
+
+/// Stateful OSC-133 & OSC-7501 parser safe across arbitrary chunk boundaries.
+#[derive(Debug)]
+pub struct OscStreamParser {
+    session_id: String,
+    phase: Osc133Phase,
+    in_osc: bool,
+    osc_esc_pending: bool,
+    osc_buf: String,
+    cmd_buf: String,
+    out_buf: String,
+    started_at: i64,
+}
+
+impl OscStreamParser {
+    #[must_use]
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            phase: Osc133Phase::Idle,
+            in_osc: false,
+            osc_esc_pending: false,
+            osc_buf: String::new(),
+            cmd_buf: String::new(),
+            out_buf: String::new(),
+            started_at: Utc::now().timestamp_millis(),
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &str) -> Vec<ParsedOscEvent> {
+        let mut events = Vec::new();
+        let mut chars = chunk.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if self.in_osc {
+                if self.osc_esc_pending {
+                    self.osc_esc_pending = false;
+                    if ch == '\\' {
+                        let seq = std::mem::take(&mut self.osc_buf);
+                        self.in_osc = false;
+                        if let Some(ev) = self.handle_osc(&seq) {
+                            events.push(ev);
+                        }
+                        continue;
+                    }
+                    self.osc_buf.push('\x1b');
+                }
+                if ch == '\x07' {
+                    let seq = std::mem::take(&mut self.osc_buf);
+                    self.in_osc = false;
+                    if let Some(ev) = self.handle_osc(&seq) {
+                        events.push(ev);
+                    }
+                } else if ch == '\x1b' {
+                    self.osc_esc_pending = true;
+                } else if self.osc_buf.len() < 4096 {
+                    self.osc_buf.push(ch);
+                }
+                continue;
+            }
+
+            if ch == '\x1b' && chars.peek() == Some(&']') {
+                chars.next();
+                self.in_osc = true;
+                self.osc_esc_pending = false;
+                self.osc_buf.clear();
+                continue;
+            }
+
+            match self.phase {
+                Osc133Phase::CommandInput => {
+                    if self.cmd_buf.len() < 1024 {
+                        self.cmd_buf.push(ch);
+                    }
+                }
+                Osc133Phase::CommandOutput => {
+                    if self.out_buf.len() < MAX_OSC_BLOCK_OUTPUT_CHARS {
+                        self.out_buf.push(ch);
+                    }
+                }
+                Osc133Phase::Idle => {}
+            }
+        }
+        events
+    }
+
+    fn handle_osc(&mut self, seq: &str) -> Option<ParsedOscEvent> {
+        if let Some(rest) = seq.strip_prefix("133;") {
+            let mut parts = rest.split(';');
+            let marker = parts.next().unwrap_or("");
+            match marker {
+                "A" => {
+                    self.phase = Osc133Phase::Idle;
+                    self.cmd_buf.clear();
+                    self.out_buf.clear();
+                }
+                "B" => {
+                    self.phase = Osc133Phase::CommandInput;
+                    self.cmd_buf.clear();
+                    self.out_buf.clear();
+                    self.started_at = Utc::now().timestamp_millis();
+                }
+                "C" => {
+                    self.phase = Osc133Phase::CommandOutput;
+                    self.out_buf.clear();
+                    self.started_at = Utc::now().timestamp_millis();
+                }
+                "D" => {
+                    let exit_code = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+                    let cmd = strip_ansi(&self.cmd_buf).trim().to_owned();
+                    let out = strip_ansi(&self.out_buf).trim().to_owned();
+                    self.phase = Osc133Phase::Idle;
+                    self.cmd_buf.clear();
+                    self.out_buf.clear();
+                    if !cmd.is_empty() || !out.is_empty() {
+                        return Some(ParsedOscEvent::CommandBlock(OscTerminalBlock {
+                            id: format!("oscb_{}", Uuid::new_v4().simple()),
+                            session_id: self.session_id.clone(),
+                            command: cmd,
+                            output: out,
+                            exit_code,
+                            started_at: self.started_at,
+                            finished_at: Some(Utc::now().timestamp_millis()),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        if let Some(rest) = seq.strip_prefix("7501;") {
+            let mut parts = rest.splitn(3, ';');
+            let kind = parts.next().unwrap_or("notify").trim().to_ascii_lowercase();
+            let title = parts.next().unwrap_or("").trim().to_owned();
+            let body = parts.next().unwrap_or("").trim().to_owned();
+            if !title.is_empty() || !body.is_empty() {
+                return Some(ParsedOscEvent::Protocol7501 { kind, title, body });
+            }
+        }
+        None
+    }
+}
+
 /// Pure-Rust `portable-pty` manager for interactive terminal & CLI setup sessions rendered inside
 /// NSH's native `<Terminal />` (zero Python bridge dependency, 128 KiB circular replay buffer,
-/// UTF-8 chunk-boundary safe streaming, native `TIOCSWINSZ` resize).
+/// UTF-8 chunk-boundary safe streaming, native `TIOCSWINSZ` resize, 50ms attach query suppression,
+/// OSC-133 interactive blocks, and `OSC 7501` Inbox routing).
 #[derive(Debug)]
 pub struct SetupPtyManager {
     sessions: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
     publisher: EventPublisher,
+    attention: Option<Arc<AttentionBus>>,
 }
 
 impl SetupPtyManager {
@@ -201,6 +395,16 @@ impl SetupPtyManager {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             publisher,
+            attention: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_attention(publisher: EventPublisher, attention: Arc<AttentionBus>) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            publisher,
+            attention: Some(attention),
         }
     }
 
@@ -268,6 +472,7 @@ impl SetupPtyManager {
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
             ring: Arc::clone(&ring),
+            attached_at: Instant::now(),
         });
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(session_id.clone(), session);
@@ -275,12 +480,15 @@ impl SetupPtyManager {
 
         let sessions = Arc::clone(&self.sessions);
         let publisher = self.publisher.clone();
+        let attention = self.attention.clone();
         let sid = session_id.clone();
         let aid = agent_id.clone();
+        let cwd_label = cwd.display().to_string();
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut utf8_pending = Vec::new();
+            let mut osc_parser = OscStreamParser::new(sid.clone());
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -291,6 +499,23 @@ impl SetupPtyManager {
                         }
                         let chunk = decode_utf8_stream_chunk(&mut utf8_pending, raw);
                         if !chunk.is_empty() {
+                            for ev in osc_parser.feed(&chunk) {
+                                match ev {
+                                    ParsedOscEvent::CommandBlock(block) => {
+                                        publisher.emit(PushEvent::PtyBlockCompleted(block));
+                                    }
+                                    ParsedOscEvent::Protocol7501 { kind, title, body } => {
+                                        route_osc_7501_to_inbox(
+                                            attention.as_deref(),
+                                            &sid,
+                                            &cwd_label,
+                                            &kind,
+                                            &title,
+                                            &body,
+                                        );
+                                    }
+                                }
+                            }
                             publisher.emit(PushEvent::SetupPtyOutput(SetupPtyOutputEvent {
                                 session_id: sid.clone(),
                                 agent_id: aid.clone(),
@@ -362,6 +587,13 @@ impl SetupPtyManager {
                     format!("PTY session '{session_id}' not active"),
                 )
             })?;
+        // 50ms attach query suppression: ignore synthetic DA/CPR/OSC-color replies so shells
+        // never echo raw escape garbage right after mounting `<Terminal />`.
+        if session.attached_at.elapsed() < Duration::from_millis(ATTACH_QUERY_SUPPRESS_MS)
+            && is_terminal_query_reply(data)
+        {
+            return Ok(true);
+        }
         Ok(session.write_bytes(data.as_bytes()))
     }
 
@@ -418,6 +650,79 @@ impl SetupPtyManager {
     }
 }
 
+fn route_osc_7501_to_inbox(
+    attention: Option<&AttentionBus>,
+    session_id: &str,
+    cwd: &str,
+    kind: &str,
+    title: &str,
+    body: &str,
+) {
+    let Some(bus) = attention else {
+        return;
+    };
+    let Ok(workspaces) = bus.store().list_workspaces() else {
+        return;
+    };
+    let Some(ws) = workspaces
+        .iter()
+        .find(|w| cwd.starts_with(&w.root_path))
+        .or_else(|| workspaces.first())
+    else {
+        return;
+    };
+    let Ok(threads) = bus.store().list_threads(Some(&ws.id), false) else {
+        return;
+    };
+    let Some(thread) = threads.first() else {
+        return;
+    };
+    let attn_kind = if kind == "ask" || kind == "approval" {
+        AttentionKind::Question
+    } else {
+        AttentionKind::RunCompleted
+    };
+    let effective_title = if title.is_empty() {
+        format!("Terminal · {kind}")
+    } else {
+        title.to_owned()
+    };
+    let _ = bus.raise(NewAttentionItem {
+        kind: attn_kind,
+        workspace_id: ws.id.clone(),
+        workspace_name: ws.name.clone(),
+        thread_id: thread.id.clone(),
+        thread_title: thread.title.clone(),
+        run_id: None,
+        node_id: None,
+        agent_id: Some("terminal".to_owned()),
+        slot_key: None,
+        slot_label: Some("Terminal OSC 7501".to_owned()),
+        group_key: Some(format!("pty:{session_id}")),
+        title: effective_title,
+        question: body.to_owned(),
+        consequence: if attn_kind.is_blocking() {
+            "由内置终端通过 OSC 7501 协议发出的交互请求。".to_owned()
+        } else {
+            String::new()
+        },
+        evidence_json: serde_json::json!({
+            "protocol": "osc_7501",
+            "session_id": session_id,
+            "cwd": cwd,
+            "kind": kind,
+            "title": title,
+            "body": body,
+        })
+        .to_string(),
+        options: Vec::new(),
+        original_input: body.to_owned(),
+        summary: None,
+        summary_state: AttentionSummaryState::None,
+        resolver_ref: Some(format!("osc7501:{session_id}")),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +760,37 @@ mod tests {
         assert_eq!(ring.len(), PTY_RING_BUFFER_MAX);
         let tail: Vec<u8> = ring.iter().rev().take(4).copied().collect();
         assert_eq!(tail, vec![b'L', b'I', b'A', b'T']);
+    }
+
+    #[test]
+    fn osc_133_blocks_osc_7501_and_attach_query_suppression_work() {
+        assert!(is_terminal_query_reply("\x1b[?1;2c"));
+        assert!(is_terminal_query_reply("\x1b[12;1R"));
+        assert!(is_terminal_query_reply("\x1b]10;rgb:ffff/ffff/ffff\x07"));
+        assert!(!is_terminal_query_reply("cargo test\n"));
+
+        let mut parser = OscStreamParser::new("pty_test");
+        // Feed split right in the middle of an OSC sequence!
+        let ev1 = parser.feed("\x1b]133;A\x07$ \x1b]133;B\x07cargo ");
+        assert!(ev1.is_empty());
+        let ev2 = parser.feed("check\x1b]133;C\x07Finished dev\n\x1b]133;D;0\x07");
+        assert_eq!(ev2.len(), 1);
+        assert!(matches!(
+            &ev2[0],
+            ParsedOscEvent::CommandBlock(b)
+                if b.command == "cargo check" && b.output == "Finished dev" && b.exit_code == Some(0)
+        ));
+
+        let ev3 = parser.feed("\x1b]7501;notify;Build Ready;All 144 tests passed\x07");
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(
+            ev3[0],
+            ParsedOscEvent::Protocol7501 {
+                kind: "notify".to_owned(),
+                title: "Build Ready".to_owned(),
+                body: "All 144 tests passed".to_owned(),
+            }
+        );
     }
 
     #[test]

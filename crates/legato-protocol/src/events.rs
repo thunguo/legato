@@ -5,9 +5,9 @@ use crate::domain::{
     AgentAuthEvent, AgentInfo, AttentionItem, AttentionMessage, DaemonStatus, DiscussionRoom,
     DreamingReport, FailoverOfferEvent, GatewayStatus, HandoffReceipt, McpBridgeNotificationEvent,
     McpOAuthSessionView, McpServerView, MemoryItem, MemoryUpdatedEvent, Message, NodeArtifact,
-    Patch, RoomMessage, Run, RunActivityEvent, RunNode, SetupEvent, SetupPtyOutputEvent, SkillView,
-    TerminalBlock, TerminalOutputEvent, Thread, ThreadLedger, ThreadQueueEvent,
-    WorktreeLeaseRecord,
+    OscTerminalBlock, Patch, RoomMessage, Run, RunActivityEvent, RunNode, SetupEvent,
+    SetupPtyOutputEvent, SkillView, SpotlightStatus, TerminalBlock, TerminalOutputEvent, Thread,
+    ThreadLedger, ThreadQueueEvent, WorktreeLeaseRecord,
 };
 
 /// Unidirectional server -> client real-time push event (zero polling).
@@ -49,6 +49,8 @@ pub enum PushEvent {
     MemoryAutoSaved(MemoryItem),
     MemoryUpdated(MemoryUpdatedEvent),
     MemoryDreamingCompleted(DreamingReport),
+    PtyBlockCompleted(OscTerminalBlock),
+    SpotlightChanged(SpotlightStatus),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

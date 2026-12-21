@@ -240,6 +240,7 @@ async fn attention_bus_all_kinds_reserved_mcp_idempotency_conflict_security_and_
                 note: Some("拒绝这个旧方案，改用新方案（包含拒绝字样但显式点允许）".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -284,6 +285,7 @@ async fn attention_bus_all_kinds_reserved_mcp_idempotency_conflict_security_and_
                     note: Some("批准（即使写批准，显式点拒绝也必须拒绝）".to_owned()),
                     chosen_node_id: None,
                     decided_by: None,
+                    command_override: None,
                 },
             )
             .await?;
@@ -535,6 +537,7 @@ nodes:
                 note: Some("Approved after daemon upgrade".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -1139,6 +1142,7 @@ async fn attention_bus_supplementary_note_inline_and_queued_as_next_message()
                 note: Some("Also keep formatting minimal".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -1198,6 +1202,7 @@ async fn attention_bus_supplementary_note_inline_and_queued_as_next_message()
                 note: Some("Follow-up instruction sent as next message".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -1728,6 +1733,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                 note: Some("Keep middleware stateless".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -1746,6 +1752,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                 note: None,
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -1764,6 +1771,7 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                 note: None,
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;

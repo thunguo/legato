@@ -1,4 +1,4 @@
-import { Button as ActionButton, Kbd, Spinner } from "nsh-longbridge";
+import { Button as ActionButton, Input, Kbd, Spinner } from "nsh-longbridge";
 import { View, Text, signal, computed, effect, cleanup } from "nsh";
 import type {
   IntentSuggestion,
@@ -23,6 +23,7 @@ import {
   v2RunStart,
   v2SessionNumForThread,
   v2ThreadQueueDelete,
+  v2ThreadQueueReorder,
   v2ThreadQueueUpdate,
   v2ThreadRollback,
   v2ThreadUuidForSession,
@@ -163,6 +164,8 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
 export function SilentQueueBar(p: { c: Client; docked?: boolean }) {
   const { c } = p;
   const busyId = signal("");
+  const editingId = signal("");
+  const editDraft = signal("");
 
   const items = computed<QueuedThreadMessage[]>(() => {
     c.flowRevision();
@@ -183,11 +186,48 @@ export function SilentQueueBar(p: { c: Client; docked?: boolean }) {
     }
   }
 
+  async function saveEdit(id: string) {
+    const trimmed = editDraft().trim();
+    if (!trimmed || busyId()) return;
+    busyId.set(id);
+    try {
+      await v2ThreadQueueUpdate({ id, prompt: trimmed, promote_to_steer: false });
+      editingId.set("");
+      editDraft.set("");
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      busyId.set("");
+    }
+  }
+
+  async function moveQueued(index: number, delta: -1 | 1) {
+    const list = items();
+    const target = index + delta;
+    const tid = v2ThreadUuidForSession(c.sid());
+    if (!tid || target < 0 || target >= list.length || busyId()) return;
+    const reordered = [...list];
+    const [picked] = reordered.splice(index, 1);
+    if (!picked) return;
+    reordered.splice(target, 0, picked);
+    busyId.set(picked.id);
+    try {
+      await v2ThreadQueueReorder(tid, reordered.map((x) => x.id));
+      c.flowRevision.update((n) => n + 1);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      busyId.set("");
+    }
+  }
+
   async function removeQueued(id: string) {
     if (busyId()) return;
     busyId.set(id);
     try {
       await v2ThreadQueueDelete(id);
+      if (editingId() === id) editingId.set("");
       c.flowRevision.update((n) => n + 1);
     } catch (e) {
       c.error.set((e as Error).message);
@@ -221,12 +261,12 @@ export function SilentQueueBar(p: { c: Client; docked?: boolean }) {
           </View>
         </If>
         <Each of={items()} key={(q) => q.id}>
-          {(q) => (
+          {(q, idx) => (
             <View
               testID={"queued-msg-" + q().id}
               style={{
                 ...row,
-                gap: 8,
+                gap: 6,
                 paddingHorizontal: 12,
                 paddingVertical: 5,
                 minHeight: 30,
@@ -241,28 +281,88 @@ export function SilentQueueBar(p: { c: Client; docked?: boolean }) {
                 }}
               />
               <Text style={muted(11.5, 550)}>{tr("排队中", "Queued")}</Text>
-              <Text style={{ ...text(12, 440, t().copy), flex: 1, numberOfLines: 1 }}>
-                {q().prompt}
-              </Text>
-              <ActionButton
-                variant="ghost"
-                size="xs"
-                testID={"queue-promote-" + q().id}
-                disabled={busyId() === q().id}
-                onPress={() => void promoteToSteer(q().id)}
-                style={[actionLayout.row, { paddingHorizontal: 6 }]}
+              <If
+                when={editingId() === q().id}
+                else={
+                  <Text style={{ ...text(12, 440, t().copy), flex: 1, numberOfLines: 1 }}>
+                    {q().prompt}
+                  </Text>
+                }
               >
-                <Text style={text(11.5, 540, t().primary)}>
-                  {tr("立即引导", "Steer")}
-                </Text>
-              </ActionButton>
-              <IconButton
-                id={"queue-del-" + q().id}
-                icon="x"
-                size={11.5}
-                label={tr("移除排队消息", "Remove queued message")}
-                action={() => void removeQueued(q().id)}
-              />
+                <View style={{ ...row, flex: 1, gap: 4 }}>
+                  <Input
+                    size="sm"
+                    cleanable={false}
+                    testID={"queue-edit-input-" + q().id}
+                    accessibilityLabel={tr("编辑排队消息", "Edit queued message")}
+                    value={editDraft()}
+                    onChange={(e) => editDraft.set(e.value)}
+                    onSubmit={() => void saveEdit(q().id)}
+                    style={{ flex: 1 }}
+                  />
+                  <IconButton
+                    id={"queue-save-" + q().id}
+                    icon="check"
+                    size={11.5}
+                    label={tr("保存修改", "Save edit")}
+                    action={() => void saveEdit(q().id)}
+                  />
+                  <IconButton
+                    id={"queue-cancel-edit-" + q().id}
+                    icon="x"
+                    size={11.5}
+                    label={tr("取消编辑", "Cancel edit")}
+                    action={() => editingId.set("")}
+                  />
+                </View>
+              </If>
+              <If when={editingId() !== q().id}>
+                <If when={items().length > 1}>
+                  <IconButton
+                    id={"queue-up-" + q().id}
+                    icon="chevron_up"
+                    size={11}
+                    label={tr("上移顺序", "Move up")}
+                    action={() => void moveQueued(idx(), -1)}
+                  />
+                  <IconButton
+                    id={"queue-down-" + q().id}
+                    icon="chevron_down"
+                    size={11}
+                    label={tr("下移顺序", "Move down")}
+                    action={() => void moveQueued(idx(), 1)}
+                  />
+                </If>
+                <IconButton
+                  id={"queue-edit-" + q().id}
+                  icon="square_pen"
+                  size={11}
+                  label={tr("编辑排队消息", "Edit queued message")}
+                  action={() => {
+                    editingId.set(q().id);
+                    editDraft.set(q().prompt);
+                  }}
+                />
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  testID={"queue-promote-" + q().id}
+                  disabled={busyId() === q().id}
+                  onPress={() => void promoteToSteer(q().id)}
+                  style={[actionLayout.row, { paddingHorizontal: 6 }]}
+                >
+                  <Text style={text(11.5, 540, t().primary)}>
+                    {tr("立即引导", "Steer")}
+                  </Text>
+                </ActionButton>
+                <IconButton
+                  id={"queue-del-" + q().id}
+                  icon="x"
+                  size={11.5}
+                  label={tr("移除排队消息", "Remove queued message")}
+                  action={() => void removeQueued(q().id)}
+                />
+              </If>
             </View>
           )}
         </Each>

@@ -118,6 +118,9 @@ impl RunEngine {
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
             let prepared_memory_rev = prepared.injected_memory_rev;
             let prepared_ledger_rev = prepared.injected_ledger_rev;
+            let prepared_included_count = prepared.included_count;
+            let prepared_total_count = prepared.total_count;
+            let prepared_truncated_count = prepared.truncated_count;
             let effective_resume_sid = prepared.resume_session_id.clone();
             if let Some((from_label, summary_line)) = failover_banner.take() {
                 prepared.receipt.mode = HandoffMode::CrossAgentPacket;
@@ -134,6 +137,12 @@ impl RunEngine {
                 prepared.system_context = Some(ctx);
                 prepared.resume_session_id = None;
             }
+            let prepared_mode_str = match prepared.receipt.mode {
+                HandoffMode::HotResume => "hot_resume",
+                HandoffMode::CrossAgentPacket => "cross_agent_packet",
+                HandoffMode::Fresh => "fresh",
+            }
+            .to_owned();
             if let Ok(payload) = serde_json::to_string(&prepared.receipt) {
                 let rid_ev = run.id.clone();
                 let nid_ev = node.id.clone();
@@ -251,7 +260,7 @@ impl RunEngine {
                     let run_mcp_token = mcp_inj.run_token.clone();
 
                     // Append progressive Skill disclosure summary (names + 1-line descriptions ONLY)
-                    // onto system context; full SKILL.md bodies are fetched on demand via `skill_read`.
+                    // plus any explicitly activated `$skill` / `@mcp:` directives onto system context.
                     let effective_system_context = match (
                         prepared.system_context,
                         mcp_inj.skill_prompt_section.as_deref(),
@@ -263,13 +272,48 @@ impl RunEngine {
                         (base, None) => base,
                     };
 
-                    let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
-                    if run.shape == RunShape::Single {
-                        self.active_steers
-                            .lock()
-                            .await
-                            .insert(run.id.clone(), (agent_id.clone(), steer_tx));
+                    // Persist full auditable Context Receipt for this run/node so users can inspect
+                    // exact injected markdown, counts, activated `$skill`, and `@mcp:` servers.
+                    {
+                        let injected_md = effective_system_context.clone().unwrap_or_default();
+                        let prompt_tokens_est = injected_md.chars().count() / 4;
+                        let receipt_row = legato_db::NewContextReceipt {
+                            run_id: run.id.clone(),
+                            node_id: Some(node.id.clone()),
+                            thread_id: run.thread_id.clone(),
+                            agent_id: agent_id.clone(),
+                            mode: prepared_mode_str.clone(),
+                            included_count: prepared_included_count
+                                + mcp_inj.activated_skills.len()
+                                + mcp_inj.prioritized_mcps.len(),
+                            total_count: prepared_total_count
+                                + mcp_inj.activated_skills.len()
+                                + mcp_inj.prioritized_mcps.len(),
+                            truncated_count: prepared_truncated_count,
+                            prompt_tokens_est,
+                            injected_markdown: injected_md,
+                            activated_skills: mcp_inj.activated_skills.clone(),
+                            prioritized_mcps: mcp_inj.prioritized_mcps.clone(),
+                        };
+                        let _ = self
+                            .store
+                            .run_write(move |s| s.save_context_receipt(receipt_row))
+                            .await;
                     }
+
+                    let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
+                    let compacting_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    if run.shape == RunShape::Single {
+                        self.active_steers.lock().await.insert(
+                            run.id.clone(),
+                            super::LiveSteerHandle {
+                                agent_id: agent_id.clone(),
+                                tx: steer_tx,
+                                compacting: Arc::clone(&compacting_flag),
+                            },
+                        );
+                    }
+                    let custom_acp_spec = self.agents.custom_acp_spec_for(&agent_id);
 
                     let disable_claude_auto_memory = agent_id == "claude"
                         && self
@@ -311,6 +355,8 @@ impl RunEngine {
                             permission_mode: perm_mode,
                             cancel_rx: cancel_rx.clone(),
                             steer_rx: Some(Arc::new(tokio::sync::Mutex::new(steer_rx))),
+                            compacting: Some(compacting_flag),
+                            custom_acp_spec,
                         }),
                         mcp_injection: Some(mcp_inj),
                         disable_claude_auto_memory,

@@ -3,7 +3,7 @@ import {
   Input,
   Kbd,
 } from "nsh-longbridge";
-import { View, Text, Scroll, signal, computed, effect } from "nsh";
+import { View, Text, Scroll, signal, linkedSignal, computed, effect } from "nsh";
 import { DiffView, TextView } from "nsh/base";
 import { AgentMark } from "./agentMark";
 import { MetricPill, RiskBadge, type RiskLevel } from "./surfaces";
@@ -24,6 +24,7 @@ import {
   v2AttentionMarkRead,
   v2AttentionResolve,
   v2AttentionRetrySummary,
+  v2AttentionRewriteCommand,
 } from "./v2Bridge";
 
 export function kindLabel(kind: AttentionKind): string {
@@ -296,7 +297,9 @@ export interface AttentionDetailProps {
 export function AttentionDetail(p: AttentionDetailProps) {
   const item = () => p.item;
   const wide = () => p.wide ?? true;
-  const evidence = computed(() => parseEvidence(item().evidence_json));
+  const itemId = computed(() => item().id);
+  const evidenceJson = computed(() => item().evidence_json);
+  const evidence = computed(() => parseEvidence(evidenceJson()));
 
   const showRawEvidence = signal(false);
   const expandPrompt = signal(false);
@@ -304,12 +307,49 @@ export function AttentionDetail(p: AttentionDetailProps) {
   const selectedOption = signal("");
   const answerText = signal("");
   const noteText = signal("");
+  const editingCmd = linkedSignal<boolean>(() => {
+    itemId();
+    return false;
+  });
+  const cmdOverrideDraft = linkedSignal<string>(() => {
+    itemId();
+    return evidence().command ?? "";
+  });
+  const rewriteBusy = signal(false);
+  const rewriteNote = linkedSignal<string>(() => {
+    itemId();
+    return "";
+  });
   const askDraft = signal("");
   const busy = signal(false);
   const askBusy = signal(false);
   const retryBusy = signal(false);
   const conflictNotice = signal(false);
   const localError = signal("");
+
+  async function handleRewriteCommand() {
+    const rawCmd = (cmdOverrideDraft().trim() || evidence().command || "").trim();
+    if (!rawCmd || rewriteBusy()) return;
+    rewriteBusy.set(true);
+    localError.set("");
+    try {
+      const res = await v2AttentionRewriteCommand({
+        item_id: item().id,
+        original_command: rawCmd,
+        instruction: tr(
+          "改写为更安全、作用域受限或干跑（dry-run）的等效命令",
+          "Rewrite as a safer, scoped, or dry-run equivalent command",
+        ),
+      });
+      cmdOverrideDraft.set(res.rewritten_command);
+      editingCmd.set(true);
+      rewriteNote.set(res.rationale);
+    } catch (err) {
+      localError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      rewriteBusy.set(false);
+    }
+  }
 
   // Auto-mark unread activity items as read on view without mutating local signals in-effect.
   effect(() => {
@@ -334,6 +374,14 @@ export function AttentionDetail(p: AttentionDetailProps) {
       const current = item();
       const optionIds =
         opts?.optionIds ?? (selectedOption() ? [selectedOption()] : []);
+      const origCmd = (evidence().command ?? "").trim();
+      const draftCmd = cmdOverrideDraft().trim();
+      const command_override =
+        (action === "allow" || action === "allow_similar") &&
+        draftCmd &&
+        draftCmd !== origCmd
+          ? draftCmd
+          : undefined;
       const res = await v2AttentionResolve({
         item_id: current.id,
         expected_version: current.version,
@@ -341,6 +389,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
         selected_option_ids: optionIds,
         answer_text: answerText().trim() || undefined,
         note: noteText().trim() || undefined,
+        command_override,
         chosen_node_id:
           opts?.chosenNodeId ??
           (action === "choose_candidate" ? selectedOption() || undefined : undefined),
@@ -539,6 +588,16 @@ export function AttentionDetail(p: AttentionDetailProps) {
                     {kindLabel(item().kind)}
                   </Text>
                 </View>
+                <If when={item().axis_state === "limit_reached" || item().axis_state === "unknown"}>
+                  <MetricPill
+                    tone={item().axis_state === "limit_reached" ? "warning" : "neutral"}
+                    label={
+                      item().axis_state === "limit_reached"
+                        ? tr("触发额度上限", "Limit Reached")
+                        : tr("状态未知", "Unknown State")
+                    }
+                  />
+                </If>
                 <If when={risk().rollbackSafe && canAct()}>
                   <MetricPill
                     icon="shield_check"
@@ -950,16 +1009,69 @@ export function AttentionDetail(p: AttentionDetailProps) {
                   </View>
 
                   <If when={evidence().command}>
-                    <View style={{ paddingHorizontal: 14, paddingVertical: 11 }}>
-                      <Text
-                        style={{
-                          ...text(12.5, 400, t().ink),
-                          fontFamily: "Menlo",
-                          lineHeight: 19,
-                        }}
+                    <View style={{ paddingHorizontal: 14, paddingVertical: 11, gap: 8 }}>
+                      <If
+                        when={editingCmd() && canAct()}
+                        else={
+                          <Text
+                            style={{
+                              ...text(12.5, 400, t().ink),
+                              fontFamily: "Menlo",
+                              lineHeight: 19,
+                            }}
+                          >
+                            {cmdOverrideDraft() || evidence().command!}
+                          </Text>
+                        }
                       >
-                        {evidence().command!}
-                      </Text>
+                        <Input
+                          size="md"
+                          cleanable={false}
+                          testID="attention-command-override-input"
+                          accessibilityLabel={tr("修改后执行命令", "Edited command override")}
+                          value={cmdOverrideDraft()}
+                          autoCorrect={false}
+                          class="font-mono"
+                          onChange={(e) => cmdOverrideDraft.set(e.value)}
+                        />
+                      </If>
+                      <If when={canAct()}>
+                        <View style={{ ...row, gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            testID="attention-edit-command-btn"
+                            onPress={() => editingCmd.update((v) => !v)}
+                            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6, height: 24 }]}
+                          >
+                            <Icon name="square_pen" size={11.5} color={t().muted} />
+                            <Text style={muted(11.5, 500)}>
+                              {editingCmd() ? tr("完成编辑", "Done Editing") : tr("行内微调命令", "Edit Command")}
+                            </Text>
+                          </ActionButton>
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            testID="attention-rewrite-command-btn"
+                            disabled={rewriteBusy()}
+                            onPress={() => void handleRewriteCommand()}
+                            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6, height: 24 }]}
+                          >
+                            <Icon name="sparkles" size={11.5} color={t().primary} />
+                            <Text style={text(11.5, 520, t().primary)}>
+                              {rewriteBusy() ? tr("安全改写中…", "Rewriting…") : tr("安全改写建议", "Safe Rewrite")}
+                            </Text>
+                          </ActionButton>
+                          <If when={cmdOverrideDraft().trim() !== (evidence().command ?? "").trim()}>
+                            <Text style={text(11, 520, t().primary)}>
+                              {tr("· 将以修改后的命令放行", "· Will run edited command")}
+                            </Text>
+                          </If>
+                        </View>
+                      </If>
+                      <If when={rewriteNote()}>
+                        <Text style={{ ...muted(11.5), lineHeight: 17 }}>{rewriteNote()}</Text>
+                      </If>
                     </View>
                   </If>
 

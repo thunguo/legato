@@ -103,6 +103,8 @@ impl TestBridgeHarness {
                 permission_mode: perm,
                 cancel_rx,
                 steer_rx: None,
+                compacting: None,
+                custom_acp_spec: None,
             },
             cancel_tx,
         )
@@ -145,6 +147,7 @@ async fn resolve_next_attention(
                         note,
                         chosen_node_id: None,
                         decided_by: None,
+                        command_override: None,
                     },
                     None,
                 )

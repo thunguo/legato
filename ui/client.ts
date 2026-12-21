@@ -20,7 +20,8 @@ import {
   v2TurnNumForRun,
   v2WorkflowPlanFromPrompt,
 } from "./v2Bridge";
-import { onSystemNotificationPress } from "./systemNotify";
+import { onSystemNotificationPress, withdrawAllDeliveredNotifications } from "./systemNotify";
+import { findOldestBlockingItem } from "./stores/inboxLogic.ts";
 import type {
   AgentBinding,
   AttentionItem,
@@ -1756,12 +1757,20 @@ export function client() {
     if(draft().trim()){error.set("请先处理输入框里的草稿");return;}
     select(h);draft.set(text);
   }
+  function jumpToOldestBlocking(){
+    withdrawAllDeliveredNotifications();
+    const oldest = findOldestBlockingItem(attentionItems());
+    inboxWorkspace.set("__all__");
+    inboxLane.set("actionable");
+    if (oldest) inboxKey.set(oldest.id);
+    go("inbox");
+  }
   return {policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,enterCollab,toggleStageMember,toggleWorkflowPlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
-    attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
+    attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,jumpToOldestBlocking,
     memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
     activeRoomId,activeCompareRunId,activeCompareSubTab,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
     openOverviewPanel,openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};

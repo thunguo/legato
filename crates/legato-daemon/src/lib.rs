@@ -20,7 +20,11 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, ServerEr
 pub mod test_support {
     pub use crate::app::DaemonState;
     pub use crate::execution::isolation::{capture_snapshot, diff_workspace_against_manifest};
-    pub use crate::execution::protocol::request_attention_decision;
+    pub use crate::execution::protocol::{
+        BridgeAttentionContext, request_attention_decision, run_bidirectional,
+        shutdown_warm_acp_pool,
+    };
+    pub use crate::execution::types::CliDialect;
     pub use crate::execution::{AdapterRunOutput, AdapterRunRequest, AgentAdapter, BoxFuture};
     pub use crate::infra::memory_support::agents_md::{
         LEGATO_BLOCK_BEGIN_LINE, LEGATO_BLOCK_END_LINE,

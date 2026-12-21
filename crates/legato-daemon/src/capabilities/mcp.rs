@@ -616,10 +616,13 @@ impl McpHub {
         &self,
         rec: &McpServerRecord,
     ) -> BTreeMap<String, String> {
-        let mut env = rec.env.clone();
+        let mut env = BTreeMap::new();
+        for (k, v) in &rec.env {
+            env.insert(k.clone(), expand_env_indirection(v));
+        }
         for key in &rec.secret_env_keys {
             if let Some(val) = self.secrets.get(&env_secret_key(&rec.id, key)) {
-                env.insert(key.clone(), val);
+                env.insert(key.clone(), expand_env_indirection(&val));
             }
         }
         env
@@ -629,14 +632,51 @@ impl McpHub {
         &self,
         rec: &McpServerRecord,
     ) -> BTreeMap<String, String> {
-        let mut headers = rec.headers.clone();
+        let mut headers = BTreeMap::new();
+        for (k, v) in &rec.headers {
+            headers.insert(k.clone(), expand_env_indirection(v));
+        }
         for key in &rec.secret_header_keys {
             if let Some(val) = self.secrets.get(&header_secret_key(&rec.id, key)) {
-                headers.insert(key.clone(), val);
+                headers.insert(key.clone(), expand_env_indirection(&val));
             }
         }
         headers
     }
+}
+
+/// Expand `${ENV_VAR}` references strictly at child-process / HTTP-header resolution time
+/// without ever writing expanded secrets to config files or `ps`-visible command lines.
+pub(crate) fn expand_env_indirection(raw: &str) -> String {
+    if !raw.contains("${") {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var_name = &after[..end];
+            let valid_ident = !var_name.is_empty()
+                && var_name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if valid_ident && let Ok(val) = std::env::var(var_name) {
+                out.push_str(&val);
+            } else {
+                out.push_str("${");
+                out.push_str(var_name);
+                out.push('}');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("${");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(super) fn parse_tool_infos(rec: &McpServerRecord, raw: &[Value]) -> Vec<McpToolInfo> {
@@ -742,4 +782,27 @@ pub fn decode_namespaced_uri(uri: &str) -> Option<(String, String)> {
         }
     }
     Some((slug.to_owned(), String::from_utf8_lossy(&out).into_owned()))
+}
+
+#[cfg(test)]
+mod env_indirection_tests {
+    use super::expand_env_indirection;
+
+    #[test]
+    fn expands_host_env_and_preserves_unknown_placeholders() {
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(
+                expand_env_indirection("dir=${HOME}/bin"),
+                format!("dir={home}/bin")
+            );
+        }
+        assert_eq!(
+            expand_env_indirection("Keep ${LEGATO_UNSET_VAR_XYZ_999}"),
+            "Keep ${LEGATO_UNSET_VAR_XYZ_999}"
+        );
+        assert_eq!(
+            expand_env_indirection("plain text without braces"),
+            "plain text without braces"
+        );
+    }
 }

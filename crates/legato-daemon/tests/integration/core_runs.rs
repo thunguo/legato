@@ -533,6 +533,7 @@ nodes:
                 note: Some("LGTM".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -554,6 +555,7 @@ nodes:
                 note: Some("LGTM".to_owned()),
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;
@@ -574,6 +576,7 @@ nodes:
                 note: None,
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;

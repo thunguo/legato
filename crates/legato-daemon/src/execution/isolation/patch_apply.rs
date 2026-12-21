@@ -180,7 +180,14 @@ pub fn apply_patch_elastic(
         return Ok((updated, PatchApplyMode::Clean));
     }
 
-    match apply_raw_diff_elastic(patch_id, &diff_bytes, workspace_root) {
+    let wt_path = patch.worktree_path.as_deref().map(PathBuf::from);
+    match two_stage_clean_merge_worktree(
+        workspace_root,
+        wt_path.as_deref(),
+        patch.base_ref.as_deref(),
+        patch_id,
+        &diff_bytes,
+    ) {
         Ok(mode) => {
             let updated = store
                 .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
@@ -204,6 +211,50 @@ pub fn apply_patch_to_workspace(
 ) -> Result<Patch, RpcError> {
     let (patch, _mode) = apply_patch_elastic(store, patch_id, workspace_root)?;
     Ok(patch)
+}
+
+/// Two-stage clean-main merge (Codeg pattern + `git merge-tree --write-tree` pre-flight):
+/// 1. Captures a private snapshot ref of current main + candidate worktree and runs read-only
+///    `git merge-tree --write-tree --name-only` BEFORE touching the main checkout.
+/// 2. If a real conflict exists, preserves the candidate worktree untouched and returns
+///    `ErrorCode::PatchApplyConflict` enumerating the exact conflicted paths so the agent or user
+///    can rebase inside the worktree without ever dirtying main!
+/// 3. If clean, applies via `apply_raw_diff_elastic`.
+pub fn two_stage_clean_merge_worktree(
+    workspace_root: &Path,
+    candidate_worktree: Option<&Path>,
+    base_ref: Option<&str>,
+    patch_id: &str,
+    diff_bytes: &[u8],
+) -> Result<PatchApplyMode, RpcError> {
+    if let Some(wt) = candidate_worktree
+        && wt.is_dir()
+        && git_head_sha(workspace_root).is_some()
+        && let Some(main_ref) =
+            super::turn_ref::capture_private_turn_ref(workspace_root, &format!("merge/{patch_id}/main"))
+        && let Some(cand_ref) =
+            super::turn_ref::capture_private_turn_ref(wt, &format!("merge/{patch_id}/cand"))
+        && let Ok(check) = crate::execution::git_ops::coordinator::git_merge_tree_check(
+            workspace_root,
+            base_ref,
+            &main_ref,
+            &cand_ref,
+        )
+        && !check.clean
+    {
+        let files_desc = if check.conflicted_files.is_empty() {
+            "overlapping edits".to_owned()
+        } else {
+            check.conflicted_files.join(", ")
+        };
+        return Err(RpcError::new(
+            ErrorCode::PatchApplyConflict,
+            format!(
+                "merge-tree pre-flight detected conflict(s) in [{files_desc}]; main workspace kept 100% clean and candidate worktree preserved for AI rebase."
+            ),
+        ));
+    }
+    apply_raw_diff_elastic(patch_id, diff_bytes, workspace_root)
 }
 
 /// Stage a combined diff (e.g. Surgical Hunk/File Mix) inside an isolated dependency-ready

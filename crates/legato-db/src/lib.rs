@@ -8,7 +8,7 @@ pub mod types;
 
 pub use error::{DbError, DbResult};
 pub use pool::Store;
-pub use repo::NewMcpAuditLog;
+pub use repo::{NewContextReceipt, NewMcpAuditLog};
 pub use types::{AttentionOutboxEntry, BeginResolveOutcome, CreateAskOutcome, NewAttentionItem};
 
 #[cfg(test)]

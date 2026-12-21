@@ -15,6 +15,7 @@ import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
 import { locale, setLocale, toggleLocale, tr } from "./i18n/index.ts";
 import {
+  v2ActiveSpotlights,
   v2DaemonStatus,
   v2DiscussionsForThread,
   v2PatchesForThread,
@@ -24,6 +25,7 @@ import {
   v2SuggestedMemoryCount,
   v2ThreadUuidForSession,
   v2WorktreeLeasesForThread,
+  v2WorktreeSpotlightDisable,
 } from "./v2Bridge";
 import { theme as t, Icon, IconButton, text, muted, row, dark, ring, tabular } from "./common";
 import { AgentMark } from "./agentMark";
@@ -46,6 +48,7 @@ export function navigation(c:Client) {
     search_chats:search,
     quick_file:()=>c.launcher.set("files"),
     inbox:()=>c.go("inbox"),
+    jump_oldest_blocking:()=>c.jumpToOldestBlocking(),
     memory:()=>c.go("memory"),
     settings:()=>c.openSettings(),
     overview:c.openOverviewPanel,
@@ -82,6 +85,7 @@ export function navigation(c:Client) {
     "settings",
     "search_chats",
     "inbox",
+    "jump_oldest_blocking",
   ]);
   effect(()=>{
     if(recordingShortcut())return;
@@ -114,6 +118,7 @@ export function navigation(c:Client) {
           {label:tr("命令面板","Command Palette"),shortcut:menuShortcut("command_palette"),onSelect:()=>invokeAction("command_palette")},
           {label:tr("快速打开文件","Quick Open File"),shortcut:menuShortcut("quick_file"),onSelect:()=>invokeAction("quick_file")}]},
         {label:tr("会话","Session"),submenu:[{label:tr("收件箱","Inbox"),shortcut:menuShortcut("inbox"),onSelect:()=>invokeAction("inbox")},
+          {label:tr("跳到最久等待阻塞项","Jump to Oldest Blocking"),shortcut:menuShortcut("jump_oldest_blocking"),onSelect:()=>invokeAction("jump_oldest_blocking")},
           {label:tr("规则与记忆","Rules & Memory"),shortcut:menuShortcut("memory"),onSelect:()=>invokeAction("memory")},sep,
           {label:tr("会话脉络","Session Overview"),shortcut:menuShortcut("overview"),onSelect:()=>invokeAction("overview")},
           {label:tr("模型与推理强度","Models & Effort"),shortcut:menuShortcut("models"),onSelect:()=>invokeAction("models")},
@@ -481,6 +486,40 @@ export function Header(p:Props) {
     if(!tid)return [];
     return v2WorktreeLeasesForThread(tid).filter(l=>l.status==="awaiting_decision");
   });
+  const activeSpotlight=computed(()=>{
+    c.flowRevision();
+    const list=v2ActiveSpotlights();
+    return list[0]??null;
+  });
+  const restoringSpotlight=signal(false);
+  async function restoreSpotlightMain(){
+    const sp=activeSpotlight();
+    if(!sp||restoringSpotlight())return;
+    restoringSpotlight.set(true);
+    try{
+      await v2WorktreeSpotlightDisable(sp.workspace_id);
+      c.flowRevision.update(n=>n+1);
+      void c.loadRepoBrief();
+    }catch(e){
+      c.error.set((e as Error).message);
+    }finally{
+      restoringSpotlight.set(false);
+    }
+  }
+  const gitDiffSummary=computed(()=>{
+    c.flowRevision();
+    const brief=c.repoBrief();
+    if(!brief?.isRepo)return null;
+    const tid=v2ThreadUuidForSession(c.sid());
+    let add=0,del=0;
+    if(tid){
+      for(const pt of v2PatchesForThread(tid)){
+        for(const f of pt.files_changed){add+=f.additions||0;del+=f.deletions||0;}
+      }
+    }
+    const dirtyCount = typeof brief.dirty === "number" ? brief.dirty : brief.dirty ? 1 : 0;
+    return {branch:brief.branch||"HEAD",dirty:dirtyCount,add,del};
+  });
   function commands():MenuRow[]{
     const chat=c.page()==="chat"&&!!c.sid(),root=c.selected()?.cwd;
     const list:MenuRow[]=[
@@ -532,6 +571,38 @@ export function Header(p:Props) {
       style={[actionLayout.stack, {padding:6}]}><Text style={muted(12,500)}>{tr("返回会话","Back to Chat")}</Text></ActionButton>
     </If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label={tr("收件箱","Inbox")} color={t().primary} action={()=>c.go("inbox")}/></If>
+    <If when={activeSpotlight()}>
+      {(sp)=>(
+        <View testID="spotlight-active-banner" style={{...row,height:28,paddingHorizontal:10,gap:6,borderRadius:radii.round,borderWidth:1,borderColor:t().warning+"55",backgroundColor:t().warning+"18"}}>
+          <View style={{width:6,height:6,borderRadius:radii.round,backgroundColor:t().warning}}/>
+          <Text style={text(11.5,560,t().warning)}>
+            {tr(`镜像试跑中 (${sp().mirrored_files} 文件)`,`Spotlight (${sp().mirrored_files} files)`)}
+          </Text>
+          <ActionButton variant="ghost" size="xs" testID="spotlight-restore-main" disabled={restoringSpotlight()} onPress={()=>void restoreSpotlightMain()}
+            style={[actionLayout.row,{height:22,paddingHorizontal:6}]}>
+            <Text style={text(11.5,600,t().ink)}>{tr("恢复主仓","Restore Main")}</Text>
+          </ActionButton>
+        </View>
+      )}
+    </If>
+    <If when={c.page()==="chat"&&c.chatWidth()>380?gitDiffSummary():null}>
+      {(gs)=>(
+        <ActionButton variant="ghost" size="xs" testID="header-git-diff-pill"
+          accessibilityLabel={tr("打开 Git 变更审查","Open Git Changes Review")}
+          tooltip={`${gs().branch}${gs().dirty?` · ${gs().dirty} modified`:""}`}
+          onPress={()=>c.show("git")}
+          style={[actionLayout.row,{...row,height:28,paddingHorizontal:9,gap:6,borderRadius:radii.round,borderWidth:1,borderColor:t().line,backgroundColor:c.visiblePanel()&&c.tab()==="git"?t().faint:t().fill}]}
+          hoverStyle={{backgroundColor:t().hover}}>
+          <Icon name="git_branch" size={12} color={t().primary}/>
+          <Text style={{...text(11.5,540,t().ink),maxWidth:96,numberOfLines:1}}>{gs().branch}</Text>
+          <If when={gs().dirty>0}>
+            <Text style={{...muted(11,500),...tabular}}>{tr(`${gs().dirty} 改`,`${gs().dirty}f`)}</Text>
+          </If>
+          <If when={gs().add>0}><Text style={{...text(11,560,t().success),fontFamily:"Menlo",...tabular}}>+{gs().add}</Text></If>
+          <If when={gs().del>0}><Text style={{...text(11,560,t().danger),fontFamily:"Menlo",...tabular}}>−{gs().del}</Text></If>
+        </ActionButton>
+      )}
+    </If>
     <If when={pendingCompareLeases().length>0}>
       <ActionButton
         variant="ghost"

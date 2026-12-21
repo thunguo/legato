@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use legato_db::Store;
 use legato_protocol::{
-    AttentionListParams, ErrorCode, MessageRole, NodeArtifact, PushEvent, QueuedMessageStatus,
-    QueuedThreadMessage, RollbackMode, RpcError, Thread, ThreadCreateParams, ThreadLedgerGetParams,
-    ThreadLedgerGetResult, ThreadListParams, ThreadListResult, ThreadQueueDeleteParams,
-    ThreadQueueDeleteResult, ThreadQueueEvent, ThreadQueueMessageParams, ThreadQueueUpdateParams,
+    AttentionListParams, ErrorCode, LedgerConstraint, LedgerDecision, MessageRole, NodeArtifact,
+    PushEvent, QueuedMessageStatus, QueuedThreadMessage, RollbackMode, RpcError, Thread,
+    ThreadContextReceiptParams, ThreadContextReceiptResult, ThreadCreateParams, ThreadLedger,
+    ThreadLedgerGetParams, ThreadLedgerGetResult, ThreadListParams, ThreadListResult,
+    ThreadQueueDeleteParams, ThreadQueueDeleteResult, ThreadQueueEvent, ThreadQueueMessageParams,
+    ThreadQueueReorderParams, ThreadQueueReorderResult, ThreadQueueUpdateParams,
     ThreadRenameParams, ThreadRollbackParams, ThreadRollbackResult, ThreadSearchResult,
-    ThreadSnapshot, TitleSource,
+    ThreadSnapshot, ThreadSummarizeContinueParams, ThreadSummarizeContinueResult, TitleSource,
 };
+use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::execution::isolation::restore_snapshot;
@@ -260,6 +263,301 @@ impl ThreadService {
                 thread_id: String::new(),
             })
         }
+    }
+
+    pub async fn queue_reorder(
+        &self,
+        params: ThreadQueueReorderParams,
+    ) -> Result<ThreadQueueReorderResult, RpcError> {
+        let tid = params.thread_id.clone();
+        let ordered = params.ordered_ids;
+        let items = self
+            .store
+            .run_write(move |s| s.reorder_thread_queue(&tid, &ordered))
+            .await
+            .map_err(RpcError::from)?;
+        self.publisher
+            .emit(PushEvent::ThreadQueueUpdated(ThreadQueueEvent {
+                thread_id: params.thread_id.clone(),
+                items: items.clone(),
+            }));
+        Ok(ThreadQueueReorderResult {
+            thread_id: params.thread_id,
+            items,
+        })
+    }
+
+    pub async fn context_receipt(
+        &self,
+        params: ThreadContextReceiptParams,
+    ) -> Result<ThreadContextReceiptResult, RpcError> {
+        let receipt = self
+            .store
+            .run_read(move |s| {
+                s.get_latest_context_receipt(&params.thread_id, params.run_id.as_deref())
+            })
+            .await
+            .map_err(RpcError::from)?;
+        Ok(ThreadContextReceiptResult { receipt })
+    }
+
+    /// Compress the current thread's Ledger + recent turns into a structured handoff packet and
+    /// open a clean adjacent continuation thread pre-seeded with rev-1 `ThreadLedger`.
+    pub async fn summarize_continue(
+        &self,
+        params: ThreadSummarizeContinueParams,
+    ) -> Result<ThreadSummarizeContinueResult, RpcError> {
+        let tid = params.thread_id.clone();
+        let (source_thread, latest_ledger, messages, patches) = self
+            .store
+            .run_read(move |s| {
+                let thread = s.get_thread(&tid)?;
+                let ledger = s.get_latest_thread_ledger(&tid)?;
+                let messages = s.list_messages(&tid)?;
+                let patches = s.list_patches(&tid)?;
+                Ok((thread, ledger, messages, patches))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        let char_budget = params.token_budget.unwrap_or(2_400).clamp(400, 12_000) * 4;
+        let mut digest = String::new();
+        if let Some(ref ledger) = latest_ledger {
+            digest.push_str(&crate::execution::ledger::format_ledger_markdown(ledger));
+            digest.push('\n');
+        }
+        digest.push_str("## Recent Messages\n");
+        for msg in messages.iter().rev().take(12).rev() {
+            let role = match msg.role {
+                MessageRole::User => "User",
+                MessageRole::Assistant => msg.agent_id.as_deref().unwrap_or("Assistant"),
+                MessageRole::System => "System",
+                MessageRole::Tool => "Tool",
+            };
+            let snippet: String = msg.content_md.chars().take(600).collect();
+            digest.push_str(&format!("### [{role}]\n{snippet}\n\n"));
+        }
+        if !patches.is_empty() {
+            digest.push_str("## Recent Patches\n");
+            for p in patches.iter().rev().take(5).rev() {
+                let files: Vec<&str> = p.files_changed.iter().map(|f| f.path.as_str()).collect();
+                digest.push_str(&format!(
+                    "- {} ({:?}): {}\n",
+                    p.title,
+                    p.verification_status,
+                    files.join(", ")
+                ));
+            }
+        }
+        let bounded_digest: String = digest.chars().take(char_budget).collect();
+
+        #[derive(Debug, Deserialize)]
+        struct SummarizeContinueDraft {
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            goal_md: String,
+            #[serde(default)]
+            summary_md: String,
+            #[serde(default)]
+            decisions: Vec<String>,
+            #[serde(default)]
+            constraints: Vec<String>,
+            #[serde(default)]
+            open_questions: Vec<String>,
+        }
+
+        let target_hint = params
+            .target_agent_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("any agent");
+        let sys = "You produce a concise, factual engineering handoff packet so a fresh coding session can continue immediately without losing decisions, file paths, or open tasks. Return strict JSON with keys: title, goal_md, summary_md, decisions (string[]), constraints (string[]), open_questions (string[]).";
+        let usr = format!(
+            "Source thread title: {}\nTarget agent: {}\n\n{}",
+            source_thread.title, target_hint, bounded_digest
+        );
+        let parsed = self
+            .small_model
+            .generate_json::<SummarizeContinueDraft>(sys, &usr)
+            .await
+            .ok()
+            .filter(|d| !d.summary_md.trim().is_empty());
+
+        let (new_title, goal_md, handoff_summary_md, decisions, constraints, open_questions) =
+            if let Some(draft) = parsed {
+                let title = draft
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{} (续)", source_thread.title));
+                let goal = if draft.goal_md.trim().is_empty() {
+                    latest_ledger
+                        .as_ref()
+                        .map(|l| l.goal_md.clone())
+                        .unwrap_or_else(|| source_thread.title.clone())
+                } else {
+                    draft.goal_md.trim().to_owned()
+                };
+                let now_ts = chrono::Utc::now().timestamp_millis();
+                let decs = draft
+                    .decisions
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.trim().is_empty())
+                    .map(|(idx, title)| LedgerDecision {
+                        id: format!("dec_handoff_{now_ts}_{idx}"),
+                        title,
+                        rationale: "Carried over via Summarize & Continue".to_owned(),
+                        source_run_id: None,
+                        created_at: now_ts,
+                    })
+                    .collect();
+                let cons = draft
+                    .constraints
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.trim().is_empty())
+                    .map(|(idx, rule)| LedgerConstraint {
+                        id: format!("con_handoff_{now_ts}_{idx}"),
+                        rule,
+                        negative_lesson: false,
+                        source_run_id: None,
+                        created_at: now_ts,
+                    })
+                    .collect();
+                (
+                    title,
+                    goal,
+                    draft.summary_md.trim().to_owned(),
+                    decs,
+                    cons,
+                    draft.open_questions,
+                )
+            } else {
+                // Deterministic structured fallback from ThreadLedger + recent turns
+                let title = format!("{} (续)", source_thread.title);
+                let goal = latest_ledger
+                    .as_ref()
+                    .map(|l| l.goal_md.clone())
+                    .filter(|g| !g.trim().is_empty())
+                    .unwrap_or_else(|| source_thread.title.clone());
+                let mut md = format!(
+                    "## Handoff from `{}`\n\n**Goal**: {goal}\n\n",
+                    source_thread.title
+                );
+                if let Some(ref ledger) = latest_ledger {
+                    if !ledger.decisions.is_empty() {
+                        md.push_str("### Key Decisions\n");
+                        for d in &ledger.decisions {
+                            md.push_str(&format!("- {}\n", d.title));
+                        }
+                        md.push('\n');
+                    }
+                    if !ledger.open_questions.is_empty() {
+                        md.push_str("### Open Questions / Next Steps\n");
+                        for q in &ledger.open_questions {
+                            md.push_str(&format!("- {q}\n"));
+                        }
+                        md.push('\n');
+                    }
+                }
+                if let Some(last_assistant) = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::Assistant && !m.content_md.trim().is_empty())
+                {
+                    let tail: String = last_assistant.content_md.chars().take(1_200).collect();
+                    md.push_str(&format!("### Latest Context\n{tail}\n"));
+                }
+                (
+                    title,
+                    goal,
+                    md,
+                    latest_ledger
+                        .as_ref()
+                        .map(|l| l.decisions.clone())
+                        .unwrap_or_default(),
+                    latest_ledger
+                        .as_ref()
+                        .map(|l| l.constraints.clone())
+                        .unwrap_or_default(),
+                    latest_ledger
+                        .as_ref()
+                        .map(|l| l.open_questions.clone())
+                        .unwrap_or_default(),
+                )
+            };
+
+        let ws_id = source_thread.workspace_id.clone();
+        let proj_id = source_thread.project_id.clone();
+        let mode = source_thread.mode;
+        let anchors = latest_ledger
+            .as_ref()
+            .map(|l| l.verified_anchors.clone())
+            .unwrap_or_default();
+        let changes_digest = latest_ledger
+            .as_ref()
+            .map(|l| l.changes_digest.clone())
+            .unwrap_or_default();
+        let ws_fp = latest_ledger
+            .as_ref()
+            .and_then(|l| l.workspace_fingerprint.clone());
+        let summary_clone = handoff_summary_md.clone();
+
+        let (new_thread, new_ledger, handoff_msg) = self
+            .store
+            .run_write(move |s| {
+                let thr = s.create_thread_with_source(
+                    &ws_id,
+                    proj_id.as_deref(),
+                    &new_title,
+                    mode,
+                    TitleSource::Generated,
+                )?;
+                let msg = s.append_tagged_message(
+                    &thr.id,
+                    None,
+                    None,
+                    MessageRole::System,
+                    None,
+                    &summary_clone,
+                    Some("handoff_summary"),
+                )?;
+                let ledger = ThreadLedger {
+                    thread_id: thr.id.clone(),
+                    rev: 1,
+                    parent_rev: None,
+                    source_run_id: None,
+                    source_shape: None,
+                    goal_md,
+                    decisions,
+                    constraints,
+                    verified_anchors: anchors,
+                    changes_digest,
+                    open_questions,
+                    workspace_fingerprint: ws_fp,
+                    created_at: chrono::Utc::now().timestamp_millis(),
+                };
+                let saved_ledger = s.insert_thread_ledger(&ledger)?;
+                Ok((thr, saved_ledger, msg))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        self.publisher
+            .emit(PushEvent::ThreadUpdated(new_thread.clone()));
+        self.publisher.emit(PushEvent::MessageCreated(handoff_msg));
+        self.publisher
+            .emit(PushEvent::ThreadLedgerUpdated(new_ledger));
+
+        Ok(ThreadSummarizeContinueResult {
+            new_thread,
+            handoff_summary_md,
+            source_thread_id: source_thread.id,
+        })
     }
 
     async fn emit_queue_update(&self, thread_id: &str) {

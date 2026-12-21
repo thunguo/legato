@@ -162,6 +162,41 @@ impl RunEngine {
             return;
         };
 
+        // Attach real duration and tool/file activity telemetry for the 5-Gate anti-interruption stack.
+        let run_duration_ms = run
+            .started_at
+            .map(|start| {
+                let end = run
+                    .finished_at
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                u64::try_from(end.saturating_sub(start)).unwrap_or(0)
+            });
+        let tool_calls_count = u32::try_from(changed_files.len()).unwrap_or(0);
+        let axis_state = if kind == AttentionKind::RunFailed {
+            let lower_err = error_detail
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower_err.contains("rate limit")
+                || lower_err.contains("quota")
+                || lower_err.contains("429")
+            {
+                Some(legato_protocol::AttentionAxisState::LimitReached)
+            } else {
+                Some(legato_protocol::AttentionAxisState::Unknown)
+            }
+        } else {
+            Some(legato_protocol::AttentionAxisState::AwaitingReview)
+        };
+        if let Ok(enriched) = self.store.update_attention_telemetry(
+            &item.id,
+            axis_state,
+            run_duration_ms,
+            Some(tool_calls_count),
+        ) {
+            self.emit(legato_protocol::PushEvent::AttentionChanged(enriched));
+        }
+
         let engine = Arc::clone(self);
         let cwd_buf = cwd.to_path_buf();
         let prompt_orig = run.prompt.clone();

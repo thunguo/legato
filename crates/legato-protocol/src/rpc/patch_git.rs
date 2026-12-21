@@ -1,7 +1,9 @@
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{AgentSelection, DiffFile, ForgeKind, Patch, ReviewComment, TerminalBlock};
+use crate::domain::{
+    AgentSelection, DiffFile, ForgeKind, Patch, ReviewComment, TerminalBlock, TurnDiffScope,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct TerminalRunParams {
@@ -152,4 +154,56 @@ pub struct PatchDispatchFixParams {
     pub comment_id: Option<String>,
     pub instruction: String,
     pub agent: AgentSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct PatchWalkthroughParams {
+    pub patch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct PatchQuickReviewParams {
+    #[serde(default)]
+    pub patch_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<TurnDiffScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct GitTurnDiffParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub scope: TurnDiffScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct GitTurnDiffResult {
+    pub scope: TurnDiffScope,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub head_ref: Option<String>,
+    pub diff_text: String,
+    #[serde(default)]
+    pub files: Vec<DiffFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorktreeSpotlightEnableParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorktreeSpotlightWorkspaceParams {
+    pub workspace_id: String,
 }

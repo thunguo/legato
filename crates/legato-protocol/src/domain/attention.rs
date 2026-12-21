@@ -157,6 +157,17 @@ pub struct AttentionSummary {
     pub generated_by_slot: Option<String>,
 }
 
+/// Explicit three-axis status separating user input, review wait, rate limits, and unknown states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionAxisState {
+    #[default]
+    InputRequired,
+    AwaitingReview,
+    LimitReached,
+    Unknown,
+}
+
 /// Persisted user decision on a blocking `AttentionItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct AttentionDecision {
@@ -173,6 +184,9 @@ pub struct AttentionDecision {
     pub chosen_node_id: Option<String>,
     #[serde(default)]
     pub client_request_id: Option<String>,
+    /// Optional edited shell command overriding the proposed command inside a permission card.
+    #[serde(default)]
+    pub command_override: Option<String>,
 }
 
 /// One follow-up ask Q&A exchange attached to an `AttentionItem`.
@@ -227,6 +241,14 @@ pub struct AttentionItem {
     pub resolver_ref: Option<String>,
     pub expire_reason: Option<String>,
     pub read_at: Option<i64>,
+    #[serde(default)]
+    pub seen_at: Option<i64>,
+    #[serde(default)]
+    pub axis_state: Option<AttentionAxisState>,
+    #[serde(default)]
+    pub run_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub tool_calls_count: Option<u32>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]

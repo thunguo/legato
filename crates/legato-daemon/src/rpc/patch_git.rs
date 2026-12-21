@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use legato_protocol::{
     ErrorCode, GitCommitParams, GitDiffParams, GitFetchForgeParams, GitGenerateCommitParams,
-    GitPushParams, GitStageParams, GitStatusParams, PatchApplyHunksParams, PatchApplyParams,
-    PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams, PatchRevertParams,
-    PatchVerifyParams, RpcError,
+    GitPushParams, GitStageParams, GitStatusParams, GitTurnDiffParams, PatchApplyHunksParams,
+    PatchApplyParams, PatchCommentParams, PatchDispatchFixParams, PatchGetDiffParams,
+    PatchQuickReviewParams, PatchRevertParams, PatchVerifyParams, PatchWalkthroughParams, RpcError,
+    WorktreeSpotlightEnableParams, WorktreeSpotlightWorkspaceParams,
 };
 use serde_json::Value;
 
@@ -49,6 +50,14 @@ pub(super) async fn handle(
                     .await?,
             )
         }
+        "patch.walkthrough" => {
+            let p: PatchWalkthroughParams = decode_params(params)?;
+            encode_result(state.patch_service.walkthrough(&p.patch_id).await?)
+        }
+        "patch.quick_review" => {
+            let p: PatchQuickReviewParams = decode_params(params)?;
+            encode_result(state.patch_service.quick_review(p).await?)
+        }
         "git.status" => {
             let p: GitStatusParams = decode_params(params)?;
             encode_result(state.workspace_service.git_status(p).await?)
@@ -76,6 +85,22 @@ pub(super) async fn handle(
         "git.fetch_forge" => {
             let p: GitFetchForgeParams = decode_params(params)?;
             encode_result(state.workspace_service.git_fetch_forge(p).await?)
+        }
+        "git.turn_diff" => {
+            let p: GitTurnDiffParams = decode_params(params)?;
+            encode_result(state.workspace_service.git_turn_diff(p).await?)
+        }
+        "worktree.spotlight_status" => {
+            let p: WorktreeSpotlightWorkspaceParams = decode_params(params)?;
+            encode_result(state.workspace_service.spotlight_status(p).await?)
+        }
+        "worktree.spotlight_enable" => {
+            let p: WorktreeSpotlightEnableParams = decode_params(params)?;
+            encode_result(state.workspace_service.spotlight_enable(p).await?)
+        }
+        "worktree.spotlight_disable" => {
+            let p: WorktreeSpotlightWorkspaceParams = decode_params(params)?;
+            encode_result(state.workspace_service.spotlight_disable(p).await?)
         }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

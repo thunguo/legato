@@ -2,8 +2,11 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use legato_protocol::{AgentBinding, AgentInfo, IsolationMode, PermissionMode, RpcError};
+use legato_protocol::{
+    AgentBinding, AgentInfo, CustomAcpHarnessSpec, IsolationMode, PermissionMode, RpcError,
+};
 use tokio::sync::{mpsc, watch};
 
 use crate::infra::AttentionBus;
@@ -30,6 +33,11 @@ pub struct BridgeAttentionContext {
     pub permission_mode: PermissionMode,
     pub cancel_rx: watch::Receiver<bool>,
     pub steer_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
+    /// Shared flag flipped to `true` while a protocol bridge is actively compacting context
+    /// so `RunEngine::steer_run` returns `SteerOutcome::QueuedBecauseCompacting` without racing.
+    pub compacting: Option<Arc<AtomicBool>>,
+    /// Optional custom ACP specification when running a user-registered `acp-*` harness.
+    pub custom_acp_spec: Option<CustomAcpHarnessSpec>,
 }
 
 #[derive(Debug, Clone)]

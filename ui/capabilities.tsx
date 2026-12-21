@@ -88,7 +88,7 @@ type ActiveTab = "skills" | "mcp";
 type SubView =
   | { kind: "list" }
   | { kind: "scan" }
-  | { kind: "mcp-install"; initialMode?: "json" | "form" }
+  | { kind: "mcp-install"; initialMode?: "json" | "form"; editServer?: McpServerView }
   | { kind: "mcp-detail"; serverId: string }
   | { kind: "skill-install" }
   | { kind: "skill-detail"; skillId: string };
@@ -811,12 +811,14 @@ function CapabilityImportView(p: {
 
 function McpInstallView(p: {
   initialMode?: "json" | "form";
+  editServer?: McpServerView;
   workspaceId: string | undefined;
   onBack: () => void;
   onSaved: (msg: string) => void;
 }) {
-  const mode = signal<"json" | "form">(p.initialMode ?? "json");
-  const scope = signal<McpCapabilityScope>("global");
+  const editing = p.editServer;
+  const mode = signal<"json" | "form">(editing ? "form" : (p.initialMode ?? "json"));
+  const scope = signal<McpCapabilityScope>(editing?.scope ?? "global");
 
   // Paste JSON state with live debounced auto-parse
   const jsonText = signal("");
@@ -830,20 +832,32 @@ function McpInstallView(p: {
     if (parseTimer) clearTimeout(parseTimer);
   });
 
-  // Manual form state
-  const name = signal("");
-  const transport = signal<McpTransportKind>("stdio");
-  const command = signal("");
-  const argsText = signal("");
-  const envText = signal("");
+  // Manual form state (pre-populated when editing an existing MCP server!)
+  const name = signal(editing?.name ?? "");
+  const transport = signal<McpTransportKind>(editing?.transport ?? "stdio");
+  const command = signal(editing?.command ?? "");
+  const argsText = signal(editing?.args?.join("\n") ?? "");
+  const envText = signal(
+    editing?.env
+      ? Object.entries(editing.env)
+          .map(([k, v]) => `${k}=${v}`)
+          .join("\n")
+      : "",
+  );
   const secretEnvText = signal("");
-  const url = signal("");
-  const headersText = signal("");
-  const oauthEnabled = signal(false);
-  const instancePolicy = signal<McpInstancePolicy>("workspace");
-  const directMode = signal(false);
-  const confirmFormStdio = signal(false);
-  const showAdvanced = signal(false);
+  const url = signal(editing?.url ?? "");
+  const headersText = signal(
+    editing?.headers
+      ? Object.entries(editing.headers)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("\n")
+      : "",
+  );
+  const oauthEnabled = signal(Boolean(editing?.oauth?.enabled));
+  const instancePolicy = signal<McpInstancePolicy>(editing?.instance_policy ?? "workspace");
+  const directMode = signal(Boolean(editing?.direct_mode));
+  const confirmFormStdio = signal(Boolean(editing?.stdio_confirmed));
+  const showAdvanced = signal(Boolean(editing && (Object.keys(editing.env || {}).length > 0 || Object.keys(editing.headers || {}).length > 0)));
 
   const busy = signal(false);
   const error = signal("");
@@ -941,6 +955,7 @@ function McpInstallView(p: {
         .map((s) => s.trim())
         .filter(Boolean);
       const view = await v2McpUpsert({
+        id: editing?.id,
         name: name().trim(),
         transport: transport(),
         command: transport() === "stdio" ? command().trim() : undefined,
@@ -954,19 +969,26 @@ function McpInstallView(p: {
           transport() !== "stdio" && oauthEnabled()
             ? {
                 enabled: true,
-                scopes: [],
-                has_client_secret: false,
+                scopes: editing?.oauth?.scopes ?? [],
+                has_client_secret: editing?.oauth?.has_client_secret ?? false,
               }
             : undefined,
         instance_policy: instancePolicy(),
         direct_mode: directMode(),
         scope: scope(),
-        workspace_ids: scope() === "workspace" && p.workspaceId ? [p.workspaceId] : [],
-        enabled: true,
-        source_kind: "manual",
+        workspace_ids:
+          scope() === "workspace" && p.workspaceId
+            ? [...new Set([...(editing?.workspace_ids ?? []), p.workspaceId])]
+            : editing?.workspace_ids ?? [],
+        enabled: editing?.enabled ?? true,
+        source_kind: editing?.source_kind ?? "manual",
         stdio_confirmed: transport() !== "stdio" || confirmFormStdio(),
       });
-      p.onSaved(tr(`已添加 MCP 服务「${view.name}」`, `Added MCP server "${view.name}"`));
+      p.onSaved(
+        editing
+          ? tr(`已更新 MCP 服务「${view.name}」`, `Updated MCP server "${view.name}"`)
+          : tr(`已添加 MCP 服务「${view.name}」`, `Added MCP server "${view.name}"`),
+      );
     } catch (e) {
       error.set((e as Error).message);
     } finally {
@@ -989,7 +1011,7 @@ function McpInstallView(p: {
         <CapabilityMark kind="mcp" transport={mode() === "form" ? transport() : "stdio"} size={40} />
         <View style={{ flex: 1, gap: 3 }}>
           <Text style={{ ...text(21, 580), letterSpacing: -0.4 }}>
-            {tr("添加 MCP 服务", "Add MCP Server")}
+            {editing ? tr(`编辑 MCP · ${editing.name}`, `Edit MCP · ${editing.name}`) : tr("添加 MCP 服务", "Add MCP Server")}
           </Text>
           <Text style={muted(12)}>
             {tr(
@@ -1337,14 +1359,14 @@ function McpInstallView(p: {
                   <If when={transport() === "stdio"}>
                     <View style={{ gap: 12 }}>
                       <Field>
-                        <FieldLabel><Text>{tr("普通环境变量（KEY=VALUE，每行一条）", "Environment Variables (KEY=VALUE)")}</Text></FieldLabel>
+                        <FieldLabel><Text>{tr("普通环境变量（KEY=VALUE，支持 ${VAR} 运行时展开）", "Environment Variables (KEY=VALUE, supports ${VAR} expansion)")}</Text></FieldLabel>
                         <Textarea
                           testID="mcp-form-env"
                           accessibilityLabel={tr("普通环境变量", "Environment Variables")}
                           value={envText()}
                           autoCorrect={false}
                           autoCapitalize="none"
-                          placeholder="LOG_LEVEL=info"
+                          placeholder={"LOG_LEVEL=info\nGITHUB_TOKEN=${GITHUB_TOKEN}"}
                           submitBehavior="newline"
                           onChange={(e) => envText.set(e.value)}
                           size="sm"
@@ -1455,6 +1477,7 @@ function McpDetailView(p: {
   server: McpServerView;
   workspaceId: string | undefined;
   onBack: () => void;
+  onEdit: (srv: McpServerView) => void;
   onChanged: (msg?: string) => void;
   onDeleted: (msg: string) => void;
 }) {
@@ -1673,16 +1696,26 @@ function McpDetailView(p: {
           label={tr("Skills 与 MCP", "Skills & MCP")}
           action={p.onBack}
         />
-        <ActionButton
-          variant="outline"
-          size="sm"
-          testID="mcp-test-btn"
-          loading={testing()}
-          disabled={srv().transport === "stdio" && !srv().stdio_confirmed}
-          onPress={() => void runTest()}
-        >
-          {tr("测试连接", "Test Connection")}
-        </ActionButton>
+        <View style={{ ...row, gap: 8 }}>
+          <ActionButton
+            variant="ghost"
+            size="sm"
+            testID="mcp-edit-btn"
+            onPress={() => p.onEdit(srv())}
+          >
+            {tr("编辑配置", "Edit Config")}
+          </ActionButton>
+          <ActionButton
+            variant="outline"
+            size="sm"
+            testID="mcp-test-btn"
+            loading={testing()}
+            disabled={srv().transport === "stdio" && !srv().stdio_confirmed}
+            onPress={() => void runTest()}
+          >
+            {tr("测试连接", "Test Connection")}
+          </ActionButton>
+        </View>
       </View>
 
       {/* Branded Title Block matching ProviderDetailView */}
@@ -2990,6 +3023,7 @@ export function CapabilitiesPanel(p: Props) {
       <If when={view().kind === "mcp-install"}>
         <McpInstallView
           initialMode={view().kind === "mcp-install" ? (view() as Extract<SubView, { kind: "mcp-install" }>).initialMode : "json"}
+          editServer={view().kind === "mcp-install" ? (view() as Extract<SubView, { kind: "mcp-install" }>).editServer : undefined}
           workspaceId={currentWorkspaceId()}
           onBack={() => view.set({ kind: "list" })}
           onSaved={(msg) => {
@@ -3007,6 +3041,7 @@ export function CapabilitiesPanel(p: Props) {
             server={srv()}
             workspaceId={currentWorkspaceId()}
             onBack={() => view.set({ kind: "list" })}
+            onEdit={(target) => view.set({ kind: "mcp-install", initialMode: "form", editServer: target })}
             onChanged={(msg) => {
               if (msg) notice.set(msg);
               void reload(false);

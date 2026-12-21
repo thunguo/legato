@@ -11,13 +11,15 @@ mod summary;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{
     AgentBinding, AgentSelection, ErrorCode, IsolationMode, NodeKind, PermissionMode,
     PushEvent, RpcError, Run, RunHandoffContinueParams, RunNode, RunShape, RunStartParams,
-    RunStartResult, RunStatus, RunSteerResult, ThreadQueueEvent, WorkflowDef, WorkflowNode,
+    RunStartResult, RunStatus, RunSteerResult, SteerOutcome, ThreadQueueEvent, WorkflowDef,
+    WorkflowNode,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -52,6 +54,14 @@ pub(super) struct RunExecutionContext {
     pub seed_diff_bytes: Option<Vec<u8>>,
 }
 
+/// Live mid-run steer handle with compaction fence for race-free 4-outcome steering.
+#[derive(Debug, Clone)]
+pub(super) struct LiveSteerHandle {
+    pub agent_id: String,
+    pub tx: mpsc::UnboundedSender<String>,
+    pub compacting: Arc<AtomicBool>,
+}
+
 #[derive(Debug)]
 pub struct RunEngine {
     pub(super) store: Store,
@@ -63,7 +73,7 @@ pub struct RunEngine {
     pub(super) attention: Arc<AttentionBus>,
     pub(super) mcp_hub: Arc<dyn RunCapabilityBridge>,
     pub(super) active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
-    pub(super) active_steers: Mutex<HashMap<String, (String, mpsc::UnboundedSender<String>)>>,
+    pub(super) active_steers: Mutex<HashMap<String, LiveSteerHandle>>,
     active_rooms: Mutex<HashMap<String, discussion::ActiveRoomHandle>>,
     dag_defs: Mutex<HashMap<String, WorkflowDef>>,
     pending_notes: Mutex<HashMap<String, Vec<QueuedSupplementaryNote>>>,
@@ -282,17 +292,23 @@ impl RunEngine {
         }
 
         let live_entry = self.active_steers.lock().await.get(run_id).cloned();
-        if let Some((agent_id, tx)) = live_entry {
-            let supports_live = matches!(
-                agent_id.as_str(),
-                "claude" | "codex" | "pi" | "legato-demo"
-            );
-            if supports_live && tx.send(trimmed.to_owned()).is_ok() {
-                return Ok(RunSteerResult {
-                    run_id: run_id.to_owned(),
-                    delivered_live: true,
-                    mode_label: "已实时注入运行中进程".to_owned(),
-                });
+        let mut was_compacting = false;
+        if let Some(handle) = live_entry {
+            if handle.compacting.load(Ordering::SeqCst) {
+                was_compacting = true;
+            } else {
+                let supports_live = matches!(
+                    handle.agent_id.as_str(),
+                    "claude" | "codex" | "pi" | "legato-demo"
+                );
+                if supports_live && handle.tx.send(trimmed.to_owned()).is_ok() {
+                    return Ok(RunSteerResult {
+                        run_id: run_id.to_owned(),
+                        delivered_live: true,
+                        mode_label: "已实时注入运行中进程".to_owned(),
+                        outcome: SteerOutcome::InjectedLive,
+                    });
+                }
             }
         }
 
@@ -320,14 +336,30 @@ impl RunEngine {
                 items,
             }));
         }
-        // If run already finished, drain immediately!
-        if !self.active_cancels.lock().await.contains_key(run_id) {
+        // If run already finished, drain immediately and classify as `RunFinished`!
+        let already_finished = !self.active_cancels.lock().await.contains_key(run_id);
+        if already_finished {
             self.drain_queued_thread_messages(&run.thread_id).await;
+            return Ok(RunSteerResult {
+                run_id: run_id.to_owned(),
+                delivered_live: false,
+                mode_label: "原回合已结束，已作为下一轮立即发出".to_owned(),
+                outcome: SteerOutcome::RunFinished,
+            });
+        }
+        if was_compacting {
+            return Ok(RunSteerResult {
+                run_id: run_id.to_owned(),
+                delivered_live: false,
+                mode_label: "上下文正在压缩，已排队待压缩后自动注入".to_owned(),
+                outcome: SteerOutcome::QueuedBecauseCompacting,
+            });
         }
         Ok(RunSteerResult {
             run_id: run_id.to_owned(),
             delivered_live: false,
             mode_label: "将在当前步骤完成后自动注入".to_owned(),
+            outcome: SteerOutcome::QueuedNextTurn,
         })
     }
 

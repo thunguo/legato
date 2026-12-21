@@ -80,6 +80,26 @@ export function isActionableAttention(item: AttentionItem): boolean {
   );
 }
 
+/**
+ * Sort actionable blocking items by `RankSeen` (unseen first, seen second) and within each
+ * tier by `created_at ASC` (oldest waiting item first) so long-waiting agents are never buried.
+ */
+export function sortActionableAttention(items: AttentionItem[]): AttentionItem[] {
+  return [...items].sort((a, b) => {
+    const aSeen = a.seen_at != null ? 1 : 0;
+    const bSeen = b.seen_at != null ? 1 : 0;
+    if (aSeen !== bSeen) return aSeen - bSeen;
+    if (a.created_at !== b.created_at) return a.created_at - b.created_at;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+/** Return the single highest-priority blocking item (unseen + waiting longest) for `⇧⌘U`. */
+export function findOldestBlockingItem(items: AttentionItem[]): AttentionItem | null {
+  const actionable = sortActionableAttention(items.filter(isActionableAttention));
+  return actionable[0] ?? null;
+}
+
 /** Count blocking items that need user attention (sidebar badge + macOS Dock badge). */
 export function countActionableAttention(items: AttentionItem[]): number {
   let count = 0;

@@ -146,4 +146,12 @@ test("RichEditor chipSpans ignores code/shell/npm/hex tokens while preserving re
     chipSpans(doc, 1000).map((s) => s.token),
     ["@Codex", "@mcp:github", "#src/a.ts", "$plan"],
   );
+  // Wave 2 tightened `$skill` filter rejects lowercase shell vars ($path, $dir, $tmp, $foo)
+  // unless explicitly registered in knownSkills, while preserving hyphenated/real skills.
+  for (const shellTok of ["$path", "$dir", "$tmp", "$foo", "$bar", "$msg"]) {
+    assert.equal(isFalsePositiveChipToken(shellTok), true, `expected shell var filtered: ${shellTok}`);
+  }
+  assert.equal(isFalsePositiveChipToken("$path", new Set(["path"])), false);
+  assert.equal(isFalsePositiveChipToken("$code-review"), false);
+  assert.equal(isFalsePositiveChipToken("$mac-design"), false);
 });

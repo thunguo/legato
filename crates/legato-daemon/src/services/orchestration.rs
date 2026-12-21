@@ -6,6 +6,7 @@ use crate::infra::orchestration_store::OrchestrationStore;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use legato_db::Store;
 use legato_gateway::{
     GatewayRuntime, HealthState as GwHealthState, ProviderRecord, ProviderView, RoutingGroupRecord,
     RoutingMember as GwRoutingMember, RoutingStrategy as GwRoutingStrategy,
@@ -16,14 +17,16 @@ use legato_protocol::{
     AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
     AgentCliSyncParams, AgentCliSyncResult, AgentInfo, AgentListResult, AgentSetupParams,
     AgentSetupResult, AutoRouteDecision, AutoRoutingGetResult, AutoRoutingPreviewParams,
-    AutoRoutingResetCooldownParams, AutoRoutingSetParams, ErrorCode, GatewayStatus,
-    GatewayWireProtocol, IsolationMode, LocalEnginesResult, ProviderConfigView,
-    ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo, ProviderHealthState,
-    ProviderListResult, ProviderPresetInfo, ProviderPresetsResult, ProviderResetHealthParams,
-    ProviderTestParams, ProviderTestResult, ProviderUpsertParams, PushEvent, RoutingDeleteParams,
-    RoutingDeleteResult, RoutingGroupInfo, RoutingListResult, RoutingMemberInfo, RoutingStrategy,
-    RoutingUpsertParams, RpcError, SetupAction, SetupPtyAckResult, SetupPtyCloseParams,
-    SetupPtyResizeParams, SetupPtyStartParams, SetupPtyStartResult, SetupPtyWriteParams,
+    AutoRoutingResetCooldownParams, AutoRoutingSetParams, CustomAcpDeleteParams,
+    CustomAcpDeleteResult, CustomAcpHarnessSpec, CustomAcpListResult, CustomAcpUpsertParams,
+    ErrorCode, GatewayStatus, GatewayWireProtocol, IsolationMode, LocalEnginesResult,
+    ProviderConfigView, ProviderDeleteParams, ProviderDeleteResult, ProviderHealthInfo,
+    ProviderHealthState, ProviderListResult, ProviderPresetInfo, ProviderPresetsResult,
+    ProviderResetHealthParams, ProviderTestParams, ProviderTestResult, ProviderUpsertParams,
+    PushEvent, RoutingDeleteParams, RoutingDeleteResult, RoutingGroupInfo, RoutingListResult,
+    RoutingMemberInfo, RoutingStrategy, RoutingUpsertParams, RpcError, SetupAction,
+    SetupPtyAckResult, SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams,
+    SetupPtyStartResult, SetupPtyWriteParams,
 };
 use uuid::Uuid;
 
@@ -36,6 +39,7 @@ use crate::infra::EventPublisher;
 /// agent bindings, auto-routing rules, failover cooldowns, and opt-in global CLI sync.
 #[derive(Debug, Clone)]
 pub struct OrchestrationService {
+    store: Store,
     agents: Arc<AgentRegistry>,
     gateway: Arc<GatewayRuntime>,
     orchestration: Arc<OrchestrationStore>,
@@ -45,8 +49,10 @@ pub struct OrchestrationService {
 }
 
 impl OrchestrationService {
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
+        store: Store,
         agents: Arc<AgentRegistry>,
         gateway: Arc<GatewayRuntime>,
         orchestration: Arc<OrchestrationStore>,
@@ -55,6 +61,7 @@ impl OrchestrationService {
         setup_pty: Arc<SetupPtyManager>,
     ) -> Self {
         Self {
+            store,
             agents,
             gateway,
             orchestration,
@@ -68,6 +75,55 @@ impl OrchestrationService {
         AgentListResult {
             agents: self.agents.list(),
         }
+    }
+
+    pub async fn custom_acp_list(&self) -> Result<CustomAcpListResult, RpcError> {
+        let harnesses = self
+            .store
+            .run_read(Store::list_custom_acp_harnesses)
+            .await
+            .map_err(RpcError::from)?;
+        Ok(CustomAcpListResult { harnesses })
+    }
+
+    pub async fn custom_acp_upsert(
+        &self,
+        params: CustomAcpUpsertParams,
+    ) -> Result<CustomAcpHarnessSpec, RpcError> {
+        let saved = self
+            .store
+            .run_write(move |s| s.upsert_custom_acp_harness(&params))
+            .await
+            .map_err(RpcError::from)?;
+        let all = self
+            .store
+            .run_read(Store::list_custom_acp_harnesses)
+            .await
+            .map_err(RpcError::from)?;
+        self.agents.sync_custom_acp_harnesses(&all);
+        if let Some(info) = self.agents.info_for(&saved.id) {
+            self.publisher.emit(PushEvent::AgentStatusChanged(info));
+        }
+        Ok(saved)
+    }
+
+    pub async fn custom_acp_delete(
+        &self,
+        params: CustomAcpDeleteParams,
+    ) -> Result<CustomAcpDeleteResult, RpcError> {
+        let id = params.id;
+        let deleted = self
+            .store
+            .run_write(move |s| s.delete_custom_acp_harness(&id))
+            .await
+            .map_err(RpcError::from)?;
+        let all = self
+            .store
+            .run_read(Store::list_custom_acp_harnesses)
+            .await
+            .map_err(RpcError::from)?;
+        self.agents.sync_custom_acp_harnesses(&all);
+        Ok(CustomAcpDeleteResult { deleted })
     }
 
     pub async fn agent_probe(&self) -> Result<AgentListResult, RpcError> {

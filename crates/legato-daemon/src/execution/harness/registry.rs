@@ -4,20 +4,24 @@ use std::time::Duration;
 
 use legato_gateway::GatewayRuntime;
 use legato_protocol::{
-    AgentAvailability, AgentBinding, AgentInfo, ErrorCode, ModelInfo, RpcError, SetupAction,
+    AgentAvailability, AgentBinding, AgentCapabilities, AgentInfo, CustomAcpHarnessSpec, ErrorCode,
+    ModelInfo, RpcError, SetupAction,
 };
 
+use super::adapters::{CliStreamingAdapter, LocalStreamingAdapter};
 pub(super) use super::discovery::binary_in_path;
 use super::discovery::{build_discovered_adapters, resolve_gateway_target_models};
 pub use super::discovery::{extract_https_url, run_setup_command_streaming};
-use crate::execution::types::AgentAdapter;
+use crate::execution::types::{AgentAdapter, CliDialect};
 use crate::infra::OrchestrationStore;
 use crate::infra::harness_specs::ALL_HARNESSES;
 
-/// Registry holding discovered CLI adapters plus the built-in Studio Demo adapter.
+/// Registry holding discovered CLI adapters, user-registered custom ACP adapters,
+/// plus the built-in Studio Demo adapter.
 #[derive(Debug)]
 pub struct AgentRegistry {
     adapters: RwLock<Vec<Arc<dyn AgentAdapter>>>,
+    custom_acp_specs: RwLock<Vec<CustomAcpHarnessSpec>>,
     gateway: Option<Arc<GatewayRuntime>>,
     orchestration: Option<Arc<OrchestrationStore>>,
     allow_mock_fallback: bool,
@@ -44,6 +48,7 @@ impl AgentRegistry {
         );
         Self {
             adapters: RwLock::new(adapters),
+            custom_acp_specs: RwLock::new(Vec::new()),
             gateway,
             orchestration,
             allow_mock_fallback,
@@ -52,15 +57,122 @@ impl AgentRegistry {
         }
     }
 
+    /// Synchronize user-registered custom ACP harnesses from SQLite into the live adapter table.
+    pub fn sync_custom_acp_harnesses(&self, specs: &[CustomAcpHarnessSpec]) {
+        if let Ok(mut g) = self.custom_acp_specs.write() {
+            *g = specs.to_vec();
+        }
+        let custom_adapters: Vec<Arc<dyn AgentAdapter>> = specs
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| self.build_custom_acp_adapter(s))
+            .collect();
+        if let Ok(mut guard) = self.adapters.write() {
+            guard.retain(|a| !a.id().starts_with("acp-"));
+            guard.extend(custom_adapters);
+        }
+    }
+
+    #[must_use]
+    pub fn custom_acp_spec_for(&self, agent_id: &str) -> Option<CustomAcpHarnessSpec> {
+        self.custom_acp_specs
+            .read()
+            .ok()?
+            .iter()
+            .find(|s| s.id == agent_id && s.enabled)
+            .cloned()
+    }
+
+    fn build_custom_acp_adapter(&self, spec: &CustomAcpHarnessSpec) -> Arc<dyn AgentAdapter> {
+        let resolved_bin = binary_in_path(&spec.binary).or_else(|| {
+            let p = PathBuf::from(&spec.binary);
+            p.is_file().then_some(p)
+        });
+        let availability = if !self.live_cli_execution || resolved_bin.is_some() {
+            AgentAvailability::Ready
+        } else {
+            AgentAvailability::MissingCli
+        };
+        let models = if spec.models.is_empty() {
+            vec![
+                spec.default_model
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
+            ]
+        } else {
+            spec.models.clone()
+        };
+        let default_model = spec
+            .default_model
+            .clone()
+            .or_else(|| models.first().cloned());
+        let model_catalog = models
+            .iter()
+            .map(|m| ModelInfo {
+                id: m.clone(),
+                display_name: m.clone(),
+                is_default: default_model.as_deref() == Some(m.as_str()),
+                reasoning_efforts: vec!["medium".to_owned()],
+                default_effort: Some("medium".to_owned()),
+                release_date: None,
+            })
+            .collect();
+        let info = AgentInfo {
+            id: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            binary_name: spec.binary.clone(),
+            availability,
+            version: Some("custom-acp".to_owned()),
+            auth_source: Some("custom_acp".to_owned()),
+            default_model,
+            models,
+            model_catalog,
+            reasoning_efforts: vec!["medium".to_owned()],
+            auth_methods: Vec::new(),
+            active_binding: Some(AgentBinding::NativeOfficial),
+            capabilities: AgentCapabilities {
+                streaming: true,
+                native_session_resume: true,
+                tool_permissions: true,
+                structured_diff: true,
+                vision: false,
+                cost_reporting: false,
+            },
+            install_hint: Some(format!("Ensure `{}` is executable and in PATH", spec.binary)),
+            login_hint: None,
+            diagnostics: (availability == AgentAvailability::MissingCli)
+                .then(|| format!("Custom ACP binary '{}' not found in PATH", spec.binary)),
+        };
+
+        if self.live_cli_execution
+            && let Some(bin_path) = resolved_bin
+        {
+            Arc::new(CliStreamingAdapter::new(
+                info,
+                CliDialect::GenericAcp,
+                bin_path,
+                self.gateway.clone(),
+                self.orchestration.clone(),
+            ))
+        } else {
+            Arc::new(LocalStreamingAdapter::from_info(info, self.chunk_delay))
+        }
+    }
+
     /// Re-probe local binaries, auth status, and live dynamic model catalogs in parallel.
     pub fn refresh(&self) -> Vec<AgentInfo> {
-        let fresh = build_discovered_adapters(
+        let mut fresh = build_discovered_adapters(
             self.live_cli_execution,
             self.chunk_delay,
             self.live_cli_execution,
             self.gateway.clone(),
             self.orchestration.clone(),
         );
+        if let Ok(specs) = self.custom_acp_specs.read() {
+            for spec in specs.iter().filter(|s| s.enabled) {
+                fresh.push(self.build_custom_acp_adapter(spec));
+            }
+        }
         if let Ok(mut guard) = self.adapters.write() {
             *guard = fresh;
         }

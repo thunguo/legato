@@ -144,5 +144,6 @@ test("conflict detection, overrides, and storage sanitization work accurately", 
     }),
   );
   assert.deepEqual(sanitized, { command_palette: "mod+j", inbox: "" });
-  assert.ok(DEFAULT_SHORTCUTS.filter((s) => s.configurable).length === 15);
+  assert.ok(DEFAULT_SHORTCUTS.filter((s) => s.configurable).length === 16);
+  assert.equal(effectiveBinding("jump_oldest_blocking", {}), "mod+shift+u");
 });

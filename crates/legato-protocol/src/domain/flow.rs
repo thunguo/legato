@@ -95,6 +95,7 @@ pub enum RunActivityKind {
     ToolFinished,
     FileChanged,
     SandboxAutoAllowed,
+    PlanUpdated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -445,4 +446,169 @@ pub struct IntentSuggestion {
     pub habit_memory_id: Option<String>,
     #[serde(default)]
     pub plan_draft: Option<LivingPlanDraft>,
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Domain: 4-Outcome Steer, Turn Diff, Walkthrough, Quick Review, Judge,
+// Spotlight Mirror, Auditable Context Receipts & Interactive OSC-133 Blocks
+// ---------------------------------------------------------------------------
+
+/// Four-outcome race-free mid-run steer delivery classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerOutcome {
+    #[default]
+    InjectedLive,
+    QueuedNextTurn,
+    QueuedBecauseCompacting,
+    RunFinished,
+}
+
+/// Diff inspection scope: single-turn private Git Ref snapshot vs entire working session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnDiffScope {
+    #[default]
+    Turn,
+    Session,
+}
+
+/// One ordered narrative stop inside a `Changes Walkthrough`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WalkthroughStop {
+    pub index: u32,
+    pub file_path: String,
+    #[serde(default)]
+    pub hunk_id: Option<String>,
+    pub title: String,
+    pub explanation: String,
+    #[serde(default)]
+    pub risk_note: Option<String>,
+}
+
+/// Leftover verification / cleanup item surfaced at the end of a change or Compare run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct FinishItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    pub severity: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct PatchWalkthroughResult {
+    pub patch_id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub stops: Vec<WalkthroughStop>,
+    #[serde(default)]
+    pub finish_items: Vec<FinishItem>,
+    pub generated_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct QuickReviewIssue {
+    pub id: String,
+    pub file_path: String,
+    pub line: u32,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub suggested_fix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct QuickReviewResult {
+    pub target_id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub issues: Vec<QuickReviewIssue>,
+    #[serde(default)]
+    pub finish_items: Vec<FinishItem>,
+    pub generated_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CompareJudgeCandidate {
+    pub node_id: String,
+    pub label: String,
+    pub agent_id: String,
+    pub confidence_score: u8,
+    pub verdict: String,
+    #[serde(default)]
+    pub strengths: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CompareJudgeResult {
+    pub run_id: String,
+    #[serde(default)]
+    pub recommended_node_id: Option<String>,
+    pub rationale: String,
+    #[serde(default)]
+    pub candidates: Vec<CompareJudgeCandidate>,
+    #[serde(default)]
+    pub finish_items: Vec<FinishItem>,
+    pub generated_by: String,
+}
+
+/// Active state of an opt-in Worktree Spotlight mirror projected onto the main workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+pub struct SpotlightStatus {
+    pub active: bool,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub source_worktree_path: Option<String>,
+    #[serde(default)]
+    pub source_label: Option<String>,
+    #[serde(default)]
+    pub mirrored_files: usize,
+    #[serde(default)]
+    pub backup_ref: Option<String>,
+    #[serde(default)]
+    pub enabled_at: Option<i64>,
+}
+
+/// Full auditable context receipt persisted on every run for "Inspect Full Context".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ContextReceiptDetail {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    pub thread_id: String,
+    pub agent_id: String,
+    pub mode: String,
+    pub included_count: usize,
+    pub total_count: usize,
+    pub truncated_count: usize,
+    pub prompt_tokens_est: usize,
+    pub injected_markdown: String,
+    #[serde(default)]
+    pub activated_skills: Vec<String>,
+    #[serde(default)]
+    pub prioritized_mcps: Vec<String>,
+    pub created_at: i64,
+}
+
+/// Interactive command block parsed from OSC-133 shell integration inside an active PTY.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct OscTerminalBlock {
+    pub id: String,
+    pub session_id: String,
+    pub command: String,
+    pub output: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub started_at: i64,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
 }

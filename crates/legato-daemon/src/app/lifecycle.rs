@@ -130,6 +130,7 @@ impl DaemonHandle {
         self.state.run_service.stop_title_tasks().await;
         self.state.mcp_hub.shutdown_all().await;
         self.tasks.finish_all().await;
+        crate::execution::protocol::shutdown_warm_acp_pool().await;
         crate::execution::git_ops::shutdown_git_batch_readers();
         crate::execution::isolation::global_worktree_pool().shutdown_all();
         crate::execution::harness::global_harness_standby_pool().clear();

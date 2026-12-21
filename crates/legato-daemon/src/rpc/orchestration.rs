@@ -3,9 +3,10 @@ use std::sync::Arc;
 use legato_protocol::{
     AgentAuthCancelParams, AgentAuthStartParams, AgentBindingSetParams, AgentCliSyncParams,
     AgentSetupParams, AutoRoutingPreviewParams, AutoRoutingResetCooldownParams,
-    AutoRoutingSetParams, ErrorCode, ProviderDeleteParams, ProviderResetHealthParams,
-    ProviderTestParams, ProviderUpsertParams, RoutingDeleteParams, RoutingUpsertParams, RpcError,
-    SetupPtyCloseParams, SetupPtyResizeParams, SetupPtyStartParams, SetupPtyWriteParams,
+    AutoRoutingSetParams, CustomAcpDeleteParams, CustomAcpUpsertParams, ErrorCode,
+    ProviderDeleteParams, ProviderResetHealthParams, ProviderTestParams, ProviderUpsertParams,
+    RoutingDeleteParams, RoutingUpsertParams, RpcError, SetupPtyCloseParams, SetupPtyResizeParams,
+    SetupPtyStartParams, SetupPtyWriteParams,
 };
 use serde_json::Value;
 
@@ -19,6 +20,15 @@ pub(super) async fn handle(
     let svc = &state.orchestration_service;
     match method {
         "agent.list" => encode_result(svc.agent_list()),
+        "agent.custom_acp_list" => encode_result(svc.custom_acp_list().await?),
+        "agent.custom_acp_upsert" => {
+            let p: CustomAcpUpsertParams = decode_params(params)?;
+            encode_result(svc.custom_acp_upsert(p).await?)
+        }
+        "agent.custom_acp_delete" => {
+            let p: CustomAcpDeleteParams = decode_params(params)?;
+            encode_result(svc.custom_acp_delete(p).await?)
+        }
         "agent.probe" => encode_result(svc.agent_probe().await?),
         "agent.setup" => {
             let p: AgentSetupParams = decode_params(params)?;

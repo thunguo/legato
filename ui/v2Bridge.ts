@@ -19,8 +19,11 @@ import {
   type AttentionListParams,
   type AttentionListResult,
   type AttentionMarkReadResult,
+  type AttentionMarkSeenResult,
   type AttentionResolveParams,
   type AttentionResolveResult,
+  type AttentionRewriteCommandParams,
+  type AttentionRewriteCommandResult,
   type AutoRouteDecision,
   type AutoRoutingConfig,
   type AutoRoutingGetResult,
@@ -31,6 +34,12 @@ import {
   type CapabilityScopeSetParams,
   type CapabilityScopeSetResult,
   type ClaudeNativeMemoryMode,
+  type CompareJudgeResult,
+  type ContextReceiptDetail,
+  type CustomAcpDeleteResult,
+  type CustomAcpHarnessSpec,
+  type CustomAcpListResult,
+  type CustomAcpUpsertParams,
   type DaemonStatus,
   type DiscussionAddParticipantParams,
   type DiscussionConvergeParams,
@@ -43,6 +52,8 @@ import {
   type ExecutionSlot,
   type FailoverOfferEvent,
   type GatewayStatus,
+  type GitTurnDiffParams,
+  type GitTurnDiffResult,
   type HandoffReceipt,
   type IntentAnalyzeParams,
   type IntentAnalyzeResult,
@@ -95,8 +106,12 @@ import {
   type MemoryUndoResult,
   type MemoryUpsertParams,
   type NodeArtifact,
+  type OscTerminalBlock,
   type Patch,
   type PatchGetDiffResult,
+  type PatchQuickReviewParams,
+  type PatchWalkthroughParams,
+  type PatchWalkthroughResult,
   type PermissionMode,
   PROTOCOL_VERSION,
   type ProviderConfigView,
@@ -107,6 +122,7 @@ import {
   type ProviderUpsertParams,
   type PushEvent,
   type QueuedThreadMessage,
+  type QuickReviewResult,
   type RollbackMode,
   type RoomMessage,
   type RoutingGroupInfo,
@@ -147,19 +163,25 @@ import {
   type SkillUpdateResult,
   type SkillView,
   type SlotCooldownInfo,
+  type SpotlightStatus,
   type TerminalBlock,
   type Thread,
+  type ThreadContextReceiptResult,
   type ThreadLedger,
   type ThreadLedgerGetResult,
   type ThreadQueueDeleteResult,
+  type ThreadQueueReorderResult,
   type ThreadQueueUpdateParams,
   type ThreadRollbackResult,
+  type ThreadSummarizeContinueParams,
+  type ThreadSummarizeContinueResult,
   type WorkflowPlanParams,
   type WorkflowRecord,
   type WorkflowResumeParams,
   type WorkflowTemplate,
   type Workspace,
   type WorktreeLeaseRecord,
+  type WorktreeSpotlightEnableParams,
 } from "./generated/protocol.ts";
 import { PushEventBatcher } from "./stores/deltaBatcher.ts";
 import {
@@ -497,6 +519,9 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
     kind = "structural";
     autoSavedMemories.unshift(ev.data);
     if (autoSavedMemories.length > 20) autoSavedMemories.length = 20;
+  } else if (ev.event === "spotlight_changed") {
+    kind = "structural";
+    spotlightByWorkspace.set(ev.data.workspace_id, ev.data);
   } else {
     kind = "structural";
   }
@@ -591,6 +616,32 @@ const archivedThreadIds = new Set<string>();
 const defaultAccessByCwd = new Map<string, string>();
 const rolledBackCutoffByThread = new Map<string, { targetRunId: string; cutoffCreatedAt: number }>();
 const terminalOutputListeners = new Set<(blockId: string) => void>();
+const oscBlocksBySession = new Map<string, OscTerminalBlock[]>();
+const oscBlockListeners = new Set<(sessionId: string, block: OscTerminalBlock) => void>();
+const spotlightByWorkspace = new Map<string, SpotlightStatus>();
+
+export function onV2OscBlockCompleted(
+  listener: (sessionId: string, block: OscTerminalBlock) => void,
+): () => void {
+  ensureSubscribed();
+  oscBlockListeners.add(listener);
+  return () => {
+    oscBlockListeners.delete(listener);
+  };
+}
+
+export function v2OscBlocksForSession(sessionId: string): OscTerminalBlock[] {
+  return oscBlocksBySession.get(sessionId) ?? [];
+}
+
+export function v2SpotlightForWorkspace(workspaceId?: string | null): SpotlightStatus | null {
+  if (!workspaceId) return null;
+  return spotlightByWorkspace.get(workspaceId) ?? null;
+}
+
+export function v2ActiveSpotlights(): SpotlightStatus[] {
+  return [...spotlightByWorkspace.values()].filter((s) => s.active);
+}
 
 export function onV2TerminalOutput(listener: (blockId: string) => void): () => void {
   terminalOutputListeners.add(listener);
@@ -684,6 +735,19 @@ function ensureSubscribed(): void {
           }
         }
         if (!ev.data.exited) return;
+      }
+      if (ev.event === "pty_block_completed") {
+        const list = oscBlocksBySession.get(ev.data.session_id) ?? [];
+        const next = [...list.slice(-19), ev.data];
+        oscBlocksBySession.set(ev.data.session_id, next);
+        for (const fn of oscBlockListeners) {
+          try {
+            fn(ev.data.session_id, ev.data);
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+        return;
       }
       // Route ephemeral terminal output directly to terminal buffers & listeners so fast stdout
       // never triggers a 32ms 7+N RPC `buildSnapshot()` storm!
@@ -822,6 +886,27 @@ export async function v2AttentionMarkRead(itemIds: string[]): Promise<AttentionM
   }
   emitPush("structural");
   return res;
+}
+
+export async function v2AttentionMarkSeen(itemIds: string[]): Promise<AttentionMarkSeenResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("attention.mark_seen", { item_ids: itemIds });
+  const now = Date.now();
+  for (const id of itemIds) {
+    const it = attentionItemsById.get(id);
+    if (it && it.seen_at == null) {
+      attentionItemsById.set(id, { ...it, seen_at: now });
+    }
+  }
+  emitPush("structural");
+  return res;
+}
+
+export async function v2AttentionRewriteCommand(
+  params: AttentionRewriteCommandParams,
+): Promise<AttentionRewriteCommandResult> {
+  await ensureBootstrapped();
+  return transport.call("attention.rewrite_command", params);
 }
 
 export async function v2AttentionRetrySummary(itemId: string): Promise<AttentionItem> {
@@ -4241,6 +4326,112 @@ export async function v2IntentAnalyze(
 ): Promise<IntentAnalyzeResult> {
   await ensureBootstrapped();
   return transport.call("intent.analyze", params);
+}
+
+export async function v2ThreadQueueReorder(
+  threadId: string,
+  orderedIds: string[],
+): Promise<ThreadQueueReorderResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.queue_reorder", {
+    thread_id: threadId,
+    ordered_ids: orderedIds,
+  });
+  queuedMessagesByThread.set(threadId, res.items);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2ThreadContextReceipt(
+  threadId: string,
+  runId?: string | null,
+): Promise<ContextReceiptDetail | null> {
+  await ensureBootstrapped();
+  const res: ThreadContextReceiptResult = await transport.call("thread.context_receipt", {
+    thread_id: threadId,
+    run_id: runId ?? null,
+  });
+  return res.receipt ?? null;
+}
+
+export async function v2ThreadSummarizeContinue(
+  params: ThreadSummarizeContinueParams,
+): Promise<ThreadSummarizeContinueResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("thread.summarize_continue", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2RunCompareJudge(sourceRunId: string): Promise<CompareJudgeResult> {
+  await ensureBootstrapped();
+  return transport.call("run.compare_judge", { source_run_id: sourceRunId });
+}
+
+export async function v2PatchWalkthrough(
+  params: PatchWalkthroughParams,
+): Promise<PatchWalkthroughResult> {
+  await ensureBootstrapped();
+  return transport.call("patch.walkthrough", params);
+}
+
+export async function v2PatchQuickReview(
+  params: PatchQuickReviewParams,
+): Promise<QuickReviewResult> {
+  await ensureBootstrapped();
+  return transport.call("patch.quick_review", params);
+}
+
+export async function v2GitTurnDiff(params: GitTurnDiffParams): Promise<GitTurnDiffResult> {
+  await ensureBootstrapped();
+  return transport.call("git.turn_diff", params);
+}
+
+export async function v2WorktreeSpotlightStatus(workspaceId: string): Promise<SpotlightStatus> {
+  await ensureBootstrapped();
+  const st = await transport.call("worktree.spotlight_status", { workspace_id: workspaceId });
+  spotlightByWorkspace.set(st.workspace_id, st);
+  return st;
+}
+
+export async function v2WorktreeSpotlightEnable(
+  params: WorktreeSpotlightEnableParams,
+): Promise<SpotlightStatus> {
+  await ensureBootstrapped();
+  const st = await transport.call("worktree.spotlight_enable", params);
+  spotlightByWorkspace.set(st.workspace_id, st);
+  emitPush("structural");
+  return st;
+}
+
+export async function v2WorktreeSpotlightDisable(workspaceId: string): Promise<SpotlightStatus> {
+  await ensureBootstrapped();
+  const st = await transport.call("worktree.spotlight_disable", { workspace_id: workspaceId });
+  spotlightByWorkspace.set(st.workspace_id, st);
+  emitPush("structural");
+  return st;
+}
+
+export async function v2CustomAcpList(): Promise<CustomAcpHarnessSpec[]> {
+  await ensureBootstrapped();
+  const res: CustomAcpListResult = await transport.call("agent.custom_acp_list", {});
+  return res.harnesses;
+}
+
+export async function v2CustomAcpUpsert(
+  params: CustomAcpUpsertParams,
+): Promise<CustomAcpHarnessSpec> {
+  await ensureBootstrapped();
+  const saved = await transport.call("agent.custom_acp_upsert", params);
+  emitPush("structural");
+  return saved;
+}
+
+export async function v2CustomAcpDelete(id: string): Promise<CustomAcpDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("agent.custom_acp_delete", { id });
+  emitPush("structural");
+  return res;
 }
 
 export type { ClaudeNativeMemoryMode };

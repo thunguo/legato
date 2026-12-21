@@ -6,11 +6,16 @@ import { Notifications, Storage, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import type { AttentionItem } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
+import { evaluateNotificationGates, type NotificationGateDecision } from "./stores/notifyLogic.ts";
+
+export { evaluateNotificationGates, type NotificationGateDecision };
 
 const NOTIFY_STORAGE_KEY = "legato.v2.system_notifications";
 let pressListenerBound = false;
+let focusWithdrawalBound = false;
 const notificationsEnabledSig = signal<boolean>(true);
 const notifiedKeys = new Set<string>();
+const deliveredNotificationIds = new Set<string>();
 const pressCallbacks = new Set<(itemId: string) => void>();
 
 // Hydrate persisted notification setting asynchronously from NSH Storage.
@@ -97,28 +102,55 @@ function isMainWindowFocused(): boolean {
   }
 }
 
+/** Auto-withdraw all delivered macOS notifications the moment Legato's main window regains focus. */
+export function bindFocusNotificationWithdrawal(): () => void {
+  if (focusWithdrawalBound) return () => {};
+  focusWithdrawalBound = true;
+  try {
+    const win = Window.get("main");
+    if (!win) {
+      focusWithdrawalBound = false;
+      return () => {};
+    }
+    const off = win.on("focusChange", ({ focused }) => {
+      if (focused) withdrawAllDeliveredNotifications();
+    });
+    return () => {
+      focusWithdrawalBound = false;
+      off();
+    };
+  } catch {
+    focusWithdrawalBound = false;
+    return () => {};
+  }
+}
+
+export function withdrawAllDeliveredNotifications(): void {
+  if (deliveredNotificationIds.size === 0) return;
+  for (const id of deliveredNotificationIds) {
+    try {
+      void Notifications.close(id).catch(() => {});
+    } catch {
+      // Ignore unavailable.
+    }
+  }
+  deliveredNotificationIds.clear();
+}
+
 /**
- * Notify the user via macOS system notification when the app is in the background:
- * - New blocking items (`pending` / `needs_redo`)
- * - Completed / failed run notifications once model summary settles (or handoff_done)
+ * Notify the user via macOS system notification using the 5-Gate Anti-Interruption Filter:
+ * - Blocking items (`pending` / `needs_redo`): audible alert while unfocused
+ * - Non-blocking completions: strictly silent & filtered against micro-turns / zero-tool replies
  */
 export async function maybeNotifyAttentionItem(item: AttentionItem): Promise<void> {
-  if (!notificationsEnabledSig()) return;
-  if (isMainWindowFocused()) return;
-
-  const shouldNotifyBlocking =
-    item.blocking && (item.status === "pending" || item.status === "needs_redo");
-  const shouldNotifyActivity =
-    !item.blocking &&
-    item.read_at == null &&
-    (item.kind === "handoff_done" ||
-      item.summary_state === "ready" ||
-      item.summary_state === "failed");
-
-  if (!shouldNotifyBlocking && !shouldNotifyActivity) return;
-
   const dedupKey = `${item.id}:${item.blocking ? item.status : item.summary_state}`;
-  if (notifiedKeys.has(dedupKey)) return;
+  const gate = evaluateNotificationGates(item, {
+    enabled: notificationsEnabledSig(),
+    windowFocused: isMainWindowFocused(),
+    alreadyNotified: notifiedKeys.has(dedupKey),
+  });
+  if (!gate.allow) return;
+
   notifiedKeys.add(dedupKey);
   if (notifiedKeys.size > 400) {
     const first = notifiedKeys.values().next().value;
@@ -143,7 +175,9 @@ export async function maybeNotifyAttentionItem(item: AttentionItem): Promise<voi
         id: item.id,
         title,
         body: formattedBody,
+        silent: gate.silent,
       });
+      deliveredNotificationIds.add(item.id);
       return;
     }
     if (perm === "default") {
@@ -153,7 +187,9 @@ export async function maybeNotifyAttentionItem(item: AttentionItem): Promise<voi
           id: item.id,
           title,
           body: formattedBody,
+          silent: gate.silent,
         });
+        deliveredNotificationIds.add(item.id);
         return;
       }
     }
@@ -171,6 +207,7 @@ export async function maybeNotifyAttentionItem(item: AttentionItem): Promise<voi
 }
 
 export function dismissItemNotification(itemId: string): void {
+  deliveredNotificationIds.delete(itemId);
   try {
     void Notifications.close(itemId).catch(() => {});
   } catch {

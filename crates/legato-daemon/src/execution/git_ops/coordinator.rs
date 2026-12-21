@@ -11,7 +11,6 @@ const MAX_CACHED_BATCH_READERS: usize = 8;
 
 /// Result of a worktree-less, read-only three-way merge conflict pre-check via
 /// `git merge-tree --write-tree`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeTreeCheckResult {
     pub clean: bool,
@@ -218,7 +217,6 @@ pub fn shutdown_git_batch_readers() {
 
 /// Perform a zero-worktree, purely read-only three-way merge conflict pre-check between two
 /// refs/commits using `git merge-tree --write-tree --name-only`.
-#[allow(dead_code)]
 pub fn git_merge_tree_check(
     repo_root: &Path,
     base_ref: Option<&str>,

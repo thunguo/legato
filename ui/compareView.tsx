@@ -2,8 +2,11 @@ import { Button as ActionButton, Checkbox, Spinner, Textarea } from "nsh-longbri
 import { View, Text, Scroll, signal, linkedSignal, computed, effect } from "nsh";
 import { DiffView } from "nsh/base";
 import type {
+  CompareJudgeResult,
   Patch,
   PatchGetDiffResult,
+  PatchWalkthroughResult,
+  QuickReviewResult,
   RunNode,
   VerificationStatus,
   WorktreeLeaseRecord,
@@ -16,16 +19,24 @@ import { formField } from "./formControls";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
 import {
+  v2ActiveWorkspaceId,
   v2PatchDiff,
+  v2PatchQuickReview,
+  v2PatchWalkthrough,
   v2PatchesForRun,
+  v2RunCompareJudge,
   v2RunCrossDiscuss,
   v2RunDiscardCompare,
   v2RunFuse,
   v2RunNodesForRun,
   v2RunReverifyCompare,
+  v2SpotlightForWorkspace,
   v2ThreadUuidForSession,
+  v2WorkspaceForPath,
   v2WorktreeLeasesForRun,
   v2WorktreeLeasesForThread,
+  v2WorktreeSpotlightDisable,
+  v2WorktreeSpotlightEnable,
 } from "./v2Bridge";
 
 function verifyStatusText(status: VerificationStatus): string {
@@ -411,6 +422,84 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
   const fusionNote = signal("");
   const busy = signal(false);
   const statusMsg = signal("");
+  const judgeResult = signal<CompareJudgeResult | null>(null);
+  const judgeBusy = signal(false);
+  const walkthrough = signal<PatchWalkthroughResult | null>(null);
+  const walkthroughBusy = signal(false);
+  const quickReview = signal<QuickReviewResult | null>(null);
+  const reviewBusy = signal(false);
+  const spotlightBusy = signal(false);
+  const currentWsId = () => v2WorkspaceForPath(c.cwd())?.id ?? v2ActiveWorkspaceId() ?? "";
+  const activeSpotlight = computed(() => {
+    c.flowRevision();
+    return v2SpotlightForWorkspace(currentWsId());
+  });
+
+  async function runJudge() {
+    if (judgeBusy()) return;
+    judgeBusy.set(true);
+    try {
+      const res = await v2RunCompareJudge(p.runId);
+      judgeResult.set(res);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      judgeBusy.set(false);
+    }
+  }
+
+  async function runWalkthrough(patchId: string) {
+    if (walkthroughBusy()) return;
+    walkthroughBusy.set(true);
+    try {
+      const res = await v2PatchWalkthrough({ patch_id: patchId });
+      walkthrough.set(res);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      walkthroughBusy.set(false);
+    }
+  }
+
+  async function runQuickReview(patchId: string) {
+    if (reviewBusy()) return;
+    reviewBusy.set(true);
+    try {
+      const res = await v2PatchQuickReview({ patch_id: patchId });
+      quickReview.set(res);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      reviewBusy.set(false);
+    }
+  }
+
+  async function toggleSpotlight(lease: WorktreeLeaseRecord) {
+    const wsId = currentWsId();
+    if (!wsId || spotlightBusy()) return;
+    spotlightBusy.set(true);
+    try {
+      const cur = activeSpotlight();
+      if (cur?.active && cur.lease_id === lease.id) {
+        await v2WorktreeSpotlightDisable(wsId);
+        statusMsg.set(tr("已恢复主工作区原状", "Restored main workspace"));
+      } else {
+        const st = await v2WorktreeSpotlightEnable({ workspace_id: wsId, lease_id: lease.id });
+        statusMsg.set(
+          tr(
+            `已镜像试跑 ${st.mirrored_files} 个文件到主仓（可随时一键恢复）`,
+            `Spotlight active (${st.mirrored_files} files mirrored; 1-click restore anytime)`,
+          ),
+        );
+      }
+      c.flowRevision.update((n) => n + 1);
+      void c.loadRepoBrief();
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      spotlightBusy.set(false);
+    }
+  }
 
   const nodes = computed(() => {
     c.flowRevision();
@@ -595,6 +684,30 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
           <ActionButton
             variant="ghost"
             size="xs"
+            testID="compare-judge-btn"
+            disabled={judgeBusy()}
+            onPress={() => void runJudge()}
+            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+          >
+            <Icon name="sparkles" size={11.5} color={t().primary} />
+            <Text style={text(11.5, 520, t().primary)}>
+              {judgeBusy() ? tr("评判中…", "Judging…") : tr("AI 评委", "Judge")}
+            </Text>
+          </ActionButton>
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="compare-focus-mode-btn"
+            onPress={() => c.maximized.update((v) => !v)}
+            style={[actionLayout.row, { paddingHorizontal: 6 }]}
+          >
+            <Text style={muted(11.5, 500)}>
+              {c.maximized() ? tr("还原宽度", "Normal") : tr("专注放大", "Focus")}
+            </Text>
+          </ActionButton>
+          <ActionButton
+            variant="ghost"
+            size="xs"
             onPress={() => splitMode.update((v) => !v)}
             style={[actionLayout.row, { paddingHorizontal: 6 }]}
           >
@@ -620,6 +733,57 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
           <Icon name="check" size={13} color={t().success} />
           <Text style={text(12, 500, t().ink)}>{statusMsg()}</Text>
         </View>
+      </If>
+
+      <If when={judgeResult()}>
+        {(jr) => (
+          <View
+            testID="compare-judge-card"
+            style={{
+              gap: 6,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              borderBottomWidth: 1,
+              borderColor: t().line,
+              backgroundColor: t().fill,
+            }}
+          >
+            <View style={{ ...row, gap: 6, alignItems: "center" }}>
+              <Icon name="shield_check" size={13} color={t().primary} />
+              <Text style={{ ...text(12, 600), flex: 1 }}>
+                {tr("独立只读评委置信卡", "Independent Read-Only Judge")}
+              </Text>
+              <ActionButton variant="ghost" size="xs" onPress={() => judgeResult.set(null)} style={[actionLayout.row, { paddingHorizontal: 4, height: 20 }]}>
+                <Text style={muted(11)}>{tr("收起", "Hide")}</Text>
+              </ActionButton>
+            </View>
+            <Text style={{ ...text(12, 460, t().copy), lineHeight: 18 }}>{jr().rationale}</Text>
+            <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+              <Each of={jr().candidates} key={(cd) => cd.node_id}>
+                {(cd) => (
+                  <View
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: radii.inner,
+                      borderWidth: 1,
+                      borderColor: cd().node_id === jr().recommended_node_id ? t().primary : t().line,
+                      backgroundColor: t().raised,
+                      gap: 2,
+                    }}
+                  >
+                    <Text style={text(11.5, 600, cd().node_id === jr().recommended_node_id ? t().primary : t().ink)}>
+                      {`${cd().agent_id} · ${cd().confidence_score}/100`}
+                    </Text>
+                    <If when={cd().risks[0]}>
+                      <Text style={{ ...muted(10.5), numberOfLines: 1 }}>{cd().risks[0]}</Text>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </View>
+        )}
       </If>
 
       {/* Tab 0: Candidate Diff + Re-verify */}
@@ -716,7 +880,45 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                     }}
                   </Each>
                   <View style={{ flex: 1 }} />
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
+                    testID={"compare-walkthrough-" + patch().id}
+                    disabled={walkthroughBusy()}
+                    onPress={() => void runWalkthrough(patch().id)}
+                    style={[actionLayout.row, { paddingHorizontal: 5 }]}
+                  >
+                    <Text style={muted(11.5, 500)}>
+                      {walkthroughBusy() ? tr("导览中…", "Loading…") : tr("导览", "Walkthrough")}
+                    </Text>
+                  </ActionButton>
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
+                    testID={"compare-quick-review-" + patch().id}
+                    disabled={reviewBusy()}
+                    onPress={() => void runQuickReview(patch().id)}
+                    style={[actionLayout.row, { paddingHorizontal: 5 }]}
+                  >
+                    <Text style={muted(11.5, 500)}>
+                      {reviewBusy() ? tr("快审中…", "Reviewing…") : tr("一键快审", "Quick Review")}
+                    </Text>
+                  </ActionButton>
                   <If when={patch().files_changed[0]?.path}>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID={"compare-open-editor-" + patch().id}
+                      onPress={() => {
+                        const root = c.cwd();
+                        if (root && patch().files_changed[0]?.path) {
+                          c.locate(root, patch().files_changed[0]!.path, 1);
+                        }
+                      }}
+                      style={[actionLayout.row, { paddingHorizontal: 5 }]}
+                    >
+                      <Text style={muted(11.5, 500)}>{tr("编辑", "Edit")}</Text>
+                    </ActionButton>
                     <ActionButton
                       variant="ghost"
                       size="xs"
@@ -736,20 +938,129 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                     </ActionButton>
                   </If>
                   <If when={lease()}>
-                    {(l) => (
-                      <ActionButton
-                        variant="ghost"
-                        size="xs"
-                        disabled={busy()}
-                        testID="compare-reverify"
-                        onPress={() => void reverifyLease(l().id)}
-                        style={[actionLayout.row, { paddingHorizontal: 6 }]}
-                      >
-                        <Text style={muted(12, 500)}>{tr("重新验货", "Re-verify")}</Text>
-                      </ActionButton>
-                    )}
+                    {(l) => {
+                      const isSpotlit = () =>
+                        Boolean(activeSpotlight()?.active && activeSpotlight()?.lease_id === l().id);
+                      return (
+                        <View style={{ ...row, gap: 4 }}>
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            disabled={spotlightBusy()}
+                            testID={"compare-spotlight-" + l().id}
+                            onPress={() => void toggleSpotlight(l())}
+                            style={[actionLayout.row, { paddingHorizontal: 6 }]}
+                          >
+                            <Text style={text(11.5, 540, isSpotlit() ? t().warning : t().primary)}>
+                              {isSpotlit() ? tr("结束试跑", "Exit Spotlight") : tr("镜像试跑", "Spotlight")}
+                            </Text>
+                          </ActionButton>
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            disabled={busy()}
+                            testID="compare-reverify"
+                            onPress={() => void reverifyLease(l().id)}
+                            style={[actionLayout.row, { paddingHorizontal: 6 }]}
+                          >
+                            <Text style={muted(12, 500)}>{tr("重新验货", "Re-verify")}</Text>
+                          </ActionButton>
+                        </View>
+                      );
+                    }}
                   </If>
                 </View>
+                <If when={walkthrough()}>
+                  {(wt) => (
+                    <View
+                      testID="compare-walkthrough-drawer"
+                      style={{
+                        gap: 6,
+                        paddingHorizontal: 14,
+                        paddingVertical: 9,
+                        borderBottomWidth: 1,
+                        borderColor: t().line,
+                        backgroundColor: t().fill,
+                      }}
+                    >
+                      <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                        <Text style={{ ...text(12, 600), flex: 1 }}>
+                          {tr("变更导览与收尾清单", "Changes Walkthrough & Finish Checklist")}
+                        </Text>
+                        <ActionButton variant="ghost" size="xs" onPress={() => walkthrough.set(null)} style={[actionLayout.row, { paddingHorizontal: 4, height: 20 }]}>
+                          <Text style={muted(11)}>{tr("收起", "Hide")}</Text>
+                        </ActionButton>
+                      </View>
+                      <Text style={{ ...muted(11.5), lineHeight: 17 }}>{wt().summary}</Text>
+                      <Each of={wt().stops.slice(0, 5)} key={(s) => s.file_path + ":" + s.index}>
+                        {(stop, si) => (
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            onPress={() => {
+                              const root = c.cwd();
+                              if (root) c.locate(root, stop().file_path, 1);
+                            }}
+                            style={[actionLayout.row, { ...row, gap: 6, paddingHorizontal: 6, paddingVertical: 3 }]}
+                          >
+                            <Text style={text(11, 600, t().primary)}>{`${si() + 1}.`}</Text>
+                            <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().ink }}>{stop().file_path}</Text>
+                            <Text style={{ ...muted(11), flex: 1, numberOfLines: 1 }}>{stop().title}</Text>
+                          </ActionButton>
+                        )}
+                      </Each>
+                      <If when={wt().finish_items.length > 0}>
+                        <View style={{ gap: 3, paddingTop: 4, borderTopWidth: 1, borderColor: t().line }}>
+                          <Each of={wt().finish_items} key={(fi) => fi.id}>
+                            {(fi) => (
+                              <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                                <Icon name={fi().done ? "check" : "circle_alert"} size={11.5} color={fi().done ? t().success : t().warning} />
+                                <Text style={{ ...muted(11.5), flex: 1 }}>{fi().label}</Text>
+                              </View>
+                            )}
+                          </Each>
+                        </View>
+                      </If>
+                    </View>
+                  )}
+                </If>
+                <If when={quickReview()}>
+                  {(qr) => (
+                    <View
+                      testID="compare-quick-review-drawer"
+                      style={{
+                        gap: 5,
+                        paddingHorizontal: 14,
+                        paddingVertical: 9,
+                        borderBottomWidth: 1,
+                        borderColor: t().line,
+                        backgroundColor: t().fill,
+                      }}
+                    >
+                      <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                        <Text style={{ ...text(12, 600), flex: 1 }}>
+                          {tr(`一键快审 (${qr().issues.length} 项发现)`, `Quick Review (${qr().issues.length} finding(s))`)}
+                        </Text>
+                        <ActionButton variant="ghost" size="xs" onPress={() => quickReview.set(null)} style={[actionLayout.row, { paddingHorizontal: 4, height: 20 }]}>
+                          <Text style={muted(11)}>{tr("收起", "Hide")}</Text>
+                        </ActionButton>
+                      </View>
+                      <Text style={{ ...muted(11.5), lineHeight: 17 }}>{qr().summary}</Text>
+                      <Each of={qr().issues.slice(0, 6)} key={(iss, i) => iss.id || iss.file_path + ":" + (iss.line ?? i)}>
+                        {(iss) => (
+                          <View style={{ ...row, gap: 6, alignItems: "flex-start" }}>
+                            <Text style={text(11, 600, iss().severity === "high" ? t().danger : iss().severity === "medium" ? t().warning : t().muted)}>
+                              {iss().severity.toUpperCase()}
+                            </Text>
+                            <Text style={{ ...text(11.5, 450, t().copy), flex: 1, lineHeight: 17 }}>
+                              {`${iss().file_path}${iss().line ? `:${iss().line}` : ""} — ${iss().title}${iss().detail ? ` · ${iss().detail}` : ""}`}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  )}
+                </If>
                 <If
                   when={rawDiff().includes("@@")}
                   else={

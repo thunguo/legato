@@ -3,9 +3,12 @@ mod claude;
 mod codex;
 mod mcp_injection;
 mod pi;
+pub mod watchdog;
 
 #[cfg(test)]
 mod tests;
+
+pub use acp::shutdown_warm_acp_pool;
 
 use std::path::{Path, PathBuf};
 
@@ -65,7 +68,7 @@ pub fn effective_permission_mode(
 /// Return a persistent, thread-scoped, zero-global-pollution directory for Gateway-mode CLI
 /// session state so Turn 2 `--resume` / `thread/resume` / `session/load` genuinely finds Turn 1's
 /// session without ever touching `~/.claude`, `~/.codex`, `~/.gemini`, or `~/.pi`.
-pub(super) fn thread_bridge_session_dir(thread_id: &str, agent_id: &str, cwd: &Path) -> PathBuf {
+pub(crate) fn thread_bridge_session_dir(thread_id: &str, agent_id: &str, cwd: &Path) -> PathBuf {
     let safe_tid: String = thread_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -403,25 +406,13 @@ pub fn apply_bridge_env(cmd: &mut tokio::process::Command, prepared: &PreparedBr
     for (k, v) in &prepared.env {
         cmd.env(k, v);
     }
-    // Always enforce loopback NO_PROXY LAST so nothing can overwrite localhost bypass in gateway mode.
+    // Always enforce loopback NO_PROXY LAST via CommandCompiler so nothing can overwrite localhost bypass.
     if prepared.using_gateway {
-        let existing = std::env::var("NO_PROXY")
-            .or_else(|_| std::env::var("no_proxy"))
-            .unwrap_or_default();
-        let mut parts: Vec<String> = existing
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        for host in ["127.0.0.1", "localhost", "::1"] {
-            if !parts.iter().any(|p| p.eq_ignore_ascii_case(host)) {
-                parts.push(host.to_owned());
-            }
+        let mut final_env = Vec::new();
+        crate::execution::harness::command_compiler::with_loopback_no_proxy(&mut final_env);
+        for (k, v) in final_env {
+            cmd.env(k, v);
         }
-        let merged = parts.join(",");
-        cmd.env("NO_PROXY", &merged);
-        cmd.env("no_proxy", &merged);
     }
 }
 
@@ -626,6 +617,9 @@ pub async fn run_bidirectional(
             acp::run(binary_path, req, ctx, &prepared, perm_mode, chunks).await
         }
         "pi" => pi::run(binary_path, req, ctx, &prepared, perm_mode, chunks).await,
+        _ if ctx.custom_acp_spec.is_some() || dialect == CliDialect::GenericAcp => {
+            acp::run(binary_path, req, ctx, &prepared, perm_mode, chunks).await
+        }
         other => Err(RpcError::new(
             ErrorCode::AgentUnavailable,
             format!("no bidirectional protocol bridge registered for agent '{other}'"),

@@ -127,6 +127,8 @@ export type AttentionDecisionAction =
   | "decline_failover"
 ;
 
+export type AttentionAxisState = "input_required" | "awaiting_review" | "limit_reached" | "unknown";
+
 export type NoteDeliveryMode = "none" | "inline_with_response" | "queued_as_next_message";
 
 export type RuleScope = "global" | "project" | "thread";
@@ -388,6 +390,7 @@ export interface AttentionDecision {
   note_delivery: NoteDeliveryMode;
   chosen_node_id?: string | null;
   client_request_id?: string | null;
+  command_override?: string | null;
 }
 
 export interface AttentionMessage {
@@ -437,6 +440,10 @@ export interface AttentionItem {
   resolver_ref: string | null;
   expire_reason: string | null;
   read_at: number | null;
+  seen_at?: number | null;
+  axis_state?: AttentionAxisState | null;
+  run_duration_ms?: number | null;
+  tool_calls_count?: number | null;
   created_at: number;
   updated_at: number;
   messages: AttentionMessage[];
@@ -561,6 +568,7 @@ export type RunActivityKind =
   | "tool_finished"
   | "file_changed"
   | "sandbox_auto_allowed"
+  | "plan_updated"
 ;
 
 export interface RunActivityEvent {
@@ -771,6 +779,110 @@ export interface IntentSuggestion {
   agents: AgentSelection[];
   habit_memory_id?: string | null;
   plan_draft?: LivingPlanDraft | null;
+}
+
+export type SteerOutcome = "injected_live" | "queued_next_turn" | "queued_because_compacting" | "run_finished";
+
+export type TurnDiffScope = "turn" | "session";
+
+export interface WalkthroughStop {
+  index: number;
+  file_path: string;
+  hunk_id?: string | null;
+  title: string;
+  explanation: string;
+  risk_note?: string | null;
+}
+
+export interface FinishItem {
+  id: string;
+  label: string;
+  file_path?: string | null;
+  severity: string;
+  done: boolean;
+}
+
+export interface PatchWalkthroughResult {
+  patch_id: string;
+  summary: string;
+  stops: WalkthroughStop[];
+  finish_items: FinishItem[];
+  generated_by: string;
+}
+
+export interface QuickReviewIssue {
+  id: string;
+  file_path: string;
+  line: number;
+  severity: string;
+  title: string;
+  detail: string;
+  suggested_fix?: string | null;
+}
+
+export interface QuickReviewResult {
+  target_id: string;
+  summary: string;
+  issues: QuickReviewIssue[];
+  finish_items: FinishItem[];
+  generated_by: string;
+}
+
+export interface CompareJudgeCandidate {
+  node_id: string;
+  label: string;
+  agent_id: string;
+  confidence_score: number;
+  verdict: string;
+  strengths: string[];
+  risks: string[];
+}
+
+export interface CompareJudgeResult {
+  run_id: string;
+  recommended_node_id?: string | null;
+  rationale: string;
+  candidates: CompareJudgeCandidate[];
+  finish_items: FinishItem[];
+  generated_by: string;
+}
+
+export interface SpotlightStatus {
+  active: boolean;
+  workspace_id: string;
+  lease_id?: string | null;
+  source_worktree_path?: string | null;
+  source_label?: string | null;
+  mirrored_files: number;
+  backup_ref?: string | null;
+  enabled_at?: number | null;
+}
+
+export interface ContextReceiptDetail {
+  id: string;
+  run_id: string;
+  node_id?: string | null;
+  thread_id: string;
+  agent_id: string;
+  mode: string;
+  included_count: number;
+  total_count: number;
+  truncated_count: number;
+  prompt_tokens_est: number;
+  injected_markdown: string;
+  activated_skills: string[];
+  prioritized_mcps: string[];
+  created_at: number;
+}
+
+export interface OscTerminalBlock {
+  id: string;
+  session_id: string;
+  command: string;
+  output: string;
+  exit_code?: number | null;
+  started_at: number;
+  finished_at?: number | null;
 }
 
 export interface AgentCapabilities {
@@ -1430,6 +1542,20 @@ export interface SkillDetectedNativeEntry {
   validation_issues: SkillValidationIssue[];
 }
 
+export interface CustomAcpHarnessSpec {
+  id: string;
+  display_name: string;
+  binary: string;
+  args: string[];
+  env: Record<string, string>;
+  default_model?: string | null;
+  models: string[];
+  reads_agents_md_natively: boolean;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface RpcRequest {
   jsonrpc: string;
   id: string;
@@ -1487,6 +1613,8 @@ export type PushEvent =
   | { event: "memory_auto_saved"; data: MemoryItem }
   | { event: "memory_updated"; data: MemoryUpdatedEvent }
   | { event: "memory_dreaming_completed"; data: DreamingReport }
+  | { event: "pty_block_completed"; data: OscTerminalBlock }
+  | { event: "spotlight_changed"; data: SpotlightStatus }
 ;
 
 export type WireFrame =
@@ -1748,6 +1876,7 @@ export interface RunSteerResult {
   run_id: string;
   delivered_live: boolean;
   mode_label: string;
+  outcome: SteerOutcome;
 }
 
 export interface ThreadQueueMessageParams {
@@ -1930,6 +2059,41 @@ export interface IntentAnalyzeResult {
   suggestion: IntentSuggestion | null;
 }
 
+export interface ThreadQueueReorderParams {
+  thread_id: string;
+  ordered_ids: string[];
+}
+
+export interface ThreadQueueReorderResult {
+  thread_id: string;
+  items: QueuedThreadMessage[];
+}
+
+export interface ThreadContextReceiptParams {
+  thread_id: string;
+  run_id?: string | null;
+}
+
+export interface ThreadContextReceiptResult {
+  receipt?: ContextReceiptDetail | null;
+}
+
+export interface ThreadSummarizeContinueParams {
+  thread_id: string;
+  target_agent_id?: string | null;
+  token_budget?: number | null;
+}
+
+export interface ThreadSummarizeContinueResult {
+  new_thread: Thread;
+  handoff_summary_md: string;
+  source_thread_id: string;
+}
+
+export interface RunCompareJudgeParams {
+  source_run_id: string;
+}
+
 export interface AttentionListParams {
   lane?: AttentionLane | null;
   workspace_id?: string | null;
@@ -1959,6 +2123,7 @@ export interface AttentionResolveParams {
   note?: string | null;
   chosen_node_id?: string | null;
   decided_by?: string | null;
+  command_override?: string | null;
 }
 
 export interface AttentionResolveResult {
@@ -1993,6 +2158,25 @@ export interface AttentionMarkReadResult {
 
 export interface AttentionRetrySummaryParams {
   item_id: string;
+}
+
+export interface AttentionMarkSeenParams {
+  item_ids: string[];
+}
+
+export interface AttentionMarkSeenResult {
+  updated_count: number;
+}
+
+export interface AttentionRewriteCommandParams {
+  item_id: string;
+  original_command: string;
+  instruction: string;
+}
+
+export interface AttentionRewriteCommandResult {
+  rewritten_command: string;
+  rationale: string;
 }
 
 export interface RuleListParams {
@@ -2282,6 +2466,41 @@ export interface PatchDispatchFixParams {
   agent: AgentSelection;
 }
 
+export interface PatchWalkthroughParams {
+  patch_id: string;
+}
+
+export interface PatchQuickReviewParams {
+  patch_id?: string | null;
+  workspace_id?: string | null;
+  scope?: TurnDiffScope | null;
+}
+
+export interface GitTurnDiffParams {
+  workspace_id: string;
+  run_id?: string | null;
+  scope?: TurnDiffScope;
+}
+
+export interface GitTurnDiffResult {
+  scope: TurnDiffScope;
+  base_ref?: string | null;
+  head_ref?: string | null;
+  diff_text: string;
+  files: DiffFile[];
+}
+
+export interface WorktreeSpotlightEnableParams {
+  workspace_id: string;
+  lease_id?: string | null;
+  worktree_path?: string | null;
+  label?: string | null;
+}
+
+export interface WorktreeSpotlightWorkspaceParams {
+  workspace_id: string;
+}
+
 export interface AgentListResult {
   agents: AgentInfo[];
 }
@@ -2462,6 +2681,30 @@ export interface AutoRoutingResetCooldownParams {
 
 export interface LocalEnginesResult {
   engines: LocalEngineInfo[];
+}
+
+export interface CustomAcpListResult {
+  harnesses: CustomAcpHarnessSpec[];
+}
+
+export interface CustomAcpUpsertParams {
+  id?: string | null;
+  display_name: string;
+  binary: string;
+  args?: string[];
+  env?: Record<string, string>;
+  default_model?: string | null;
+  models?: string[];
+  reads_agents_md_natively?: boolean;
+  enabled?: boolean;
+}
+
+export interface CustomAcpDeleteParams {
+  id: string;
+}
+
+export interface CustomAcpDeleteResult {
+  deleted: boolean;
 }
 
 export interface McpListParams {
@@ -2840,6 +3083,9 @@ export interface RpcMethodMap {
   "thread.queue_message": { params: ThreadQueueMessageParams; result: QueuedThreadMessage };
   "thread.queue_update": { params: ThreadQueueUpdateParams; result: QueuedThreadMessage };
   "thread.queue_delete": { params: ThreadQueueDeleteParams; result: ThreadQueueDeleteResult };
+  "thread.queue_reorder": { params: ThreadQueueReorderParams; result: ThreadQueueReorderResult };
+  "thread.context_receipt": { params: ThreadContextReceiptParams; result: ThreadContextReceiptResult };
+  "thread.summarize_continue": { params: ThreadSummarizeContinueParams; result: ThreadSummarizeContinueResult };
   "thread.ledger_get": { params: ThreadLedgerGetParams; result: ThreadLedgerGetResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
@@ -2851,6 +3097,7 @@ export interface RpcMethodMap {
   "run.escalate_compare": { params: RunEscalateCompareParams; result: RunStartResult };
   "run.discard_compare": { params: RunDiscardCompareParams; result: RunDiscardCompareResult };
   "run.reverify_compare": { params: RunReverifyCompareParams; result: WorktreeLeaseRecord };
+  "run.compare_judge": { params: RunCompareJudgeParams; result: CompareJudgeResult };
   "discussion.get": { params: DiscussionGetParams; result: DiscussionDetailResult };
   "discussion.interject": { params: DiscussionInterjectParams; result: RoomMessage };
   "discussion.converge": { params: DiscussionConvergeParams; result: DiscussionRoom };
@@ -2862,7 +3109,9 @@ export interface RpcMethodMap {
   "attention.resolve": { params: AttentionResolveParams; result: AttentionResolveResult };
   "attention.ask": { params: AttentionAskParams; result: AttentionAskResult };
   "attention.mark_read": { params: AttentionMarkReadParams; result: AttentionMarkReadResult };
+  "attention.mark_seen": { params: AttentionMarkSeenParams; result: AttentionMarkSeenResult };
   "attention.retry_summary": { params: AttentionRetrySummaryParams; result: AttentionItem };
+  "attention.rewrite_command": { params: AttentionRewriteCommandParams; result: AttentionRewriteCommandResult };
   "events.replay": { params: EventsReplayParams; result: EventsReplayResult };
   "rule.list": { params: RuleListParams; result: RuleListResult };
   "rule.upsert": { params: RuleUpsertParams; result: RuleMemory };
@@ -2900,7 +3149,14 @@ export interface RpcMethodMap {
   "git.commit": { params: GitCommitParams; result: GitCommitResult };
   "git.push": { params: GitPushParams; result: GitPushResult };
   "git.fetch_forge": { params: GitFetchForgeParams; result: ForgeContextItem };
+  "git.turn_diff": { params: GitTurnDiffParams; result: GitTurnDiffResult };
+  "worktree.spotlight_status": { params: WorktreeSpotlightWorkspaceParams; result: SpotlightStatus };
+  "worktree.spotlight_enable": { params: WorktreeSpotlightEnableParams; result: SpotlightStatus };
+  "worktree.spotlight_disable": { params: WorktreeSpotlightWorkspaceParams; result: SpotlightStatus };
   "agent.list": { params: Record<string, never>; result: AgentListResult };
+  "agent.custom_acp_list": { params: Record<string, never>; result: CustomAcpListResult };
+  "agent.custom_acp_upsert": { params: CustomAcpUpsertParams; result: CustomAcpHarnessSpec };
+  "agent.custom_acp_delete": { params: CustomAcpDeleteParams; result: CustomAcpDeleteResult };
   "agent.probe": { params: Record<string, never>; result: AgentListResult };
   "agent.setup": { params: AgentSetupParams; result: AgentSetupResult };
   "agent.auth_start": { params: AgentAuthStartParams; result: AgentAuthStartResult };
@@ -2935,6 +3191,8 @@ export interface RpcMethodMap {
   "patch.revert": { params: PatchRevertParams; result: Patch };
   "patch.comment": { params: PatchCommentParams; result: ReviewComment };
   "patch.dispatch_fix": { params: PatchDispatchFixParams; result: RunStartResult };
+  "patch.walkthrough": { params: PatchWalkthroughParams; result: PatchWalkthroughResult };
+  "patch.quick_review": { params: PatchQuickReviewParams; result: QuickReviewResult };
   "snapshot.list": { params: SnapshotListParams; result: SnapshotListResult };
   "snapshot.restore": { params: SnapshotRestoreParams; result: SnapshotRestoreResult };
   "mcp.list": { params: McpListParams; result: McpListResult };

@@ -4,9 +4,10 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgentAuthEvent, AgentBinding, AgentInfo, AutoRoutingConfig, GatewayWireProtocol, IsolationMode,
-    LocalEngineInfo, ProviderConfigView, ProviderHealthInfo, ProviderPresetInfo, RoutingGroupInfo,
-    RoutingMemberInfo, RoutingStrategy, SetupAction, SlotCooldownInfo,
+    AgentAuthEvent, AgentBinding, AgentInfo, AutoRoutingConfig, CustomAcpHarnessSpec,
+    GatewayWireProtocol, IsolationMode, LocalEngineInfo, ProviderConfigView, ProviderHealthInfo,
+    ProviderPresetInfo, RoutingGroupInfo, RoutingMemberInfo, RoutingStrategy, SetupAction,
+    SlotCooldownInfo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -244,4 +245,43 @@ pub struct AutoRoutingResetCooldownParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct LocalEnginesResult {
     pub engines: Vec<LocalEngineInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CustomAcpListResult {
+    pub harnesses: Vec<CustomAcpHarnessSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CustomAcpUpsertParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub display_name: String,
+    pub binary: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub reads_agents_md_natively: bool,
+    #[serde(default = "default_custom_acp_enabled")]
+    pub enabled: bool,
+}
+
+const fn default_custom_acp_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CustomAcpDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CustomAcpDeleteResult {
+    pub deleted: bool,
 }

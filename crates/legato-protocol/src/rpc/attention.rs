@@ -48,6 +48,8 @@ pub struct AttentionResolveParams {
     pub chosen_node_id: Option<String>,
     #[serde(default)]
     pub decided_by: Option<String>,
+    #[serde(default)]
+    pub command_override: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -93,4 +95,27 @@ pub struct AttentionMarkReadResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct AttentionRetrySummaryParams {
     pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AttentionMarkSeenParams {
+    pub item_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AttentionMarkSeenResult {
+    pub updated_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AttentionRewriteCommandParams {
+    pub item_id: String,
+    pub original_command: String,
+    pub instruction: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct AttentionRewriteCommandResult {
+    pub rewritten_command: String,
+    pub rationale: String,
 }

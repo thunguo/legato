@@ -449,6 +449,7 @@ diff --git a/tests.rs b/tests.rs
                 note: None,
                 chosen_node_id: None,
                 decided_by: None,
+                command_override: None,
             },
         )
         .await?;

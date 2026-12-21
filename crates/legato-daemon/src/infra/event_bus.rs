@@ -97,6 +97,7 @@ fn is_ephemeral_stream_event(event: &PushEvent) -> bool {
         PushEvent::RunDelta(_)
         | PushEvent::TerminalOutput(_)
         | PushEvent::SetupPtyOutput(_)
+        | PushEvent::PtyBlockCompleted(_)
         | PushEvent::McpBridgeNotification(_) => true,
         PushEvent::RunActivity(ev) => matches!(
             ev.kind,

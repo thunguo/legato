@@ -16,6 +16,7 @@ use crate::execution::harness::process_group::{
 };
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
+use super::watchdog::OrphanWatchdog;
 use super::{
     BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
     request_attention_decision, wait_for_cancel,
@@ -147,9 +148,24 @@ pub async fn run(
     let mut saw_settled = false;
 
     let mut steer_idx: u64 = 0;
+    let mut watchdog = OrphanWatchdog::new();
     loop {
+        let wd_deadline = watchdog.next_deadline();
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            _ = tokio::time::sleep_until(wd_deadline) => {
+                if watchdog.check_stalled(child.id()) {
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(600)).await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!(
+                            "pi rpc stalled with no stream or OS I/O activity (watchdog tier {})",
+                            watchdog.current_tier().label()
+                        ),
+                    ));
+                }
+                continue;
+            }
             Some(steer_text) = recv_steer(ctx) => {
                 steer_idx += 1;
                 let _ = send_jsonl(
@@ -183,7 +199,10 @@ pub async fn run(
         };
 
         let line = match next_line {
-            Ok(Some(l)) => l,
+            Ok(Some(l)) => {
+                watchdog.mark_activity();
+                l
+            }
             Ok(None) => break,
             Err(err) => {
                 graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
@@ -255,6 +274,7 @@ pub async fn run(
                     {
                         tokens_out = tokens_out.saturating_add(o);
                     }
+                    watchdog.mark_usage_seen();
                 }
             }
             Some("tool_execution_start") => {

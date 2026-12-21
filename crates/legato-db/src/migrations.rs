@@ -232,6 +232,55 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    // 5. Wave 2 additive columns on `attention_items` (`seen_at`, `axis_state`, `run_duration_ms`, `tool_calls_count`).
+    let has_attention: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='attention_items')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_attention {
+        let mut stmt = conn.prepare("PRAGMA table_info(attention_items)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let alters: &[(&str, &str)] = &[
+            ("seen_at", "ALTER TABLE attention_items ADD COLUMN seen_at INTEGER"),
+            ("axis_state", "ALTER TABLE attention_items ADD COLUMN axis_state TEXT"),
+            ("run_duration_ms", "ALTER TABLE attention_items ADD COLUMN run_duration_ms INTEGER"),
+            ("tool_calls_count", "ALTER TABLE attention_items ADD COLUMN tool_calls_count INTEGER"),
+        ];
+        for (col, sql) in alters {
+            if !cols.iter().any(|c| c == col) {
+                conn.execute(sql, [])?;
+            }
+        }
+    }
+
+    // 6. Wave 2 additive `sort_order` column on `thread_message_queue` for drag/reorder support.
+    let has_queue: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_message_queue')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_queue {
+        let mut stmt = conn.prepare("PRAGMA table_info(thread_message_queue)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "sort_order") {
+            conn.execute(
+                "ALTER TABLE thread_message_queue ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+    }
+
     Ok(())
 }
 

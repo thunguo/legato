@@ -97,6 +97,11 @@ impl DaemonState {
             );
         }
 
+        // Hydrate any user-registered custom ACP harnesses from SQLite into the live AgentRegistry.
+        if let Ok(custom_specs) = store.list_custom_acp_harnesses() {
+            agents.sync_custom_acp_harnesses(&custom_specs);
+        }
+
         // L0 SmallModel initialized before L1/L2 so RunEngine & services receive it strictly downwards.
         let small_model = Arc::new(SmallModel::new(
             Arc::clone(&gateway),
@@ -110,7 +115,11 @@ impl DaemonState {
             publisher.clone(),
             Arc::clone(&small_model),
         ));
-        let patch_service = Arc::new(PatchService::new(store.clone(), publisher.clone()));
+        let patch_service = Arc::new(PatchService::new(
+            store.clone(),
+            publisher.clone(),
+            Arc::clone(&small_model),
+        ));
         let memory_service = Arc::new(MemoryService::new(
             store.clone(),
             publisher.clone(),
@@ -153,12 +162,16 @@ impl DaemonState {
             Arc::clone(&mcp_hub) as Arc<dyn crate::infra::RunCapabilityBridge>,
         ));
         let auth_flow = Arc::new(AuthFlowManager::new(publisher.clone()));
-        let setup_pty = Arc::new(SetupPtyManager::new(publisher.clone()));
+        let setup_pty = Arc::new(SetupPtyManager::with_attention(
+            publisher.clone(),
+            Arc::clone(&attention),
+        ));
         let terminals = Arc::new(TerminalManager::new(publisher.clone()));
 
         let workspace_service = Arc::new(WorkspaceService::new(
             store.clone(),
             runtime_info.home_dir.clone(),
+            publisher.clone(),
             Arc::clone(&terminals),
             Arc::clone(&run_engine),
         ));
@@ -175,6 +188,7 @@ impl DaemonState {
             Arc::clone(&run_service),
         ));
         let orchestration_service = Arc::new(OrchestrationService::new(
+            store.clone(),
             Arc::clone(&agents),
             Arc::clone(&gateway),
             Arc::clone(&orchestration),

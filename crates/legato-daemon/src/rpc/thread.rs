@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use legato_protocol::{
     ErrorCode, ProjectCreateParams, RpcError, SnapshotListParams, SnapshotRestoreParams,
-    TerminalListParams, TerminalRunParams, TerminalTroubleshootParams, ThreadCreateParams,
-    ThreadGetParams, ThreadLedgerGetParams, ThreadListParams, ThreadQueueDeleteParams,
-    ThreadQueueMessageParams, ThreadQueueUpdateParams, ThreadRenameParams, ThreadRollbackParams,
-    ThreadSearchParams,
-    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceOpenExternalParams,
-    WorkspaceReadFileParams, WorkspaceWriteFileParams,
+    TerminalListParams, TerminalRunParams, TerminalTroubleshootParams, ThreadContextReceiptParams,
+    ThreadCreateParams, ThreadGetParams, ThreadLedgerGetParams, ThreadListParams,
+    ThreadQueueDeleteParams, ThreadQueueMessageParams, ThreadQueueReorderParams,
+    ThreadQueueUpdateParams, ThreadRenameParams, ThreadRollbackParams, ThreadSearchParams,
+    ThreadSummarizeContinueParams, WorkspaceCreateParams, WorkspaceListFilesParams,
+    WorkspaceOpenExternalParams, WorkspaceReadFileParams, WorkspaceWriteFileParams,
 };
 use serde_json::Value;
 
@@ -98,6 +98,18 @@ pub(super) async fn handle(
         "thread.queue_delete" => {
             let p: ThreadQueueDeleteParams = decode_params(params)?;
             encode_result(state.thread_service.queue_delete(p).await?)
+        }
+        "thread.queue_reorder" => {
+            let p: ThreadQueueReorderParams = decode_params(params)?;
+            encode_result(state.thread_service.queue_reorder(p).await?)
+        }
+        "thread.context_receipt" => {
+            let p: ThreadContextReceiptParams = decode_params(params)?;
+            encode_result(state.thread_service.context_receipt(p).await?)
+        }
+        "thread.summarize_continue" => {
+            let p: ThreadSummarizeContinueParams = decode_params(params)?;
+            encode_result(state.thread_service.summarize_continue(p).await?)
         }
         "thread.rollback" => {
             let p: ThreadRollbackParams = decode_params(params)?;

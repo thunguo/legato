@@ -1,19 +1,24 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use legato_db::{BeginResolveOutcome, CreateAskOutcome, NewAttentionItem, Store};
 use legato_protocol::{
     AttentionAskMode, AttentionAskParams, AttentionAskResult, AttentionAskStatus,
     AttentionDecision, AttentionDecisionAction, AttentionItem, AttentionKind, AttentionListParams,
-    AttentionListResult, AttentionMarkReadResult, AttentionMessage, AttentionResolveParams,
-    AttentionResolveResult, AttentionStatus, AttentionSummary, AttentionSummaryState, ErrorCode,
-    NodeStatus, NoteDeliveryMode, PushEvent, RpcError, RunStatus,
+    AttentionListResult, AttentionMarkReadResult, AttentionMarkSeenResult, AttentionMessage,
+    AttentionResolveParams, AttentionResolveResult, AttentionStatus, AttentionSummary,
+    AttentionSummaryState, ErrorCode, NodeStatus, NoteDeliveryMode, PushEvent, RpcError, RunStatus,
 };
 use tokio::sync::{Mutex, oneshot};
 
 use crate::infra::EventPublisher;
+
+/// Minimum window after a blocking item is raised during which transient status heartbeats
+/// must NOT mask the thread's blocking state (`2s BLOCKED_GUARD`).
+pub const BLOCKED_GUARD_WINDOW: Duration = Duration::from_secs(2);
 
 /// Boxed async delivery callback invoked when a blocking item has no in-memory live process waiter
 /// (for example: `FailoverOffer`, `CandidatePick`, or a `HumanGate` re-attached after daemon restart).
@@ -49,6 +54,10 @@ pub struct AttentionBus {
     store: Store,
     publisher: EventPublisher,
     waiters: Mutex<HashMap<String, AttentionWaiter>>,
+    /// Per-item `WAITING_USER_ANSWER` delivery lock serializing concurrent resolves on the same item.
+    resolve_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-thread `2s BLOCKED_GUARD` timestamps preventing late heartbeats from clobbering blocking state.
+    blocked_guard_until: Mutex<HashMap<String, Instant>>,
 }
 
 impl std::fmt::Debug for AttentionBus {
@@ -66,6 +75,37 @@ impl AttentionBus {
             store,
             publisher,
             waiters: Mutex::new(HashMap::new()),
+            resolve_locks: Mutex::new(HashMap::new()),
+            blocked_guard_until: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn acquire_item_resolve_lock(&self, item_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.resolve_locks.lock().await;
+        Arc::clone(
+            map.entry(item_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Record the 2-second `BLOCKED_GUARD` window for `thread_id` whenever a blocking request arrives.
+    pub async fn record_blocked_guard(&self, thread_id: &str) {
+        self.blocked_guard_until
+            .lock()
+            .await
+            .insert(thread_id.to_owned(), Instant::now() + BLOCKED_GUARD_WINDOW);
+    }
+
+    /// Returns `true` if `thread_id` raised a blocking attention item within the last 2 seconds.
+    pub async fn is_blocked_guarded(&self, thread_id: &str) -> bool {
+        let mut map = self.blocked_guard_until.lock().await;
+        match map.get(thread_id).copied() {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                map.remove(thread_id);
+                false
+            }
+            None => false,
         }
     }
 
@@ -111,6 +151,7 @@ impl AttentionBus {
                 tx,
             },
         );
+        self.record_blocked_guard(&item.thread_id).await;
         self.publisher
             .emit(PushEvent::AttentionChanged(item.clone()));
         Ok((item, rx))
@@ -258,6 +299,20 @@ impl AttentionBus {
         })
     }
 
+    /// Mark blocking items as seen (`RankSeen` demotion) without changing `updated_at`.
+    pub fn mark_seen(&self, item_ids: &[String]) -> Result<AttentionMarkSeenResult, RpcError> {
+        let updated_count = self
+            .store
+            .mark_attention_seen(item_ids)
+            .map_err(RpcError::from)?;
+        for id in item_ids {
+            if let Ok(item) = self.store.get_attention_item(id) {
+                self.publisher.emit(PushEvent::AttentionChanged(item));
+            }
+        }
+        Ok(AttentionMarkSeenResult { updated_count })
+    }
+
     /// Resolve a blocking item using explicit typed actions, `client_request_id` idempotency,
     /// `expected_version` optimistic locking, durable outbox staging, and two-phase ACK.
     ///
@@ -273,6 +328,11 @@ impl AttentionBus {
                 "client_request_id is required for idempotent resolution",
             ));
         }
+
+        // `WAITING_USER_ANSWER` delivery lock: serialize concurrent resolve attempts per item
+        // so double-clicks or racing tabs never double-deliver to a paused Harness subprocess.
+        let item_lock = self.acquire_item_resolve_lock(&params.item_id).await;
+        let _delivery_guard = item_lock.lock().await;
 
         let has_note = params.note.as_deref().is_some_and(|s| !s.trim().is_empty());
         let initial_note_delivery = if !has_note {
@@ -383,6 +443,7 @@ impl AttentionBus {
                             note: None,
                             chosen_node_id: None,
                             decided_by: params.decided_by.clone(),
+                            command_override: None,
                         };
                         if let Ok(BeginResolveOutcome::Accepted {
                             item: peer_awaiting,
@@ -693,4 +754,103 @@ fn permission_similarity_signature(
         .and_then(|v| v.as_str())
         .map(str::to_owned);
     Some((harness, tool, cmd_verb, cwd))
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use legato_protocol::{
+        AttentionDecisionAction, AttentionOption, AttentionSummaryState, IsolationMode,
+        WorkspaceMode,
+    };
+
+    #[tokio::test]
+    async fn blocked_guard_and_delivery_lock_enforce_invariants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Store::open_in_memory()?;
+        let ws = store.create_workspace(
+            "W2",
+            "/tmp/w2",
+            WorkspaceMode::Engineering,
+            IsolationMode::WorktreeCow,
+        )?;
+        let thr = store.create_thread(&ws.id, None, "Guard Test", WorkspaceMode::Engineering)?;
+        let (tx, _rx) = tokio::sync::broadcast::channel(64);
+        let bus = AttentionBus::new(store.clone(), EventPublisher::new(store.clone(), tx));
+
+        assert!(!bus.is_blocked_guarded(&thr.id).await);
+        bus.record_blocked_guard(&thr.id).await;
+        assert!(bus.is_blocked_guarded(&thr.id).await);
+
+        let (item, rx) = bus
+            .raise_blocking_with_waiter(
+                NewAttentionItem {
+                    kind: AttentionKind::Permission,
+                    workspace_id: ws.id.clone(),
+                    workspace_name: ws.name.clone(),
+                    thread_id: thr.id.clone(),
+                    thread_title: thr.title.clone(),
+                    run_id: None,
+                    node_id: None,
+                    agent_id: Some("claude".to_owned()),
+                    slot_key: None,
+                    slot_label: None,
+                    group_key: None,
+                    title: "Allow bash".to_owned(),
+                    question: "Run echo hi?".to_owned(),
+                    consequence: "Executes shell command".to_owned(),
+                    evidence_json: serde_json::json!({"command":"echo hi"}).to_string(),
+                    options: vec![AttentionOption {
+                        id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        description: None,
+                        action: Some("allow".to_owned()),
+                        high_impact: false,
+                    }],
+                    original_input: "say hi".to_owned(),
+                    summary: None,
+                    summary_state: AttentionSummaryState::None,
+                    resolver_ref: None,
+                },
+                true,
+            )
+            .await?;
+        assert_eq!(item.seen_at, None);
+        let seen_res = bus.mark_seen(std::slice::from_ref(&item.id))?;
+        assert_eq!(seen_res.updated_count, 1);
+        let refreshed = store.get_attention_item(&item.id)?;
+        assert!(refreshed.seen_at.is_some());
+
+        let receiver = tokio::spawn(async move {
+            let env = rx.await?;
+            let override_cmd = env.decision.command_override.clone();
+            let _ = env.ack_tx.send(Ok(NoteDeliveryMode::InlineWithResponse));
+            Ok::<Option<String>, oneshot::error::RecvError>(override_cmd)
+        });
+
+        let p1 = AttentionResolveParams {
+            item_id: item.id.clone(),
+            client_request_id: "req_1".to_owned(),
+            expected_version: refreshed.version,
+            action: AttentionDecisionAction::Allow,
+            selected_option_ids: vec!["allow".to_owned()],
+            answer_text: None,
+            note: Some("safe".to_owned()),
+            chosen_node_id: None,
+            decided_by: None,
+            command_override: Some("echo hi --safe".to_owned()),
+        };
+        let p2 = AttentionResolveParams {
+            client_request_id: "req_2".to_owned(),
+            ..p1.clone()
+        };
+        // Concurrent resolves serialize on the per-item delivery lock: one wins, one gets conflict!
+        let (r1, r2) = tokio::join!(bus.resolve(p1, None), bus.resolve(p2, None));
+        let res1 = r1?;
+        let res2 = r2?;
+        assert!(res1.conflict != res2.conflict);
+        let delivered_cmd = receiver.await??;
+        assert_eq!(delivered_cmd.as_deref(), Some("echo hi --safe"));
+        Ok(())
+    }
 }

@@ -225,6 +225,10 @@ CREATE TABLE IF NOT EXISTS attention_items (
     expire_reason          TEXT,
     last_client_request_id TEXT,
     read_at                INTEGER,
+    seen_at                INTEGER,
+    axis_state             TEXT,
+    run_duration_ms        INTEGER,
+    tool_calls_count       INTEGER,
     created_at             INTEGER NOT NULL,
     updated_at             INTEGER NOT NULL
 );
@@ -492,10 +496,11 @@ CREATE TABLE IF NOT EXISTS thread_message_queue (
     agents_json     TEXT NOT NULL DEFAULT '[]',
     references_json TEXT NOT NULL DEFAULT '[]',
     status          TEXT NOT NULL DEFAULT 'queued',
+    sort_order      INTEGER NOT NULL DEFAULT 0,
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_thread_queue_thread ON thread_message_queue(thread_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_thread_queue_thread ON thread_message_queue(thread_id, sort_order ASC, created_at ASC);
 
 -- 26. Memory Auto Settings (global singleton row id = 1 for D14 background extraction & Dreaming)
 CREATE TABLE IF NOT EXISTS memory_auto_settings (
@@ -505,4 +510,39 @@ CREATE TABLE IF NOT EXISTS memory_auto_settings (
     claude_native_mode   TEXT NOT NULL DEFAULT 'coexist_dedup',
     dreaming_enabled     INTEGER NOT NULL DEFAULT 1,
     updated_at           INTEGER NOT NULL
+);
+
+-- 27. Auditable Context Receipts (full injected markdown + included/total/truncated counts)
+CREATE TABLE IF NOT EXISTS context_receipts (
+    id                    TEXT PRIMARY KEY NOT NULL,
+    run_id                TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    node_id               TEXT REFERENCES run_nodes(id) ON DELETE SET NULL,
+    thread_id             TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id              TEXT NOT NULL,
+    mode                  TEXT NOT NULL,
+    included_count        INTEGER NOT NULL DEFAULT 0,
+    total_count           INTEGER NOT NULL DEFAULT 0,
+    truncated_count       INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens_est     INTEGER NOT NULL DEFAULT 0,
+    injected_markdown     TEXT NOT NULL DEFAULT '',
+    activated_skills_json TEXT NOT NULL DEFAULT '[]',
+    prioritized_mcps_json TEXT NOT NULL DEFAULT '[]',
+    created_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_context_receipts_thread ON context_receipts(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_context_receipts_run ON context_receipts(run_id, created_at DESC);
+
+-- 28. Custom ACP CLI Harnesses (user-registered generic ACP binaries)
+CREATE TABLE IF NOT EXISTS custom_acp_harnesses (
+    id                       TEXT PRIMARY KEY NOT NULL,
+    display_name             TEXT NOT NULL,
+    binary                   TEXT NOT NULL,
+    args_json                TEXT NOT NULL DEFAULT '[]',
+    env_json                 TEXT NOT NULL DEFAULT '[]',
+    default_model            TEXT,
+    models_json              TEXT NOT NULL DEFAULT '[]',
+    reads_agents_md_natively INTEGER NOT NULL DEFAULT 0,
+    enabled                  INTEGER NOT NULL DEFAULT 1,
+    created_at               INTEGER NOT NULL,
+    updated_at               INTEGER NOT NULL
 );

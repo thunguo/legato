@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
@@ -467,4 +469,26 @@ pub struct SkillDetectedNativeEntry {
     pub scripts: Vec<SkillScriptInfo>,
     #[serde(default)]
     pub validation_issues: Vec<SkillValidationIssue>,
+}
+
+/// User-registered custom ACP-compatible CLI Harness specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct CustomAcpHarnessSpec {
+    pub id: String,
+    pub display_name: String,
+    pub binary: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub reads_agents_md_natively: bool,
+    #[serde(default = "default_skill_enabled")]
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
 }

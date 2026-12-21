@@ -1143,6 +1143,8 @@ impl RunEngine {
                 permission_mode: PermissionMode::ReadOnly,
                 cancel_rx,
                 steer_rx: None,
+                compacting: None,
+                custom_acp_spec: self.agents.custom_acp_spec_for(agent_id),
             }),
             mcp_injection: None,
             disable_claude_auto_memory: false,

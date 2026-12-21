@@ -1,8 +1,8 @@
 use legato_protocol::{
-    AttentionAskMode, AttentionAskParams, AttentionAskStatus, AttentionDecision, AttentionItem,
-    AttentionKind, AttentionLane, AttentionListParams, AttentionMessage, AttentionOption,
-    AttentionResolveParams, AttentionStatus, AttentionSummary, AttentionSummaryState,
-    NoteDeliveryMode,
+    AttentionAskMode, AttentionAskParams, AttentionAskStatus, AttentionAxisState,
+    AttentionDecision, AttentionItem, AttentionKind, AttentionLane, AttentionListParams,
+    AttentionMessage, AttentionOption, AttentionResolveParams, AttentionStatus, AttentionSummary,
+    AttentionSummaryState, NoteDeliveryMode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -28,6 +28,8 @@ impl Store {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?;
+            let axis_state = derive_initial_axis_state(&input);
+            let axis_state_str = axis_state.map(|a| enum_to_str(&a)).transpose()?;
             conn.execute(
                 "INSERT INTO attention_items (
                     id, kind, blocking, status, version,
@@ -37,6 +39,7 @@ impl Store {
                     original_input, summary_json, summary_state, summary_error,
                     decision_json, decided_by, delivery_state, delivery_error,
                     resolver_ref, expire_reason, last_client_request_id, read_at,
+                    seen_at, axis_state, run_duration_ms, tool_calls_count,
                     created_at, updated_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, 1,
@@ -46,7 +49,8 @@ impl Store {
                     ?20, ?21, ?22, NULL,
                     NULL, NULL, 'none', NULL,
                     ?23, NULL, NULL, NULL,
-                    ?24, ?24
+                    NULL, ?24, NULL, NULL,
+                    ?25, ?25
                  )",
                 params![
                     id,
@@ -72,6 +76,7 @@ impl Store {
                     summary_json,
                     enum_to_str(&input.summary_state)?,
                     input.resolver_ref,
+                    axis_state_str,
                     now,
                 ],
             )?;
@@ -101,7 +106,8 @@ impl Store {
                         title, question, consequence, evidence_json, options_json,
                         original_input, summary_json, summary_state, summary_error,
                         decision_json, decided_by, delivery_state, delivery_error,
-                        resolver_ref, expire_reason, read_at, created_at, updated_at
+                        resolver_ref, expire_reason, read_at, created_at, updated_at,
+                        seen_at, axis_state, run_duration_ms, tool_calls_count
                  FROM attention_items
                  WHERE (?1 IS NULL OR blocking = ?1)
                    AND (?2 IS NULL OR workspace_id = ?2)
@@ -207,6 +213,11 @@ impl Store {
                 note_delivery,
                 chosen_node_id: p.chosen_node_id.clone(),
                 client_request_id: Some(p.client_request_id.clone()),
+                command_override: p
+                    .command_override
+                    .clone()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
             };
             let decision_json = serde_json::to_string(&decision)?;
             let next_version = current.version + 1;
@@ -552,6 +563,49 @@ impl Store {
         })
     }
 
+    /// Mark blocking items as `seen` (RankSeen demotion) without perturbing `updated_at`.
+    pub fn mark_attention_seen(&self, item_ids: &[String]) -> DbResult<usize> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let mut updated = 0usize;
+            for id in item_ids {
+                let changed = conn.execute(
+                    "UPDATE attention_items
+                     SET seen_at = COALESCE(seen_at, ?1)
+                     WHERE id = ?2 AND seen_at IS NULL",
+                    params![now, id],
+                )?;
+                updated += changed;
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Attach three-axis status and run telemetry (`run_duration_ms`, `tool_calls_count`)
+    /// used by the 5-Gate anti-interruption notification stack and honest UI badges.
+    pub fn update_attention_telemetry(
+        &self,
+        item_id: &str,
+        axis_state: Option<AttentionAxisState>,
+        run_duration_ms: Option<u64>,
+        tool_calls_count: Option<u32>,
+    ) -> DbResult<AttentionItem> {
+        let axis_str = axis_state.map(|a| enum_to_str(&a)).transpose()?;
+        let dur_i = run_duration_ms.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let tools_i = tool_calls_count.map(i64::from);
+        self.with_write(|conn| {
+            conn.execute(
+                "UPDATE attention_items
+                 SET axis_state = COALESCE(?1, axis_state),
+                     run_duration_ms = COALESCE(?2, run_duration_ms),
+                     tool_calls_count = COALESCE(?3, tool_calls_count)
+                 WHERE id = ?4",
+                params![axis_str, dur_i, tools_i, item_id],
+            )?;
+            get_attention_item_conn(conn, item_id)
+        })
+    }
+
     pub fn expire_attention_item(&self, item_id: &str, reason: &str) -> DbResult<AttentionItem> {
         self.with_write(|conn| {
             let now = now_ms();
@@ -591,7 +645,8 @@ impl Store {
                         title, question, consequence, evidence_json, options_json,
                         original_input, summary_json, summary_state, summary_error,
                         decision_json, decided_by, delivery_state, delivery_error,
-                        resolver_ref, expire_reason, read_at, created_at, updated_at
+                        resolver_ref, expire_reason, read_at, created_at, updated_at,
+                        seen_at, axis_state, run_duration_ms, tool_calls_count
                  FROM attention_items
                  WHERE blocking = 1 AND status NOT IN ('resolved', 'expired')
                  ORDER BY created_at ASC",
@@ -621,7 +676,8 @@ impl Store {
                         title, question, consequence, evidence_json, options_json,
                         original_input, summary_json, summary_state, summary_error,
                         decision_json, decided_by, delivery_state, delivery_error,
-                        resolver_ref, expire_reason, read_at, created_at, updated_at
+                        resolver_ref, expire_reason, read_at, created_at, updated_at,
+                        seen_at, axis_state, run_duration_ms, tool_calls_count
                  FROM attention_items
                  WHERE thread_id = ?1 AND kind = ?2 AND id != ?3
                    AND blocking = 1 AND status IN ('pending', 'needs_redo')
@@ -647,7 +703,8 @@ fn get_attention_item_conn(conn: &Connection, item_id: &str) -> DbResult<Attenti
                     title, question, consequence, evidence_json, options_json,
                     original_input, summary_json, summary_state, summary_error,
                     decision_json, decided_by, delivery_state, delivery_error,
-                    resolver_ref, expire_reason, read_at, created_at, updated_at
+                    resolver_ref, expire_reason, read_at, created_at, updated_at,
+                    seen_at, axis_state, run_duration_ms, tool_calls_count
              FROM attention_items WHERE id = ?1",
             params![item_id],
             map_attention_item,
@@ -724,6 +781,17 @@ fn map_attention_item(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
     let decision: Option<AttentionDecision> = decision_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
+    let seen_at: Option<i64> = row.get(33)?;
+    let axis_state_str: Option<String> = row.get(34)?;
+    let axis_state: Option<AttentionAxisState> = axis_state_str
+        .as_deref()
+        .and_then(|s| str_to_enum(s).ok());
+    let run_duration_ms: Option<u64> = row
+        .get::<_, Option<i64>>(35)?
+        .and_then(|v| u64::try_from(v).ok());
+    let tool_calls_count: Option<u32> = row
+        .get::<_, Option<i64>>(36)?
+        .and_then(|v| u32::try_from(v).ok());
     Ok(AttentionItem {
         id: row.get(0)?,
         kind: str_to_enum(&kind)?,
@@ -756,8 +824,37 @@ fn map_attention_item(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
         resolver_ref: row.get(28)?,
         expire_reason: row.get(29)?,
         read_at: row.get(30)?,
+        seen_at,
+        axis_state,
+        run_duration_ms,
+        tool_calls_count,
         created_at: row.get(31)?,
         updated_at: row.get(32)?,
         messages: Vec::new(),
     })
+}
+
+fn derive_initial_axis_state(input: &NewAttentionItem) -> Option<AttentionAxisState> {
+    let lower_ev = input.evidence_json.to_ascii_lowercase();
+    let lower_title = input.title.to_ascii_lowercase();
+    if lower_ev.contains("rate_limit")
+        || lower_ev.contains("quota")
+        || lower_ev.contains("limit_reached")
+        || lower_title.contains("限额")
+        || lower_title.contains("rate limit")
+    {
+        return Some(AttentionAxisState::LimitReached);
+    }
+    match input.kind {
+        AttentionKind::CandidatePick => Some(AttentionAxisState::AwaitingReview),
+        AttentionKind::Permission
+        | AttentionKind::Question
+        | AttentionKind::HumanGate
+        | AttentionKind::FailoverOffer
+        | AttentionKind::McpToolApproval
+        | AttentionKind::McpElicitation
+        | AttentionKind::McpSampling => Some(AttentionAxisState::InputRequired),
+        AttentionKind::RunCompleted => Some(AttentionAxisState::AwaitingReview),
+        AttentionKind::RunFailed | AttentionKind::HandoffDone => Some(AttentionAxisState::Unknown),
+    }
 }

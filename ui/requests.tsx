@@ -15,10 +15,12 @@ import {
   groupAttentionEntries,
   isActionableAttention,
   moveInboxCursor,
+  sortActionableAttention,
   type InboxEntryGroup,
 } from "./stores/inboxLogic.ts";
 import {
   v2AttentionMarkRead,
+  v2AttentionMarkSeen,
   v2AttentionResolve,
   v2Workspaces,
 } from "./v2Bridge";
@@ -77,8 +79,10 @@ export function Inbox(p: Props) {
   });
 
   const actionableList = computed<AttentionItem[]>(() =>
-    scopedItems().filter((i) =>
-      i.blocking && (showHistory() ? true : isActionableAttention(i)),
+    sortActionableAttention(
+      scopedItems().filter((i) =>
+        i.blocking && (showHistory() ? true : isActionableAttention(i)),
+      ),
     ),
   );
 
@@ -126,6 +130,15 @@ export function Inbox(p: Props) {
     lastAutoNavigatedKey = key;
     c.inboxResult.set("");
     c.inboxKey.set(key);
+    const grp = entries().find((g) => g.key === key);
+    if (grp && lane() === "actionable") {
+      const unseenIds = grp.items
+        .filter((it) => it.blocking && it.seen_at == null)
+        .map((it) => it.id);
+      if (unseenIds.length > 0) {
+        void v2AttentionMarkSeen(unseenIds).catch(() => {});
+      }
+    }
   }
 
   function stepCursor(dir: "next" | "prev") {
@@ -537,7 +550,14 @@ export function Inbox(p: Props) {
                 {(entry) => {
                   const isSel = () => selectedKey() === entry().key;
                   const head = () => entry().primary;
-                  const unread = () => !head().blocking && head().read_at == null;
+                  const unread = () =>
+                    head().blocking ? head().seen_at == null : head().read_at == null;
+                  const waitingTag = () => {
+                    const it = head();
+                    if (!it.blocking || !isActionableAttention(it)) return formatShortAge(it.updated_at);
+                    const age = formatShortAge(it.created_at);
+                    return age === tr("刚刚", "now") ? age : tr(`等了 ${age}`, `wait ${age}`);
+                  };
                   const askingNow = () =>
                     head().messages.some((m) => m.status === "running" || m.status === "queued");
                   const rowTitle = () => {
@@ -604,7 +624,7 @@ export function Inbox(p: Props) {
                             <Text style={{ ...muted(11.5, 400), flex: 1, numberOfLines: 1 }}>
                               {`${head().workspace_name} · ${head().thread_title}`}
                             </Text>
-                            <Text style={muted(11, 400)}>{formatShortAge(head().updated_at)}</Text>
+                            <Text style={muted(11, 400)}>{waitingTag()}</Text>
                             <If when={unread()}>
                               <View
                                 accessibilityLabel={tr("未读", "Unread")}

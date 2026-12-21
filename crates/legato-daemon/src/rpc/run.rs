@@ -3,7 +3,8 @@ use std::sync::Arc;
 use legato_protocol::{
     DiscussionAddParticipantParams, DiscussionConvergeParams, DiscussionDecideTradeoffParams,
     DiscussionGetParams, DiscussionInterjectParams, ErrorCode, RpcError, RunCancelParams,
-    RunCrossDiscussParams, RunDiscardCompareParams, RunEscalateCompareParams, RunFuseParams,
+    RunCompareJudgeParams, RunCrossDiscussParams, RunDiscardCompareParams,
+    RunEscalateCompareParams, RunFuseParams,
     RunHandoffContinueParams, RunInviteAgentParams, RunReverifyCompareParams, RunStartParams,
     RunSteerParams, WorkflowDeleteParams, WorkflowPlanParams, WorkflowRenderYamlParams,
     WorkflowResumeParams, WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowTemplatesParams,
@@ -58,6 +59,10 @@ pub(super) async fn handle(
         "run.reverify_compare" => {
             let p: RunReverifyCompareParams = decode_params(params)?;
             encode_result(state.run_service.reverify_compare(p).await?)
+        }
+        "run.compare_judge" => {
+            let p: RunCompareJudgeParams = decode_params(params)?;
+            encode_result(state.run_service.compare_judge(p).await?)
         }
         "workflow.validate" => {
             let p: WorkflowValidateParams = decode_params(params)?;

@@ -1,4 +1,5 @@
 mod adapters;
+pub mod command_compiler;
 mod discovery;
 pub mod injection;
 pub mod prewarm;

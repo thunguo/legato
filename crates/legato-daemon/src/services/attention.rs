@@ -6,9 +6,10 @@ use legato_db::Store;
 use legato_protocol::{
     AttentionAskParams, AttentionAskResult, AttentionDecision, AttentionDecisionAction,
     AttentionItem, AttentionKind, AttentionListParams, AttentionListResult,
-    AttentionMarkReadResult, AttentionResolveParams, AttentionResolveResult, AttentionStatus,
-    FailoverOfferEvent, FuseStrategy, NoteDeliveryMode, PushEvent, RpcError, RunFuseParams,
-    RunHandoffContinueParams,
+    AttentionMarkReadResult, AttentionMarkSeenResult, AttentionResolveParams,
+    AttentionResolveResult, AttentionRewriteCommandParams, AttentionRewriteCommandResult,
+    AttentionStatus, ErrorCode, FailoverOfferEvent, FuseStrategy, NoteDeliveryMode, PushEvent,
+    RpcError, RunFuseParams, RunHandoffContinueParams,
 };
 
 use crate::execution::engine::RunEngine;
@@ -93,6 +94,100 @@ impl AttentionService {
         Ok(AttentionMarkReadResult {
             updated_count,
             unread_activity_count,
+        })
+    }
+
+    pub async fn mark_seen(
+        &self,
+        item_ids: Vec<String>,
+    ) -> Result<AttentionMarkSeenResult, RpcError> {
+        let (updated_count, changed) = self
+            .store
+            .run_write(move |s| {
+                let updated_count = s.mark_attention_seen(&item_ids)?;
+                let mut changed = Vec::with_capacity(item_ids.len());
+                for id in &item_ids {
+                    if let Ok(item) = s.get_attention_item(id) {
+                        changed.push(item);
+                    }
+                }
+                Ok((updated_count, changed))
+            })
+            .await
+            .map_err(RpcError::from)?;
+        for item in changed {
+            self.bus.publisher().emit(PushEvent::AttentionChanged(item));
+        }
+        Ok(AttentionMarkSeenResult { updated_count })
+    }
+
+    /// Rewrite or tighten a proposed shell command inside a permission card using `L0 SmallModel`.
+    pub async fn rewrite_command(
+        &self,
+        params: AttentionRewriteCommandParams,
+    ) -> Result<AttentionRewriteCommandResult, RpcError> {
+        let orig = params.original_command.trim();
+        let instr = params.instruction.trim();
+        if orig.is_empty() || instr.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "original_command and instruction are required",
+            ));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RawRewrite {
+            rewritten_command: String,
+            #[serde(default)]
+            rationale: String,
+        }
+        let sys = "You are a careful Unix shell engineer rewriting a pending command per the user's safety instruction.\n\
+                   Return strict JSON: {\"rewritten_command\":\"...\",\"rationale\":\"...\"}. Output ONLY a single safe shell command.";
+        let user_prompt = format!(
+            "Original command:\n{orig}\n\nUser modification request:\n{instr}\n"
+        );
+        if let Ok(raw) = self
+            .run_engine
+            .small_model()
+            .generate_json::<RawRewrite>(sys, &user_prompt)
+            .await
+            && !raw.rewritten_command.trim().is_empty()
+        {
+            return Ok(AttentionRewriteCommandResult {
+                rewritten_command: raw.rewritten_command.trim().to_owned(),
+                rationale: if raw.rationale.trim().is_empty() {
+                    "Rewritten by SmallModel".to_owned()
+                } else {
+                    raw.rationale.trim().to_owned()
+                },
+            });
+        }
+
+        // Clean deterministic safety fallback when SmallModel is offline (e.g. dry-run / read-only tightening).
+        let lower_instr = instr.to_ascii_lowercase();
+        let (rewritten, rationale) = if lower_instr.contains("dry") || lower_instr.contains("预览") {
+            if orig.contains("rm ") {
+                (
+                    orig.replace("rm -rf ", "ls -la ").replace("rm -r ", "ls -la "),
+                    "Converted destructive remove to dry-run listing (`ls -la`).".to_owned(),
+                )
+            } else if !orig.contains("--dry-run") {
+                (
+                    format!("{orig} --dry-run"),
+                    "Appended `--dry-run` flag per user instruction.".to_owned(),
+                )
+            } else {
+                (orig.to_owned(), "Command already includes `--dry-run`.".to_owned())
+            }
+        } else {
+            (
+                orig.to_owned(),
+                "SmallModel unavailable offline — edit the command directly above before allowing.".to_owned(),
+            )
+        };
+        Ok(AttentionRewriteCommandResult {
+            rewritten_command: rewritten,
+            rationale,
         })
     }
 

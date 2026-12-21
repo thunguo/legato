@@ -79,61 +79,74 @@ impl McpHub {
             .unwrap_or_default()
         };
 
+        let explicit_skills = extract_explicit_skill_directives(&reg.original_input);
+        let explicit_mcps = extract_explicit_mcp_directives(&reg.original_input);
+        let mut prioritized_mcps: Vec<String> = Vec::new();
         let records = self.config_store.list_records();
         let mut active_hub_server_ids = Vec::new();
         let mut direct_servers = Vec::new();
         let mut deduped_native_names = Vec::new();
 
-        for rec in records {
+        for rec in &records {
             if !rec.enabled {
                 continue;
             }
             if rec.transport == McpTransportKind::Stdio && !rec.stdio_confirmed {
                 continue;
             }
-            if rec.scope == McpCapabilityScope::Workspace
-                && !rec.workspace_ids.iter().any(|w| w == &reg.workspace_id)
-            {
-                continue;
+            let explicitly_requested = explicit_mcps.iter().any(|tok| {
+                rec.slug.eq_ignore_ascii_case(tok)
+                    || rec.name.eq_ignore_ascii_case(tok)
+                    || rec.id.eq_ignore_ascii_case(tok)
+            });
+            if explicitly_requested && !prioritized_mcps.iter().any(|s| s == &rec.slug) {
+                prioritized_mcps.push(rec.slug.clone());
             }
-            if !rec.harnesses.is_empty()
-                && !rec
-                    .harnesses
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(&reg.agent_id))
-            {
-                continue;
-            }
+            if !explicitly_requested {
+                if rec.scope == McpCapabilityScope::Workspace
+                    && !rec.workspace_ids.iter().any(|w| w == &reg.workspace_id)
+                {
+                    continue;
+                }
+                if !rec.harnesses.is_empty()
+                    && !rec
+                        .harnesses
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&reg.agent_id))
+                {
+                    continue;
+                }
 
-            // Dedup rule (when strict_mode == false): skip if native Harness already has the
-            // exact same server name AND canonical content hash.
-            if !strict_mode
-                && native_fps.iter().any(|(n, h)| {
-                    (n.eq_ignore_ascii_case(&rec.name) || n.eq_ignore_ascii_case(&rec.slug))
-                        && h == &rec.content_hash
-                })
-            {
-                deduped_native_names.push(rec.name.clone());
-                continue;
+                // Dedup rule (when strict_mode == false): skip if native Harness already has the
+                // exact same server name AND canonical content hash.
+                if !strict_mode
+                    && native_fps.iter().any(|(n, h)| {
+                        (n.eq_ignore_ascii_case(&rec.name) || n.eq_ignore_ascii_case(&rec.slug))
+                            && h == &rec.content_hash
+                    })
+                {
+                    deduped_native_names.push(rec.name.clone());
+                    continue;
+                }
             }
 
             if rec.direct_mode {
-                let env = self.resolve_env_with_secrets(&rec);
-                let headers = self.resolve_headers_with_secrets(&rec);
+                let env = self.resolve_env_with_secrets(rec);
+                let headers = self.resolve_headers_with_secrets(rec);
                 direct_servers.push(DirectMcpSpec {
-                    id: rec.id,
-                    slug: rec.slug,
-                    name: rec.name,
+                    id: rec.id.clone(),
+                    slug: rec.slug.clone(),
+                    name: rec.name.clone(),
                     transport: rec.transport,
-                    command: rec.command,
-                    args: rec.args,
-                    cwd: rec.cwd,
+                    command: rec.command.clone(),
+                    args: rec.args.clone(),
+                    cwd: rec.cwd.clone(),
                     env,
-                    url: rec.url,
+                    url: rec.url.clone(),
                     headers,
                 });
             } else {
-                active_hub_server_ids.push(rec.id);
+                active_hub_server_ids.push(rec.id.clone());
             }
         }
 
@@ -142,18 +155,75 @@ impl McpHub {
         let ws_id_for_skills = reg.workspace_id.clone();
         let ws_root_for_skills = reg.workspace_root.clone();
         let home_for_skills = reg.user_home_override.clone();
-        let active_skills = tokio::task::spawn_blocking(move || {
-            skill_hub.resolve_active_skills_for_run(
-                &agent_id_for_skills,
-                &ws_id_for_skills,
-                &ws_root_for_skills,
-                strict_mode,
-                home_for_skills.as_deref(),
-            )
-        })
-        .await
-        .unwrap_or_default();
-        let skill_prompt_section = SkillHub::build_progressive_disclosure_prompt(&active_skills);
+        let explicit_skills_bg = explicit_skills.clone();
+        let (active_skills, activated_skills, explicit_skill_blocks) =
+            tokio::task::spawn_blocking(move || {
+                let active = skill_hub.resolve_active_skills_for_run(
+                    &agent_id_for_skills,
+                    &ws_id_for_skills,
+                    &ws_root_for_skills,
+                    strict_mode,
+                    home_for_skills.as_deref(),
+                );
+                let mut activated: Vec<String> = Vec::new();
+                let mut blocks: Vec<(String, String, String)> = Vec::new();
+                for req_slug in &explicit_skills_bg {
+                    let matched = active.iter().find(|sk| {
+                        sk.slug.eq_ignore_ascii_case(req_slug)
+                            || sk.name.eq_ignore_ascii_case(req_slug)
+                    });
+                    if let Some(sk) = matched
+                        && !activated.iter().any(|s| s == &sk.slug)
+                        && let Ok(body) = crate::capabilities::skill::store::read_skill_text_file(
+                            &sk.root_path,
+                            "SKILL.md",
+                        )
+                    {
+                        let bounded: String = body.chars().take(8_000).collect();
+                        activated.push(sk.slug.clone());
+                        blocks.push((
+                            sk.slug.clone(),
+                            sk.root_path.display().to_string(),
+                            bounded,
+                        ));
+                    }
+                }
+                (active, activated, blocks)
+            })
+            .await
+            .unwrap_or_default();
+
+        let mut skill_sections = Vec::new();
+        if let Some(prog) = SkillHub::build_progressive_disclosure_prompt(&active_skills) {
+            skill_sections.push(prog);
+        }
+        if !explicit_skill_blocks.is_empty() {
+            let mut explicit_md = String::from(
+                "## Explicitly Activated Skills ($skill)\n\
+                 The user explicitly invoked these skills for this turn; follow their instructions directly:\n\n",
+            );
+            for (slug, root_path, body) in &explicit_skill_blocks {
+                explicit_md.push_str(&format!(
+                    "### Skill `${slug}` (read-only root: `{root_path}`)\n{body}\n\n"
+                ));
+            }
+            skill_sections.push(explicit_md);
+        }
+        if !prioritized_mcps.is_empty() {
+            let mut mcp_md = String::from(
+                "## Explicitly Requested MCP Servers (@mcp)\n\
+                 The user explicitly requested these MCP servers for this turn; prioritize their tools when applicable:\n",
+            );
+            for slug in &prioritized_mcps {
+                mcp_md.push_str(&format!("- `@mcp:{slug}` (tools prefixed `{slug}__`)\n"));
+            }
+            skill_sections.push(mcp_md);
+        }
+        let skill_prompt_section = if skill_sections.is_empty() {
+            None
+        } else {
+            Some(skill_sections.join("\n"))
+        };
 
         let run_token = format!("mcprun_{}", Uuid::new_v4().simple());
         let grants = reg
@@ -201,6 +271,8 @@ impl McpHub {
             strict_mode,
             deduped_native_names,
             skill_prompt_section,
+            activated_skills,
+            prioritized_mcps,
         }
     }
 
@@ -541,4 +613,100 @@ fn resolve_mcp_bridge_binary(override_bin: Option<&Path>) -> String {
         }
     }
     "legatod".to_owned()
+}
+
+/// Extract explicit `$skill-slug` directives from user prompt while ignoring shell env vars
+/// (`$HOME`, `$API_KEY`) and numeric placeholders (`$1`, `$100`).
+pub(crate) fn extract_explicit_skill_directives(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(
+                    chars[i - 1],
+                    '(' | '[' | '{' | '"' | '\'' | ',' | '，' | '。' | '：' | ':'
+                ))
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || chars[end] == '-' || chars[end] == '_')
+            {
+                end += 1;
+            }
+            if end > start {
+                let tok: String = chars[start..end].iter().collect();
+                let first_alpha = tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+                let is_upper_env = tok.chars().any(|c| c.is_ascii_uppercase())
+                    && tok
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                if first_alpha
+                    && !is_upper_env
+                    && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&tok))
+                {
+                    out.push(tok);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract explicit `@mcp:<slug>` directives from user prompt.
+pub(crate) fn extract_explicit_mcp_directives(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = prompt.to_ascii_lowercase();
+    let bytes = prompt.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("@mcp:") {
+        let pos = search_from + rel;
+        let preceded_ok = pos == 0
+            || bytes[pos - 1].is_ascii_whitespace()
+            || matches!(bytes[pos - 1], b'(' | b'[' | b'{' | b'"' | b'\'' | b',' | b':');
+        let start = pos + 5;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'-' | b'_' | b'.'))
+        {
+            end += 1;
+        }
+        if preceded_ok && end > start {
+            let tok = prompt[start..end].trim_end_matches('.');
+            if !tok.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(tok))
+            {
+                out.push(tok.to_owned());
+            }
+        }
+        search_from = end.max(pos + 5);
+    }
+    out
+}
+
+#[cfg(test)]
+mod directive_tests {
+    use super::*;
+
+    #[test]
+    fn parses_explicit_skill_and_mcp_directives_without_env_false_positives() {
+        let prompt = "Please run $code-review and $fix_lint with @mcp:github and @mcp:postgres. Ignore $HOME, $API_KEY, $100.";
+        assert_eq!(
+            extract_explicit_skill_directives(prompt),
+            vec!["code-review".to_owned(), "fix_lint".to_owned()]
+        );
+        assert_eq!(
+            extract_explicit_mcp_directives(prompt),
+            vec!["github".to_owned(), "postgres".to_owned()]
+        );
+    }
 }

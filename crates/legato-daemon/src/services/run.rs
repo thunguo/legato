@@ -6,19 +6,19 @@ use tokio::task::JoinSet;
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentSelection, DiscussionAddParticipantParams, DiscussionConvergeParams,
-    DiscussionDecideTradeoffParams, DiscussionDetailResult, DiscussionInterjectParams,
-    DiscussionRoom, EntityReference, ErrorCode, FuseStrategy, IsolationMode, LivingPlanDraft,
-    MessageRole, PushEvent, ReferenceKind, RoomMessage, RpcError, RunCancelResult,
-    RunCrossDiscussParams, RunDiscardCompareParams, RunDiscardCompareResult,
-    RunEscalateCompareParams, RunFuseParams, RunFuseResult, RunHandoffContinueParams,
-    RunInviteAgentParams, RunReverifyCompareParams, RunShape, RunStartParams, RunStartResult,
-    RunSteerParams, RunSteerResult, WorkflowDef, WorkflowDeleteParams, WorkflowDeleteResult,
-    WorkflowIssue, WorkflowListResult, WorkflowPlanParams, WorkflowRecord,
-    WorkflowRenderYamlParams, WorkflowRenderYamlResult, WorkflowResumeParams, WorkflowSaveParams,
-    WorkflowSaveRepoParams, WorkflowSaveRepoResult, WorkflowTemplatesParams,
-    WorkflowTemplatesResult, WorkflowValidateParams, WorkflowValidateResult, WorkflowValidation,
-    WorktreeLeaseRecord, WorktreeLeaseStatus,
+    AgentSelection, CompareJudgeCandidate, CompareJudgeResult, DiscussionAddParticipantParams,
+    DiscussionConvergeParams, DiscussionDecideTradeoffParams, DiscussionDetailResult,
+    DiscussionInterjectParams, DiscussionRoom, EntityReference, ErrorCode, FinishItem,
+    FuseStrategy, IsolationMode, LivingPlanDraft, MessageRole, PushEvent, ReferenceKind,
+    RoomMessage, RpcError, RunCancelResult, RunCompareJudgeParams, RunCrossDiscussParams,
+    RunDiscardCompareParams, RunDiscardCompareResult, RunEscalateCompareParams, RunFuseParams,
+    RunFuseResult, RunHandoffContinueParams, RunInviteAgentParams, RunReverifyCompareParams,
+    RunShape, RunStartParams, RunStartResult, RunSteerParams, RunSteerResult, VerificationStatus,
+    WorkflowDef, WorkflowDeleteParams, WorkflowDeleteResult, WorkflowIssue, WorkflowListResult,
+    WorkflowPlanParams, WorkflowRecord, WorkflowRenderYamlParams, WorkflowRenderYamlResult,
+    WorkflowResumeParams, WorkflowSaveParams, WorkflowSaveRepoParams, WorkflowSaveRepoResult,
+    WorkflowTemplatesParams, WorkflowTemplatesResult, WorkflowValidateParams,
+    WorkflowValidateResult, WorkflowValidation, WorktreeLeaseRecord, WorktreeLeaseStatus,
 };
 
 use crate::execution::diff_hunks::{
@@ -943,5 +943,230 @@ impl RunService {
             .await
             .map_err(RpcError::from)?;
         Ok(WorkflowListResult { workflows })
+    }
+
+    /// Independent read-only Compare Judge scoring every candidate patch + verification evidence
+    /// with a recommended winner, confidence score, strengths/risks, and `finish_items`.
+    pub async fn compare_judge(
+        &self,
+        params: RunCompareJudgeParams,
+    ) -> Result<CompareJudgeResult, RpcError> {
+        let rid = params.source_run_id.clone();
+        let (run, nodes, patches, leases) = self
+            .store
+            .run_read(move |s| {
+                let run = s.get_run(&rid)?;
+                let nodes = s.list_run_nodes_for_run(&rid)?;
+                let patches = s.list_patches_for_run(&rid)?;
+                let leases = s.list_worktree_leases_for_run(&rid)?;
+                Ok((run, nodes, patches, leases))
+            })
+            .await
+            .map_err(RpcError::from)?;
+
+        let mut dossier = format!("Task: {}\n\nCandidates:\n", run.prompt);
+        let mut fallback_candidates: Vec<CompareJudgeCandidate> = Vec::new();
+        let mut finish_items: Vec<FinishItem> = Vec::new();
+
+        for node in &nodes {
+            let lease = leases.iter().find(|l| l.node_id.as_deref() == Some(node.id.as_str()));
+            let patch = patches.iter().find(|p| p.node_id.as_deref() == Some(node.id.as_str()));
+            let v_status = lease
+                .map(|l| l.verify_status)
+                .or_else(|| patch.map(|p| p.verification_status))
+                .unwrap_or(VerificationStatus::Pending);
+            let files_count = patch.map_or(0, |p| p.files_changed.len());
+            let (adds, dels) = patch.map_or((0u32, 0u32), |p| {
+                p.files_changed.iter().fold((0u32, 0u32), |(a, d), f| {
+                    (a.saturating_add(f.additions), d.saturating_add(f.deletions))
+                })
+            });
+            let verify_log_tail: String = lease
+                .and_then(|l| l.verify_log.as_deref())
+                .or_else(|| patch.and_then(|p| p.verification_log.as_deref()))
+                .unwrap_or("")
+                .chars()
+                .take(800)
+                .collect();
+
+            dossier.push_str(&format!(
+                "- node_id={} label={} agent={} verify={:?} files={} +{} -{}\n  strategy: {}\n  verify_log: {}\n",
+                node.id,
+                node.label,
+                node.agent_id.as_deref().unwrap_or("unknown"),
+                v_status,
+                files_count,
+                adds,
+                dels,
+                lease
+                    .and_then(|l| l.strategy_summary.as_deref())
+                    .unwrap_or(""),
+                verify_log_tail,
+            ));
+
+            let mut score: i32 = match v_status {
+                VerificationStatus::Passed => 84,
+                VerificationStatus::Pending
+                | VerificationStatus::Running
+                | VerificationStatus::Skipped => 62,
+                VerificationStatus::Failed => 34,
+            };
+            if files_count > 0 && adds + dels <= 400 {
+                score += 6;
+            }
+            let clamped = u8::try_from(score.clamp(5, 98)).unwrap_or(50);
+            let mut strengths = Vec::new();
+            let mut risks = Vec::new();
+            match v_status {
+                VerificationStatus::Passed => {
+                    strengths.push("Automated verification passed cleanly".to_owned());
+                }
+                VerificationStatus::Failed => {
+                    risks.push("Automated verification failed — inspect verify log before adopting".to_owned());
+                }
+                _ => {
+                    risks.push("Automated verification has not passed yet".to_owned());
+                }
+            }
+            if files_count > 0 {
+                strengths.push(format!("{files_count} file(s) changed (+{adds} / -{dels})"));
+            } else {
+                risks.push("No file changes captured in patch".to_owned());
+            }
+
+            fallback_candidates.push(CompareJudgeCandidate {
+                node_id: node.id.clone(),
+                label: node.label.clone(),
+                agent_id: node.agent_id.clone().unwrap_or_else(|| "unknown".to_owned()),
+                confidence_score: clamped,
+                verdict: match v_status {
+                    VerificationStatus::Passed => "recommended".to_owned(),
+                    VerificationStatus::Failed => "needs_fix".to_owned(),
+                    _ => "review".to_owned(),
+                },
+                strengths,
+                risks,
+            });
+        }
+
+        if fallback_candidates
+            .iter()
+            .all(|c| c.verdict != "recommended")
+        {
+            finish_items.push(FinishItem {
+                id: "cmp_verify".to_owned(),
+                label: "Run verification on your preferred candidate before applying to main workspace".to_owned(),
+                file_path: None,
+                severity: "warn".to_owned(),
+                done: false,
+            });
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RawJudge {
+            #[serde(default)]
+            recommended_node_id: Option<String>,
+            #[serde(default)]
+            rationale: String,
+            #[serde(default)]
+            candidates: Vec<RawJudgeCand>,
+            #[serde(default)]
+            finish_items: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawJudgeCand {
+            node_id: String,
+            #[serde(default)]
+            confidence_score: u8,
+            #[serde(default)]
+            verdict: String,
+            #[serde(default)]
+            strengths: Vec<String>,
+            #[serde(default)]
+            risks: Vec<String>,
+        }
+
+        let sys = "You are an independent read-only software architect judging competing Compare candidates.\n\
+                   Return strict JSON: {\"recommended_node_id\":\"...\",\"rationale\":\"...\",\"candidates\":[{\"node_id\":\"...\",\"confidence_score\":0-100,\"verdict\":\"recommended|review|needs_fix\",\"strengths\":[...],\"risks\":[...]}],\"finish_items\":[\"...\"]}";
+        if let Ok(raw) = self
+            .run_engine
+            .small_model()
+            .generate_json::<RawJudge>(sys, &dossier)
+            .await
+            && !raw.candidates.is_empty()
+        {
+            let mut merged = Vec::new();
+            for fb in &fallback_candidates {
+                if let Some(rc) = raw.candidates.iter().find(|c| c.node_id == fb.node_id) {
+                    merged.push(CompareJudgeCandidate {
+                        node_id: fb.node_id.clone(),
+                        label: fb.label.clone(),
+                        agent_id: fb.agent_id.clone(),
+                        confidence_score: rc.confidence_score.clamp(1, 100),
+                        verdict: if rc.verdict.is_empty() {
+                            fb.verdict.clone()
+                        } else {
+                            rc.verdict.clone()
+                        },
+                        strengths: if rc.strengths.is_empty() {
+                            fb.strengths.clone()
+                        } else {
+                            rc.strengths.clone()
+                        },
+                        risks: if rc.risks.is_empty() {
+                            fb.risks.clone()
+                        } else {
+                            rc.risks.clone()
+                        },
+                    });
+                } else {
+                    merged.push(fb.clone());
+                }
+            }
+            for (idx, item) in raw.finish_items.into_iter().enumerate() {
+                if !item.trim().is_empty() {
+                    finish_items.push(FinishItem {
+                        id: format!("cmp_ai_{idx}"),
+                        label: item,
+                        file_path: None,
+                        severity: "info".to_owned(),
+                        done: false,
+                    });
+                }
+            }
+            return Ok(CompareJudgeResult {
+                run_id: params.source_run_id,
+                recommended_node_id: raw.recommended_node_id.or_else(|| {
+                    merged
+                        .iter()
+                        .max_by_key(|c| c.confidence_score)
+                        .map(|c| c.node_id.clone())
+                }),
+                rationale: raw.rationale,
+                candidates: merged,
+                finish_items,
+                generated_by: "small_model".to_owned(),
+            });
+        }
+
+        fallback_candidates.sort_by_key(|a| std::cmp::Reverse(a.confidence_score));
+        let recommended = fallback_candidates.first().map(|c| c.node_id.clone());
+        let rationale = fallback_candidates.first().map_or_else(
+            || "No candidates found for this Compare run.".to_owned(),
+            |top| {
+                format!(
+                    "{} leads with confidence {}/100 based on verification status and diff footprint.",
+                    top.label, top.confidence_score
+                )
+            },
+        );
+        Ok(CompareJudgeResult {
+            run_id: params.source_run_id,
+            recommended_node_id: recommended,
+            rationale,
+            candidates: fallback_candidates,
+            finish_items,
+            generated_by: "deterministic_scoring".to_owned(),
+        })
     }
 }

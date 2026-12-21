@@ -1,6 +1,7 @@
 import { Button as ActionButton } from "nsh-longbridge";
 import { View, Text, Scroll, computed, effect, linkedSignal, signal } from "nsh";
 import type {
+  ContextReceiptDetail,
   DiscussionRoom,
   MemoryPreviewInjectionResult,
   Run,
@@ -21,7 +22,10 @@ import {
   v2PatchesForRun,
   v2RunNodesForRun,
   v2RunsForThread,
+  v2SessionNumForThread,
+  v2ThreadContextReceipt,
   v2ThreadLedgerGet,
+  v2ThreadSummarizeContinue,
   v2ThreadUuidForSession,
   v2WorkspaceForPath,
   v2WorktreeLeasesForThread,
@@ -103,6 +107,43 @@ export function SessionOverviewPanel(p: { c: Client }) {
   const showInjection = signal(false);
   const injection = signal<MemoryPreviewInjectionResult | null>(null);
   const injectionBusy = signal(false);
+  const showReceipt = signal(false);
+  const contextReceipt = signal<ContextReceiptDetail | null>(null);
+  const receiptBusy = signal(false);
+  const summarizeBusy = signal(false);
+
+  async function loadContextReceipt() {
+    const tid = threadUuid();
+    if (!tid || receiptBusy()) return;
+    receiptBusy.set(true);
+    try {
+      const rec = await v2ThreadContextReceipt(tid);
+      contextReceipt.set(rec);
+    } catch {
+      contextReceipt.set(null);
+    } finally {
+      receiptBusy.set(false);
+    }
+  }
+
+  async function handleSummarizeContinue() {
+    const tid = threadUuid();
+    if (!tid || summarizeBusy()) return;
+    summarizeBusy.set(true);
+    try {
+      const res = await v2ThreadSummarizeContinue({
+        thread_id: tid,
+        target_agent_id: c.target() === "auto" ? null : c.target(),
+      });
+      c.flowRevision.update((n) => n + 1);
+      const nextSid = v2SessionNumForThread(res.new_thread.id);
+      c.switchTo(nextSid);
+    } catch (e) {
+      c.error.set((e as Error).message);
+    } finally {
+      summarizeBusy.set(false);
+    }
+  }
 
   async function loadInjectionPreview() {
     if (injectionBusy()) return;
@@ -123,7 +164,7 @@ export function SessionOverviewPanel(p: { c: Client }) {
     }
   }
 
-  // Hydrate latest ledger + soft injection preview counts whenever switching threads.
+  // Hydrate latest ledger + soft injection preview + auditable context receipt whenever switching threads.
   effect(() => {
     const tid = threadUuid();
     if (!tid) return;
@@ -132,6 +173,7 @@ export function SessionOverviewPanel(p: { c: Client }) {
         .then(() => c.flowRevision.update((n) => n + 1))
         .catch(() => {});
       void loadInjectionPreview();
+      void loadContextReceipt();
     });
   });
 
@@ -181,6 +223,19 @@ export function SessionOverviewPanel(p: { c: Client }) {
                 </Text>
               )}
             </If>
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              testID="overview-summarize-continue"
+              disabled={summarizeBusy()}
+              onPress={() => void handleSummarizeContinue()}
+              style={[actionLayout.row, { ...row, gap: 4, height: 24, paddingHorizontal: 6 }]}
+            >
+              <Icon name="sparkles" size={11.5} color={t().primary} />
+              <Text style={text(11.5, 540, t().primary)}>
+                {summarizeBusy() ? tr("压缩中…", "Summarizing…") : tr("摘要并延续", "Summarize & Continue")}
+              </Text>
+            </ActionButton>
           </View>
           <Text style={{ ...text(13.5, 520, t().ink), lineHeight: 21 }}>
             {goalText()}
@@ -651,6 +706,111 @@ export function SessionOverviewPanel(p: { c: Client }) {
                 </If>
               }>
                 <Text style={muted(12)}>{tr("正在计算本轮注入列表…", "Calculating turn injection…")}</Text>
+              </If>
+            </View>
+          </If>
+        </View>
+
+        {/* 6. Auditable Context Receipt Inspector (Exact Last-Run Injected Context) */}
+        <View
+          style={{
+            gap: 8,
+            paddingTop: 14,
+            borderTopWidth: 1,
+            borderColor: t().line,
+          }}
+        >
+          <ActionButton
+            variant="ghost"
+            size="xs"
+            testID="overview-toggle-receipt"
+            onPress={() => {
+              const next = !showReceipt();
+              showReceipt.set(next);
+              if (next) void loadContextReceipt();
+            }}
+            style={[actionLayout.row, { ...row, gap: 6, paddingHorizontal: 2, height: 26 }]}
+          >
+            <Icon name="shield_check" size={13} color={t().muted} />
+            <Text style={{ ...muted(11.5, 600), flex: 1 }}>
+              {tr("上次实际注入审计回执", "AUDITED CONTEXT RECEIPT")}
+            </Text>
+            <If when={contextReceipt()}>
+              {(rec) => (
+                <MetricPill
+                  label={tr(
+                    `${rec().included_count}/${rec().total_count} · ~${rec().prompt_tokens_est} tok`,
+                    `${rec().included_count}/${rec().total_count} · ~${rec().prompt_tokens_est} tok`,
+                  )}
+                  tone={rec().truncated_count > 0 ? "warning" : "neutral"}
+                />
+              )}
+            </If>
+            <Icon name={showReceipt() ? "chevron_up" : "chevron_down"} size={12} color={t().muted} />
+          </ActionButton>
+
+          <If when={showReceipt()}>
+            <View
+              testID="context-receipt-drawer"
+              style={{
+                gap: 8,
+                padding: 11,
+                borderRadius: radii.field,
+                borderWidth: 1,
+                borderColor: t().line,
+                backgroundColor: t().fill,
+              }}
+            >
+              <If
+                when={!receiptBusy()}
+                else={<Text style={muted(12)}>{tr("正在读取审计回执…", "Loading context receipt…")}</Text>}
+              >
+                <If
+                  when={contextReceipt()}
+                  else={
+                    <Text style={muted(12)}>
+                      {tr("尚无执行回执，发送一轮任务后可在此逐字审计注入给执行者的上下文。", "No audited receipt yet — send a turn to inspect exact injected context.")}
+                    </Text>
+                  }
+                >
+                  {(rec) => (
+                    <View style={{ gap: 8 }}>
+                      <View style={{ ...row, gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <MetricPill label={`${nameOf(rec().agent_id)} · ${rec().mode}`} tone="primary" />
+                        <MetricPill
+                          label={tr(
+                            `纳入 ${rec().included_count}/${rec().total_count}`,
+                            `Included ${rec().included_count}/${rec().total_count}`,
+                          )}
+                          tone="neutral"
+                        />
+                        <If when={rec().truncated_count > 0}>
+                          <MetricPill
+                            label={tr(`截断 ${rec().truncated_count} 项`, `${rec().truncated_count} truncated`)}
+                            tone="warning"
+                          />
+                        </If>
+                      </View>
+                      <If when={rec().activated_skills.length > 0 || rec().prioritized_mcps.length > 0}>
+                        <View style={{ ...row, gap: 5, flexWrap: "wrap" }}>
+                          <Each of={rec().activated_skills} key={(s) => "sk-" + s}>
+                            {(sk) => <MetricPill label={`$${sk()}`} tone="success" mono />}
+                          </Each>
+                          <Each of={rec().prioritized_mcps} key={(m) => "mcp-" + m}>
+                            {(mp) => <MetricPill label={`@mcp:${mp()}`} tone="primary" mono />}
+                          </Each>
+                        </View>
+                      </If>
+                      <If when={rec().injected_markdown.trim()}>
+                        <Scroll style={{ maxHeight: 200 }} contentStyle={{ padding: 8, borderRadius: radii.inner, backgroundColor: t().raised, borderWidth: 1, borderColor: t().line }}>
+                          <Text style={{ fontFamily: "Menlo", fontSize: 11, lineHeight: 16, color: t().copy }}>
+                            {rec().injected_markdown.slice(0, 4000)}
+                          </Text>
+                        </Scroll>
+                      </If>
+                    </View>
+                  )}
+                </If>
               </If>
             </View>
           </If>

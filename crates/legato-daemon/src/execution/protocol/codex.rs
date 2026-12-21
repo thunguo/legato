@@ -11,11 +11,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use std::sync::atomic::Ordering;
+
 use crate::execution::harness::process_group::{
     graceful_terminate_tokio, spawn_tokio_process_group,
 };
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
+use super::watchdog::OrphanWatchdog;
 use super::{
     BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
     request_attention_decision, wait_for_cancel,
@@ -130,7 +133,9 @@ pub async fn run(
     let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     let mut steer_seq: i64 = 500;
+    let mut watchdog = OrphanWatchdog::new();
     loop {
+        let wd_deadline = watchdog.next_deadline();
         let next_line = tokio::select! {
             line = lines.next_line() => line,
             _ = tokio::time::sleep_until(handshake_deadline), if thread_id.is_none() => {
@@ -139,6 +144,19 @@ pub async fn run(
                     ErrorCode::AgentExecutionFailed,
                     "codex app-server handshake timed out after 30s",
                 ));
+            }
+            _ = tokio::time::sleep_until(wd_deadline), if thread_id.is_some() => {
+                if watchdog.check_stalled(child.id()) {
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(600)).await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        format!(
+                            "codex app-server stalled with no stream or OS I/O activity (watchdog tier {})",
+                            watchdog.current_tier().label()
+                        ),
+                    ));
+                }
+                continue;
             }
             Some(steer_text) = recv_steer(ctx) => {
                 if let Some(ref tid) = thread_id {
@@ -199,7 +217,10 @@ pub async fn run(
         };
 
         let line = match next_line {
-            Ok(Some(l)) => l,
+            Ok(Some(l)) => {
+                watchdog.mark_activity();
+                l
+            }
             Ok(None) => break,
             Err(err) => {
                 graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
@@ -487,6 +508,19 @@ pub async fn run(
                         tokens_out = o;
                     }
                 }
+                watchdog.mark_usage_seen();
+            }
+            Some("thread/compacting" | "context/compacting") => {
+                watchdog.set_compacting_or_subagent(true);
+                if let Some(ref flag) = ctx.compacting {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Some("thread/compacted" | "context/compacted") => {
+                watchdog.set_compacting_or_subagent(false);
+                if let Some(ref flag) = ctx.compacting {
+                    flag.store(false, Ordering::SeqCst);
+                }
             }
             Some("error") => {
                 if let Some(m) = msg
@@ -707,20 +741,34 @@ async fn handle_codex_server_request(
             )
             .await?;
 
-            let decision_val = match decision.action {
-                AttentionDecisionAction::Allow => json!("accept"),
-                AttentionDecisionAction::AllowSimilar => {
-                    if let Some(am) = amendment.filter(|v| v.is_array()) {
-                        json!({
-                            "acceptWithExecpolicyAmendment": {
-                                "execpolicy_amendment": am
-                            }
-                        })
-                    } else {
-                        json!("acceptForSession")
+            let command_override = decision
+                .command_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let decision_val = if command_override.is_some()
+                && matches!(
+                    decision.action,
+                    AttentionDecisionAction::Allow | AttentionDecisionAction::AllowSimilar
+                )
+            {
+                json!("decline")
+            } else {
+                match decision.action {
+                    AttentionDecisionAction::Allow => json!("accept"),
+                    AttentionDecisionAction::AllowSimilar => {
+                        if let Some(am) = amendment.filter(|v| v.is_array()) {
+                            json!({
+                                "acceptWithExecpolicyAmendment": {
+                                    "execpolicy_amendment": am
+                                }
+                            })
+                        } else {
+                            json!("acceptForSession")
+                        }
                     }
+                    _ => json!("decline"),
                 }
-                _ => json!("decline"),
             };
 
             let has_note = decision
@@ -732,9 +780,23 @@ async fn handle_codex_server_request(
             } else {
                 NoteDeliveryMode::None
             };
+            let mut result_body = json!({ "decision": decision_val });
+            if let Some(edited) = command_override
+                && let Some(obj) = result_body.as_object_mut()
+            {
+                obj.insert(
+                    "reason".to_owned(),
+                    Value::String(format!("User edited command — please run this instead: {edited}")),
+                );
+            } else if decision.action == AttentionDecisionAction::Deny
+                && let Some(note) = decision.note.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(obj) = result_body.as_object_mut()
+            {
+                obj.insert("reason".to_owned(), Value::String(note.to_owned()));
+            }
             let res = send_rpc(
                 stdin,
-                &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": decision_val } }),
+                &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
             )
             .await;
             match res {

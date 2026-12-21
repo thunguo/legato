@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::Utc;
 use legato_db::Store;
@@ -7,8 +10,9 @@ use legato_protocol::{
     MemoryItem, MemoryKind, MemoryPreviewInjectionResult, MemoryScope, MemoryState, MemoryStorage,
     MessageRole, ReferenceKind, RpcError,
 };
+use sha2::{Digest, Sha256};
 
-use crate::execution::isolation::git_diff_stat;
+use crate::execution::isolation::{git_diff_stat, unified_diff_file};
 use crate::execution::ledger::{
     compute_workspace_fingerprint, detect_external_workspace_drift, format_away_delta_markdown,
     format_ledger_markdown,
@@ -35,6 +39,9 @@ pub struct PreparedContext {
     pub receipt: HandoffReceipt,
     pub injected_memory_rev: i64,
     pub injected_ledger_rev: i64,
+    pub included_count: usize,
+    pub total_count: usize,
+    pub truncated_count: usize,
     #[allow(dead_code)]
     pub external_drift_summary: Option<String>,
 }
@@ -184,13 +191,21 @@ pub fn prepare_agent_context(
         };
 
     // Never reuse a native CLI session across different compute sources (e.g. Official <-> Gateway
-    // or Provider A <-> Provider B) OR when Claude's cwd changed (e.g. Main <-> Worktree), because
-    // Claude indexes `--resume` sessions strictly by encoded cwd directory!
-    let cwd_switched = target_agent_id == "claude"
+    // or Provider A <-> Provider B). When Claude switches cwd (e.g. Main <-> Worktree), first try
+    // a precise single-file `<session_id>.jsonl` clone strictly inside Legato's scoped
+    // `bridge_sessions/<tid>/claude` directory (NEVER touching `~/.claude`) so true HotResume
+    // survives Worktree handoffs!
+    let mut cwd_switched = target_agent_id == "claude"
         && stored_cwd
             .as_deref()
             .filter(|s| !s.is_empty())
             .is_some_and(|prev| prev != cwd.display().to_string());
+    if cwd_switched
+        && let (Some(sid), Some(prev_cwd)) = (stored_session_id.as_deref(), stored_cwd.as_deref())
+        && try_clone_scoped_claude_session_for_cwd(thread_id, sid, Path::new(prev_cwd), cwd)
+    {
+        cwd_switched = false;
+    }
     let source_switched = cwd_switched
         || match (
             stored_session_id.is_some(),
@@ -349,24 +364,36 @@ pub fn prepare_agent_context(
             format!("Resumed native {target_agent_id} session")
         };
 
+        let injected_ids_len = actually_injected_ids.len();
         let receipt = HandoffReceipt {
             run_id: run_id.to_owned(),
             thread_id: thread_id.to_owned(),
             from_agent_id,
             to_agent_id: target_agent_id.to_owned(),
             mode: HandoffMode::HotResume,
-            rules_count: actually_injected_ids.len(),
+            rules_count: injected_ids_len,
             memory_ids: actually_injected_ids,
             diff_files_count,
             summary_preview,
             created_at: Utc::now().timestamp_millis(),
         };
+        let included_count = injected_ids_len
+            + usize::from(has_away_delta)
+            + usize::from(external_drift.is_some());
+        let total_count = (rules.len()
+            + memories.len()
+            + usize::from(has_away_delta)
+            + usize::from(external_drift.is_some()))
+        .max(included_count);
         return Ok(PreparedContext {
             resume_session_id: native_session,
             system_context: delta_ctx,
             receipt,
             injected_memory_rev: current_memory_rev,
             injected_ledger_rev: current_ledger_rev,
+            included_count,
+            total_count,
+            truncated_count: 0,
             external_drift_summary: external_drift,
         });
     }
@@ -433,6 +460,10 @@ pub fn prepare_agent_context(
         packet.push('\n');
     }
 
+    let mut included_count = rules_to_render.len() + memories.len();
+    let mut truncated_count = 0usize;
+    let mut total_items_count = rules.len() + memories.len();
+
     // Discover BOTH repo AGENTS.md and CLAUDE.md if present (fixes B7).
     // Strip Legato's managed block from AGENTS.md whenever SharedAgentsMd rules were rendered
     // above OR when the harness natively reads AGENTS.md from disk (avoiding double injection).
@@ -440,6 +471,9 @@ pub fn prepare_agent_context(
         .iter()
         .any(|r| r.storage == MemoryStorage::SharedAgentsMd);
     for (doc_name, raw_excerpt) in discover_repo_instructions(cwd) {
+        if raw_excerpt.chars().count() >= MAX_DOC_EXCERPT_CHARS {
+            truncated_count += 1;
+        }
         let excerpt = if doc_name == "AGENTS.md" && (skip_shared_agents_md || has_rendered_shared_rules) {
             strip_managed_block(&raw_excerpt)
         } else {
@@ -447,6 +481,8 @@ pub fn prepare_agent_context(
         };
         let trimmed = excerpt.trim();
         if !trimmed.is_empty() {
+            included_count += 1;
+            total_items_count += 1;
             packet.push_str(&format!("## Repository Instructions ({doc_name})\n"));
             packet.push_str(trimmed);
             packet.push_str("\n\n");
@@ -456,10 +492,14 @@ pub fn prepare_agent_context(
     // Layer 1: Inject structured Thread Ledger on handoff (or whenever a ledger exists) instead
     // of blindly truncating 6x500 raw chat turns.
     if let Some(ref ledger) = latest_ledger {
+        included_count += 1;
+        total_items_count += 1;
         packet.push_str(&format_ledger_markdown(ledger));
     }
 
     if let Some(ref drift) = external_drift {
+        included_count += 1;
+        total_items_count += 1;
         packet.push_str("## External Workspace Changes (Edited Outside Legato)\n");
         packet.push_str(drift);
         packet.push_str("\n\n");
@@ -491,6 +531,9 @@ pub fn prepare_agent_context(
                     MessageRole::System => "System",
                     MessageRole::Tool => "Tool",
                 };
+                if msg.content_md.chars().count() > 500 {
+                    truncated_count += 1;
+                }
                 let snippet: String = msg.content_md.chars().take(500).collect();
                 packet.push_str(&format!("### [{speaker}]\n{snippet}\n\n"));
             }
@@ -498,13 +541,20 @@ pub fn prepare_agent_context(
     }
 
     if diff_files_count > 0 && !diff_stat_text.is_empty() {
+        included_count += 1;
+        total_items_count += 1;
         packet.push_str("## Current Workspace Changes\n```\n");
         packet.push_str(&diff_stat_text);
         packet.push_str("\n```\n\n");
     }
 
-    // Attach explicitly selected `@` entity references (safe sandbox-verified only).
+    // Attach explicitly selected `@` / `#` entity references (safe sandbox-verified only)
+    // with hash-incremental diffing for open/referenced files so unchanged files cost 1 line!
     if !references.is_empty() {
+        total_items_count += references.len();
+        if references.len() > 8 {
+            truncated_count += references.len() - 8;
+        }
         packet.push_str("## Attached References\n");
         for reference in references.iter().take(8) {
             match reference.kind {
@@ -515,21 +565,29 @@ pub fn prepare_agent_context(
                         && stays_within_workspace(cwd, &full)
                         && let Ok(content) = std::fs::read_to_string(&full)
                     {
-                        let snippet: String = content.chars().take(MAX_REF_FILE_CHARS).collect();
-                        packet.push_str(&format!(
-                            "### File: `{}`\n```\n{}\n```\n\n",
-                            reference.id, snippet
-                        ));
+                        let (block, was_truncated) = format_incremental_file_reference(
+                            thread_id,
+                            target_agent_id,
+                            &reference.id,
+                            &content,
+                        );
+                        if was_truncated {
+                            truncated_count += 1;
+                        }
+                        included_count += 1;
+                        packet.push_str(&block);
                     }
                 }
                 ReferenceKind::Patch => {
                     if let Ok(patch) = store.get_patch(&reference.id)
                         && let Ok(bytes) = store.get_blob(&patch.diff_blob_hash)
                     {
-                        let diff: String = String::from_utf8_lossy(&bytes)
-                            .chars()
-                            .take(MAX_REF_FILE_CHARS)
-                            .collect();
+                        let raw = String::from_utf8_lossy(&bytes);
+                        if raw.chars().count() > MAX_REF_FILE_CHARS {
+                            truncated_count += 1;
+                        }
+                        let diff: String = raw.chars().take(MAX_REF_FILE_CHARS).collect();
+                        included_count += 1;
                         packet.push_str(&format!(
                             "### Patch `{}` ({})\n```diff\n{}\n```\n\n",
                             patch.title, patch.id, diff
@@ -537,6 +595,7 @@ pub fn prepare_agent_context(
                     }
                 }
                 ReferenceKind::Thread | ReferenceKind::Rule => {
+                    included_count += 1;
                     packet.push_str(&format!("- {} (`{}`)\n", reference.label, reference.id));
                 }
             }
@@ -544,7 +603,7 @@ pub fn prepare_agent_context(
     }
 
     packet.push_str(
-        "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`, `legato_recall`, `legato_list_memory`). When you discover a durable repository fact or user preference worth remembering long-term, propose it via `legato_remember` (the user will review before saving).\n",
+        "Tip: Use `legato_context` MCP tools (`legato_search_history`, `legato_get_thread_context`, `legato_get_patch_diff`, `legato_read_artifact`, `legato_recall`, `legato_list_memory`). When you discover a durable repository fact or user preference worth remembering long-term, propose it via `legato_remember` (the user will review before saving).\n",
     );
 
     // Record usage metrics without bumping memory_revisions.
@@ -585,8 +644,127 @@ pub fn prepare_agent_context(
         receipt,
         injected_memory_rev: current_memory_rev,
         injected_ledger_rev: current_ledger_rev,
+        included_count,
+        total_count: total_items_count.max(included_count),
+        truncated_count,
         external_drift_summary: external_drift,
     })
+}
+
+type OpenFileCtxMap = HashMap<(String, String, String), (String, String)>;
+
+fn open_file_ctx_cache() -> &'static Mutex<OpenFileCtxMap> {
+    static CACHE: OnceLock<Mutex<OpenFileCtxMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sha256_hex_str(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Hash-incremental open-file context injection:
+/// - Unchanged since previous turn for `(thread_id, agent_id, rel_path)` -> 1-line marker.
+/// - Small incremental edit -> compact `imara-diff` unified diff.
+/// - First turn or large rewrite -> bounded full excerpt (`MAX_REF_FILE_CHARS`).
+pub(crate) fn format_incremental_file_reference(
+    thread_id: &str,
+    agent_id: &str,
+    rel_path: &str,
+    content: &str,
+) -> (String, bool) {
+    let hash = sha256_hex_str(content);
+    let key = (
+        thread_id.to_owned(),
+        agent_id.to_owned(),
+        rel_path.to_owned(),
+    );
+
+    if let Ok(mut guard) = open_file_ctx_cache().lock() {
+        if let Some((prev_hash, prev_content)) = guard.get(&key) {
+            if prev_hash == &hash {
+                let short = &hash[..8.min(hash.len())];
+                return (
+                    format!("### File: `{rel_path}` (unchanged since last turn · sha256:{short})\n\n"),
+                    false,
+                );
+            }
+            let (diff_text, _, _) = unified_diff_file(rel_path, prev_content, content, "modified");
+            if !diff_text.is_empty()
+                && diff_text.chars().count() <= MAX_REF_FILE_CHARS
+                && diff_text.len() < content.len()
+            {
+                guard.insert(key, (hash, content.to_owned()));
+                return (
+                    format!(
+                        "### File: `{rel_path}` (incremental diff since last turn)\n```diff\n{diff_text}\n```\n\n"
+                    ),
+                    false,
+                );
+            }
+        }
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, (hash, content.to_owned()));
+    }
+
+    let was_truncated = content.chars().count() > MAX_REF_FILE_CHARS;
+    let snippet: String = content.chars().take(MAX_REF_FILE_CHARS).collect();
+    (
+        format!("### File: `{rel_path}`\n```\n{snippet}\n```\n\n"),
+        was_truncated,
+    )
+}
+
+fn encode_claude_project_dir_key(cwd: &Path) -> String {
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    canonical.to_string_lossy().replace(['/', '\\'], "-")
+}
+
+/// Cross-worktree precise Claude `<session_id>.jsonl` clone strictly inside Legato's scoped
+/// `bridge_sessions/<tid>/claude` directory (NEVER touches `~/.claude`).
+pub(crate) fn try_clone_scoped_claude_session_for_cwd(
+    thread_id: &str,
+    session_id: &str,
+    prev_cwd: &Path,
+    new_cwd: &Path,
+) -> bool {
+    if session_id.trim().is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return false;
+    }
+    let prev_base = crate::execution::protocol::thread_bridge_session_dir(thread_id, "claude", prev_cwd);
+    let new_base = crate::execution::protocol::thread_bridge_session_dir(thread_id, "claude", new_cwd);
+    let prev_key = encode_claude_project_dir_key(prev_cwd);
+    let new_key = encode_claude_project_dir_key(new_cwd);
+    if prev_key == new_key {
+        return true;
+    }
+    let file_name = format!("{session_id}.jsonl");
+    let prev_candidates = [
+        prev_base.join("projects").join(&prev_key).join(&file_name),
+        prev_base
+            .join("projects")
+            .join(prev_key.trim_start_matches('-'))
+            .join(&file_name),
+    ];
+    let Some(src) = prev_candidates.into_iter().find(|p| p.is_file()) else {
+        return false;
+    };
+    let dst_dir = new_base.join("projects").join(&new_key);
+    if std::fs::create_dir_all(&dst_dir).is_err() {
+        return false;
+    }
+    let dst = dst_dir.join(&file_name);
+    std::fs::copy(&src, &dst).is_ok()
 }
 
 fn build_hot_resume_delta_context(
@@ -857,6 +1035,62 @@ mod claude_coexistence_tests {
             dir_sha256(&claude_root),
             "fake ~/.claude directory MUST be 100% byte-identical"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_file_reference_emits_unchanged_and_diff() {
+        let tid = format!("thr_inc_{}", uuid::Uuid::new_v4().simple());
+        let mut body1 = String::new();
+        for i in 1..=30 {
+            let _ = writeln!(body1, "pub fn handler_{i}(input: &str) -> usize {{ input.len() + {i} }}");
+        }
+        let (first, trunc1) = format_incremental_file_reference(&tid, "claude", "src/lib.rs", &body1);
+        assert!(!trunc1);
+        assert!(first.contains("pub fn handler_1("));
+        assert!(!first.contains("unchanged since last turn"));
+
+        let (second, _) = format_incremental_file_reference(&tid, "claude", "src/lib.rs", &body1);
+        assert!(second.contains("unchanged since last turn"));
+        assert!(!second.contains("pub fn handler_1("));
+
+        let body2 = body1.replace(
+            "pub fn handler_15(input: &str) -> usize { input.len() + 15 }",
+            "pub fn handler_15(input: &str) -> usize { input.len() + 42 }",
+        );
+        let (third, _) = format_incremental_file_reference(&tid, "claude", "src/lib.rs", &body2);
+        assert!(third.contains("incremental diff since last turn"));
+        assert!(third.contains("+pub fn handler_15(input: &str) -> usize { input.len() + 42 }"));
+    }
+
+    #[test]
+    fn scoped_claude_session_clone_copies_single_jsonl_without_touching_home()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let wt_a = tmp.path().join("wt_a");
+        let wt_b = tmp.path().join("wt_b");
+        std::fs::create_dir_all(&wt_a)?;
+        std::fs::create_dir_all(&wt_b)?;
+
+        let tid = format!("thr_clone_{}", uuid::Uuid::new_v4().simple());
+        let sid = "sess_precise_42";
+        let base = crate::execution::protocol::thread_bridge_session_dir(&tid, "claude", &wt_a);
+        let key_a = encode_claude_project_dir_key(&wt_a);
+        let dir_a = base.join("projects").join(&key_a);
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::write(dir_a.join(format!("{sid}.jsonl")), "{\"type\":\"turn\"}\n")?;
+        std::fs::write(dir_a.join("other_unrelated.jsonl"), "{\"skip\":true}\n")?;
+
+        assert!(try_clone_scoped_claude_session_for_cwd(&tid, sid, &wt_a, &wt_b));
+
+        let key_b = encode_claude_project_dir_key(&wt_b);
+        let dir_b = base.join("projects").join(&key_b);
+        assert!(dir_b.join(format!("{sid}.jsonl")).is_file());
+        assert!(
+            !dir_b.join("other_unrelated.jsonl").exists(),
+            "only the target session_id.jsonl should be cloned"
+        );
+        let _ = crate::infra::sandbox::safe_remove_temp_dir(&base);
         Ok(())
     }
 }

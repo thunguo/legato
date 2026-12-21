@@ -33,10 +33,17 @@ impl Store {
         let agents_json = serde_json::to_string(&item.agents)?;
         let refs_json = serde_json::to_string(&item.references)?;
         self.with_write(|conn| {
+            let next_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM thread_message_queue WHERE thread_id = ?1 AND status = 'queued'",
+                    params![item.thread_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(1);
             conn.execute(
                 "INSERT INTO thread_message_queue (
-                    id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    id, thread_id, prompt, agents_json, references_json, status, sort_order, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
                 params![
                     item.id,
                     item.thread_id,
@@ -44,6 +51,7 @@ impl Store {
                     agents_json,
                     refs_json,
                     enum_to_str(&item.status)?,
+                    next_order,
                     item.created_at,
                 ],
             )?;
@@ -73,7 +81,7 @@ impl Store {
                 "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
                  FROM thread_message_queue
                  WHERE thread_id = ?1 AND status = 'queued'
-                 ORDER BY created_at ASC",
+                 ORDER BY sort_order ASC, created_at ASC",
             )?;
             let rows = stmt
                 .query_map(params![thread_id], map_queued_message)?
@@ -124,6 +132,28 @@ impl Store {
         })
     }
 
+    /// Persist explicit user drag/reorder order for queued messages of a thread.
+    pub fn reorder_thread_queue(
+        &self,
+        thread_id: &str,
+        ordered_ids: &[String],
+    ) -> DbResult<Vec<QueuedThreadMessage>> {
+        let now = now_ms();
+        self.with_write(|conn| {
+            for (idx, id) in ordered_ids.iter().enumerate() {
+                let order_val = i64::try_from(idx + 1).unwrap_or(i64::MAX);
+                conn.execute(
+                    "UPDATE thread_message_queue
+                     SET sort_order = ?1, updated_at = ?2
+                     WHERE id = ?3 AND thread_id = ?4 AND status = 'queued'",
+                    params![order_val, now, id, thread_id],
+                )?;
+            }
+            Ok(())
+        })?;
+        self.list_queued_thread_messages(thread_id)
+    }
+
     /// Atomically pop the oldest queued message for a thread and mark it `dispatched`.
     pub fn pop_next_queued_thread_message(
         &self,
@@ -135,7 +165,7 @@ impl Store {
                     "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
                      FROM thread_message_queue
                      WHERE thread_id = ?1 AND status = 'queued'
-                     ORDER BY created_at ASC
+                     ORDER BY sort_order ASC, created_at ASC
                      LIMIT 1",
                     params![thread_id],
                     map_queued_message,

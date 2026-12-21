@@ -13,6 +13,8 @@ import { Chat } from "./ui/chat";
 import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
+import { bindFocusNotificationWithdrawal } from "./ui/systemNotify";
+import { mountDesktopStatusIsland } from "./ui/trayIsland";
 import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
 import { tr } from "./ui/i18n/index.ts";
 
@@ -21,6 +23,8 @@ function App(){
   const c=client();
   saveOnClose=c.flushDraft;
   cleanup(Application.on("quit",c.flushDraft));
+  cleanup(bindFocusNotificationWithdrawal());
+  cleanup(mountDesktopStatusIsland(c));
   cleanup(()=>{if(saveOnClose===c.flushDraft)saveOnClose=undefined});
   const nav=navigation(c);
   return <View style={{flex:1,flexDirection:"row"}}>

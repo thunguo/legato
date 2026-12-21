@@ -302,6 +302,15 @@ impl RunEngine {
         };
 
         if let Ok(updated) = final_run {
+            let rid_head = updated.id.clone();
+            let head_cwd = orig_cwd.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::execution::isolation::capture_private_turn_ref(
+                    &head_cwd,
+                    &format!("{rid_head}/head"),
+                )
+            })
+            .await;
             self.emit(PushEvent::RunUpdated(updated.clone()));
             // Raise CandidatePick blocking item when a Compare run completes with >= 2 candidates.
             if updated.shape == RunShape::Compare && updated.status == RunStatus::Succeeded {
@@ -379,6 +388,11 @@ impl RunEngine {
                 root.clone()
             };
 
+            // Capture private Git Ref base snapshot (`refs/legato/turns/<run_id>/base`) for pure Turn Diffs.
+            let _ = crate::execution::isolation::capture_private_turn_ref(
+                &exec_dir,
+                &format!("{run_id}/base"),
+            );
             let manifest =
                 match capture_snapshot(&store, &exec_dir, &thread_id, Some(&run_id), "pre_run") {
                     Ok((snap_id, manifest)) => {

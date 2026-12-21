@@ -8,6 +8,15 @@ import { tr } from "./i18n/index.ts";
 import { IconButton, Button, Icon, Empty, row, text, muted, tabular, theme as t } from "./common";
 import { InsetGroup, MetricPill } from "./surfaces";
 import { Option, field, Note } from "./deliveryControls";
+import { Segments } from "./controls";
+import type { GitTurnDiffResult, TurnDiffScope } from "./generated/protocol.ts";
+import {
+  v2ActiveWorkspaceId,
+  v2GitTurnDiff,
+  v2RunsForThread,
+  v2ThreadUuidForSession,
+  v2WorkspaceForPath,
+} from "./v2Bridge";
 
 type File = { state: string; staged?: boolean; path: string };
 type Repo = { head: string; branch: string; files: File[]; trees: string };
@@ -77,9 +86,34 @@ function Repository(p: { c: Client; root: string }) {
     staged = signal(false),
     activePatch = signal(""),
     diffLoading = signal(false),
-    splitDiff = signal(false);
+    splitDiff = signal(false),
+    diffScope = signal<"working" | TurnDiffScope>("working"),
+    turnDiffData = signal<GitTurnDiffResult | null>(null),
+    turnDiffBusy = signal(false);
   const msg = signal(""),
     plan = signal<Plan | null>(null);
+
+  async function loadTurnScopeDiff(scope: TurnDiffScope) {
+    const wsId = v2WorkspaceForPath(root)?.id ?? v2ActiveWorkspaceId();
+    const tid = v2ThreadUuidForSession(c.sid());
+    if (!wsId) return;
+    turnDiffBusy.set(true);
+    try {
+      const runs = tid ? v2RunsForThread(tid) : [];
+      const latestRunId = runs[runs.length - 1]?.id ?? null;
+      const res = await v2GitTurnDiff({
+        workspace_id: wsId,
+        run_id: scope === "turn" ? latestRunId : null,
+        scope,
+      });
+      turnDiffData.set(res);
+    } catch (e) {
+      problem.set((e as Error).message);
+      turnDiffData.set(null);
+    } finally {
+      turnDiffBusy.set(false);
+    }
+  }
   let scroll: ScrollRef | undefined,
     offset = 0,
     beforePlan = 0,
@@ -248,6 +282,109 @@ function Repository(p: { c: Client; root: string }) {
               <IconButton label={tr("刷新仓库", "Refresh Git")} icon="rotate_ccw" size={13} action={() => { plan.set(null); void go(load); }} />
             </View>
 
+            {/* Diff Scope Switcher: Working Tree / Turn Snapshot / Session Snapshot */}
+            <Segments
+              id="git-diff-scope"
+              label={tr("变更范围", "Diff Scope")}
+              tabs
+              compact
+              selected={diffScope() === "working" ? 0 : diffScope() === "turn" ? 1 : 2}
+              options={[
+                tr("工作区", "Working"),
+                tr("本轮快照", "Turn"),
+                tr("会话累计", "Session"),
+              ]}
+              change={(i) => {
+                const next = i === 0 ? "working" : i === 1 ? "turn" : "session";
+                diffScope.set(next);
+                if (next !== "working") {
+                  void loadTurnScopeDiff(next);
+                }
+              }}
+            />
+
+            <If when={diffScope() !== "working"}>
+              <View
+                testID="git-turn-diff-panel"
+                style={{
+                  borderRadius: radii.sheet,
+                  borderWidth: 1,
+                  borderColor: t().line,
+                  backgroundColor: t().raised,
+                  overflow: "hidden",
+                }}
+              >
+                <View
+                  style={{
+                    ...row,
+                    gap: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderBottomWidth: 1,
+                    borderColor: t().line,
+                    backgroundColor: t().fill,
+                    alignItems: "center",
+                  }}
+                >
+                  <Icon name="file_diff" size={12.5} color={t().primary} />
+                  <Text style={{ ...text(12, 560), flex: 1, numberOfLines: 1 }}>
+                    {diffScope() === "turn"
+                      ? tr("本轮私有 Ref 差异", "Turn Private-Ref Diff")
+                      : tr("会话累计私有 Ref 差异", "Session Cumulative Diff")}
+                  </Text>
+                  <If when={turnDiffData()}>
+                    {(td) => {
+                      const add = () => td().files.reduce((s, f) => s + f.additions, 0);
+                      const del = () => td().files.reduce((s, f) => s + f.deletions, 0);
+                      return (
+                        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().muted }}>
+                          {`${td().files.length}f · +${add()} −${del()}`}
+                        </Text>
+                      );
+                    }}
+                  </If>
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => splitDiff.update((v) => !v)}
+                    style={[actionLayout.row, { paddingHorizontal: 5, height: 22 }]}
+                  >
+                    <Text style={muted(11, 500)}>{splitDiff() ? tr("单栏", "Unified") : tr("并排", "Split")}</Text>
+                  </ActionButton>
+                </View>
+                <If
+                  when={!turnDiffBusy()}
+                  else={
+                    <View style={{ ...row, gap: 8, padding: 14, alignItems: "center" }}>
+                      <Spinner size="sm" />
+                      <Text style={muted(12)}>{tr("正在计算快照差异…", "Computing snapshot diff…")}</Text>
+                    </View>
+                  }
+                >
+                  <If
+                    when={turnDiffData()?.diff_text.includes("@@")}
+                    else={
+                      <Text style={{ ...muted(12), padding: 14 }}>
+                        {tr("当前尚无该范围的私有快照差异（运行一轮带文件改动的任务后自动记录）。", "No private-ref diff recorded for this scope yet.")}
+                      </Text>
+                    }
+                  >
+                    <DiffView
+                      {...codeMetrics}
+                      styles={diffStyles()}
+                      testID="git-turn-diff-view"
+                      patch={turnDiffData()!.diff_text}
+                      language={turnDiffData()!.files[0]?.path || "diff"}
+                      layout={splitDiff() ? "split" : "unified"}
+                      lineNumbers
+                      softWrap
+                      style={{ height: 280 }}
+                    />
+                  </If>
+                </If>
+              </View>
+            </If>
+
             {/* Confirmation Preview */}
             <If when={plan()}>
               {(v) => (
@@ -266,7 +403,7 @@ function Repository(p: { c: Client; root: string }) {
             </If>
 
             {/* Working Tree Files */}
-            <If when={!plan()}>
+            <If when={!plan() && diffScope() === "working"}>
               <If
                 when={summary().length > 0}
                 else={
@@ -385,6 +522,14 @@ function Repository(p: { c: Client; root: string }) {
                             label={staged() ? tr("已暂存", "Staged") : tr("工作区", "Working")}
                             tone={staged() ? "success" : "neutral"}
                           />
+                          <ActionButton
+                            variant="ghost"
+                            size="xs"
+                            onPress={() => c.locate(root, picked().path, 1)}
+                            style={[actionLayout.row, { paddingHorizontal: 5, height: 22 }]}
+                          >
+                            <Text style={text(11, 520, t().primary)}>{tr("编辑", "Edit")}</Text>
+                          </ActionButton>
                           <ActionButton
                             variant="ghost"
                             size="xs"

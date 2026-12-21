@@ -3,11 +3,14 @@ import test from "node:test";
 import {
   countActionableAttention,
   countUnreadActivity,
+  findOldestBlockingItem,
   groupAttentionEntries,
   isActionableAttention,
   moveInboxCursor,
   resolveInboxShortcut,
+  sortActionableAttention,
 } from "../ui/stores/inboxLogic.ts";
+import { evaluateNotificationGates } from "../ui/stores/notifyLogic.ts";
 
 function makeItem(overrides = {}) {
   return {
@@ -113,4 +116,57 @@ test("groupAttentionEntries collapses consecutive same-run pending permissions o
   assert.equal(groups[1].primary.id, "q1");
   assert.equal(groups[2].isPermissionGroup, false);
   assert.equal(groups[2].primary.id, "p3");
+});
+
+test("sortActionableAttention ranks unseen ahead of seen and oldest-waiting first (RankSeen)", () => {
+  const items = [
+    makeItem({ id: "seen_old", seen_at: 500, created_at: 10 }),
+    makeItem({ id: "unseen_new", seen_at: null, created_at: 300 }),
+    makeItem({ id: "unseen_old", seen_at: null, created_at: 50 }),
+    makeItem({ id: "seen_new", seen_at: 600, created_at: 200 }),
+  ];
+  const sorted = sortActionableAttention(items);
+  assert.deepEqual(
+    sorted.map((x) => x.id),
+    ["unseen_old", "unseen_new", "seen_old", "seen_new"],
+  );
+  assert.equal(findOldestBlockingItem(items)?.id, "unseen_old");
+});
+
+test("5-gate notification filter suppresses micro-turns and zero-tool replies while keeping blocking audible", () => {
+  const baseOpts = { enabled: true, windowFocused: false, alreadyNotified: false };
+  // Blocking item -> audible
+  assert.deepEqual(
+    evaluateNotificationGates(makeItem({ blocking: true, status: "pending" }), baseOpts),
+    { allow: true, silent: false },
+  );
+  // Focused window -> suppressed
+  assert.equal(
+    evaluateNotificationGates(makeItem({ blocking: true, status: "pending" }), { ...baseOpts, windowFocused: true }).allow,
+    false,
+  );
+  // Micro-turn completion (<10s) -> suppressed
+  assert.equal(
+    evaluateNotificationGates(
+      makeItem({ blocking: false, kind: "run_completed", summary_state: "ready", run_duration_ms: 4_200, tool_calls_count: 3 }),
+      baseOpts,
+    ).reason,
+    "micro_turn",
+  );
+  // Zero-tool pure chat completion -> suppressed
+  assert.equal(
+    evaluateNotificationGates(
+      makeItem({ blocking: false, kind: "run_completed", summary_state: "ready", run_duration_ms: 25_000, tool_calls_count: 0 }),
+      baseOpts,
+    ).reason,
+    "zero_tools",
+  );
+  // Real tool-bearing long completion -> allowed & strictly SILENT
+  assert.deepEqual(
+    evaluateNotificationGates(
+      makeItem({ blocking: false, kind: "run_completed", summary_state: "ready", run_duration_ms: 25_000, tool_calls_count: 4 }),
+      baseOpts,
+    ),
+    { allow: true, silent: true },
+  );
 });

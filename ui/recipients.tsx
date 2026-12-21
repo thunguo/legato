@@ -546,8 +546,15 @@ export function composerPicker(c:Client,focus:()=>void,stageActive?:()=>boolean)
           <Each of={c.agents()} key={id=>id}>{id=>{
             const activeAgent=()=>h()===id();
             const source=()=>{c.data();return v2AgentSourceBadge(id());};
-            return <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("pick-"+id(),v)} testID={(adding()?"add-":"pick-")+id()} accessibilityLabel={nameOf(id())} tooltip={c.unavailable(id())||undefined} disabled={adding()&&!!c.unavailable(id())} onMouseEnter={()=>afterMove(()=>inspect(id()))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="pick-"+id();inspect(id())}}
-              onPress={()=>{if(adding())add(c.newRecipient(id()));else selectTarget(id())}}
+            return <ActionButton variant="ghost" size="sm" focusable={keyboard()} ref={v=>refs.set("pick-"+id(),v)} testID={(adding()?"add-":"pick-")+id()} accessibilityLabel={nameOf(id())} tooltip={c.unavailable(id())||tr("点击切换，按住 Shift 点击可多选对比","Click to switch · Shift+Click to multi-select Compare")} disabled={adding()&&!!c.unavailable(id())} onMouseEnter={()=>afterMove(()=>inspect(id()))} onMouseLeave={()=>clearTimeout(move)} onFocus={()=>{cursor="pick-"+id();inspect(id())}}
+              onPress={(e)=>{
+                const multiMod=Boolean(e.modifiers?.shift||e.modifiers?.platform);
+                if(adding()){add(c.newRecipient(id()));}
+                else if(multiMod&&!c.unavailable(id())){
+                  c.toggleStageMember(id());
+                  dismiss();
+                }else{selectTarget(id());}
+              }}
               style={[actionLayout.row, {...cell,opacity:c.unavailable(id())?0.5:1,backgroundColor:activeAgent()?t().raised:undefined}]}
               hoverStyle={{backgroundColor:activeAgent()?t().raised:t().hover}}>
               <Mark id={id()}/><Text style={{...text(12,460,t().ink),...oneLine}}>{nameOf(id())}</Text>

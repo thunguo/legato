@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use legato_protocol::{
     AttentionAskParams, AttentionGetParams, AttentionListParams, AttentionMarkReadParams,
-    AttentionResolveParams, AttentionRetrySummaryParams, ErrorCode, RpcError,
+    AttentionMarkSeenParams, AttentionResolveParams, AttentionRetrySummaryParams,
+    AttentionRewriteCommandParams, ErrorCode, RpcError,
 };
 use serde_json::Value;
 
@@ -34,9 +35,17 @@ pub(super) async fn handle(
             let p: AttentionMarkReadParams = decode_params(params)?;
             encode_result(state.attention_service.mark_read(p.item_ids).await?)
         }
+        "attention.mark_seen" => {
+            let p: AttentionMarkSeenParams = decode_params(params)?;
+            encode_result(state.attention_service.mark_seen(p.item_ids).await?)
+        }
         "attention.retry_summary" => {
             let p: AttentionRetrySummaryParams = decode_params(params)?;
             encode_result(state.attention_service.retry_summary(&p.item_id).await?)
+        }
+        "attention.rewrite_command" => {
+            let p: AttentionRewriteCommandParams = decode_params(params)?;
+            encode_result(state.attention_service.rewrite_command(p).await?)
         }
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,

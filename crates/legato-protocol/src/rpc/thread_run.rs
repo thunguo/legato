@@ -2,11 +2,12 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgentSelection, AttentionItem, DiscussionRoom, EntityReference, ExecutionSlot, FilePatchPick,
-    FuseStrategy, HunkMixPick, IntentSuggestion, IsolationMode, Message, MessageSearchHit,
-    NodeArtifact, NodeStatus, Patch, PatchApplyMode, PermissionMode, QueuedThreadMessage,
-    RollbackMode, RoomMessage, Run, RunNode, RunShape, RunStatus, Thread, ThreadLedger,
-    WorkflowRecord, WorkflowTemplate, WorkspaceMode, WorktreeLeaseRecord,
+    AgentSelection, AttentionItem, ContextReceiptDetail, DiscussionRoom, EntityReference,
+    ExecutionSlot, FilePatchPick, FuseStrategy, HunkMixPick, IntentSuggestion, IsolationMode,
+    Message, MessageSearchHit, NodeArtifact, NodeStatus, Patch, PatchApplyMode, PermissionMode,
+    QueuedThreadMessage, RollbackMode, RoomMessage, Run, RunNode, RunShape, RunStatus,
+    SteerOutcome, Thread, ThreadLedger, WorkflowRecord, WorkflowTemplate, WorkspaceMode,
+    WorktreeLeaseRecord,
 };
 use crate::workflow::{WorkflowDef, WorkflowValidation};
 
@@ -288,6 +289,8 @@ pub struct RunSteerResult {
     pub run_id: String,
     pub delivered_live: bool,
     pub mode_label: String,
+    #[serde(default)]
+    pub outcome: SteerOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -471,4 +474,50 @@ pub struct IntentAnalyzeParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TsExport)]
 pub struct IntentAnalyzeResult {
     pub suggestion: Option<IntentSuggestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadQueueReorderParams {
+    pub thread_id: String,
+    pub ordered_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadQueueReorderResult {
+    pub thread_id: String,
+    pub items: Vec<QueuedThreadMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadContextReceiptParams {
+    pub thread_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadContextReceiptResult {
+    #[serde(default)]
+    pub receipt: Option<ContextReceiptDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadSummarizeContinueParams {
+    pub thread_id: String,
+    #[serde(default)]
+    pub target_agent_id: Option<String>,
+    #[serde(default)]
+    pub token_budget: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadSummarizeContinueResult {
+    pub new_thread: Thread,
+    pub handoff_summary_md: String,
+    pub source_thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunCompareJudgeParams {
+    pub source_run_id: String,
 }

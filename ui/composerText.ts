@@ -24,11 +24,25 @@ const leadingSlash=/^(\/[a-z][a-z0-9-]*)(?=\s)/;
 const leadingAmp=/^(&)(?=\s)/;
 const codeHash=/^#(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line|region|endregion|!|\[|#+$|[0-9a-fA-F]{3,8}$|\d+$)/i;
 const shellVar=/^\$(?:[A-Z_][A-Z0-9_]*$|\d[\d.,]*$|[?*@#!\-$_]$|\{|\()/;
+const commonLowerShellVars = new Set([
+  "$path", "$dir", "$tmp", "$temp", "$file", "$files", "$line", "$url", "$uri",
+  "$id", "$key", "$val", "$value", "$item", "$name", "$arg", "$args", "$env",
+  "$foo", "$bar", "$baz", "$x", "$y", "$z", "$i", "$j", "$n", "$e", "$t",
+  "$err", "$res", "$req", "$ctx", "$out", "$in", "$src", "$dst", "$cmd",
+  "$msg", "$data", "$code", "$port", "$host", "$user", "$home", "$pwd",
+  "$cwd", "$pid", "$rc", "$status", "$token", "$secret", "$branch", "$ref",
+]);
 const scopedNpm=/^@(?:types|babel|eslint|vitejs|tsconfig|emotion|radix-ui|tanstack|testing-library|angular|nestjs|vue|sveltejs|remix-run|next|vercel|aws-sdk|google-cloud|openai|anthropic-ai)\//i;
 
-export function isFalsePositiveChipToken(token:string){
+export function isFalsePositiveChipToken(token:string, knownSkills?: ReadonlySet<string>){
   if(token.startsWith("#"))return codeHash.test(token);
-  if(token.startsWith("$"))return shellVar.test(token);
+  if(token.startsWith("$")){
+    if(shellVar.test(token))return true;
+    const slug = token.slice(1).toLowerCase();
+    if(knownSkills && knownSkills.has(slug))return false;
+    if(commonLowerShellVars.has(token.toLowerCase()))return true;
+    return false;
+  }
   if(token.startsWith("@"))return scopedNpm.test(token);
   return false;
 }

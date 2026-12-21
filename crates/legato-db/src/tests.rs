@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 26, "tables: {tables:?}");
+    assert_eq!(tables.len(), 28, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -20,6 +20,8 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "attention_messages",
             "attention_outbox",
             "blob_store",
+            "context_receipts",
+            "custom_acp_harnesses",
             "discussion_rooms",
             "events",
             "mcp_audit_logs",
@@ -276,6 +278,7 @@ fn crud_fts_blob_dedup_attention_bus_and_event_replay() -> DbResult<()> {
             note: None,
             chosen_node_id: None,
             decided_by: Some("user".to_owned()),
+            command_override: None,
         },
         NoteDeliveryMode::None,
     )?;
@@ -295,6 +298,7 @@ fn crud_fts_blob_dedup_attention_bus_and_event_replay() -> DbResult<()> {
         note: Some("Proceed cleanly".to_owned()),
         chosen_node_id: None,
         decided_by: Some("user".to_owned()),
+        command_override: None,
     };
     let outbox_id = match store
         .begin_attention_resolve(&resolve_params, NoteDeliveryMode::InlineWithResponse)?
@@ -1150,5 +1154,129 @@ fn generated_titles_only_replace_placeholders_and_do_not_reorder_threads() -> Db
         store.list_threads(Some(&ws.id), false)?[0].title_source,
         TitleSource::Manual
     );
+    Ok(())
+}
+
+#[test]
+fn wave2_context_receipts_custom_acp_seen_and_queue_reorder() -> DbResult<()> {
+    let store = Store::open_in_memory()?;
+    let ws = store.create_workspace(
+        "wave2",
+        "/tmp/wave2",
+        WorkspaceMode::Engineering,
+        IsolationMode::WorktreeCow,
+    )?;
+    let thread = store.create_thread(&ws.id, None, "W2 Thread", ws.mode)?;
+    let run = store.create_run(
+        &thread.id,
+        RunShape::Single,
+        IsolationMode::WorktreeCow,
+        "test",
+        Some("claude"),
+        None,
+    )?;
+
+    // 1. Context receipts persistence & lookup
+    let saved_rec = store.save_context_receipt(NewContextReceipt {
+        run_id: run.id.clone(),
+        node_id: None,
+        thread_id: thread.id.clone(),
+        agent_id: "claude".to_owned(),
+        mode: "cross_agent_packet".to_owned(),
+        included_count: 5,
+        total_count: 7,
+        truncated_count: 2,
+        prompt_tokens_est: 840,
+        injected_markdown: "# Context Spine\n- Rule 1".to_owned(),
+        activated_skills: vec!["rust-review".to_owned()],
+        prioritized_mcps: vec!["postgres".to_owned()],
+    })?;
+    let fetched = store
+        .get_latest_context_receipt(&thread.id, Some(&run.id))?
+        .ok_or_else(|| DbError::NotFound("receipt".into()))?;
+    assert_eq!(fetched.id, saved_rec.id);
+    assert_eq!(fetched.included_count, 5);
+    assert_eq!(fetched.truncated_count, 2);
+    assert_eq!(fetched.activated_skills, vec!["rust-review"]);
+    assert_eq!(fetched.prioritized_mcps, vec!["postgres"]);
+
+    // 2. Custom ACP harness CRUD + built-in name conflict protection
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("FOO".to_owned(), "bar".to_owned());
+    let custom = store.upsert_custom_acp_harness(&legato_protocol::CustomAcpUpsertParams {
+        id: None,
+        display_name: "Goose ACP".to_owned(),
+        binary: "goose".to_owned(),
+        args: vec!["acp".to_owned()],
+        env,
+        default_model: Some("goose-default".to_owned()),
+        models: vec!["goose-default".to_owned()],
+        reads_agents_md_natively: true,
+        enabled: true,
+    })?;
+    assert_eq!(custom.id, "acp-goose-acp");
+    assert_eq!(store.list_custom_acp_harnesses()?.len(), 1);
+    assert!(
+        store
+            .upsert_custom_acp_harness(&legato_protocol::CustomAcpUpsertParams {
+                id: Some("claude".to_owned()),
+                display_name: "Conflict".to_owned(),
+                binary: "claude".to_owned(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                default_model: None,
+                models: Vec::new(),
+                reads_agents_md_natively: false,
+                enabled: true,
+            })
+            .is_err()
+    );
+    assert!(store.delete_custom_acp_harness(&custom.id)?);
+    assert!(store.list_custom_acp_harnesses()?.is_empty());
+
+    // 3. Queue reorder persistence
+    let q1 = store.enqueue_thread_message(&thread.id, "first", &[], &[])?;
+    let q2 = store.enqueue_thread_message(&thread.id, "second", &[], &[])?;
+    let q3 = store.enqueue_thread_message(&thread.id, "third", &[], &[])?;
+    let reordered = store.reorder_thread_queue(&thread.id, &[q3.id.clone(), q1.id.clone(), q2.id.clone()])?;
+    let prompts: Vec<&str> = reordered.iter().map(|m| m.prompt.as_str()).collect();
+    assert_eq!(prompts, vec!["third", "first", "second"]);
+
+    // 4. Attention seen_at + telemetry metadata
+    let attn = store.create_attention_item(NewAttentionItem {
+        kind: AttentionKind::Permission,
+        workspace_id: ws.id.clone(),
+        workspace_name: ws.name.clone(),
+        thread_id: thread.id.clone(),
+        thread_title: thread.title.clone(),
+        run_id: Some(run.id.clone()),
+        node_id: None,
+        agent_id: Some("claude".to_owned()),
+        slot_key: None,
+        slot_label: None,
+        group_key: None,
+        title: "Run cargo test".to_owned(),
+        question: "Allow command?".to_owned(),
+        consequence: "Runs tests".to_owned(),
+        evidence_json: "{}".to_owned(),
+        options: Vec::new(),
+        original_input: "run tests".to_owned(),
+        summary: None,
+        summary_state: AttentionSummaryState::None,
+        resolver_ref: None,
+    })?;
+    assert_eq!(attn.seen_at, None);
+    assert_eq!(attn.axis_state, Some(legato_protocol::AttentionAxisState::InputRequired));
+    assert_eq!(store.mark_attention_seen(std::slice::from_ref(&attn.id))?, 1);
+    let updated = store.update_attention_telemetry(
+        &attn.id,
+        Some(legato_protocol::AttentionAxisState::LimitReached),
+        Some(15_400),
+        Some(4),
+    )?;
+    assert!(updated.seen_at.is_some());
+    assert_eq!(updated.axis_state, Some(legato_protocol::AttentionAxisState::LimitReached));
+    assert_eq!(updated.run_duration_ms, Some(15_400));
+    assert_eq!(updated.tool_calls_count, Some(4));
     Ok(())
 }
