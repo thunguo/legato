@@ -1813,7 +1813,8 @@ async function buildSnapshot(args: Record<string, unknown>) {
         data: { label: string; root: string; path: string; key: string; ok: boolean; body: string };
       }[] = [];
 
-      const turns = snap.runs.map((run) => {
+      const orderedRuns = [...snap.runs].sort((a, b) => a.created_at - b.created_at);
+      const turns = orderedRuns.map((run) => {
         const tnum = turnNum(run.id);
         const rNodes = nodesByRun.get(run.id) ?? [];
         const rPatches = patchesByRun.get(run.id) ?? [];
@@ -1968,11 +1969,11 @@ async function buildSnapshot(args: Record<string, unknown>) {
         tag?: string | null;
       }[] = [];
       let seq = 1;
-      for (const run of snap.runs) {
+      for (const run of orderedRuns) {
         const tnum = turnNum(run.id);
         messages.push({ turn: tnum, seq: seq++, role: "user", body: run.prompt });
         const rNodes = nodesByRun.get(run.id) ?? [];
-        if (run.shape === "single" || run.shape === "dag") {
+        if (run.shape === "single") {
           const combined = rNodes
             .map((n) => streamByNode.get(n.id) ?? n.output_md)
             .filter(Boolean)
@@ -1983,6 +1984,22 @@ async function buildSnapshot(args: Record<string, unknown>) {
               seq: seq++,
               role: "assistant",
               body: combined,
+            });
+          }
+        } else if (run.shape === "dag") {
+          const summary =
+            run.summary_md?.trim() ||
+            rNodes
+              .map((n) => streamByNode.get(n.id) ?? n.output_md)
+              .filter(Boolean)
+              .slice(-1)[0] ||
+            "";
+          if (summary) {
+            messages.push({
+              turn: tnum,
+              seq: seq++,
+              role: "assistant",
+              body: summary,
             });
           }
         }
