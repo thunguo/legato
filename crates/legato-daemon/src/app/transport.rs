@@ -280,22 +280,67 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
         }
     });
 
-    let mut push_rx = state.events_tx.subscribe();
+    let mut durable_rx = state.publisher.subscribe_durable();
+    let mut ephemeral_rx = state.publisher.subscribe_ephemeral();
+    let push_store = state.store.clone();
     let push_out = out_tx.clone();
     let mut push_shutdown = shutdown_rx.clone();
+    let mut last_durable_seq = state.publisher.latest_seq();
     let push_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 _ = push_shutdown.changed() => {
                     if *push_shutdown.borrow() {
                         break;
                     }
                 }
-                event = push_rx.recv() => {
+                event = durable_rx.recv() => {
                     match event {
                         Ok((seq, push)) => {
+                            if seq > 0 && seq <= last_durable_seq {
+                                continue;
+                            }
+                            if seq > last_durable_seq {
+                                last_durable_seq = seq;
+                            }
                             if let Ok(encoded) = serde_json::to_string(&WireFrame::Push {
                                 seq,
+                                push: Box::new(push),
+                            }) && push_out.send(encoded).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Self-heal durable lag from SQLite `events` so no state/attention frame is silently dropped.
+                            let since = last_durable_seq;
+                            if let Ok(replayed) = push_store
+                                .run_read(move |s| s.replay_push_events(since, 500))
+                                .await
+                            {
+                                for item in replayed.events {
+                                    if item.seq > last_durable_seq {
+                                        last_durable_seq = item.seq;
+                                        if let Ok(encoded) = serde_json::to_string(&WireFrame::Push {
+                                            seq: item.seq,
+                                            push: Box::new(item.event),
+                                        }) && push_out.send(encoded).is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                event = ephemeral_rx.recv() => {
+                    match event {
+                        Ok(push) => {
+                            if let Ok(encoded) = serde_json::to_string(&WireFrame::Push {
+                                seq: 0,
                                 push: Box::new(push),
                             }) && push_out.send(encoded).is_err()
                             {

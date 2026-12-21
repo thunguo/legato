@@ -9,7 +9,7 @@ import {menuTrigger, NavigationMenu, type MenuRow} from "./navigationMenu";
 import {dragReference} from "./references";
 import {searchText} from "./formControls";
 import {settingsSections, type SettingsCategory} from "./settings";
-import {recordingShortcut, shortcutBinding, shortcutKbd, shortcutTipSuffix} from "./shortcuts";
+import {codeSurfaceFocused, recordingShortcut, shortcutBinding, shortcutKbd, shortcutTipSuffix} from "./shortcuts";
 
 import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
@@ -67,15 +67,27 @@ export function navigation(c:Client) {
   }
   // Bind live global shortcuts on ALL platforms (including macOS!) with `overFocused: true`
   // so shortcuts like ⌘K / ⌘I / ⌘B / ⌘, work reliably even while the RichEditor composer has focus.
+  // When an embedded `<Terminal>` or `<Editor>` owns focus, only non-colliding workspace
+  // navigation shortcuts keep `overFocused: true` so terminal/editor keys are never stolen.
   // Suspend all bindings while the user is recording a new shortcut in Settings.
+  const ALWAYS_OVER_CODE = new Set([
+    "command_palette",
+    "sidebar",
+    "terminal",
+    "settings",
+    "search_chats",
+    "inbox",
+  ]);
   effect(()=>{
     if(recordingShortcut())return;
+    const inCodeSurface=codeSurfaceFocused();
     const disposers:(() => void)[]=[];
     for(const id of Object.keys(actions)){
       const key=shortcutOf(id);
       if(!key)continue;
       try{
-        disposers.push(keymap.bind(key,()=>invokeAction(id),{when:"always",overFocused:true}));
+        const overFocused=!inCodeSurface||ALWAYS_OVER_CODE.has(id);
+        disposers.push(keymap.bind(key,()=>invokeAction(id),{when:"always",overFocused}));
       }catch(e){
         console.warn("无法绑定快捷键",id,key,e);
       }

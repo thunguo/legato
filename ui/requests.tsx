@@ -133,7 +133,8 @@ export function Inbox(p: Props) {
   async function resolveActiveShortcut(action: "allow" | "allow_similar" | "deny") {
     const grp = activeGroup();
     if (!grp || lane() !== "actionable") return;
-    const target = grp.primary;
+    const target =
+      grp.items.find((it) => it.id === groupTabId()) ?? grp.primary;
     if (
       target.kind !== "permission" &&
       target.kind !== "human_gate" &&
@@ -141,7 +142,13 @@ export function Inbox(p: Props) {
     ) {
       return;
     }
-    if (target.status !== "pending" && target.status !== "needs_redo") return;
+    if (
+      target.status !== "pending" &&
+      target.status !== "asking" &&
+      target.status !== "needs_redo"
+    ) {
+      return;
+    }
     try {
       const res = await v2AttentionResolve({
         item_id: target.id,
@@ -168,7 +175,13 @@ export function Inbox(p: Props) {
     try {
       let resolved = 0;
       for (const item of grp.items) {
-        if (item.status !== "pending" && item.status !== "needs_redo") continue;
+        if (
+          item.status !== "pending" &&
+          item.status !== "asking" &&
+          item.status !== "needs_redo"
+        ) {
+          continue;
+        }
         const res = await v2AttentionResolve({
           item_id: item.id,
           expected_version: item.version,

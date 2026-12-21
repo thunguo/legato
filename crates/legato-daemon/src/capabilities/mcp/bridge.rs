@@ -377,6 +377,11 @@ impl McpHub {
                 Ok(val)
             }
             Err(err) => {
+                if !client.is_alive().await
+                    || err.code == legato_protocol::ErrorCode::Unauthorized
+                {
+                    let _ = self.stop_server_instances(&rec.id).await;
+                }
                 let _ = self
                     .record_audit(super::approval::McpAuditRecordInput {
                         rec: &rec,

@@ -317,6 +317,8 @@ diff --git a/tests.rs b/tests.rs
     assert!(tests_final.contains("test_new"));
 
     // 6. Linear Shift+Cmd+Enter batch approval (`allow_similar` via AttentionBus two-phase waiters)
+    // Strictly matches (harness, tool_name, normalized command verb, cwd) and refuses to auto-approve
+    // unrelated commands like `rm -rf` even in the same run/group!
     let (a1, rx1) = handle
         .state
         .attention
@@ -333,10 +335,16 @@ diff --git a/tests.rs b/tests.rs
                 slot_key: None,
                 slot_label: None,
                 group_key: Some(compare.run.id.clone()),
-                title: "Run cargo test".to_owned(),
-                question: "Allow running cargo test".to_owned(),
+                title: "Run cargo test -p legato-db".to_owned(),
+                question: "Allow running cargo test -p legato-db".to_owned(),
                 consequence: "Executes test suite".to_owned(),
-                evidence_json: "{}".to_owned(),
+                evidence_json: serde_json::json!({
+                    "harness": "claude",
+                    "tool_name": "Bash",
+                    "command": "cargo test -p legato-db",
+                    "cwd": repo.display().to_string()
+                })
+                .to_string(),
                 options: Vec::new(),
                 original_input: "Test batch".to_owned(),
                 summary: None,
@@ -362,10 +370,51 @@ diff --git a/tests.rs b/tests.rs
                 slot_key: None,
                 slot_label: None,
                 group_key: Some(compare.run.id.clone()),
-                title: "Run cargo clippy".to_owned(),
-                question: "Allow running cargo clippy".to_owned(),
-                consequence: "Executes clippy".to_owned(),
-                evidence_json: "{}".to_owned(),
+                title: "Run cargo test -p legato-daemon".to_owned(),
+                question: "Allow running cargo test -p legato-daemon".to_owned(),
+                consequence: "Executes daemon tests".to_owned(),
+                evidence_json: serde_json::json!({
+                    "harness": "claude",
+                    "tool_name": "Bash",
+                    "command": "cargo test -p legato-daemon",
+                    "cwd": repo.display().to_string()
+                })
+                .to_string(),
+                options: Vec::new(),
+                original_input: "Test batch".to_owned(),
+                summary: None,
+                summary_state: legato_protocol::AttentionSummaryState::None,
+                resolver_ref: None,
+            },
+            false,
+        )
+        .await?;
+    let (a3_unrelated, _rx3) = handle
+        .state
+        .attention
+        .raise_blocking_with_waiter(
+            legato_db::NewAttentionItem {
+                kind: AttentionKind::Permission,
+                workspace_id: thread.workspace_id.clone(),
+                workspace_name: "FlagshipRepo".to_owned(),
+                thread_id: thread.id.clone(),
+                thread_title: thread.title.clone(),
+                run_id: Some(compare.run.id.clone()),
+                node_id: None,
+                agent_id: Some("claude".to_owned()),
+                slot_key: None,
+                slot_label: None,
+                group_key: Some(compare.run.id.clone()),
+                title: "Delete temp files".to_owned(),
+                question: "Allow running rm -rf /tmp/foo".to_owned(),
+                consequence: "Deletes files".to_owned(),
+                evidence_json: serde_json::json!({
+                    "harness": "claude",
+                    "tool_name": "Bash",
+                    "command": "rm -rf /tmp/foo",
+                    "cwd": repo.display().to_string()
+                })
+                .to_string(),
                 options: Vec::new(),
                 original_input: "Test batch".to_owned(),
                 summary: None,
@@ -403,8 +452,8 @@ diff --git a/tests.rs b/tests.rs
         )
         .await?;
     assert_eq!(batch_res.auto_resolved_ids, vec![a2.id]);
-    // Only the Compare run's CandidatePick (if still open) may remain; zero Permission items remain!
-    let remaining_perms = handle
+    // Unrelated destructive command `a3_unrelated` MUST remain pending!
+    let remaining_perms: Vec<String> = handle
         .state
         .attention
         .list(&legato_protocol::AttentionListParams {
@@ -414,8 +463,9 @@ diff --git a/tests.rs b/tests.rs
         .items
         .into_iter()
         .filter(|i| i.kind == AttentionKind::Permission)
-        .count();
-    assert_eq!(remaining_perms, 0);
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(remaining_perms, vec![a3_unrelated.id]);
 
     handle.shutdown().await;
     Ok(())

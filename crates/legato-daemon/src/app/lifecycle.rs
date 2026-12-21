@@ -122,6 +122,9 @@ impl DaemonHandle {
     /// Single deterministic teardown path shared by `shutdown()` and `wait()`.
     async fn teardown_once(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        if self.state.run_engine.cancel_running_for_shutdown().await > 0 {
+            let _ = self.state.run_engine.drain(Duration::from_millis(1200)).await;
+        }
         self.state.auth_flow.cancel_all();
         self.state.setup_pty.shutdown_all();
         self.state.run_service.stop_title_tasks().await;
@@ -224,9 +227,13 @@ pub async fn start_server_with_dispatcher(
     ));
     tasks.track_cooperative(spawn_memory_background_worker(
         Arc::clone(&state.memory_service),
-        state.events_tx.subscribe(),
+        state.publisher.subscribe_durable(),
         shutdown_rx.clone(),
         config.live_cli_execution,
+    ));
+    tasks.track_cooperative(spawn_attention_outbox_retry_worker(
+        Arc::clone(&state.attention_service),
+        shutdown_rx.clone(),
     ));
 
     {
@@ -266,8 +273,8 @@ fn generate_ws_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// L4 cooperative background worker subscribing to committed `ThreadLedgerUpdated` events
-/// and periodic Dreaming ticks (strictly enforcing `L1 < L2 < L4` DAG: L1 never calls L2!).
+/// L4 cooperative background worker subscribing EXCLUSIVELY to durable `ThreadLedgerUpdated`
+/// events (never woken by streaming bytes) with bounded concurrency = 2, plus periodic Dreaming ticks.
 fn spawn_memory_background_worker(
     memory_service: Arc<crate::services::MemoryService>,
     mut events_rx: tokio::sync::broadcast::Receiver<(u64, PushEvent)>,
@@ -275,9 +282,12 @@ fn spawn_memory_background_worker(
     use_small_model: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let concurrency = Arc::new(tokio::sync::Semaphore::new(2));
+        let mut inflight = tokio::task::JoinSet::new();
         let mut dreaming_interval = tokio::time::interval(Duration::from_secs(15 * 60));
         dreaming_interval.tick().await;
         loop {
+            while inflight.try_join_next().is_some() {}
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -287,9 +297,16 @@ fn spawn_memory_background_worker(
                 ev = events_rx.recv() => {
                     match ev {
                         Ok((_seq, PushEvent::ThreadLedgerUpdated(ledger))) => {
-                            let _ = memory_service
-                                .extract_from_committed_ledger_with_mode(&ledger, use_small_model)
-                                .await;
+                            let sem = Arc::clone(&concurrency);
+                            let svc = Arc::clone(&memory_service);
+                            inflight.spawn(async move {
+                                let Ok(_permit) = sem.acquire_owned().await else {
+                                    return;
+                                };
+                                let _ = svc
+                                    .extract_from_committed_ledger_with_mode(&ledger, use_small_model)
+                                    .await;
+                            });
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -302,6 +319,31 @@ fn spawn_memory_background_worker(
                             .run_dreaming(legato_protocol::MemoryRunDreamingParams::default())
                             .await;
                     }
+                }
+            }
+        }
+        inflight.abort_all();
+        while inflight.join_next().await.is_some() {}
+    })
+}
+
+/// L4 cooperative worker retrying pending/failed `attention_outbox` deliveries with bounded attempts.
+fn spawn_attention_outbox_retry_worker(
+    attention_service: Arc<crate::services::AttentionService>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let _ = attention_service.retry_pending_outbox().await;
                 }
             }
         }

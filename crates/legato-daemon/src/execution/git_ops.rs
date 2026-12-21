@@ -47,43 +47,71 @@ pub fn git_status(root: &Path) -> Result<GitStatusSummary, RpcError> {
 
     let mut files = Vec::new();
     if let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain", "-z", "-uall"])
         .current_dir(root)
         .output()
         && out.status.success()
     {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if line.len() < 4 {
+        let mut records = out.stdout.split(|&b| b == 0).peekable();
+        while let Some(rec) = records.next() {
+            if rec.len() < 4 {
                 continue;
             }
-            let bytes = line.as_bytes();
-            let index_ch = bytes[0] as char;
-            let worktree_ch = bytes[1] as char;
-            let raw_path = line[3..].trim();
-            let path = raw_path
-                .rsplit(" -> ")
-                .next()
-                .unwrap_or(raw_path)
-                .trim_matches('"')
-                .to_owned();
+            let index_ch = rec[0] as char;
+            let worktree_ch = rec[1] as char;
+            // For renames/copies (`R` or `C` in either column), `-z` emits `XY new_path\0old_path\0`.
+            if matches!(index_ch, 'R' | 'C') || matches!(worktree_ch, 'R' | 'C') {
+                let _old_path = records.next();
+            }
+            let path = String::from_utf8_lossy(&rec[3..]).into_owned();
             if !is_safe_workspace_rel_path(Path::new(&path)) {
                 continue;
             }
-            let staged = index_ch != ' ' && index_ch != '?';
-            let status = if index_ch == '?' && worktree_ch == '?' {
-                "untracked".to_owned()
-            } else if index_ch == 'A' || worktree_ch == 'A' {
-                "added".to_owned()
-            } else if index_ch == 'D' || worktree_ch == 'D' {
-                "deleted".to_owned()
-            } else {
-                "modified".to_owned()
+            // Unmerged / conflict states (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`).
+            let is_conflict = matches!(
+                (index_ch, worktree_ch),
+                ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+            );
+            if is_conflict {
+                files.push(GitFileEntry {
+                    path,
+                    staged: false,
+                    status: "conflicted".to_owned(),
+                });
+                continue;
+            }
+            if index_ch == '?' && worktree_ch == '?' {
+                files.push(GitFileEntry {
+                    path,
+                    staged: false,
+                    status: "untracked".to_owned(),
+                });
+                continue;
+            }
+            let map_code = |ch: char| -> &'static str {
+                match ch {
+                    'A' => "added",
+                    'D' => "deleted",
+                    'R' => "renamed",
+                    'C' => "copied",
+                    _ => "modified",
+                }
             };
-            files.push(GitFileEntry {
-                path,
-                staged,
-                status,
-            });
+            // Emit both staged and unstaged entries when a file has changes in BOTH index and worktree (`MM`, `AM`, `MD`).
+            if index_ch != ' ' {
+                files.push(GitFileEntry {
+                    path: path.clone(),
+                    staged: true,
+                    status: map_code(index_ch).to_owned(),
+                });
+            }
+            if worktree_ch != ' ' {
+                files.push(GitFileEntry {
+                    path,
+                    staged: false,
+                    status: map_code(worktree_ch).to_owned(),
+                });
+            }
         }
     }
 
@@ -118,16 +146,23 @@ pub fn git_diff_file(root: &Path, path: &str, staged: bool) -> Result<GitDiffRes
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
     let mut patch = String::from_utf8_lossy(&out.stdout).into_owned();
-    // Untracked files produce empty stdout from regular `git diff -- <path>`; synthesize a clean unified diff.
+    // Only synthesize a `/dev/null` diff when the file is genuinely untracked (NOT clean tracked!).
     if patch.trim().is_empty() && !staged && root.join(path).is_file() {
-        let untracked = Command::new("git")
-            .args(["diff", "--no-color", "--no-index", "--", "/dev/null", path])
+        let is_tracked = Command::new("git")
+            .args(["ls-files", "--error-unmatch", "--", path])
             .current_dir(root)
             .output()
-            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
-        let candidate = String::from_utf8_lossy(&untracked.stdout).into_owned();
-        if !candidate.trim().is_empty() {
-            patch = candidate;
+            .is_ok_and(|o| o.status.success());
+        if !is_tracked {
+            let untracked = Command::new("git")
+                .args(["diff", "--no-color", "--no-index", "--", "/dev/null", path])
+                .current_dir(root)
+                .output()
+                .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+            let candidate = String::from_utf8_lossy(&untracked.stdout).into_owned();
+            if !candidate.trim().is_empty() {
+                patch = candidate;
+            }
         }
     }
 

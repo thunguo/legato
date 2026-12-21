@@ -135,6 +135,9 @@ pub(crate) fn execute_cli_subprocess_with_home(
     match dialect {
         CliDialect::ClaudeCode => {
             cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
+            if req.isolation_mode == IsolationMode::ReadOnly {
+                cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
+            }
             if let Some(model) = &resolved_model
                 && !model.is_empty()
                 && model != "default"
@@ -246,6 +249,9 @@ pub(crate) fn execute_cli_subprocess_with_home(
                     } else {
                         cmd.arg("--no-session");
                     }
+                    if req.isolation_mode == IsolationMode::ReadOnly {
+                        cmd.args(["--tools", "read,grep,find,ls"]);
+                    }
                     if using_gateway {
                         let m = resolved_model
                             .as_deref()
@@ -261,6 +267,9 @@ pub(crate) fn execute_cli_subprocess_with_home(
                     cmd.args(["-p", &combined_prompt]);
                 }
                 "dsh" => {
+                    if req.isolation_mode == IsolationMode::ReadOnly {
+                        cmd.env("DSH_PERMISSION_MODE", "read-only");
+                    }
                     cmd.args(["--profile", "headless"]);
                     if let Some((flag, path)) = &scoped_file_arg {
                         cmd.arg(flag).arg(path);
@@ -274,11 +283,21 @@ pub(crate) fn execute_cli_subprocess_with_home(
         }
     }
 
-    let mut child = cmd
+    let mut wrap = process_wrap::std::CommandWrap::from(cmd);
+    #[cfg(unix)]
+    {
+        wrap.wrap(process_wrap::std::ProcessGroup::leader());
+    }
+    #[cfg(windows)]
+    {
+        wrap.wrap(process_wrap::std::JobObject);
+    }
+    wrap.wrap(process_wrap::std::KillOnDrop);
+    let mut child = wrap
         .spawn()
         .map_err(|err| RpcError::new(ErrorCode::AgentUnavailable, err.to_string()))?;
 
-    let stderr_handle = child.stderr.take().map(|stderr| {
+    let stderr_handle = child.stderr().take().map(|stderr| {
         std::thread::spawn(move || {
             let mut buf = String::new();
             let reader = BufReader::new(stderr);
@@ -295,7 +314,7 @@ pub(crate) fn execute_cli_subprocess_with_home(
     let mut tokens_in = 0i64;
     let mut tokens_out = 0i64;
 
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(stdout) = child.stdout().take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();

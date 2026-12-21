@@ -7,6 +7,7 @@ import { Icon, IconButton, Button, text, muted, row, theme as t } from "./common
 import { MetricPill } from "./surfaces";
 import { type Client, folderName, nameOf } from "./client";
 import { tr } from "./i18n/index.ts";
+import { setCodeSurfaceFocused } from "./shortcuts";
 import {
   onSetupPtyOutput,
   v2SetupPtyClose,
@@ -304,6 +305,13 @@ function ShellPtyPane(p: {
   const exited = signal<number | null>(null);
   const err = signal("");
   let termRef: TerminalRef | undefined;
+  let termFocused = false;
+  const setTermFocused = (on: boolean) => {
+    if (termFocused === on) return;
+    termFocused = on;
+    setCodeSurfaceFocused(on);
+  };
+  cleanup(() => setTermFocused(false));
   let unsub: (() => void) | undefined;
   let alive = true;
 
@@ -396,6 +404,8 @@ function ShellPtyPane(p: {
         lineHeight={18}
         cursorBlink
         accessibilityLabel={tr("交互式工作区终端", "Interactive Workspace Terminal")}
+        onFocusIn={() => setTermFocused(true)}
+        onFocusOut={() => setTermFocused(false)}
         onData={({ data }) => {
           const sid = sessionId();
           if (sid) void v2SetupPtyWrite(sid, data);

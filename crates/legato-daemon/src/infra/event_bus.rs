@@ -1,23 +1,40 @@
 use legato_db::Store;
 use legato_protocol::PushEvent;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::broadcast;
 
-/// Unified durable + ephemeral `PushEvent` publisher.
+const DURABLE_CHANNEL_CAP: usize = 2048;
+const EPHEMERAL_CHANNEL_CAP: usize = 2048;
+
+/// Unified dual-channel durable + ephemeral `PushEvent` publisher.
 ///
-/// - Durable events (all state transitions & Attention Bus events) receive a strictly monotonic,
-///   crash-safe SQLite `seq >= 1` persisted into `events` for `events.replay(since_seq)`.
-/// - Ephemeral high-frequency byte streams (`RunDelta`, `TerminalOutput`, `SetupPtyOutput`,
-///   `McpBridgeNotification`) are broadcast live with `seq = 0` without SQLite write amplification.
+/// - **Durable channel** (`durable_tx`, `seq >= 1`): receives ONLY crash-safe SQLite-persisted
+///   state transitions & Attention Bus events, so high-frequency streaming byte bursts can NEVER
+///   overflow or drop critical state updates (`AttentionChanged`, `ThreadLedgerUpdated`, etc.).
+/// - **Ephemeral channel** (`ephemeral_tx`, `seq = 0`): receives ONLY high-frequency live chunks
+///   (`RunDelta`, `TerminalOutput`, `SetupPtyOutput`, `McpBridgeNotification`, `ThinkingDelta`,
+///   `ToolOutputDelta`) with zero SQLite write amplification.
+/// - **Legacy combined channel** (`events_tx`): mirrors both for backward-compatible test harnesses
+///   while production transports & L4 workers subscribe directly to the split channels.
 #[derive(Debug, Clone)]
 pub struct EventPublisher {
     store: Store,
+    durable_tx: broadcast::Sender<(u64, PushEvent)>,
+    ephemeral_tx: broadcast::Sender<PushEvent>,
     events_tx: broadcast::Sender<(u64, PushEvent)>,
 }
 
 impl EventPublisher {
     #[must_use]
     pub fn new(store: Store, events_tx: broadcast::Sender<(u64, PushEvent)>) -> Self {
-        Self { store, events_tx }
+        let (durable_tx, _) = broadcast::channel(DURABLE_CHANNEL_CAP);
+        let (ephemeral_tx, _) = broadcast::channel(EPHEMERAL_CHANNEL_CAP);
+        Self {
+            store,
+            durable_tx,
+            ephemeral_tx,
+            events_tx,
+        }
     }
 
     #[must_use]
@@ -25,28 +42,51 @@ impl EventPublisher {
         self.store.max_event_seq().unwrap_or(0)
     }
 
+    /// Subscribe to the combined channel (preserved for backwards-compatible unit/integration tests).
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<(u64, PushEvent)> {
         self.events_tx.subscribe()
     }
 
-    /// Emit any `PushEvent`, automatically persisting durable state events and streaming
-    /// high-frequency raw output chunks ephemerally (`seq = 0`).
+    /// Subscribe EXCLUSIVELY to persisted durable events (`seq >= 1`).
+    /// Never wakes on high-frequency token or terminal byte bursts.
+    #[must_use]
+    pub fn subscribe_durable(&self) -> broadcast::Receiver<(u64, PushEvent)> {
+        self.durable_tx.subscribe()
+    }
+
+    /// Subscribe EXCLUSIVELY to high-frequency ephemeral streaming chunks (`seq = 0`).
+    #[must_use]
+    pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<PushEvent> {
+        self.ephemeral_tx.subscribe()
+    }
+
+    /// Emit any `PushEvent`, automatically persisting durable state events off Tokio worker threads
+    /// and routing high-frequency output chunks to the isolated ephemeral channel (`seq = 0`).
     pub fn emit(&self, event: PushEvent) -> u64 {
         if is_ephemeral_stream_event(&event) {
+            let _ = self.ephemeral_tx.send(event.clone());
             let _ = self.events_tx.send((0, event));
             return 0;
         }
         let (run_id, node_id, thread_id) = extract_event_scope(&event);
-        let seq = self
-            .store
-            .persist_push_event(
-                run_id.as_deref(),
-                node_id.as_deref(),
-                thread_id.as_deref(),
-                &event,
-            )
-            .unwrap_or(0);
+        let persist = || {
+            self.store
+                .persist_push_event(
+                    run_id.as_deref(),
+                    node_id.as_deref(),
+                    thread_id.as_deref(),
+                    &event,
+                )
+                .unwrap_or(0)
+        };
+        let seq = match Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(persist)
+            }
+            _ => persist(),
+        };
+        let _ = self.durable_tx.send((seq, event.clone()));
         let _ = self.events_tx.send((seq, event));
         seq
     }

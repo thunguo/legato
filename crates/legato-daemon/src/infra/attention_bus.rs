@@ -351,11 +351,12 @@ impl AttentionBus {
                     }
                 };
 
-                // Optional `allow_similar`: resolve sibling pending items of same kind in the same thread
-                // through the exact same durable outbox -> target delivery -> ACK pipeline.
+                // Optional `allow_similar`: resolve ONLY strictly matching sibling pending items
+                // (never `HumanGate`, and for `Permission`/`McpToolApproval` matched by server/tool/command verb+cwd).
                 let mut auto_resolved_ids = Vec::new();
                 if params.action == AttentionDecisionAction::AllowSimilar
                     && final_item.status == AttentionStatus::Resolved
+                    && final_item.kind != AttentionKind::HumanGate
                 {
                     let tid = final_item.thread_id.clone();
                     let kind = final_item.kind;
@@ -365,7 +366,10 @@ impl AttentionBus {
                         .run_read(move |s| s.list_pending_similar_attention(&tid, kind, &fid))
                         .await
                         .unwrap_or_default();
-                    for peer in peers {
+                    for peer in peers
+                        .into_iter()
+                        .filter(|p| same_allow_similar_scope(&final_item, p))
+                    {
                         let peer_params = AttentionResolveParams {
                             item_id: peer.id.clone(),
                             expected_version: peer.version,
@@ -439,6 +443,42 @@ impl AttentionBus {
                     idempotent_replay: false,
                     auto_resolved_ids,
                 })
+            }
+        }
+    }
+
+    /// Retry delivery for a single persisted `attention_outbox` record (used by L4 retry worker).
+    pub async fn retry_outbox_delivery(
+        &self,
+        outbox_id: &str,
+        item: &AttentionItem,
+        decision: AttentionDecision,
+        external_delivery: Option<&ExternalDeliveryFn>,
+    ) -> Result<bool, RpcError> {
+        match self.deliver_to_target(item, decision, external_delivery).await {
+            Ok(_) => {
+                let oid = outbox_id.to_owned();
+                let aid = item.id.clone();
+                let resolved = self
+                    .store
+                    .run_write(move |s| s.mark_outbox_delivered(&oid, &aid))
+                    .await
+                    .map_err(RpcError::from)?;
+                self.publisher
+                    .emit(PushEvent::AttentionChanged(resolved));
+                Ok(true)
+            }
+            Err(err_msg) => {
+                let oid = outbox_id.to_owned();
+                let aid = item.id.clone();
+                if let Ok(failed) = self
+                    .store
+                    .run_write(move |s| s.mark_outbox_failed(&oid, &aid, &err_msg))
+                    .await
+                {
+                    self.publisher.emit(PushEvent::AttentionChanged(failed));
+                }
+                Ok(false)
             }
         }
     }
@@ -581,4 +621,76 @@ impl AttentionBus {
             .emit(PushEvent::AttentionChanged(updated.clone()));
         Ok(updated)
     }
+}
+
+/// Strict similarity predicate for `AllowSimilar`:
+/// - `HumanGate` is NEVER auto-approved as similar (each gate requires explicit approval).
+/// - `McpToolApproval` requires exact matching `(server_id, tool_name)`.
+/// - `Permission` requires exact matching `(harness, tool_name, normalized_command_verb, cwd)`
+///   so approving a read-only command (e.g. `git status`) NEVER auto-approves a destructive one (`rm -rf`).
+fn same_allow_similar_scope(anchor: &AttentionItem, candidate: &AttentionItem) -> bool {
+    if anchor.kind != candidate.kind || anchor.kind == AttentionKind::HumanGate {
+        return false;
+    }
+    let Ok(a) = serde_json::from_str::<serde_json::Value>(&anchor.evidence_json) else {
+        return false;
+    };
+    let Ok(b) = serde_json::from_str::<serde_json::Value>(&candidate.evidence_json) else {
+        return false;
+    };
+    match anchor.kind {
+        AttentionKind::McpToolApproval => {
+            let a_srv = a.get("server_id").and_then(|v| v.as_str());
+            let b_srv = b.get("server_id").and_then(|v| v.as_str());
+            let a_tool = a
+                .get("raw_tool")
+                .or_else(|| a.get("tool_name"))
+                .and_then(|v| v.as_str());
+            let b_tool = b
+                .get("raw_tool")
+                .or_else(|| b.get("tool_name"))
+                .and_then(|v| v.as_str());
+            a_srv.is_some() && a_srv == b_srv && a_tool.is_some() && a_tool == b_tool
+        }
+        AttentionKind::Permission => {
+            let a_sig = permission_similarity_signature(&a);
+            let b_sig = permission_similarity_signature(&b);
+            a_sig.is_some() && a_sig == b_sig
+        }
+        _ => false,
+    }
+}
+
+fn permission_similarity_signature(
+    ev: &serde_json::Value,
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    let harness = ev.get("harness").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let tool = ev
+        .get("tool_name")
+        .or_else(|| ev.get("method"))
+        .or_else(|| ev.pointer("/toolCall/name"))
+        .or_else(|| ev.pointer("/toolCall/kind"))
+        .and_then(|v| v.as_str())?
+        .to_owned();
+    let cmd = ev
+        .get("command")
+        .or_else(|| ev.pointer("/input/command"))
+        .or_else(|| ev.pointer("/toolCall/rawInput/command"))
+        .and_then(|v| v.as_str());
+    let cmd_verb = cmd.and_then(|c| {
+        let mut tokens = c.split_whitespace();
+        let first = tokens.next()?;
+        if matches!(first, "git" | "cargo" | "npm" | "pnpm" | "yarn" | "docker" | "kubectl") {
+            let second = tokens.next().unwrap_or("");
+            Some(format!("{first} {second}").trim().to_owned())
+        } else {
+            Some(first.to_owned())
+        }
+    });
+    let cwd = ev
+        .get("cwd")
+        .or_else(|| ev.pointer("/params/cwd"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Some((harness, tool, cmd_verb, cwd))
 }

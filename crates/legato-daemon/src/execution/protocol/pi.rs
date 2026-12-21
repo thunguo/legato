@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
@@ -10,6 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::execution::harness::process_group::{
+    graceful_terminate_tokio, spawn_tokio_process_group,
+};
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
@@ -48,11 +52,26 @@ pub async fn run(
 
     cmd.args(["--mode", "rpc"]);
 
-    if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
+    let effective_session_id = if let Some(sid) =
+        req.resume_session_id.as_deref().filter(|s| !s.is_empty())
+    {
         cmd.args(["--session", sid]);
+        Some(sid.to_owned())
+    } else if perm_mode != PermissionMode::ReadOnly && !ctx.thread_id.is_empty() {
+        let sess_dir = super::thread_bridge_session_dir(&ctx.thread_id, "pi", &req.cwd);
+        if std::fs::create_dir_all(&sess_dir).is_ok() {
+            let sess_file = sess_dir.join("session.jsonl");
+            let sid = sess_file.display().to_string();
+            cmd.args(["--session", &sid]);
+            Some(sid)
+        } else {
+            cmd.arg("--no-session");
+            None
+        }
     } else {
         cmd.arg("--no-session");
-    }
+        None
+    };
 
     if prepared.using_gateway {
         let model = prepared
@@ -84,7 +103,7 @@ pub async fn run(
         cmd.arg("--no-skills");
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let mut child = spawn_tokio_process_group(cmd).map_err(|err| {
         RpcError::new(
             ErrorCode::AgentExecutionFailed,
             format!("failed to spawn pi --mode rpc: {err}"),
@@ -92,14 +111,14 @@ pub async fn run(
     })?;
 
     let mut stdin = child
-        .stdin
+        .stdin()
         .take()
         .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "pi rpc stdin unavailable"))?;
     let stdout = child
-        .stdout
+        .stdout()
         .take()
         .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "pi rpc stdout unavailable"))?;
-    let stderr = child.stderr.take();
+    let stderr = child.stderr().take();
 
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -125,6 +144,7 @@ pub async fn run(
     let mut tokens_in: u64 = 0;
     let mut tokens_out: u64 = 0;
     let mut rpc_error: Option<String> = None;
+    let mut saw_settled = false;
 
     let mut steer_idx: u64 = 0;
     loop {
@@ -157,7 +177,7 @@ pub async fn run(
             }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 let _ = send_jsonl(&mut stdin, &json!({ "id": "abort-1", "type": "abort" })).await;
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(800)).await;
                 return Err(RpcError::new(ErrorCode::AgentExecutionFailed, "pi rpc run cancelled"));
             }
         };
@@ -166,7 +186,7 @@ pub async fn run(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(err) => {
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                 return Err(RpcError::new(
                     ErrorCode::AgentExecutionFailed,
                     format!("pi rpc stdout read error: {err}"),
@@ -195,6 +215,7 @@ pub async fn run(
                         break;
                     }
                     if val.pointer("/data/disposition").and_then(Value::as_str) == Some("handled") {
+                        saw_settled = true;
                         break;
                     }
                 }
@@ -211,10 +232,13 @@ pub async fn run(
             }
             Some("message_end") => {
                 let msg = val.get("message").unwrap_or(&Value::Null);
-                if msg.get("stopReason").and_then(Value::as_str) == Some("error")
+                let stop_reason = msg.get("stopReason").and_then(Value::as_str);
+                if stop_reason == Some("error")
                     && let Some(err) = msg.get("errorMessage").and_then(Value::as_str)
                 {
                     rpc_error = Some(err.to_owned());
+                } else if stop_reason.is_some() {
+                    rpc_error = None;
                 }
                 if let Some(u) = msg.get("usage") {
                     if let Some(i) = u
@@ -305,6 +329,7 @@ pub async fn run(
                 handle_pi_extension_ui(&val, ctx, &mut stdin).await?;
             }
             Some("agent_settled") => {
+                saw_settled = true;
                 break;
             }
             _ => {}
@@ -312,18 +337,40 @@ pub async fn run(
     }
 
     drop(stdin);
-    let _ = child.wait().await;
+    let exit_status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(st)) => Some(st),
+        _ => {
+            graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+            child.try_wait().ok().flatten()
+        }
+    };
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if let Some(err) = rpc_error {
         return Err(RpcError::new(ErrorCode::AgentExecutionFailed, err));
+    }
+    if !saw_settled {
+        let failed_exit = exit_status.is_some_and(|st| !st.success());
+        if failed_exit || full_text.trim().is_empty() {
+            let detail = if !stderr_text.trim().is_empty() {
+                stderr_text.trim().to_owned()
+            } else if let Some(st) = exit_status {
+                format!(
+                    "pi rpc exited prematurely with status {}",
+                    st.code().unwrap_or(-1)
+                )
+            } else {
+                "pi rpc closed stdout prematurely without settling".to_owned()
+            };
+            return Err(RpcError::new(ErrorCode::AgentExecutionFailed, detail));
+        }
     }
 
     Ok(AdapterRunOutput {
         full_text,
         tokens_in: i64::try_from(tokens_in).unwrap_or(i64::MAX),
         tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
-        native_session_id: req.resume_session_id.clone(),
+        native_session_id: effective_session_id,
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
     })
 }

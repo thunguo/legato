@@ -129,6 +129,17 @@ impl OpenAiResponsesSseDecoder {
                 self.stopped = true;
                 out.push(CanonicalStreamEvent::MessageStop);
             }
+            "response.failed" | "error" => {
+                let message = val
+                    .pointer("/response/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.pointer("/error/message").and_then(Value::as_str))
+                    .or_else(|| val["message"].as_str())
+                    .unwrap_or("upstream OpenAI Responses stream error")
+                    .to_owned();
+                self.stopped = true;
+                out.push(CanonicalStreamEvent::Error { message });
+            }
             _ => {}
         }
         out
@@ -178,7 +189,8 @@ pub struct OpenAiResponsesSseEncoder {
     next_output_index: usize,
     active_text: Option<ActiveTextItem>,
     active_reasoning: Option<ActiveReasoningItem>,
-    active_tool: Option<ActiveToolItem>,
+    active_tools: HashMap<String, ActiveToolItem>,
+    active_tool_order: Vec<String>,
     completed_outputs: Vec<Value>,
     stop_reason: CanonicalStopReason,
     usage: CanonicalUsage,
@@ -195,11 +207,33 @@ impl OpenAiResponsesSseEncoder {
             next_output_index: 0,
             active_text: None,
             active_reasoning: None,
-            active_tool: None,
+            active_tools: HashMap::new(),
+            active_tool_order: Vec::new(),
             completed_outputs: Vec::new(),
             stop_reason: CanonicalStopReason::EndTurn,
             usage: CanonicalUsage::default(),
         }
+    }
+
+    pub fn emit_error(&mut self, message: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let payload = json!({
+            "type": "response.failed",
+            "response": {
+                "id": self.response_id,
+                "object": "response",
+                "status": "failed",
+                "model": self.model,
+                "error": {
+                    "code": "upstream_error",
+                    "message": message
+                }
+            }
+        });
+        vec![Self::emit("response.failed", payload)]
     }
 
     fn emit(event: &str, payload: Value) -> String {
@@ -228,7 +262,7 @@ impl OpenAiResponsesSseEncoder {
         ));
     }
 
-    fn close_all_active(&mut self, out: &mut Vec<String>) {
+    fn close_non_tool_active(&mut self, out: &mut Vec<String>) {
         if let Some(r) = self.active_reasoning.take() {
             let item = json!({
                 "id": r.item_id,
@@ -274,33 +308,39 @@ impl OpenAiResponsesSseEncoder {
             ));
             self.completed_outputs.push(item);
         }
-        if let Some(tc) = self.active_tool.take() {
-            out.push(Self::emit(
-                "response.function_call_arguments.done",
-                json!({
-                    "type": "response.function_call_arguments.done",
-                    "item_id": tc.item_id,
-                    "output_index": tc.output_index,
+    }
+
+    fn close_all_active(&mut self, out: &mut Vec<String>) {
+        self.close_non_tool_active(out);
+        for call_id in self.active_tool_order.drain(..) {
+            if let Some(tc) = self.active_tools.remove(&call_id) {
+                out.push(Self::emit(
+                    "response.function_call_arguments.done",
+                    json!({
+                        "type": "response.function_call_arguments.done",
+                        "item_id": tc.item_id,
+                        "output_index": tc.output_index,
+                        "arguments": tc.arguments
+                    }),
+                ));
+                let item = json!({
+                    "id": tc.item_id,
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": tc.call_id,
+                    "name": tc.name,
                     "arguments": tc.arguments
-                }),
-            ));
-            let item = json!({
-                "id": tc.item_id,
-                "type": "function_call",
-                "status": "completed",
-                "call_id": tc.call_id,
-                "name": tc.name,
-                "arguments": tc.arguments
-            });
-            out.push(Self::emit(
-                "response.output_item.done",
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": tc.output_index,
-                    "item": item
-                }),
-            ));
-            self.completed_outputs.push(item);
+                });
+                out.push(Self::emit(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": tc.output_index,
+                        "item": item
+                    }),
+                ));
+                self.completed_outputs.push(item);
+            }
         }
     }
 
@@ -428,33 +468,39 @@ impl OpenAiResponsesSseEncoder {
             }
             CanonicalStreamEvent::ToolCallStart { id, name } => {
                 self.ensure_started(&mut out);
-                self.close_all_active(&mut out);
-                let idx = self.next_output_index;
-                self.next_output_index = self.next_output_index.saturating_add(1);
-                let item_id = format!("fc_{}", Uuid::new_v4().simple());
+                self.close_non_tool_active(&mut out);
                 self.stop_reason = CanonicalStopReason::ToolUse;
-                out.push(Self::emit(
-                    "response.output_item.added",
-                    json!({
-                        "type": "response.output_item.added",
-                        "output_index": idx,
-                        "item": {
-                            "id": item_id,
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": id,
-                            "name": name,
-                            "arguments": ""
-                        }
-                    }),
-                ));
-                self.active_tool = Some(ActiveToolItem {
-                    output_index: idx,
-                    item_id,
-                    call_id: id.clone(),
-                    name: name.clone(),
-                    arguments: String::new(),
-                });
+                if !self.active_tools.contains_key(id) {
+                    let idx = self.next_output_index;
+                    self.next_output_index = self.next_output_index.saturating_add(1);
+                    let item_id = format!("fc_{}", Uuid::new_v4().simple());
+                    out.push(Self::emit(
+                        "response.output_item.added",
+                        json!({
+                            "type": "response.output_item.added",
+                            "output_index": idx,
+                            "item": {
+                                "id": item_id,
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": id,
+                                "name": name,
+                                "arguments": ""
+                            }
+                        }),
+                    ));
+                    self.active_tools.insert(
+                        id.clone(),
+                        ActiveToolItem {
+                            output_index: idx,
+                            item_id,
+                            call_id: id.clone(),
+                            name: name.clone(),
+                            arguments: String::new(),
+                        },
+                    );
+                    self.active_tool_order.push(id.clone());
+                }
             }
             CanonicalStreamEvent::ToolCallArgsDelta {
                 id,
@@ -464,15 +510,12 @@ impl OpenAiResponsesSseEncoder {
                     return out;
                 }
                 self.ensure_started(&mut out);
-                let needs_open = self
-                    .active_tool
-                    .as_ref()
-                    .is_none_or(|cur| cur.call_id != *id);
-                if needs_open {
-                    self.close_all_active(&mut out);
+                if !self.active_tools.contains_key(id) {
+                    self.close_non_tool_active(&mut out);
                     let idx = self.next_output_index;
                     self.next_output_index = self.next_output_index.saturating_add(1);
                     let item_id = format!("fc_{}", Uuid::new_v4().simple());
+                    self.stop_reason = CanonicalStopReason::ToolUse;
                     out.push(Self::emit(
                         "response.output_item.added",
                         json!({
@@ -488,15 +531,19 @@ impl OpenAiResponsesSseEncoder {
                             }
                         }),
                     ));
-                    self.active_tool = Some(ActiveToolItem {
-                        output_index: idx,
-                        item_id,
-                        call_id: id.clone(),
-                        name: "tool".to_owned(),
-                        arguments: String::new(),
-                    });
+                    self.active_tools.insert(
+                        id.clone(),
+                        ActiveToolItem {
+                            output_index: idx,
+                            item_id,
+                            call_id: id.clone(),
+                            name: "tool".to_owned(),
+                            arguments: String::new(),
+                        },
+                    );
+                    self.active_tool_order.push(id.clone());
                 }
-                if let Some(tc) = self.active_tool.as_mut() {
+                if let Some(tc) = self.active_tools.get_mut(id) {
                     tc.arguments.push_str(arguments_delta);
                     out.push(Self::emit(
                         "response.function_call_arguments.delta",
@@ -522,6 +569,9 @@ impl OpenAiResponsesSseEncoder {
                         self.usage.output_tokens = u.output_tokens;
                     }
                 }
+            }
+            CanonicalStreamEvent::Error { message } => {
+                out.extend(self.emit_error(message));
             }
             CanonicalStreamEvent::MessageStop => {
                 out.extend(self.finish());

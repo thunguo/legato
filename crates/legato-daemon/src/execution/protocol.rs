@@ -31,7 +31,7 @@ pub struct ScopedBridgeDirGuard(pub PathBuf);
 
 impl Drop for ScopedBridgeDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = crate::infra::sandbox::safe_remove_temp_dir(&self.0);
     }
 }
 
@@ -62,14 +62,60 @@ pub fn effective_permission_mode(
     }
 }
 
-/// Build zero-pollution process-scoped environment and temporary config directories for
+/// Return a persistent, thread-scoped, zero-global-pollution directory for Gateway-mode CLI
+/// session state so Turn 2 `--resume` / `thread/resume` / `session/load` genuinely finds Turn 1's
+/// session without ever touching `~/.claude`, `~/.codex`, `~/.gemini`, or `~/.pi`.
+pub(super) fn thread_bridge_session_dir(thread_id: &str, agent_id: &str, cwd: &Path) -> PathBuf {
+    let safe_tid: String = thread_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let tid_seg = if safe_tid.is_empty() {
+        "default".to_owned()
+    } else {
+        safe_tid
+    };
+    let in_temp = std::env::temp_dir()
+        .canonicalize()
+        .ok()
+        .zip(cwd.canonicalize().ok())
+        .is_some_and(|(tmp, c)| c.starts_with(&tmp));
+    let base = if in_temp {
+        std::env::temp_dir().join("legato-bridge-sessions")
+    } else {
+        legato_client::default_home_dir().join("bridge_sessions")
+    };
+    base.join(tid_seg).join(agent_id)
+}
+
+/// Build zero-pollution process-scoped environment and config directories for
 /// bidirectional protocol bridges (`claude`, `codex`, `agy`, `kimi`, `opencode`, `dsh`, `pi`).
+#[allow(dead_code)]
 pub fn prepare_bridge_env(
     dialect: CliDialect,
     gateway: Option<&GatewayRuntime>,
     req: &AdapterRunRequest,
     permission_mode: PermissionMode,
     user_home_override: Option<&Path>,
+) -> PreparedBridgeEnv {
+    prepare_bridge_env_scoped(
+        dialect,
+        gateway,
+        req,
+        permission_mode,
+        user_home_override,
+        req.attention_ctx.as_ref().map(|c| c.thread_id.as_str()),
+    )
+}
+
+fn prepare_bridge_env_scoped(
+    dialect: CliDialect,
+    gateway: Option<&GatewayRuntime>,
+    req: &AdapterRunRequest,
+    permission_mode: PermissionMode,
+    user_home_override: Option<&Path>,
+    thread_id: Option<&str>,
 ) -> PreparedBridgeEnv {
     let mut env = Vec::new();
     let mut prefix_args = Vec::new();
@@ -124,11 +170,23 @@ pub fn prepare_bridge_env(
             prefix_args.extend(inj.prefix_args);
 
             // Live-verified bridge overrides (never mutating any global CLI config dir!):
+            // When `thread_id` is available and not overridden by a fake test home, persist
+            // gateway-bound config dirs per `(thread_id, agent_id)` under Legato's private
+            // `bridge_sessions/` so Turn 2 `--resume` / `thread/resume` / `session/load` works!
+            let persistent_dir = |agent: &str| -> Option<PathBuf> {
+                if user_home_override.is_some() {
+                    return None;
+                }
+                let tid = thread_id.filter(|s| !s.is_empty())?;
+                Some(thread_bridge_session_dir(tid, agent, &req.cwd))
+            };
             match req.agent_id.as_str() {
                 "claude" => {
-                    // Isolate Claude config/session directory during gateway-bound fresh runs so
-                    // `~/.claude` is never touched or polluted by Legato gateway runs.
-                    if req.resume_session_id.is_none() {
+                    if let Some(dir) = persistent_dir("claude") {
+                        if std::fs::create_dir_all(&dir).is_ok() {
+                            env.push(("CLAUDE_CONFIG_DIR".to_owned(), dir.display().to_string()));
+                        }
+                    } else if req.resume_session_id.is_none() {
                         let tmp_cfg = std::env::temp_dir()
                             .join(format!("legato-claude-cfg-{}", Uuid::new_v4().simple()));
                         if std::fs::create_dir_all(&tmp_cfg).is_ok() {
@@ -141,8 +199,11 @@ pub fn prepare_bridge_env(
                     }
                 }
                 "codex" => {
-                    // Isolate CODEX_HOME during gateway-bound fresh runs so `~/.codex` is never touched.
-                    if req.resume_session_id.is_none() {
+                    if let Some(dir) = persistent_dir("codex") {
+                        if std::fs::create_dir_all(&dir).is_ok() {
+                            env.push(("CODEX_HOME".to_owned(), dir.display().to_string()));
+                        }
+                    } else if req.resume_session_id.is_none() {
                         let tmp_home = std::env::temp_dir()
                             .join(format!("legato-codex-home-{}", Uuid::new_v4().simple()));
                         if std::fs::create_dir_all(&tmp_home).is_ok() {
@@ -342,6 +403,26 @@ pub fn apply_bridge_env(cmd: &mut tokio::process::Command, prepared: &PreparedBr
     for (k, v) in &prepared.env {
         cmd.env(k, v);
     }
+    // Always enforce loopback NO_PROXY LAST so nothing can overwrite localhost bypass in gateway mode.
+    if prepared.using_gateway {
+        let existing = std::env::var("NO_PROXY")
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        let mut parts: Vec<String> = existing
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            if !parts.iter().any(|p| p.eq_ignore_ascii_case(host)) {
+                parts.push(host.to_owned());
+            }
+        }
+        let merged = parts.join(",");
+        cmd.env("NO_PROXY", &merged);
+        cmd.env("no_proxy", &merged);
+    }
 }
 
 /// Unified helper used by all 4 protocol bridges to raise a blocking Attention Bus item,
@@ -530,7 +611,14 @@ pub async fn run_bidirectional(
     user_home_override: Option<&Path>,
 ) -> Result<AdapterRunOutput, RpcError> {
     let perm_mode = effective_permission_mode(req.isolation_mode, ctx.permission_mode);
-    let prepared = prepare_bridge_env(dialect, gateway, req, perm_mode, user_home_override);
+    let prepared = prepare_bridge_env_scoped(
+        dialect,
+        gateway,
+        req,
+        perm_mode,
+        user_home_override,
+        Some(&ctx.thread_id),
+    );
     match req.agent_id.as_str() {
         "claude" => claude::run(binary_path, req, ctx, &prepared, perm_mode, chunks).await,
         "codex" => codex::run(binary_path, req, ctx, &prepared, perm_mode, chunks).await,

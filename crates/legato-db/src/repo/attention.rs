@@ -135,7 +135,7 @@ impl Store {
         self.with_read(|conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM attention_items
-                 WHERE blocking = 1 AND status IN ('pending', 'needs_redo')",
+                 WHERE blocking = 1 AND status IN ('pending', 'needs_redo', 'asking')",
                 [],
                 |row| row.get(0),
             )?;

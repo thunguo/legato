@@ -137,6 +137,52 @@ impl AttentionService {
         Ok(result)
     }
 
+    /// Retry pending/failed `attention_outbox` records (called periodically by L4 cooperative worker).
+    /// Items whose target is already terminal (`resolved`/`expired`) or that exceeded max attempts
+    /// are settled cleanly so no outbox row loops forever.
+    pub async fn retry_pending_outbox(self: &Arc<Self>) -> usize {
+        const MAX_OUTBOX_ATTEMPTS: i64 = 5;
+        let entries = match self.store.run_read(|s| s.list_pending_outbox()).await {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        let mut retried = 0usize;
+        for entry in entries {
+            if entry.attempts >= MAX_OUTBOX_ATTEMPTS {
+                continue;
+            }
+            let iid = entry.item_id.clone();
+            let Ok(item) = self.store.run_read(move |s| s.get_attention_item(&iid)).await else {
+                continue;
+            };
+            if matches!(item.status, AttentionStatus::Resolved | AttentionStatus::Expired) {
+                let oid = entry.id.clone();
+                let item_id = item.id.clone();
+                let _ = self
+                    .store
+                    .run_write(move |s| s.mark_outbox_delivered(&oid, &item_id))
+                    .await;
+                continue;
+            }
+            let Ok(decision) = serde_json::from_str::<AttentionDecision>(&entry.payload_json) else {
+                continue;
+            };
+            let svc = Arc::clone(self);
+            let external: ExternalDeliveryFn = Box::new(move |it, dec| {
+                let s = Arc::clone(&svc);
+                Box::pin(async move { s.deliver_external(it, dec).await })
+            });
+            if let Ok(true) = self
+                .bus
+                .retry_outbox_delivery(&entry.id, &item, decision, Some(&external))
+                .await
+            {
+                retried += 1;
+            }
+        }
+        retried
+    }
+
     async fn deliver_external(
         &self,
         item: AttentionItem,

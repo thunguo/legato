@@ -35,6 +35,19 @@ impl OpenAiChatSseDecoder {
         let Ok(val) = serde_json::from_str::<Value>(data) else {
             return Vec::new();
         };
+        if frame.event.as_deref() == Some("error")
+            || val.get("error").is_some_and(|e| !e.is_null())
+        {
+            let message = val
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| val["error"].as_str())
+                .or_else(|| val["message"].as_str())
+                .unwrap_or("upstream OpenAI Chat stream error")
+                .to_owned();
+            self.stopped = true;
+            return vec![CanonicalStreamEvent::Error { message }];
+        }
         let mut out = Vec::new();
 
         if !self.started {
@@ -184,6 +197,20 @@ impl OpenAiChatSseEncoder {
         format_sse(None, &payload.to_string())
     }
 
+    pub fn emit_error(&mut self, message: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let payload = json!({
+            "error": {
+                "message": message,
+                "type": "upstream_error"
+            }
+        });
+        vec![format_sse(Some("error"), &payload.to_string())]
+    }
+
     pub fn push_event(&mut self, ev: &CanonicalStreamEvent) -> Vec<String> {
         if self.finished {
             return Vec::new();
@@ -262,6 +289,9 @@ impl OpenAiChatSseEncoder {
                         self.usage.output_tokens = u.output_tokens;
                     }
                 }
+            }
+            CanonicalStreamEvent::Error { message } => {
+                out.extend(self.emit_error(message));
             }
             CanonicalStreamEvent::MessageStop => {
                 out.extend(self.finish());

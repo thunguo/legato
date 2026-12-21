@@ -303,6 +303,6 @@ pub(crate) struct ScopedDirGuard(pub(crate) PathBuf);
 
 impl Drop for ScopedDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = crate::infra::sandbox::safe_remove_temp_dir(&self.0);
     }
 }

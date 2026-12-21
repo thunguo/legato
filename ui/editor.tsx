@@ -5,6 +5,7 @@ import {commandMenu,Selector,projectOptions} from "./navigationMenu";
 import { View, Text, Scroll, signal, computed, untracked, effect, cleanup } from "nsh";
 import { Editor, type EditorDiagnostic, type EditorSelection, type EditorRef, type EditorCompletionItem } from "nsh/base";
 import {type Client,type SourceFile,request,folderName,nameOf} from "./client";
+import { setCodeSurfaceFocused } from "./shortcuts";
 import {tr} from "./i18n/index.ts";
 import {onV2Push} from "./v2Bridge";
 import { Button, IconButton, Icon, row, theme as t, text, muted } from "./common";
@@ -151,7 +152,13 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
   const head=commandMenu("editor-head"),foot=commandMenu("editor-tools",true);
   const HeadMenu=head.Layer,FootMenu=foot.Layer;
   const args=()=>({session:c.sid(),cwd:c.cwd(),root:f().root,path:f().path,_space:c.desk().id});
-  let editor:EditorRef|undefined,closed=false,reading=false;
+  let editor:EditorRef|undefined,closed=false,reading=false,editorFocused=false;
+  const setFocused=(on:boolean)=>{
+    if(editorFocused===on)return;
+    editorFocused=on;
+    setCodeSurfaceFocused(on);
+  };
+  cleanup(()=>{closed=true;setFocused(false)});
   const selection=signal<EditorSelection>({head:at(0),anchor:at(0)});
   const finding=signal(false),query=signal(""),replacement=signal(""),count=signal(0);
   const external=signal<string|null>(null),problem=signal("");
@@ -259,7 +266,7 @@ function BufferView(p:Props&{file:SourceFile;put:(f:SourceFile)=>void}){
       onLineNumberPress={e=>goto(e.line+1)}
       onCompletionRequest={e=>editor?.presentCompletions(e.id,suggestions(f(),e.query))}
       onSelectionChange={e=>{if(e.selections[0]){selection.set(e.selections[0]);c.editorPositions.set(key,e.selections[0].head)}}}
-      style={{flex:1}} onFocus={()=>void verify()} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,issue:undefined,line:undefined})}}/>
+      style={{flex:1}} onFocus={()=>{setFocused(true);void verify()}} onBlur={()=>setFocused(false)} onChange={e=>{if(!closed&&f().value!==e.value)p.put({...f(),value:e.value,issue:undefined,line:undefined})}}/>
     <If when={report().length}><ActionButton variant="ghost" size="sm" onPress={()=>foot.choose(report().map(i=>"L"+(i.range.start.line+1)+" · "+i.message),i=>{const entry=report()[i];if(entry)goto(entry.range.start.line+1)})}
       style={[actionLayout.row, {...row,padding:9,gap:6}]}>
       <Icon name="circle_alert" color={t().warning} size={13}/><Text style={{...muted(12),flex:1,numberOfLines:1}}>{report().length} 项 · {report()[0]?.message}</Text>

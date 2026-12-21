@@ -666,6 +666,7 @@ impl RunEngine {
                     verify_command: verify_command.clone(),
                     dag_def: None,
                     cancel_rx: cancel_rx.clone(),
+                    seed_diff_bytes: None,
                 };
                 handles.push(tokio::spawn(async move {
                     let slot_id = format!("{}_{}", run_c.id, node.node_key);

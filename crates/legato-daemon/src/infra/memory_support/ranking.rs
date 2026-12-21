@@ -230,7 +230,8 @@ pub fn extract_mentioned_paths(prompt: &str) -> Vec<String> {
     paths
 }
 
-/// Simple deterministic glob matcher supporting `**`, `*`, and prefix directory scopes.
+/// Segment-aware deterministic glob matcher supporting `**` (zero or more directory segments),
+/// `*` (within a segment), `?` (single char within a segment), and directory prefix scopes.
 #[must_use]
 pub fn glob_matches_path(glob: &str, path: &str) -> bool {
     let g = glob.trim().trim_start_matches("./");
@@ -241,18 +242,54 @@ pub fn glob_matches_path(glob: &str, path: &str) -> bool {
     if g == "**" || g == "*" || g == p {
         return true;
     }
-    if let Some(prefix) = g.strip_suffix("/**") {
-        return p == prefix || p.starts_with(&format!("{prefix}/"));
+    if !g.contains('*') && !g.contains('?') {
+        return p == g || p.starts_with(&format!("{g}/"));
     }
-    if let Some(prefix) = g.strip_suffix("/*") {
-        return p
-            .strip_prefix(&format!("{prefix}/"))
-            .is_some_and(|rest| !rest.contains('/'));
+    let g_segs: Vec<&str> = g.split('/').filter(|s| !s.is_empty()).collect();
+    let p_segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+    match_glob_segments(&g_segs, &p_segs)
+}
+
+fn match_glob_segments(g: &[&str], p: &[&str]) -> bool {
+    let mut dp = vec![vec![false; p.len() + 1]; g.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=g.len() {
+        if g[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
     }
-    if let Some((pre, suf)) = g.split_once('*') {
-        return p.starts_with(pre) && p.ends_with(suf) && p.len() >= pre.len() + suf.len();
+    for i in 1..=g.len() {
+        for j in 1..=p.len() {
+            if g[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if dp[i - 1][j - 1] && match_segment_wildcard(g[i - 1], p[j - 1]) {
+                dp[i][j] = true;
+            }
+        }
     }
-    p.starts_with(g)
+    dp[g.len()][p.len()]
+}
+
+fn match_segment_wildcard(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; txt.len() + 1]; pat.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=pat.len() {
+        if pat[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=pat.len() {
+        for j in 1..=txt.len() {
+            dp[i][j] = match pat[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => dp[i - 1][j - 1] && c == txt[j - 1],
+            };
+        }
+    }
+    dp[pat.len()][txt.len()]
 }
 
 fn compute_path_glob_boost(mentioned_paths: &[String], path_globs: &[String]) -> f64 {
@@ -277,7 +314,21 @@ mod tests {
         MemoryState, MemoryStorage, MemoryUpsertParams, WorkspaceMode,
     };
 
-    use super::{estimate_memory_tokens, rank_active_memories_for_prompt};
+    use super::{estimate_memory_tokens, glob_matches_path, rank_active_memories_for_prompt};
+
+    #[test]
+    fn glob_matches_recursive_extensions_and_multi_wildcards() {
+        assert!(glob_matches_path("**/*.rs", "lib.rs"));
+        assert!(glob_matches_path("**/*.rs", "crates/legato-daemon/src/lib.rs"));
+        assert!(!glob_matches_path("**/*.rs", "ui/chat.tsx"));
+        assert!(glob_matches_path("src/**/*.ts", "src/a/b/c.ts"));
+        assert!(glob_matches_path("src/**/*.ts", "src/index.ts"));
+        assert!(glob_matches_path("crates/*/src/*.rs", "crates/foo/src/bar.rs"));
+        assert!(!glob_matches_path("crates/*/src/*.rs", "crates/foo/src/sub/bar.rs"));
+        assert!(glob_matches_path("docs/**", "docs/design/components.md"));
+        assert!(glob_matches_path("src/*", "src/app.ts"));
+        assert!(!glob_matches_path("src/*", "src/nested/app.ts"));
+    }
 
     #[test]
     fn ranks_bilingual_memories_respecting_budget_and_suggested_filter() -> DbResult<()> {

@@ -25,6 +25,7 @@ use crate::execution::diff_hunks::{
     extract_file_diff_section, filter_unified_diff_by_hunks, parse_unified_diff,
 };
 use crate::execution::engine::RunEngine;
+use crate::execution::engine::detect_fastest_verify_command;
 use crate::execution::isolation::{
     apply_patch_elastic, cleanup_worktree_path, verify_diff_in_staging_worktree,
 };
@@ -448,13 +449,13 @@ impl RunService {
                         .as_deref()
                         .is_some_and(|s| s.starts_with("verify:"))
                 {
-                    let verify_cmd = params
+                    let verify_cmd_override = params
                         .instructions
                         .as_deref()
                         .and_then(|s| s.strip_prefix("verify:"))
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                        .filter(|s| !s.is_empty());
+                    let verify_cmd = detect_fastest_verify_command(&ws_root, verify_cmd_override);
                     let home = self.run_engine.home_dir().to_path_buf();
                     let ws_c = ws_root.clone();
                     let slot_id = format!("mix_verify_{}", fused.id);
@@ -583,13 +584,13 @@ impl RunService {
                 self.publisher.emit(PushEvent::PatchUpdated(fused.clone()));
 
                 // Always stage-verify surgical hunk mix in an isolated worktree before touching main workspace!
-                let verify_cmd = params
+                let verify_cmd_override = params
                     .instructions
                     .as_deref()
                     .and_then(|s| s.strip_prefix("verify:"))
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                    .filter(|s| !s.is_empty());
+                let verify_cmd = detect_fastest_verify_command(&ws_root, verify_cmd_override);
                 let mut verify_log = None;
                 if params.verify_before_apply.unwrap_or(true) {
                     let home = self.run_engine.home_dir().to_path_buf();
@@ -736,10 +737,18 @@ impl RunService {
         for lease in leases {
             let repo_root = PathBuf::from(&lease.repo_root);
             let wt_path = PathBuf::from(&lease.worktree_path);
-            let _ = tokio::task::spawn_blocking(move || {
-                cleanup_worktree_path(&repo_root, &wt_path);
-            })
-            .await;
+            let is_main_checkout = wt_path == repo_root
+                || wt_path
+                    .canonicalize()
+                    .ok()
+                    .zip(repo_root.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b);
+            if !is_main_checkout {
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_worktree_path(&repo_root, &wt_path);
+                })
+                .await;
+            }
             let next_status = if adopted_node_id.is_some()
                 && lease.node_id.as_deref() == adopted_node_id
             {

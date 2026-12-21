@@ -516,14 +516,18 @@ export function MemorySuggestionBar(p: {
 }) {
   const { c } = p;
   const busy = signal(false);
-  const conflict = computed(() =>
-    findConflictingMemory(
+  const conflict = computed(() => {
+    if (p.item.supersedes_memory_id) {
+      const exact = p.activeItems.find((m) => m.id === p.item.supersedes_memory_id);
+      if (exact) return exact;
+    }
+    return findConflictingMemory(
       p.item.content_md,
       p.activeItems,
       p.item.scope,
       p.item.workspace_id,
-    ),
-  );
+    );
+  });
 
   const originText = computed(() => {
     const kindLabel =
@@ -546,16 +550,19 @@ export function MemorySuggestionBar(p: {
             v2ActiveWorkspaceId() ??
             undefined
           : undefined;
+      const replaceId = accept
+        ? (p.item.supersedes_memory_id ?? conflict()?.id ?? undefined)
+        : undefined;
       await v2MemoryResolveSuggestion({
         id: p.item.id,
         accept,
         scope: targetScope,
         workspace_id: ws,
-        replace_memory_id: accept && conflict() ? conflict()!.id : undefined,
+        replace_memory_id: replaceId,
       });
       if (accept) {
         c.notifyMemorySaved(
-          conflict()
+          replaceId
             ? tr("已替换原有条目并生效", "Replaced conflicting item")
             : targetScope === "personal"
               ? tr("已存为个人记忆", "Saved to Personal")

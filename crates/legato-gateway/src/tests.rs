@@ -489,3 +489,242 @@ async fn pre_first_byte_failover_recovers_invisibly_from_429_and_cools_down_prim
     p_task.abort();
     b_task.abort();
 }
+
+#[tokio::test]
+async fn parallel_interleaved_tool_calls_preserve_names_across_anthropic_and_responses() {
+    use crate::codecs::{StreamEncoder, decode_request, encode_request};
+    use crate::ir::{
+        CanonicalContentPart, CanonicalMessage, CanonicalRequest, CanonicalRole,
+        CanonicalStreamEvent, CanonicalTool, WireProtocol,
+    };
+
+    // 1. Anthropic encoder preserves real tool names for interleaved parallel tool calls!
+    let mut anth = StreamEncoder::new(WireProtocol::Anthropic, "claude-sonnet-4-6".to_owned());
+    let mut chunks = Vec::new();
+    for ev in [
+        CanonicalStreamEvent::ToolCallStart {
+            id: "call_a".to_owned(),
+            name: "read_file".to_owned(),
+        },
+        CanonicalStreamEvent::ToolCallStart {
+            id: "call_b".to_owned(),
+            name: "grep_search".to_owned(),
+        },
+        CanonicalStreamEvent::ToolCallArgsDelta {
+            id: "call_a".to_owned(),
+            arguments_delta: "{\"path\":\"a.rs\"}".to_owned(),
+        },
+        CanonicalStreamEvent::ToolCallArgsDelta {
+            id: "call_b".to_owned(),
+            arguments_delta: "{\"q\":\"needle\"}".to_owned(),
+        },
+        CanonicalStreamEvent::MessageStop,
+    ] {
+        chunks.extend(anth.push_event(&ev));
+    }
+    let anth_sse = chunks.concat();
+    assert!(anth_sse.contains("\"name\":\"read_file\""));
+    assert!(anth_sse.contains("\"name\":\"grep_search\""));
+    assert!(!anth_sse.contains("\"name\":\"tool\""));
+
+    // 2. OpenAI Responses encoder preserves both parallel tool calls without clobbering names!
+    let mut resp = StreamEncoder::new(WireProtocol::OpenAiResponses, "gpt-5.4".to_owned());
+    let mut r_chunks = Vec::new();
+    for ev in [
+        CanonicalStreamEvent::ToolCallStart {
+            id: "call_a".to_owned(),
+            name: "read_file".to_owned(),
+        },
+        CanonicalStreamEvent::ToolCallStart {
+            id: "call_b".to_owned(),
+            name: "grep_search".to_owned(),
+        },
+        CanonicalStreamEvent::ToolCallArgsDelta {
+            id: "call_a".to_owned(),
+            arguments_delta: "{\"path\":\"a.rs\"}".to_owned(),
+        },
+        CanonicalStreamEvent::ToolCallArgsDelta {
+            id: "call_b".to_owned(),
+            arguments_delta: "{\"q\":\"needle\"}".to_owned(),
+        },
+        CanonicalStreamEvent::MessageStop,
+    ] {
+        r_chunks.extend(resp.push_event(&ev));
+    }
+    let resp_sse = r_chunks.concat();
+    assert!(resp_sse.contains("\"name\":\"read_file\""));
+    assert!(resp_sse.contains("\"name\":\"grep_search\""));
+    assert!(!resp_sse.contains("\"name\":\"tool\""));
+
+    // 3. Gemini bidirectional tool_call_id <-> functionResponse.name, thoughtSignature, and schema sanitization!
+    let req = CanonicalRequest {
+        model: "gemini-2.5-pro".to_owned(),
+        system: vec![],
+        messages: vec![
+            CanonicalMessage {
+                role: CanonicalRole::Assistant,
+                parts: vec![
+                    CanonicalContentPart::Thinking {
+                        text: "Plan".to_owned(),
+                        signature: Some("sig_xyz_123".to_owned()),
+                    },
+                    CanonicalContentPart::ToolCall {
+                        id: "call_real_42".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments_json: "{\"path\":\"Cargo.toml\"}".to_owned(),
+                    },
+                ],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::Tool,
+                parts: vec![CanonicalContentPart::ToolResult {
+                    tool_call_id: "call_real_42".to_owned(),
+                    content: "ok".to_owned(),
+                    is_error: false,
+                }],
+            },
+        ],
+        tools: vec![CanonicalTool {
+            name: "read_file".to_owned(),
+            description: Some("Read file".to_owned()),
+            input_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "title": {"type": ["string", "null"], "default": "hi"}
+                }
+            }),
+        }],
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        stop_sequences: vec![],
+        stream: false,
+        reasoning_effort: None,
+    };
+    let encoded = encode_request(WireProtocol::Gemini, &req);
+    assert_eq!(
+        encoded
+            .pointer("/contents/0/parts/0/thoughtSignature")
+            .and_then(Value::as_str),
+        Some("sig_xyz_123")
+    );
+    assert_eq!(
+        encoded
+            .pointer("/contents/1/parts/0/functionResponse/name")
+            .and_then(Value::as_str),
+        Some("read_file")
+    );
+    let params = encoded
+        .pointer("/tools/0/functionDeclarations/0/parameters")
+        .expect("params");
+    assert!(params.get("$schema").is_none());
+    assert!(params.get("additionalProperties").is_none());
+    // Property literally named "title" inside `properties` MUST survive!
+    assert_eq!(
+        params.pointer("/properties/title/type").and_then(Value::as_str),
+        Some("string")
+    );
+    assert_eq!(
+        params
+            .pointer("/properties/title/nullable")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(params.pointer("/properties/title/default").is_none());
+
+    // Round-trip decode restores matching tool_call_id between functionCall and functionResponse!
+    let decoded = decode_request(WireProtocol::Gemini, &encoded).expect("decode gemini");
+    let call_id = match &decoded.messages[0].parts[1] {
+        CanonicalContentPart::ToolCall { id, .. } => Some(id.as_str()),
+        _ => None,
+    };
+    let result_id = match &decoded.messages[1].parts[0] {
+        CanonicalContentPart::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+        _ => None,
+    };
+    assert!(call_id.is_some());
+    assert_eq!(call_id, result_id);
+}
+
+#[tokio::test]
+async fn upstream_sse_error_propagates_without_forging_message_stop() {
+    let (upstream_url, mock_task) = spawn_mock_upstream(|_req| {
+        Box::pin(async move {
+            let sse = [
+                format_sse(
+                    None,
+                    &json!({
+                        "id": "chatcmpl_err",
+                        "model": "deepseek-chat",
+                        "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": Value::Null}]
+                    })
+                    .to_string(),
+                ),
+                format_sse(
+                    Some("error"),
+                    &json!({"error": {"message": "upstream overloaded mid-stream"}}).to_string(),
+                ),
+            ]
+            .concat();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(sse)))
+                .expect("resp")
+        })
+    })
+    .await;
+
+    let dir = tempdir().expect("tmp");
+    let vault = Arc::new(ProviderVault::open(dir.path()).expect("vault"));
+    vault
+        .upsert_provider(
+            ProviderRecord {
+                id: "errp".to_owned(),
+                name: "ErrProvider".to_owned(),
+                preset_id: None,
+                protocol: WireProtocol::OpenAiChat,
+                base_url: format!("{upstream_url}/v1"),
+                enabled: true,
+                models: vec!["deepseek-chat".to_owned()],
+                default_model: Some("deepseek-chat".to_owned()),
+                extra_headers: HashMap::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            Some("sk-err-123456".to_owned()),
+        )
+        .expect("upsert");
+
+    let gw = start_gateway(Arc::clone(&vault)).await.expect("gw");
+    let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let payload = json!({
+        "model": "errp/deepseek-chat",
+        "max_tokens": 128,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{}/v1/messages", gw.runtime.base_url()))
+        .header("content-type", "application/json")
+        .header("x-api-key", &gw.runtime.token)
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&payload).expect("json"),
+        )))
+        .expect("req");
+    let resp = client.request(req).await.expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw_sse =
+        String::from_utf8_lossy(&resp.into_body().collect().await.expect("body").to_bytes())
+            .into_owned();
+    assert!(raw_sse.contains("event: error"));
+    assert!(raw_sse.contains("upstream overloaded mid-stream"));
+    assert!(!raw_sse.contains("event: message_stop"));
+
+    gw.shutdown().await;
+    mock_task.abort();
+}

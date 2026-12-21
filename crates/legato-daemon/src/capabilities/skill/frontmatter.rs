@@ -337,7 +337,7 @@ pub fn read_skill_text_file(root: &Path, relative_path: &str) -> Result<String, 
 pub fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
     if dst.exists() {
         set_tree_writable(dst);
-        fs::remove_dir_all(dst)?;
+        crate::infra::sandbox::safe_remove_managed_skill_dir(dst)?;
     }
     fs::create_dir_all(dst)?;
     let mut entries = Vec::new();
@@ -524,6 +524,16 @@ fn collect_skill_files(
     dir: &Path,
     out: &mut Vec<(String, PathBuf)>,
 ) -> std::io::Result<()> {
+    let canon_root = root.canonicalize()?;
+    collect_skill_files_inner(root, &canon_root, dir, out)
+}
+
+fn collect_skill_files_inner(
+    root: &Path,
+    canon_root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
     let rd = fs::read_dir(dir)?;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -534,10 +544,40 @@ fn collect_skill_files(
             continue;
         }
         let path = entry.path();
-        let meta = fs::metadata(&path)?;
-        if meta.is_dir() {
-            collect_skill_files(root, &path, out)?;
-        } else if meta.is_file() {
+        // Inspect symlink metadata first to block symlink traversal / secret exfiltration
+        // (e.g. a skill directory symlinking `~/.ssh/id_rsa` or `~/.legato-v2/vault.key`).
+        let sym_meta = fs::symlink_metadata(&path)?;
+        if sym_meta.file_type().is_symlink() {
+            let Ok(resolved) = path.canonicalize() else {
+                continue;
+            };
+            if !resolved.starts_with(canon_root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "skill symlink '{}' escapes skill root '{}'",
+                        path.display(),
+                        canon_root.display()
+                    ),
+                ));
+            }
+            // Reject cyclic or escaping directory symlinks; allow safe intra-root file symlinks.
+            if resolved.is_dir() {
+                continue;
+            }
+            if resolved.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, resolved));
+            }
+            continue;
+        }
+        if sym_meta.is_dir() {
+            collect_skill_files_inner(root, canon_root, &path, out)?;
+        } else if sym_meta.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)

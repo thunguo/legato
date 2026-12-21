@@ -44,6 +44,18 @@ const customOverrides = signal<ShortcutOverrides>({});
  */
 export const recordingShortcut = signal<string | null>(null);
 
+/**
+ * Tracks whether an embedded `<Terminal>` or `<Editor>` currently holds keyboard focus so
+ * `ui/navigation.tsx` avoids intercepting editor/terminal keys via `overFocused: true`.
+ */
+const codeSurfaceFocusDepth = signal(0);
+export function codeSurfaceFocused(): boolean {
+  return codeSurfaceFocusDepth() > 0;
+}
+export function setCodeSurfaceFocused(focused: boolean): void {
+  codeSurfaceFocusDepth.update((n) => (focused ? n + 1 : Math.max(0, n - 1)));
+}
+
 void Storage.getItem(SHORTCUTS_STORAGE_KEY)
   .then((raw) => {
     const parsed = parseStoredOverrides(raw);

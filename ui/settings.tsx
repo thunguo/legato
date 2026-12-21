@@ -678,22 +678,37 @@ function Shortcuts(){
  const notice=signal<{id:string;text:string}|null>(null);
  const conflict=signal<{id:string;binding:string;other:ShortcutEntry}|null>(null);
  let recorderRef:ViewRef|undefined;
+ let blurTimer:ReturnType<typeof setTimeout>|undefined;
 
  cleanup(()=>{
+  if(blurTimer)clearTimeout(blurTimer);
   if(recordingShortcut())recordingShortcut.set(null);
  });
 
  function stopRecording(){
+  if(blurTimer){clearTimeout(blurTimer);blurTimer=undefined;}
   recordingShortcut.set(null);
   notice.set(null);
   conflict.set(null);
  }
 
  function startRecording(id:string){
+  if(blurTimer){clearTimeout(blurTimer);blurTimer=undefined;}
   notice.set(null);
   conflict.set(null);
   recordingShortcut.set(id);
   requestAnimationFrame(()=>recorderRef?.focus());
+ }
+
+ function handleRecorderBlur(id:string){
+  if(blurTimer)clearTimeout(blurTimer);
+  // Allow inline conflict Replace/Cancel or Clear/Cancel clicks to fire before cancelling.
+  blurTimer=setTimeout(()=>{
+   blurTimer=undefined;
+   if(recordingShortcut()===id&&!conflict()){
+    stopRecording();
+   }
+  },140);
  }
 
  function clearBinding(id:string){
@@ -823,6 +838,7 @@ function Shortcuts(){
             testID={"shortcut-recorder-"+item().id}
             accessibilityLabel={tr(`正在录制「${item().zh}」快捷键`,`Recording shortcut for ${item().en}`)}
             onKeyDown={e=>handleRecordKey(item(),e)}
+            onBlur={()=>handleRecorderBlur(item().id)}
             style={{
              ...row,
              height:28,

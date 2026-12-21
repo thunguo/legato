@@ -336,6 +336,66 @@ impl ResilienceTracker {
             .collect()
     }
 
+    /// Strict fail-fast candidate ordering for live request dispatch:
+    /// excludes candidates with an actively open host circuit (`CircuitOpen`) or an active
+    /// `AuthFailed` cooldown so dead hosts and revoked API keys fail immediately instead of
+    /// hanging for up to `UPSTREAM_FIRST_BYTE_TIMEOUT`.
+    #[must_use]
+    pub fn order_eligible_candidates(
+        &self,
+        candidates: &[(String, String)],
+        strategy: RoutingStrategy,
+    ) -> Vec<usize> {
+        let now = Instant::now();
+        let mut healthy = Vec::new();
+        let mut soft_cooling = Vec::new();
+
+        let cand_guard = self.candidates.read().ok();
+        let host_guard = self.hosts.read().ok();
+
+        for (idx, (pid, host)) in candidates.iter().enumerate() {
+            let host_open = host_guard
+                .as_ref()
+                .and_then(|g| g.get(host))
+                .and_then(|h| h.open_until)
+                .is_some_and(|u| u > now);
+            if host_open {
+                continue;
+            }
+            let rec = cand_guard.as_ref().and_then(|g| g.get(pid));
+            let cool_until = rec.and_then(|r| r.cooldown_until).filter(|u| *u > now);
+            if let Some(until) = cool_until {
+                if rec.is_some_and(|r| r.state == HealthState::AuthFailed) {
+                    continue;
+                }
+                soft_cooling.push((idx, until));
+            } else {
+                let ttfb = rec.and_then(|r| r.ewma_ttfb_ms).unwrap_or(500.0);
+                healthy.push((idx, ttfb));
+            }
+        }
+
+        match strategy {
+            RoutingStrategy::PriorityOrder => {}
+            RoutingStrategy::RoundRobin => {
+                if !healthy.is_empty() {
+                    let shift = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % healthy.len();
+                    healthy.rotate_left(shift);
+                }
+            }
+            RoutingStrategy::LeastLatency => {
+                healthy.sort_by(|a, b| a.1.total_cmp(&b.1));
+            }
+        }
+
+        soft_cooling.sort_by_key(|(_, until)| *until);
+        healthy
+            .into_iter()
+            .map(|(i, _)| i)
+            .chain(soft_cooling.into_iter().map(|(i, _)| i))
+            .collect()
+    }
+
     #[must_use]
     pub fn snapshot(&self, provider_id: &str, host: &str) -> ProviderHealthSnapshot {
         let now = Instant::now();
@@ -427,5 +487,38 @@ mod tests {
 
         tracker.reset_provider("p1", Some("a.test"));
         assert_eq!(tracker.snapshot("p1", "a.test").state, HealthState::Healthy);
+    }
+
+    #[test]
+    fn eligible_candidates_fail_fast_on_auth_failed_and_open_circuit() {
+        let tracker = ResilienceTracker::new();
+        tracker.record_failure(
+            "bad-key",
+            "api.example.com",
+            &UpstreamErrorKind::AuthFailed,
+            "401".to_owned(),
+        );
+        for _ in 0..3 {
+            tracker.record_failure(
+                "dead-p",
+                "dead.example.com",
+                &UpstreamErrorKind::TransportFailure,
+                "refused".to_owned(),
+            );
+        }
+        let cands = vec![
+            ("bad-key".to_owned(), "api.example.com".to_owned()),
+            ("dead-p2".to_owned(), "dead.example.com".to_owned()),
+            ("good-p".to_owned(), "good.example.com".to_owned()),
+        ];
+        assert_eq!(
+            tracker.order_eligible_candidates(&cands, RoutingStrategy::PriorityOrder),
+            vec![2]
+        );
+        assert!(
+            tracker
+                .order_eligible_candidates(&cands[..2], RoutingStrategy::PriorityOrder)
+                .is_empty()
+        );
     }
 }

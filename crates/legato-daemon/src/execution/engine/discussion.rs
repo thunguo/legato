@@ -18,6 +18,7 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::RunEngine;
+use crate::execution::context_spine::{ContextSpineInput, prepare_agent_context};
 use crate::execution::isolation::SnapshotManifest;
 use crate::execution::ledger::{commit_decision_packet_to_ledger, extract_file_line_anchors};
 use crate::execution::routing::{current_slot_for_run, format_slot_label};
@@ -29,7 +30,8 @@ const MAX_PING_PONG_ROUNDS_PER_CLAIM: u32 = 2;
 
 #[derive(Debug)]
 pub(super) enum RoomControlCmd {
-    HumanInterject(String),
+    /// Human interjection already persisted to `room_messages` by `interject_discussion`.
+    HumanPreempted,
     ForceConverge,
     ExtendRounds(u32),
     AddParticipant(AgentSelection),
@@ -264,8 +266,9 @@ impl RunEngine {
         let mut open_tradeoffs: Vec<OpenTradeoff> = Vec::new();
         let mut total_gate_tokens_saved_note = 0u32;
 
-        // G4: Build grounded evidence dossier (including real patch diff if Single/Compare triggered Discuss).
+        // G4: Build grounded evidence dossier (including ALL candidate patches on Compare -> Discuss!).
         let mut dossier = format!("Topic: {}\n", room.topic);
+        let mut included_patch_ids: HashSet<String> = HashSet::new();
         if let Some(ref pid) = room.source_patch_id {
             let pid_c = pid.clone();
             if let Ok((patch, diff_text)) = self
@@ -277,6 +280,7 @@ impl RunEngine {
                 })
                 .await
             {
+                included_patch_ids.insert(patch.id.clone());
                 let clipped: String = diff_text.chars().take(4000).collect();
                 dossier.push_str(&format!(
                     "\n## Grounded Code Patch `{}` ({})\n```diff\n{clipped}\n```\n",
@@ -286,17 +290,40 @@ impl RunEngine {
         }
         if let Some(ref cmp_rid) = room.parked_compare_run_id {
             let rid_c = cmp_rid.clone();
-            if let Ok(leases) = self
+            if let Ok((leases, candidate_patches)) = self
                 .store
-                .run_read(move |s| s.list_worktree_leases_for_run(&rid_c))
+                .run_read(move |s| {
+                    let leases = s.list_worktree_leases_for_run(&rid_c)?;
+                    let patches = s.list_patches_for_run(&rid_c)?;
+                    let mut enriched = Vec::new();
+                    for p in patches {
+                        let diff = s
+                            .get_blob(&p.diff_blob_hash)
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default();
+                        enriched.push((p, diff));
+                    }
+                    Ok((leases, enriched))
+                })
                 .await
-                && !leases.is_empty()
             {
-                dossier.push_str("\n## Parked Candidate Worktrees (Read-Only)\n");
-                for l in leases {
+                if !leases.is_empty() {
+                    dossier.push_str("\n## Parked Candidate Worktrees (Read-Only)\n");
+                    for l in leases {
+                        dossier.push_str(&format!(
+                            "- `{}` (verify={:?}, path=`{}`)\n",
+                            l.id, l.verify_status, l.worktree_path
+                        ));
+                    }
+                }
+                for (patch, diff_text) in candidate_patches {
+                    if !included_patch_ids.insert(patch.id.clone()) || diff_text.trim().is_empty() {
+                        continue;
+                    }
+                    let clipped: String = diff_text.chars().take(2500).collect();
                     dossier.push_str(&format!(
-                        "- `{}` (verify={:?}, path=`{}`)\n",
-                        l.id, l.verify_status, l.worktree_path
+                        "\n## Candidate Patch `{}` ({})\n```diff\n{clipped}\n```\n",
+                        patch.title, patch.id
                     ));
                 }
             }
@@ -351,56 +378,88 @@ impl RunEngine {
                         Some("low"),
                         cancel_rx,
                     )
-                    .await?;
-                Ok::<_, RpcError>((aid, text))
+                    .await
+                    .map_err(|err| (aid.clone(), err))?;
+                Ok::<_, (String, RpcError)>((aid, text))
             }));
         }
 
+        let mut cold_start_failures: Vec<(String, String)> = Vec::new();
         for handle in stance_handles {
             if *ctx.cancel_rx.borrow() {
                 break;
             }
-            if let Ok(Ok((aid, raw))) = handle.await {
-                let parsed = parse_json_loose::<StancePayload>(&raw);
-                let (pos, concern, refs) = match parsed {
-                    Some(st) => (st.position, st.key_concern, st.evidence_refs),
-                    None => (
-                        raw.lines().next().unwrap_or("").chars().take(160).collect(),
-                        String::new(),
-                        Vec::new(),
-                    ),
-                };
-                let verified_refs = filter_verified_anchors(&refs, &raw, &ctx.cwd);
-                if !pos.trim().is_empty() {
-                    claims_board.entries.push(ClaimEntry {
-                        id: format!("claim_{}", claims_board.entries.len() + 1),
-                        text: if concern.trim().is_empty() {
-                            pos.trim().to_owned()
-                        } else {
-                            format!("{} (concern: {})", pos.trim(), concern.trim())
-                        },
-                        status: ClaimStatus::ActiveDispute,
-                        proponent_agent_id: Some(aid.clone()),
-                        evidence_refs: verified_refs.clone(),
-                        round_count: 1,
-                    });
+            match handle.await {
+                Ok(Ok((aid, raw))) => {
+                    let parsed = parse_json_loose::<StancePayload>(&raw);
+                    let (pos, concern, refs) = match parsed {
+                        Some(st) => (st.position, st.key_concern, st.evidence_refs),
+                        None => (
+                            raw.lines().next().unwrap_or("").chars().take(160).collect(),
+                            String::new(),
+                            Vec::new(),
+                        ),
+                    };
+                    let verified_refs = filter_verified_anchors(&refs, &raw, &ctx.cwd);
+                    if !pos.trim().is_empty() {
+                        claims_board.entries.push(ClaimEntry {
+                            id: format!("claim_{}", claims_board.entries.len() + 1),
+                            text: if concern.trim().is_empty() {
+                                pos.trim().to_owned()
+                            } else {
+                                format!("{} (concern: {})", pos.trim(), concern.trim())
+                            },
+                            status: ClaimStatus::ActiveDispute,
+                            proponent_agent_id: Some(aid.clone()),
+                            evidence_refs: verified_refs.clone(),
+                            round_count: 1,
+                        });
+                    }
+                    let _ = self
+                        .append_and_emit_room_msg(
+                            &room.id,
+                            if aid == room.moderator_agent_id {
+                                RoomSenderKind::Moderator
+                            } else {
+                                RoomSenderKind::Participant
+                            },
+                            Some(&aid),
+                            Some(&opening_msg.id),
+                            &verified_refs,
+                            RoomReactionKind::Evidence,
+                            &format_stance_message(&pos, &concern),
+                        )
+                        .await;
                 }
-                let _ = self
-                    .append_and_emit_room_msg(
-                        &room.id,
-                        if aid == room.moderator_agent_id {
-                            RoomSenderKind::Moderator
-                        } else {
-                            RoomSenderKind::Participant
-                        },
-                        Some(&aid),
-                        Some(&opening_msg.id),
-                        &verified_refs,
-                        RoomReactionKind::Evidence,
-                        &format_stance_message(&pos, &concern),
-                    )
-                    .await;
+                Ok(Err((aid, err))) => {
+                    cold_start_failures.push((aid.clone(), err.detail.clone()));
+                    let _ = self
+                        .append_and_emit_room_msg(
+                            &room.id,
+                            RoomSenderKind::Participant,
+                            Some(&aid),
+                            Some(&opening_msg.id),
+                            &[],
+                            RoomReactionKind::Evidence,
+                            &format!("执行者 `{aid}` 初判失败：{}", err.detail),
+                        )
+                        .await;
+                }
+                Err(join_err) => {
+                    cold_start_failures.push(("participant".to_owned(), join_err.to_string()));
+                }
             }
+        }
+        if !cold_start_failures.is_empty() && cold_start_failures.len() >= room.participants.len() {
+            let detail = cold_start_failures
+                .iter()
+                .map(|(a, e)| format!("{a}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                format!("all discussion participants failed during cold start: {detail}"),
+            ));
         }
 
         // 3. Conflict-Driven Debate Rounds (D6 own-session conflict gate + Floor Control + 3 guardrails).
@@ -410,19 +469,8 @@ impl RunEngine {
             let mut human_preempted = false;
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    RoomControlCmd::HumanInterject(text) => {
-                        let _ = self
-                            .append_and_emit_room_msg(
-                                &room.id,
-                                RoomSenderKind::Human,
-                                None,
-                                None,
-                                &[],
-                                RoomReactionKind::HumanPreempt,
-                                &text,
-                            )
-                            .await;
-                        // Reset last speaker so ALL AI members re-evaluate against the human constraint!
+                    RoomControlCmd::HumanPreempted => {
+                        // Reset last speaker so ALL AI members re-evaluate against the persisted human constraint!
                         last_speaker = None;
                         human_preempted = true;
                     }
@@ -513,30 +561,40 @@ impl RunEngine {
                             Some("low"),
                             combined_cancel,
                         )
-                        .await?;
+                        .await
+                        .map_err(|err| (aid_c.clone(), err))?;
                     let vote = parse_json_loose::<ConflictGateVote>(&raw).unwrap_or(ConflictGateVote {
                         action: "pass".to_owned(),
                         urgency: 1,
                         conflict_type: "edge_case".to_owned(),
                         summary: "parsed fallback pass".to_owned(),
                     });
-                    Ok::<_, RpcError>((aid_c, vote))
+                    Ok::<_, (String, RpcError)>((aid_c, vote))
                 }));
             }
 
             let mut interjectors: Vec<(String, ConflictGateVote)> = Vec::new();
             let mut pass_agents: Vec<String> = Vec::new();
+            let mut gate_failures: Vec<(String, String)> = Vec::new();
             for h in gate_handles {
                 if *round_rx.borrow() || *ctx.cancel_rx.borrow() {
                     break;
                 }
-                if let Ok(Ok((aid, vote))) = h.await {
-                    last_seen_seq.insert(aid.clone(), latest_seq);
-                    if vote.is_interject() {
-                        interjectors.push((aid, vote));
-                    } else {
-                        pass_agents.push(aid);
-                        total_gate_tokens_saved_note += 1;
+                match h.await {
+                    Ok(Ok((aid, vote))) => {
+                        last_seen_seq.insert(aid.clone(), latest_seq);
+                        if vote.is_interject() {
+                            interjectors.push((aid, vote));
+                        } else {
+                            pass_agents.push(aid);
+                            total_gate_tokens_saved_note += 1;
+                        }
+                    }
+                    Ok(Err((aid, err))) => {
+                        gate_failures.push((aid, err.detail));
+                    }
+                    Err(join_err) => {
+                        gate_failures.push(("participant".to_owned(), join_err.to_string()));
                     }
                 }
             }
@@ -561,11 +619,54 @@ impl RunEngine {
                     .await;
             }
 
-            // Guardrail 2: Full-room pass -> natural convergence!
+            // Guardrail 2: Full-room pass -> natural convergence ONLY if no participant errored!
+            // Never turn participant execution failures into fake Consensus.
             if interjectors.is_empty() {
-                for c in &mut claims_board.entries {
-                    if c.status == ClaimStatus::ActiveDispute {
-                        c.status = ClaimStatus::Consensus;
+                if gate_failures.is_empty() {
+                    for c in &mut claims_board.entries {
+                        if c.status == ClaimStatus::ActiveDispute {
+                            c.status = ClaimStatus::Consensus;
+                        }
+                    }
+                } else {
+                    let failure_note = gate_failures
+                        .iter()
+                        .map(|(a, e)| format!("{a}: {e}"))
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    let _ = self
+                        .append_and_emit_room_msg(
+                            &room.id,
+                            RoomSenderKind::Moderator,
+                            Some(&room.moderator_agent_id),
+                            latest_msg_id.as_deref(),
+                            &[],
+                            RoomReactionKind::Evidence,
+                            &format!("部分执行者本轮响应失败，未自动标为共识：{failure_note}"),
+                        )
+                        .await;
+                    if open_tradeoffs.is_empty() {
+                        open_tradeoffs.push(OpenTradeoff {
+                            id: format!("tradeoff_err_{}", open_tradeoffs.len() + 1),
+                            question: format!("部分参与者在讨论中出错（{failure_note}），请确认后续处理"),
+                            options: vec![
+                                TradeoffOption {
+                                    id: "opt_accept_partial".to_owned(),
+                                    label: "采纳现有已发言方案".to_owned(),
+                                    agent_id: Some(room.moderator_agent_id.clone()),
+                                    evidence: "按现有观点继续执行".to_owned(),
+                                    cost: "缺少失败参与者的交叉复核".to_owned(),
+                                },
+                                TradeoffOption {
+                                    id: "opt_retry_more".to_owned(),
+                                    label: "排查后追加讨论轮次".to_owned(),
+                                    agent_id: None,
+                                    evidence: failure_note,
+                                    cost: "需要重新触发补充轮次".to_owned(),
+                                },
+                            ],
+                            chosen_option_id: None,
+                        });
                     }
                 }
                 break;
@@ -892,10 +993,11 @@ impl RunEngine {
         }
 
         // Deterministic fallback packet when SmallModel is unconfigured.
+        // Only genuinely settled Consensus claims enter `consensus` (never failed/unresolved disputes).
         let consensus: Vec<String> = board
             .entries
             .iter()
-            .filter(|c| c.status == ClaimStatus::Consensus || open_tradeoffs.is_empty())
+            .filter(|c| c.status == ClaimStatus::Consensus)
             .map(|c| c.text.clone())
             .take(5)
             .collect();
@@ -968,15 +1070,59 @@ impl RunEngine {
 
         let (tx, _rx) = mpsc::unbounded_channel::<String>();
         let (ws_id, ws_name, thr_title) = self.thread_context_meta(&run.thread_id);
+        // Route Discussion participants through Context Spine so workspace rules, relevant
+        // memories, and ThreadLedger are respected (only on initial room session turn; subsequent
+        // turns reuse the hot `BindingScopeKind::Discuss` session!).
+        let spine_ctx = if resume_sid.is_none() {
+            let tid_sp = run.thread_id.clone();
+            let rid_sp = run.id.clone();
+            let aid_sp = agent_id.to_owned();
+            let ws_sp = ws_id.clone();
+            let cwd_sp = cwd.to_path_buf();
+            let prompt_sp = run.prompt.clone();
+            let sk_sp = slot_key.clone();
+            let r_scope = room_id.to_owned();
+            self.store
+                .run_read(move |s| {
+                    Ok(prepare_agent_context(
+                        s,
+                        ContextSpineInput {
+                            workspace_id: &ws_sp,
+                            thread_id: &tid_sp,
+                            run_id: &rid_sp,
+                            target_agent_id: &aid_sp,
+                            target_slot_key: Some(&sk_sp),
+                            cwd: &cwd_sp,
+                            prompt: &prompt_sp,
+                            references: &[],
+                            excluded_memory_ids: &[],
+                            binding_scope_kind: BindingScopeKind::Discuss,
+                            binding_scope_id: &r_scope,
+                        },
+                    )
+                    .ok()
+                    .and_then(|p| p.system_context))
+                })
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let room_instructions = format!(
+            "You are participating in Legato ReadOnly Discussion Room `{room_id}`. \
+             Inspect real files when citing evidence (`file:line`). Be concise, direct, and never modify files."
+        );
+        let full_system_context = match spine_ctx {
+            Some(spine) => format!("{spine}\n\n{room_instructions}"),
+            None => room_instructions,
+        };
         let req = AdapterRunRequest {
             agent_id: agent_id.to_owned(),
             model: slot.model.clone(),
             reasoning_effort: reasoning_effort.map(str::to_owned),
             prompt: prompt.to_owned(),
-            system_context: Some(format!(
-                "You are participating in Legato ReadOnly Discussion Room `{room_id}`. \
-                 Inspect real files when citing evidence (`file:line`). Be concise, direct, and never modify files."
-            )),
+            system_context: Some(full_system_context),
             resume_session_id: resume_sid,
             isolation_mode: IsolationMode::ReadOnly,
             cwd: cwd.to_path_buf(),
@@ -1083,6 +1229,7 @@ impl RunEngine {
     }
 
     /// Human real-time interjection with <500ms preempt of any queued/in-flight floor activity.
+    /// Persists the human message ONCE (avoiding duplicate rendering) and wakes active room loops.
     pub async fn interject_discussion(
         &self,
         params: DiscussionInterjectParams,
@@ -1095,44 +1242,37 @@ impl RunEngine {
             ));
         }
 
-        // If the room is currently active in-memory, preempt immediately (<10ms) and send command!
+        let persisted = self
+            .append_and_emit_room_msg(
+                &params.room_id,
+                RoomSenderKind::Human,
+                None,
+                None,
+                &[],
+                RoomReactionKind::HumanPreempt,
+                &text,
+            )
+            .await?;
+
+        // If the room is currently active in-memory, preempt immediately (<10ms) so the loop
+        // picks up the already-persisted human message without inserting a duplicate!
         let active = self.active_rooms.lock().await.get(&params.room_id).cloned();
         if let Some(handle) = active {
             let _ = handle.floor_cancel_tx.lock().await.send(true);
-            let _ = handle.cmd_tx.send(RoomControlCmd::HumanInterject(text.clone()));
-            return Ok(RoomMessage {
-                id: format!("rmsg_preempt_{}", chrono::Utc::now().timestamp_millis()),
-                room_id: params.room_id,
-                seq: 0,
-                sender_kind: RoomSenderKind::Human,
-                agent_id: None,
-                reply_to_msg_id: None,
-                evidence_refs: Vec::new(),
-                reaction_kind: RoomReactionKind::HumanPreempt,
-                content_md: text,
-                created_at: chrono::Utc::now().timestamp_millis(),
-            });
+            let _ = handle.cmd_tx.send(RoomControlCmd::HumanPreempted);
         }
 
-        // Room already settled/awaiting_decision: persist human message directly to room transcript.
-        self.append_and_emit_room_msg(
-            &params.room_id,
-            RoomSenderKind::Human,
-            None,
-            None,
-            &[],
-            RoomReactionKind::HumanPreempt,
-            &text,
-        )
-        .await
+        Ok(persisted)
     }
 
     pub async fn converge_discussion(
-        &self,
+        self: &Arc<Self>,
         params: DiscussionConvergeParams,
     ) -> Result<DiscussionRoom, RpcError> {
-        if let Some(handle) = self.active_rooms.lock().await.get(&params.room_id).cloned() {
-            if let Some(extra) = params.extra_rounds.filter(|n| *n > 0) {
+        let extra = params.extra_rounds.unwrap_or(0);
+        let active_handle = self.active_rooms.lock().await.get(&params.room_id).cloned();
+        if let Some(handle) = active_handle.as_ref() {
+            if extra > 0 {
                 let _ = handle.cmd_tx.send(RoomControlCmd::ExtendRounds(extra));
             } else {
                 let _ = handle.floor_cancel_tx.lock().await.send(true);
@@ -1140,7 +1280,6 @@ impl RunEngine {
             }
         }
         let rid = params.room_id.clone();
-        let extra = params.extra_rounds.unwrap_or(0);
         let updated = self
             .store
             .run_write(move |s| {
@@ -1154,7 +1293,330 @@ impl RunEngine {
             .await
             .map_err(RpcError::from)?;
         self.emit(PushEvent::DiscussionUpdated(updated.clone()));
+
+        // If the user requested "+N Rounds" on an already settled/awaiting room, actually restart
+        // a continuation debate loop in the background instead of leaving the room stuck in Running!
+        if extra > 0 && active_handle.is_none() {
+            let engine = Arc::clone(self);
+            let mut room_cont = updated.clone();
+            let extra_capped = extra.min(6);
+            tokio::spawn(async move {
+                let rid_q = room_cont.run_id.clone();
+                let tid_q = room_cont.thread_id.clone();
+                let loaded = engine
+                    .store
+                    .run_read(move |s| {
+                        let run = s.get_run(&rid_q)?;
+                        let nodes = s.list_run_nodes_for_run(&rid_q)?;
+                        let thread = s.get_thread(&tid_q)?;
+                        let ws = s.get_workspace(&thread.workspace_id)?;
+                        Ok((run, nodes, std::path::PathBuf::from(ws.root_path)))
+                    })
+                    .await;
+                let Ok((run, nodes, cwd)) = loaded else {
+                    return;
+                };
+                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RoomControlCmd>();
+                let (initial_floor_tx, _) = watch::channel(false);
+                let floor_cancel_tx = Arc::new(Mutex::new(initial_floor_tx));
+                let (_cancel_tx, cancel_rx) = watch::channel(false);
+                engine.active_rooms.lock().await.insert(
+                    room_cont.id.clone(),
+                    ActiveRoomHandle {
+                        cmd_tx,
+                        floor_cancel_tx: Arc::clone(&floor_cancel_tx),
+                    },
+                );
+                let _ = engine
+                    .continue_discussion_rounds(
+                        &run,
+                        &nodes,
+                        &cwd,
+                        &mut room_cont,
+                        &mut cmd_rx,
+                        &floor_cancel_tx,
+                        cancel_rx,
+                        extra_capped,
+                    )
+                    .await;
+                engine.active_rooms.lock().await.remove(&room_cont.id);
+            });
+        }
         Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn continue_discussion_rounds(
+        self: &Arc<Self>,
+        run: &Run,
+        nodes: &[RunNode],
+        cwd: &Path,
+        room: &mut DiscussionRoom,
+        cmd_rx: &mut mpsc::UnboundedReceiver<RoomControlCmd>,
+        floor_cancel_tx: &Arc<Mutex<watch::Sender<bool>>>,
+        cancel_rx: watch::Receiver<bool>,
+        extra_rounds: u32,
+    ) -> Result<(), RpcError> {
+        let mut claims_board = room.claims_board.clone();
+        let mut last_seen_seq: HashMap<String, i64> = HashMap::new();
+        let mut round_budget = extra_rounds.max(1);
+        let mut effective_turns: u32 = 0;
+        let mut force_converge = false;
+        let open_tradeoffs = room
+            .decision_packet
+            .as_ref()
+            .map(|p| p.open_tradeoffs.clone())
+            .unwrap_or_default();
+        let mut pass_count = 0u32;
+
+        // Re-open all disputes for the continuation debate.
+        for c in &mut claims_board.entries {
+            if c.status == ClaimStatus::Consensus {
+                c.status = ClaimStatus::ActiveDispute;
+            }
+        }
+        let mut last_speaker: Option<String> = None;
+
+        while effective_turns < round_budget && !force_converge && !*cancel_rx.borrow() {
+            let mut human_preempted = effective_turns == 0;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    RoomControlCmd::HumanPreempted => {
+                        last_speaker = None;
+                        human_preempted = true;
+                    }
+                    RoomControlCmd::ForceConverge => force_converge = true,
+                    RoomControlCmd::ExtendRounds(more) => {
+                        round_budget = round_budget.saturating_add(more.min(6));
+                    }
+                    RoomControlCmd::AddParticipant(sel) => {
+                        if !room.participants.contains(&sel.agent_id) {
+                            room.participants.push(sel.agent_id);
+                        }
+                    }
+                }
+            }
+            if force_converge {
+                break;
+            }
+
+            let (round_tx, round_rx) = watch::channel(false);
+            *floor_cancel_tx.lock().await = round_tx;
+
+            let room_id_q = room.id.clone();
+            let all_msgs = self
+                .store
+                .run_read(move |s| s.list_room_messages(&room_id_q))
+                .await
+                .unwrap_or_default();
+            let latest_seq = all_msgs.last().map_or(0, |m| m.seq);
+            let latest_msg_id = all_msgs.last().map(|m| m.id.clone());
+
+            let mut gate_handles = Vec::new();
+            for aid in &room.participants {
+                if !human_preempted && last_speaker.as_deref() == Some(aid.as_str()) {
+                    continue;
+                }
+                let seen_seq = last_seen_seq.get(aid).copied().unwrap_or(0);
+                let delta_msgs: Vec<&RoomMessage> = all_msgs
+                    .iter()
+                    .filter(|m| m.seq > seen_seq && m.reaction_kind != RoomReactionKind::PassBadge)
+                    .collect();
+                let delta_text = delta_msgs
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .rev()
+                    .map(|m| {
+                        let who = m.agent_id.as_deref().unwrap_or("human");
+                        format!("#{} [{}]: {}", m.seq, who, m.content_md)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let board_json = serde_json::to_string(&claims_board).unwrap_or_default();
+                let gate_prompt = format!(
+                    "Continuation Conflict Gate (own hot session).\n\
+                     Recent room messages:\n{delta_text}\n\n\
+                     Current Claims Board: {board_json}\n\n\
+                     Respond ONLY with compact JSON:\n\
+                     {{\"action\":\"pass\"|\"interject\",\"urgency\":1|2|3,\"conflict_type\":\"code_fact\"|\"architecture\"|\"edge_case\",\"summary\":\"one-line conflict or pass reason\"}}"
+                );
+
+                let engine = Arc::clone(self);
+                let run_c = run.clone();
+                let room_id = room.id.clone();
+                let aid_c = aid.clone();
+                let cwd_c = cwd.to_path_buf();
+                let combined_cancel = merge_cancel_receivers(cancel_rx.clone(), round_rx.clone());
+                let node_id = nodes
+                    .iter()
+                    .find(|n| n.agent_id.as_deref() == Some(aid_c.as_str()))
+                    .map(|n| n.id.clone())
+                    .unwrap_or_else(|| nodes.first().map(|n| n.id.clone()).unwrap_or_default());
+
+                gate_handles.push(tokio::spawn(async move {
+                    let raw = engine
+                        .run_room_agent_call(
+                            &run_c,
+                            &node_id,
+                            &room_id,
+                            &aid_c,
+                            &cwd_c,
+                            "DiscussionConflictGate",
+                            &gate_prompt,
+                            Some("low"),
+                            combined_cancel,
+                        )
+                        .await
+                        .map_err(|err| (aid_c.clone(), err))?;
+                    let vote = parse_json_loose::<ConflictGateVote>(&raw).unwrap_or(ConflictGateVote {
+                        action: "pass".to_owned(),
+                        urgency: 1,
+                        conflict_type: "edge_case".to_owned(),
+                        summary: "parsed fallback pass".to_owned(),
+                    });
+                    Ok::<_, (String, RpcError)>((aid_c, vote))
+                }));
+            }
+
+            let mut interjectors: Vec<(String, ConflictGateVote)> = Vec::new();
+            let mut gate_failures = 0usize;
+            for h in gate_handles {
+                if *round_rx.borrow() || *cancel_rx.borrow() {
+                    break;
+                }
+                match h.await {
+                    Ok(Ok((aid, vote))) => {
+                        last_seen_seq.insert(aid.clone(), latest_seq);
+                        if vote.is_interject() {
+                            interjectors.push((aid, vote));
+                        } else {
+                            pass_count += 1;
+                        }
+                    }
+                    _ => gate_failures += 1,
+                }
+            }
+            if *round_rx.borrow() {
+                continue;
+            }
+            if interjectors.is_empty() {
+                if gate_failures == 0 {
+                    for c in &mut claims_board.entries {
+                        if c.status == ClaimStatus::ActiveDispute {
+                            c.status = ClaimStatus::Consensus;
+                        }
+                    }
+                }
+                break;
+            }
+
+            interjectors.sort_by_key(|a| std::cmp::Reverse(a.1.floor_priority()));
+            let (winner_aid, winner_vote) = interjectors.remove(0);
+            let speak_prompt = format!(
+                "You won the floor in continuation round of Discussion Room `{}` for a `{}` conflict: {}.\n\
+                 Provide a concise, evidence-backed rebuttal (<= 180 words).",
+                room.id, winner_vote.conflict_type, winner_vote.summary
+            );
+            let combined_cancel = merge_cancel_receivers(cancel_rx.clone(), round_rx.clone());
+            let node_id = nodes
+                .iter()
+                .find(|n| n.agent_id.as_deref() == Some(winner_aid.as_str()))
+                .map(|n| n.id.clone())
+                .unwrap_or_else(|| nodes.first().map(|n| n.id.clone()).unwrap_or_default());
+
+            if let Ok(rebuttal) = self
+                .run_room_agent_call(
+                    run,
+                    &node_id,
+                    &room.id,
+                    &winner_aid,
+                    cwd,
+                    "DiscussionRebuttal",
+                    &speak_prompt,
+                    None,
+                    combined_cancel,
+                )
+                .await
+            {
+                if *round_rx.borrow() {
+                    continue;
+                }
+                let refs = filter_verified_anchors(&[], &rebuttal, cwd);
+                let _ = self
+                    .append_and_emit_room_msg(
+                        &room.id,
+                        if winner_aid == room.moderator_agent_id {
+                            RoomSenderKind::Moderator
+                        } else {
+                            RoomSenderKind::Participant
+                        },
+                        Some(&winner_aid),
+                        latest_msg_id.as_deref(),
+                        &refs,
+                        RoomReactionKind::Rebuttal,
+                        &rebuttal,
+                    )
+                    .await;
+                last_speaker = Some(winner_aid);
+                effective_turns += 1;
+            }
+        }
+
+        let room_id_final = room.id.clone();
+        let final_msgs = self
+            .store
+            .run_read(move |s| s.list_room_messages(&room_id_final))
+            .await
+            .unwrap_or_default();
+        let packet = self
+            .build_decision_packet(
+                run,
+                room,
+                &claims_board,
+                &final_msgs,
+                open_tradeoffs,
+                pass_count,
+                cwd,
+            )
+            .await;
+        let final_status = if packet
+            .open_tradeoffs
+            .iter()
+            .any(|t| t.chosen_option_id.is_none())
+        {
+            DiscussionRoomStatus::AwaitingDecision
+        } else {
+            DiscussionRoomStatus::Settled
+        };
+        let rid_save = room.id.clone();
+        let cb_save = claims_board;
+        let pkt_save = packet.clone();
+        let total_rounds = room.round_count.saturating_add(effective_turns);
+        if let Ok(updated) = self
+            .store
+            .run_write(move |s| {
+                s.update_discussion_room(
+                    &rid_save,
+                    None,
+                    Some(&cb_save),
+                    Some(&pkt_save),
+                    Some(final_status),
+                    Some(total_rounds),
+                )
+            })
+            .await
+        {
+            *room = updated.clone();
+            self.emit(PushEvent::DiscussionUpdated(updated));
+        }
+        if let Some(ledger) =
+            commit_decision_packet_to_ledger(&self.store, &run.thread_id, &run.id, &packet, cwd)
+                .await
+        {
+            self.emit(PushEvent::ThreadLedgerUpdated(ledger));
+        }
+        Ok(())
     }
 
     /// 1-Click Trade-off Decision (D3 / §5.2): records user's choice on an `OpenTradeoff`,

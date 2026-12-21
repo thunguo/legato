@@ -20,6 +20,7 @@ import {
   v2RunActivitiesForRun,
   v2RunEscalateCompare,
   v2RunStart,
+  v2SessionNumForThread,
   v2ThreadQueueDelete,
   v2ThreadQueueUpdate,
   v2ThreadRollback,
@@ -391,7 +392,12 @@ export function TurnEscalationBar(p: {
               ),
       );
       c.flowRevision.update((n) => n + 1);
-      c.refresh(true);
+      if (mode === "fork_thread" && res.forked_thread_id) {
+        const forkedSid = v2SessionNumForThread(res.forked_thread_id);
+        c.switchTo(forkedSid);
+      } else {
+        c.refresh(true);
+      }
     } catch (e) {
       c.error.set((e as Error).message);
     } finally {

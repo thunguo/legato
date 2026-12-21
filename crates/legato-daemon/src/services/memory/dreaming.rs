@@ -14,7 +14,7 @@ use legato_protocol::{
 };
 
 use super::MemoryService;
-use super::extraction::text_similarity;
+use super::extraction::{normalize_anchor_path, text_similarity};
 
 const DECAY_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -23,6 +23,8 @@ impl MemoryService {
         &self,
         params: MemoryRunDreamingParams,
     ) -> Result<DreamingReport, RpcError> {
+        // Serialize concurrent dreaming runs to prevent duplicate merges/archives.
+        let _guard = self.dreaming_lock.lock().await;
         let now = Utc::now().timestamp_millis();
         let ws_filter = params.workspace_id.clone();
 
@@ -82,6 +84,9 @@ impl MemoryService {
                             .await;
                         merged_count += 1;
                     }
+                    if victim_id == a.id {
+                        break;
+                    }
                 }
             }
         }
@@ -102,7 +107,10 @@ impl MemoryService {
                 let root_c = root.clone();
                 let anchors_c = item.anchor_files.clone();
                 let any_missing = tokio::task::spawn_blocking(move || {
-                    anchors_c.iter().any(|rel| !root_c.join(rel).exists())
+                    anchors_c.iter().any(|rel| {
+                        let clean = normalize_anchor_path(rel);
+                        !clean.is_empty() && !root_c.join(&clean).exists()
+                    })
                 })
                 .await
                 .unwrap_or(false);

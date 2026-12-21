@@ -380,6 +380,7 @@ impl RunEngine {
                     let meta_json = serde_json::json!({
                         "slot_key": slot_key,
                         "last_injected_memory_rev": prepared_memory_rev,
+                        "cwd": cwd_str,
                     })
                     .to_string();
                     if let Ok(done_node) = self

@@ -18,8 +18,8 @@ use crate::codecs::{
     StreamDecoder, StreamEncoder, decode_request, decode_response, encode_request, encode_response,
 };
 use crate::config::{ProviderRecord, extract_host};
-use crate::ir::WireProtocol;
-use crate::resilience::{UpstreamErrorKind, classify_http_error};
+use crate::ir::{CanonicalStreamEvent, WireProtocol};
+use crate::resilience::{HealthState, ResilienceTracker, UpstreamErrorKind, classify_http_error};
 use crate::sse::SseParser;
 
 fn verify_gateway_auth(headers: &HeaderMap, query: Option<&str>, expected: &str) -> bool {
@@ -201,11 +201,46 @@ pub(super) async fn handle_request(
     }
 
     // Order candidates using Magpie-aligned health, cooldowns, and host circuit breakers.
+    // Fail fast immediately if every candidate is AuthFailed or behind an open host circuit.
     let cand_keys: Vec<(String, String)> = raw_candidates
         .iter()
         .map(|(p, _, _)| (p.id.clone(), extract_host(&p.base_url)))
         .collect();
-    let attempt_order = rt.resilience.order_candidates(&cand_keys, strategy);
+    let attempt_order = rt
+        .resilience
+        .order_eligible_candidates(&cand_keys, strategy);
+    if attempt_order.is_empty() {
+        let mut all_auth_failed = true;
+        let mut min_cooldown = u64::MAX;
+        for (pid, host) in &cand_keys {
+            let snap = rt.resilience.snapshot(pid, host);
+            if snap.state != HealthState::AuthFailed {
+                all_auth_failed = false;
+            }
+            if snap.cooldown_remaining_secs > 0 {
+                min_cooldown = min_cooldown.min(snap.cooldown_remaining_secs);
+            }
+        }
+        let wait_secs = if min_cooldown == u64::MAX { 15 } else { min_cooldown };
+        let (status, err_type, message) = if all_auth_failed {
+            (
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                format!(
+                    "All matching upstream providers failed authentication (retry in {wait_secs}s or reset provider health)"
+                ),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "circuit_open",
+                format!(
+                    "Upstream host circuit breaker is open (fail-fast for {wait_secs}s; reset provider health to retry immediately)"
+                ),
+            )
+        };
+        return json_response(status, &json!({"error": {"type": err_type, "message": message}}));
+    }
 
     let mut last_error_status = StatusCode::BAD_GATEWAY;
     let mut last_error_body =
@@ -217,6 +252,9 @@ pub(super) async fn handle_request(
     for idx in attempt_order {
         let (provider, api_key, upstream_model) = &raw_candidates[idx];
         let host = extract_host(&provider.base_url);
+        if rt.resilience.is_host_circuit_open(&host) {
+            continue;
+        }
         let started = Instant::now();
 
         let same_protocol = inbound_proto == provider.protocol;
@@ -361,7 +399,14 @@ pub(super) async fn handle_request(
                     "application/json"
                 })
                 .to_owned();
-            let body = stream_passthrough(upstream_resp.into_body());
+            let body = stream_passthrough(
+                upstream_resp.into_body(),
+                Arc::clone(&rt.resilience),
+                provider.id.clone(),
+                host.clone(),
+                is_stream,
+                inbound_proto,
+            );
             return Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", ct)
@@ -427,6 +472,9 @@ pub(super) async fn handle_request(
             } else {
                 requested_model.clone()
             },
+            Arc::clone(&rt.resilience),
+            provider.id.clone(),
+            host.clone(),
         );
         return Response::builder()
             .status(StatusCode::OK)
@@ -554,7 +602,14 @@ pub(super) fn build_upstream_request(
         .map_err(|e| e.to_string())
 }
 
-fn stream_passthrough(mut incoming: Incoming) -> GatewayBody {
+fn stream_passthrough(
+    mut incoming: Incoming,
+    resilience: Arc<ResilienceTracker>,
+    provider_id: String,
+    host: String,
+    is_stream: bool,
+    proto: WireProtocol,
+) -> GatewayBody {
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
     tokio::spawn(async move {
         while let Some(next) = incoming.frame().await {
@@ -567,7 +622,20 @@ fn stream_passthrough(mut incoming: Incoming) -> GatewayBody {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(err) => {
+                    let msg = format!("upstream stream interrupted: {err}");
+                    resilience.record_failure(
+                        &provider_id,
+                        &host,
+                        &UpstreamErrorKind::TransportFailure,
+                        msg.clone(),
+                    );
+                    if is_stream {
+                        let err_frame = StreamEncoder::format_error_frame(proto, &msg);
+                        let _ = tx.send(Ok(Frame::data(Bytes::from(err_frame)))).await;
+                    }
+                    break;
+                }
             }
         }
     });
@@ -582,19 +650,37 @@ fn stream_translate_sse(
     upstream_proto: WireProtocol,
     downstream_proto: WireProtocol,
     model: String,
+    resilience: Arc<ResilienceTracker>,
+    provider_id: String,
+    host: String,
 ) -> GatewayBody {
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
     tokio::spawn(async move {
         let mut parser = SseParser::new();
         let mut decoder = StreamDecoder::new(upstream_proto, model.clone());
         let mut encoder = StreamEncoder::new(downstream_proto, model);
+        let mut aborted_with_error = false;
 
-        while let Some(next) = incoming.frame().await {
+        'stream_loop: while let Some(next) = incoming.frame().await {
             match next {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
                         for sse_frame in parser.push(&data) {
                             for ev in decoder.push_frame(&sse_frame) {
+                                if let CanonicalStreamEvent::Error { ref message } = ev {
+                                    resilience.record_failure(
+                                        &provider_id,
+                                        &host,
+                                        &UpstreamErrorKind::ServerError,
+                                        format!("upstream SSE error: {message}"),
+                                    );
+                                    for out_chunk in encoder.push_event(&ev) {
+                                        let _ =
+                                            tx.send(Ok(Frame::data(Bytes::from(out_chunk)))).await;
+                                    }
+                                    aborted_with_error = true;
+                                    break 'stream_loop;
+                                }
                                 for out_chunk in encoder.push_event(&ev) {
                                     if tx
                                         .send(Ok(Frame::data(Bytes::from(out_chunk))))
@@ -608,12 +694,41 @@ fn stream_translate_sse(
                         }
                     }
                 }
-                Err(_) => break,
+                Err(err) => {
+                    let msg = format!("upstream stream interrupted: {err}");
+                    resilience.record_failure(
+                        &provider_id,
+                        &host,
+                        &UpstreamErrorKind::TransportFailure,
+                        msg.clone(),
+                    );
+                    for out_chunk in encoder.emit_error(&msg) {
+                        let _ = tx.send(Ok(Frame::data(Bytes::from(out_chunk)))).await;
+                    }
+                    aborted_with_error = true;
+                    break;
+                }
             }
+        }
+
+        if aborted_with_error {
+            return;
         }
 
         for sse_frame in parser.finish() {
             for ev in decoder.push_frame(&sse_frame) {
+                if let CanonicalStreamEvent::Error { ref message } = ev {
+                    resilience.record_failure(
+                        &provider_id,
+                        &host,
+                        &UpstreamErrorKind::ServerError,
+                        format!("upstream SSE error: {message}"),
+                    );
+                    for out_chunk in encoder.push_event(&ev) {
+                        let _ = tx.send(Ok(Frame::data(Bytes::from(out_chunk)))).await;
+                    }
+                    return;
+                }
                 for out_chunk in encoder.push_event(&ev) {
                     let _ = tx.send(Ok(Frame::data(Bytes::from(out_chunk)))).await;
                 }

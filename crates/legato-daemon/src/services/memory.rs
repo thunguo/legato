@@ -40,6 +40,7 @@ pub struct MemoryService {
     store: Store,
     publisher: EventPublisher,
     small_model: Arc<SmallModel>,
+    dreaming_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemoryService {
@@ -49,6 +50,7 @@ impl MemoryService {
             store,
             publisher,
             small_model,
+            dreaming_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

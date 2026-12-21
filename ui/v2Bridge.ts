@@ -465,12 +465,16 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
   return kind;
 }
 
-async function replayMissedEventsAfterReconnect(): Promise<void> {
+async function replayMissedEventsAfterReconnect(
+  sinceSeqOverride?: number,
+  liveSeqFloor?: number,
+): Promise<void> {
   if (replaying) return;
   replaying = true;
+  const sinceSeq = sinceSeqOverride ?? lastDurableSeq;
   try {
     const res = await transport.call("events.replay", {
-      since_seq: lastDurableSeq,
+      since_seq: sinceSeq,
       limit: 500,
     });
     if (res.needs_snapshot) {
@@ -485,6 +489,9 @@ async function replayMissedEventsAfterReconnect(): Promise<void> {
       if (res.latest_seq > lastDurableSeq) {
         lastDurableSeq = res.latest_seq;
       }
+    }
+    if (liveSeqFloor && liveSeqFloor > lastDurableSeq) {
+      lastDurableSeq = liveSeqFloor;
     }
     emitPush("structural");
   } catch {
@@ -517,7 +524,22 @@ let cachedStatus: DaemonStatus | null = null;
 let cachedTemplates: WorkflowTemplate[] = [];
 let cachedSavedWorkflows: WorkflowRecord[] = [];
 let cachedPatchesByRun = new Map<string, Patch[]>();
+const ARCHIVED_THREADS_KEY = "legato.v2.archived_threads";
 const archivedThreadIds = new Set<string>();
+const defaultAccessByCwd = new Map<string, string>();
+const rolledBackCutoffByThread = new Map<string, { targetRunId: string; cutoffCreatedAt: number }>();
+const terminalOutputListeners = new Set<(blockId: string) => void>();
+
+export function onV2TerminalOutput(listener: (blockId: string) => void): () => void {
+  terminalOutputListeners.add(listener);
+  return () => {
+    terminalOutputListeners.delete(listener);
+  };
+}
+
+function persistArchivedThreads(): void {
+  void Storage.setItem(ARCHIVED_THREADS_KEY, JSON.stringify([...archivedThreadIds])).catch(() => {});
+}
 const agentCatalogSig = new Map<string, string>();
 const agentCatalogStamp = new Map<string, number>();
 let agentStampSeq = 1;
@@ -580,10 +602,10 @@ function ensureSubscribed(): void {
     (seq: number, ev: PushEvent) => {
       if (seq > 0) {
         if (lastDurableSeq > 0 && seq > lastDurableSeq + 1) {
-          // Detected sequence gap: trigger background replay to recover any missed state events.
-          void replayMissedEventsAfterReconnect();
-        }
-        if (seq > lastDurableSeq) {
+          // Capture the pre-gap cursor BEFORE advancing so `events.replay` recovers 100% of the missed range.
+          const gapFrom = lastDurableSeq;
+          void replayMissedEventsAfterReconnect(gapFrom, seq);
+        } else if (!replaying && seq > lastDurableSeq) {
           lastDurableSeq = seq;
         }
       }
@@ -600,6 +622,22 @@ function ensureSubscribed(): void {
           }
         }
         if (!ev.data.exited) return;
+      }
+      // Route ephemeral terminal output directly to terminal buffers & listeners so fast stdout
+      // never triggers a 32ms 7+N RPC `buildSnapshot()` storm!
+      if (ev.event === "terminal_output") {
+        terminalBuffers.set(
+          ev.data.block_id,
+          (terminalBuffers.get(ev.data.block_id) ?? "") + ev.data.chunk,
+        );
+        for (const fn of terminalOutputListeners) {
+          try {
+            fn(ev.data.block_id);
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+        return;
       }
       batcher.enqueue(ev);
     },
@@ -1331,6 +1369,19 @@ async function ensureBootstrapped(): Promise<void> {
             cachedIsolation = saved;
           }
         } catch {
+          // ignore
+        }
+        try {
+          const rawArchived = await Storage.getItem(ARCHIVED_THREADS_KEY);
+          if (rawArchived) {
+            const parsed = JSON.parse(rawArchived) as unknown;
+            if (Array.isArray(parsed)) {
+              for (const id of parsed) {
+                if (typeof id === "string" && id) archivedThreadIds.add(id);
+              }
+            }
+          }
+        } catch {
           // ignore storage errors
         }
       }
@@ -1861,8 +1912,111 @@ async function buildSnapshot(args: Record<string, unknown>) {
         data: { label: string; root: string; path: string; key: string; ok: boolean; body: string };
       }[] = [];
 
-      const orderedRuns = [...snap.runs].sort((a, b) => a.created_at - b.created_at);
-      const turns = orderedRuns.map((run) => {
+      const rbCutoff = rolledBackCutoffByThread.get(snap.thread.id);
+      const survivingRunIdsFromMsgs = new Set(
+        snap.messages.map((m) => m.run_id).filter((id): id is string => Boolean(id)),
+      );
+      const maxSurvivingMsgTs = snap.messages.reduce(
+        (max, m) => Math.max(max, m.created_at),
+        0,
+      );
+      const orderedRuns = [...snap.runs]
+        .sort((a, b) => a.created_at - b.created_at)
+        .filter((run) => {
+          const active =
+            run.status === "queued" ||
+            run.status === "running" ||
+            run.status === "waiting_approval";
+          if (active) return true;
+          if (
+            rbCutoff &&
+            (run.id === rbCutoff.targetRunId ||
+              (rbCutoff.cutoffCreatedAt > 0 && run.created_at >= rbCutoff.cutoffCreatedAt))
+          ) {
+            return false;
+          }
+          // After a `CodeAndChat` rollback persists across reloads, rolled-back runs have their
+          // messages truncated while earlier surviving runs still have messages in `snap.messages`.
+          if (
+            snap.messages.length > 0 &&
+            (run.shape === "single" || run.shape === "dag") &&
+            !survivingRunIdsFromMsgs.has(run.id) &&
+            run.created_at > maxSurvivingMsgTs
+          ) {
+            return false;
+          }
+          return true;
+        });
+
+      // Synthesize historical read-only turns for forked threads (`ForkThread` clones messages
+      // with `run_id = null` and zero/subsequent runs) so forked conversations render in full!
+      const earliestRunTs = orderedRuns.length > 0 ? orderedRuns[0]!.created_at : Number.MAX_SAFE_INTEGER;
+      const orphanMsgs = snap.messages
+        .filter(
+          (m) =>
+            !m.run_id &&
+            m.tag !== "followup_question" &&
+            m.tag !== "followup_answer" &&
+            m.tag !== "compare_pending" &&
+            (orderedRuns.length === 0 || m.created_at < earliestRunTs),
+        )
+        .sort((a, b) => a.created_at - b.created_at);
+
+      type ForkedTurnBucket = {
+        turn: number;
+        harness: string;
+        prompt: string;
+        reply: string;
+      };
+      const forkedBuckets: ForkedTurnBucket[] = [];
+      let forkedIdx = 0;
+      for (const m of orphanMsgs) {
+        if (m.role === "user") {
+          forkedIdx += 1;
+          forkedBuckets.push({
+            turn: turnNum(`fork:${snap.thread.id}:${forkedIdx}:${m.id}`),
+            harness: uiHarnessId(m.agent_id ?? "claude"),
+            prompt: m.content_md,
+            reply: "",
+          });
+        } else if (m.role === "assistant") {
+          if (forkedBuckets.length === 0) {
+            forkedIdx += 1;
+            forkedBuckets.push({
+              turn: turnNum(`fork:${snap.thread.id}:${forkedIdx}:${m.id}`),
+              harness: uiHarnessId(m.agent_id ?? "claude"),
+              prompt: "",
+              reply: m.content_md,
+            });
+          } else {
+            const cur = forkedBuckets[forkedBuckets.length - 1]!;
+            if (m.agent_id) cur.harness = uiHarnessId(m.agent_id);
+            cur.reply = cur.reply ? `${cur.reply}\n\n${m.content_md}` : m.content_md;
+          }
+        }
+      }
+
+      const forkedTurns = forkedBuckets.map((b) => ({
+        turn: b.turn,
+        state: "done" as const,
+        harness: b.harness,
+        prompt: b.prompt,
+        error: null,
+        partial: undefined,
+        streamCursor: undefined,
+        cancel_requested: 0,
+        plan_mode: 0,
+        written: undefined,
+        options: {
+          access: "ask" as const,
+          model: undefined,
+        },
+        handoff: null,
+        failoverOffer: null,
+        round: undefined,
+      }));
+
+      const runTurns = orderedRuns.map((run) => {
         const tnum = turnNum(run.id);
         const rNodes = nodesByRun.get(run.id) ?? [];
         const rPatches = patchesByRun.get(run.id) ?? [];
@@ -2009,6 +2163,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
         };
       });
 
+      const turns = [...forkedTurns, ...runTurns];
       const messages: {
         turn: number;
         seq: number;
@@ -2017,6 +2172,14 @@ async function buildSnapshot(args: Record<string, unknown>) {
         tag?: string | null;
       }[] = [];
       let seq = 1;
+      for (const b of forkedBuckets) {
+        if (b.prompt) {
+          messages.push({ turn: b.turn, seq: seq++, role: "user", body: b.prompt });
+        }
+        if (b.reply) {
+          messages.push({ turn: b.turn, seq: seq++, role: "assistant", body: b.reply });
+        }
+      }
       for (const run of orderedRuns) {
         const tnum = turnNum(run.id);
         messages.push({ turn: tnum, seq: seq++, role: "user", body: run.prompt });
@@ -2324,6 +2487,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     if (uuid) {
       if (args.archive) archivedThreadIds.add(uuid);
       else archivedThreadIds.delete(uuid);
+      persistArchivedThreads();
       emitPush("structural");
     }
     return { ok: true } as unknown as T;
@@ -3086,7 +3250,7 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       const destId = `${Date.now().toString(36)}-${suffix}`;
       const block = await transport.call("terminal.run", {
         workspace_id: ws.id,
-        command: `mkdir -p "$HOME/.legato-v2/worktrees" && git worktree add -b '${branch}' "$HOME/.legato-v2/worktrees/${destId}" HEAD && (cd "$HOME/.legato-v2/worktrees/${destId}" && pwd -P)`,
+        command: `mkdir -p "$HOME/.legato-v2/manual-worktrees" && git worktree add -b '${branch}' "$HOME/.legato-v2/manual-worktrees/${destId}" HEAD && (cd "$HOME/.legato-v2/manual-worktrees/${destId}" && pwd -P)`,
       });
       if (block.exit_code !== 0) {
         throw new Error(block.output.trim() || `新建工作树失败：${branch}`);
@@ -3223,7 +3387,49 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
   }
 
   if (op === "defaults") {
-    return "ask" as unknown as T;
+    const cwdKey = typeof args.cwd === "string" ? args.cwd : "";
+    const accessVal = typeof args.access === "string" ? args.access : "";
+    if (cwdKey && accessVal) {
+      defaultAccessByCwd.set(cwdKey, accessVal);
+    }
+    return ((cwdKey && defaultAccessByCwd.get(cwdKey)) || accessVal || "ask") as unknown as T;
+  }
+
+  if (op === "media") {
+    if (args.discard) {
+      return { ok: true } as unknown as T;
+    }
+    const meta = args.metadata as Record<string, unknown> | undefined;
+    const name =
+      (typeof meta?.name === "string" && meta.name) ||
+      (typeof args.name === "string" && args.name) ||
+      "attachment";
+    return { name, text: "" } as unknown as T;
+  }
+
+  if (op === "cite") {
+    const src = args.source as Record<string, unknown> | undefined;
+    const id =
+      (typeof args.id === "string" && args.id) ||
+      (src && typeof src.id === "string" && src.id) ||
+      `cite_${Date.now()}`;
+    const label =
+      (src && typeof src.title === "string" && src.title) ||
+      (src && typeof src.path === "string" && src.path) ||
+      (src && typeof src.kind === "string" && src.kind) ||
+      id;
+    const textVal =
+      (src && typeof src.text === "string" && src.text) ||
+      (src && typeof src.excerpt === "string" && src.excerpt) ||
+      "";
+    return {
+      id,
+      name: label,
+      text: textVal,
+      rev: 1,
+      source: src,
+      live: Boolean(args.live),
+    } as unknown as T;
   }
 
   if (op === "storage") {
@@ -3239,7 +3445,23 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
   }
 
   if (op === "meter") {
-    return { total: 0, limit: 200000, unknown: false } as unknown as T;
+    const targets = Array.isArray(args.targets)
+      ? (args.targets as { harness?: string }[])
+      : [];
+    const promptStr = typeof args.prompt === "string" ? args.prompt : "";
+    const estInputTokens = Math.ceil(promptStr.length / 4);
+    const list = targets.map((t) => ({
+      target: String(t?.harness ?? "claude"),
+      inputTokens: estInputTokens,
+      records: 0,
+      used: 0,
+      counts: [0, 0, 0, 0],
+      images: Array.isArray(args.images) ? args.images.length : 0,
+      resume: false,
+      compressed: false,
+      earlier: [],
+    }));
+    return list as unknown as T;
   }
 
   return null as unknown as T;
@@ -3436,6 +3658,22 @@ export async function v2ThreadRollback(
     target_run_id: targetRunId,
     mode,
   });
+  if (mode === "code_and_chat") {
+    const existingRuns = runsByThread.get(threadId) ?? [];
+    const target = existingRuns.find((r) => r.id === targetRunId);
+    const cutoffCreatedAt = target?.created_at ?? 0;
+    rolledBackCutoffByThread.set(threadId, { targetRunId, cutoffCreatedAt });
+    for (const r of existingRuns) {
+      if (r.id === targetRunId || (cutoffCreatedAt > 0 && r.created_at >= cutoffCreatedAt)) {
+        streamByRun.delete(r.id);
+        for (const n of v2RunNodesForRun(r.id)) {
+          streamByNode.delete(n.id);
+        }
+      }
+    }
+  } else if (mode === "fork_thread" && res.forked_thread_id) {
+    sessionNum(res.forked_thread_id);
+  }
   emitPush("structural");
   return res;
 }

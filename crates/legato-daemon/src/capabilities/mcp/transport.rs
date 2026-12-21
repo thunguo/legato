@@ -49,6 +49,11 @@ pub type ReverseRequestHandler = Arc<
         + Sync,
 >;
 
+/// Dynamic bearer token provider evaluated per HTTP/SSE request so refreshed OAuth tokens
+/// take effect immediately without rebuilding pooled transport connections.
+pub type BearerTokenProvider =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync>;
+
 /// Sync callback for upstream server notifications
 /// (`notifications/tools/list_changed`, `notifications/progress`, `notifications/message`, etc.).
 pub type NotificationHandler = Arc<dyn Fn(String, Value) + Send + Sync>;
@@ -145,11 +150,18 @@ impl McpUpstreamClient {
         url: &str,
         headers: &BTreeMap<String, String>,
         bearer_token: Option<String>,
+        token_provider: Option<BearerTokenProvider>,
         timeout: Duration,
         callbacks: McpClientCallbacks,
     ) -> Result<Self, RpcError> {
-        let transport =
-            StreamableHttpTransport::new(url, headers, bearer_token, timeout, callbacks)?;
+        let transport = StreamableHttpTransport::new(
+            url,
+            headers,
+            bearer_token,
+            token_provider,
+            timeout,
+            callbacks,
+        )?;
         let client = Self {
             inner: TransportInner::StreamableHttp(transport),
             timeout,
@@ -164,11 +176,13 @@ impl McpUpstreamClient {
         url: &str,
         headers: &BTreeMap<String, String>,
         bearer_token: Option<String>,
+        token_provider: Option<BearerTokenProvider>,
         timeout: Duration,
         callbacks: McpClientCallbacks,
     ) -> Result<Self, RpcError> {
         let transport =
-            SseTransport::connect(url, headers, bearer_token, timeout, callbacks).await?;
+            SseTransport::connect(url, headers, bearer_token, token_provider, timeout, callbacks)
+                .await?;
         let client = Self {
             inner: TransportInner::Sse(transport),
             timeout,
@@ -177,6 +191,14 @@ impl McpUpstreamClient {
         };
         client.initialize().await?;
         Ok(client)
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        match &self.inner {
+            TransportInner::Stdio(t) => t.is_alive().await,
+            TransportInner::Sse(t) => t.is_alive(),
+            TransportInner::StreamableHttp(_) => true,
+        }
     }
 
     pub async fn initialize_info(&self) -> Option<McpInitializeInfo> {
@@ -467,6 +489,7 @@ pub(super) struct SseEvent {
 
 #[derive(Default)]
 pub(super) struct SseFrameParser {
+    raw_buf: Vec<u8>,
     buf: String,
     current_event: Option<String>,
     data_lines: Vec<String>,
@@ -474,8 +497,31 @@ pub(super) struct SseFrameParser {
 
 impl SseFrameParser {
     pub(super) fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        let text = String::from_utf8_lossy(bytes);
-        self.buf.push_str(&text);
+        self.raw_buf.extend_from_slice(bytes);
+        loop {
+            match std::str::from_utf8(&self.raw_buf) {
+                Ok(valid) => {
+                    self.buf.push_str(valid);
+                    self.raw_buf.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.raw_buf[..valid_up_to]) {
+                            self.buf.push_str(prefix);
+                        }
+                        self.raw_buf.drain(..valid_up_to);
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        self.buf.push('\u{FFFD}');
+                        self.raw_buf.drain(..invalid_len);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         let mut out = Vec::new();
         while let Some(idx) = self.buf.find('\n') {
             let mut line = self.buf[..idx].to_owned();

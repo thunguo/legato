@@ -167,6 +167,9 @@ pub enum CanonicalStreamEvent {
         stop_reason: CanonicalStopReason,
         usage: Option<CanonicalUsage>,
     },
+    Error {
+        message: String,
+    },
     MessageStop,
 }
 

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use super::{
-    HttpClient, MCP_PROTOCOL_VERSION, McpClientCallbacks, SseFrameParser, build_http_client,
-    build_reverse_response, extract_jsonrpc_result,
+    BearerTokenProvider, HttpClient, MCP_PROTOCOL_VERSION, McpClientCallbacks, SseFrameParser,
+    build_http_client, build_reverse_response, extract_jsonrpc_result,
 };
 
 pub(super) struct StreamableHttpTransport {
@@ -19,6 +19,7 @@ pub(super) struct StreamableHttpTransport {
     url: String,
     headers: BTreeMap<String, String>,
     bearer_token: Option<String>,
+    token_provider: Option<BearerTokenProvider>,
     session_id: Arc<RwLock<Option<String>>>,
     callbacks: McpClientCallbacks,
 }
@@ -28,6 +29,7 @@ impl StreamableHttpTransport {
         url: &str,
         headers: &BTreeMap<String, String>,
         bearer_token: Option<String>,
+        token_provider: Option<BearerTokenProvider>,
         _timeout: Duration,
         callbacks: McpClientCallbacks,
     ) -> Result<Self, RpcError> {
@@ -37,9 +39,20 @@ impl StreamableHttpTransport {
             url: url.trim().to_owned(),
             headers: headers.clone(),
             bearer_token,
+            token_provider,
             session_id: Arc::new(RwLock::new(None)),
             callbacks,
         })
+    }
+
+    async fn resolve_bearer(&self) -> Option<String> {
+        if let Some(ref prov) = self.token_provider
+            && let Some(fresh) = (prov)().await
+            && !fresh.is_empty()
+        {
+            return Some(fresh);
+        }
+        self.bearer_token.clone().filter(|t| !t.is_empty())
     }
 
     async fn build_post(&self, body: &Value) -> Result<Request<Full<Bytes>>, RpcError> {
@@ -59,7 +72,7 @@ impl StreamableHttpTransport {
         if let Some(sid) = self.session_id.read().await.as_deref() {
             builder = builder.header("mcp-session-id", sid);
         }
-        if let Some(token) = self.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(token) = self.resolve_bearer().await {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         for (k, v) in &self.headers {
@@ -260,7 +273,7 @@ impl StreamableHttpTransport {
             .method(Method::DELETE)
             .uri(&self.url)
             .header("mcp-session-id", sid);
-        if let Some(token) = self.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(token) = self.resolve_bearer().await {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         if let Ok(req) = builder.body(Full::new(Bytes::new())) {

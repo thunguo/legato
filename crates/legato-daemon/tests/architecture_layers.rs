@@ -299,6 +299,71 @@ fn legato_cli_has_no_daemon_db_gateway_deps() -> Result<(), String> {
 }
 
 #[test]
+fn legato_gateway_has_no_db_or_daemon_deps() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("crates/legato-gateway/Cargo.toml"))
+        .map_err(|e| format!("read legato-gateway Cargo.toml: {e}"))?;
+    let deps_section = cargo_toml
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n[")
+        .next()
+        .unwrap_or("");
+    for forbidden in ["legato-daemon", "legato-db"] {
+        if deps_section.contains(forbidden) {
+            return Err(format!(
+                "legato-gateway must not depend on `{forbidden}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_raw_remove_dir_all_in_daemon() -> Result<(), String> {
+    let root = workspace_root()?;
+    let src_root = root.join("crates/legato-daemon/src");
+    let mut files = Vec::new();
+    walk_files(&src_root, &mut files)?;
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&src_root)
+            .map_err(|e| format!("strip_prefix: {e}"))?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str == "infra/sandbox.rs" || rel.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let prod = production_code_only(&raw);
+        let cleaned = strip_comments_and_strings(prod);
+        for (idx, line) in cleaned.lines().enumerate() {
+            if line.contains("remove_dir_all(") {
+                violations.push(format!(
+                    "{}:{} calls raw `remove_dir_all` directly; route through `crate::infra::sandbox::safe_remove_*`",
+                    rel_str,
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "unguarded remove_dir_all calls detected:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn workspace_strict_lints_preserved() -> Result<(), String> {
     let root = workspace_root()?;
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))

@@ -140,6 +140,21 @@ impl StreamEncoder {
         }
     }
 
+    pub fn emit_error(&mut self, message: &str) -> Vec<String> {
+        match self {
+            Self::Anthropic(e) => e.emit_error(message),
+            Self::OpenAiChat(e) => e.emit_error(message),
+            Self::OpenAiResponses(e) => e.emit_error(message),
+            Self::Gemini(e) => e.emit_error(message),
+        }
+    }
+
+    #[must_use]
+    pub fn format_error_frame(protocol: WireProtocol, message: &str) -> String {
+        let mut enc = Self::new(protocol, String::new());
+        enc.emit_error(message).concat()
+    }
+
     pub fn finish(&mut self) -> Vec<String> {
         match self {
             Self::Anthropic(e) => e.finish(),

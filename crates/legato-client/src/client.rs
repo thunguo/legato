@@ -32,6 +32,8 @@ async fn wait_for_socket_cleared(socket_path: &Path, timeout: Duration) {
     }
 }
 
+type SharedPushSender = Arc<std::sync::Mutex<Option<broadcast::Sender<(u64, PushEvent)>>>>;
+
 /// Multiplexed async client talking to `legatod` over Unix Domain Socket.
 ///
 /// Supports concurrent RPC calls and zero-polling server push event subscriptions.
@@ -39,7 +41,9 @@ async fn wait_for_socket_cleared(socket_path: &Path, timeout: Duration) {
 pub struct DaemonClient {
     out_tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResponse>>>>,
-    push_tx: broadcast::Sender<(u64, PushEvent)>,
+    /// Shared slot cleared immediately by the UDS reader task on EOF so every
+    /// `broadcast::Receiver` wakes up with `RecvError::Closed` instead of deadlocking!
+    push_tx: SharedPushSender,
     next_id: Arc<AtomicU64>,
 }
 
@@ -63,7 +67,8 @@ impl DaemonClient {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (push_tx, _) = broadcast::channel(1024);
+        let (push_sender, _) = broadcast::channel(2048);
+        let push_tx = Arc::new(std::sync::Mutex::new(Some(push_sender.clone())));
 
         tokio::spawn(async move {
             while let Some(mut line) = out_rx.recv().await {
@@ -75,7 +80,8 @@ impl DaemonClient {
         });
 
         let pending_reader = Arc::clone(&pending);
-        let push_reader = push_tx.clone();
+        let push_slot_reader = Arc::clone(&push_tx);
+        let push_reader = push_sender;
         tokio::spawn(async move {
             let mut lines = BufReader::new(read_half).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -94,6 +100,11 @@ impl DaemonClient {
                     }
                 }
             }
+            // Drop BOTH sender clones on EOF so every subscriber receives `RecvError::Closed` immediately.
+            if let Ok(mut guard) = push_slot_reader.lock() {
+                let _ = guard.take();
+            }
+            drop(push_reader);
             // Fail all remaining in-flight RPCs cleanly on disconnect.
             let mut guard = pending_reader.lock().await;
             for (id, tx) in guard.drain() {
@@ -114,9 +125,17 @@ impl DaemonClient {
     }
 
     /// Subscribe to real-time server push events (zero polling).
+    /// Returns an already-closed receiver if the UDS reader has already disconnected.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<(u64, PushEvent)> {
-        self.push_tx.subscribe()
+        if let Ok(guard) = self.push_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            return tx.subscribe();
+        }
+        let (tx, rx) = broadcast::channel(1);
+        drop(tx);
+        rx
     }
 
     /// Perform protocol version handshake with `legatod`.

@@ -63,6 +63,14 @@ pub struct ExtractedMemorySignal {
     pub confidence: f64,
 }
 
+/// Strip diff-stat suffixes like `" (+12 / -3)"` from `changes_digest` entries so `anchor_files`
+/// store clean workspace-relative paths for disk freshness verification.
+pub(super) fn normalize_anchor_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_stat = trimmed.split(" (+").next().unwrap_or(trimmed).trim();
+    without_stat.trim_start_matches("./").to_owned()
+}
+
 impl MemoryService {
     pub async fn extract_from_committed_ledger(
         &self,
@@ -161,13 +169,21 @@ impl MemoryService {
             }
         }
 
-        let anchors: Vec<String> = ledger
+        let mut anchors: Vec<String> = Vec::new();
+        for raw in ledger
             .verified_anchors
             .iter()
-            .map(|a| a.path.clone())
-            .chain(ledger.changes_digest.iter().cloned())
-            .take(6)
-            .collect();
+            .map(|a| a.path.as_str())
+            .chain(ledger.changes_digest.iter().map(String::as_str))
+        {
+            let clean = normalize_anchor_path(raw);
+            if !clean.is_empty() && !anchors.contains(&clean) {
+                anchors.push(clean);
+                if anchors.len() >= 6 {
+                    break;
+                }
+            }
+        }
 
         let mut signals = self
             .extract_signals_with_small_model(
@@ -331,6 +347,10 @@ impl MemoryService {
                         anchors.to_vec()
                     } else {
                         item.anchor_files
+                            .into_iter()
+                            .map(|p| normalize_anchor_path(&p))
+                            .filter(|p| !p.is_empty())
+                            .collect()
                     },
                     tags: item.tags,
                     confidence: item.confidence,

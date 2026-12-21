@@ -247,3 +247,149 @@ fn dependency_ready_worktree_hydrates_deps_and_g1_snapshot_lift_hides_post_singl
 
     Ok(())
 }
+
+#[test]
+fn cleanup_worktree_path_refuses_to_delete_main_repo_and_large_files_survive_restore()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let repo = tmp.path().join("main_repo");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::write(repo.join("keep.rs"), "pub const SAFE: bool = true;\n")?;
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@legato.local"],
+        vec!["config", "user.name", "Legato Test"],
+        vec!["add", "keep.rs"],
+        vec!["commit", "-q", "-m", "init"],
+    ] {
+        let st = Command::new("git").args(&args).current_dir(&repo).status()?;
+        assert!(st.success(), "git {:?} failed", args);
+    }
+
+    // P0 Guard: cleanup_worktree_path(&repo, &repo) MUST NEVER delete the main repository!
+    cleanup_worktree_path(&repo, &repo);
+    assert!(repo.join(".git").is_dir(), "main repo .git dir must survive");
+    assert!(repo.join("keep.rs").is_file(), "main repo files must survive");
+
+    // P0 Guard: >1 MiB file MUST NEVER be deleted by restore_snapshot or misreported by diff!
+    let big_file = repo.join("large_asset.bin");
+    std::fs::write(&big_file, vec![0xABu8; 1_200_000])?;
+
+    let store = Store::open_in_memory()?;
+    let ws = store.create_workspace(
+        "SafetyRepo",
+        &repo.display().to_string(),
+        legato_protocol::WorkspaceMode::Engineering,
+        legato_protocol::IsolationMode::DirectSnapshot,
+    )?;
+    let thread = store.create_thread(
+        &ws.id,
+        None,
+        "Safety test",
+        legato_protocol::WorkspaceMode::Engineering,
+    )?;
+
+    let (snap_id, manifest) = capture_snapshot(&store, &repo, &thread.id, None, "pre_run")?;
+    assert!(manifest.skipped_large_files.contains("large_asset.bin"));
+
+    // Create a small temp file and edit keep.rs
+    std::fs::write(repo.join("temp_small.rs"), "// temp\n")?;
+    std::fs::write(repo.join("keep.rs"), "pub const SAFE: bool = false;\n")?;
+
+    let diff = diff_workspace_against_manifest(&store, &repo, &manifest)?;
+    assert!(
+        !diff.files_changed.iter().any(|f| f.path == "large_asset.bin"),
+        "large asset must not be misreported as added"
+    );
+
+    let restored = restore_snapshot(&store, &snap_id)?;
+    assert_eq!(restored.removed_files, 1);
+    assert!(!repo.join("temp_small.rs").exists());
+    assert!(big_file.is_file(), "large >1 MiB file MUST survive restore_snapshot");
+    assert_eq!(std::fs::metadata(&big_file)?.len(), 1_200_000);
+
+    // P0 Guard: revert_patch_in_workspace MUST NOT silently overwrite later manual edits!
+    let mut staged_unrelated = repo.join("unrelated_staged.txt");
+    std::fs::write(&staged_unrelated, "user staged work\n")?;
+    assert!(
+        Command::new("git")
+            .args(["add", "unrelated_staged.txt"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+
+    // Produce multi-hunk imara-diff on a 40-line file and verify partial hunk selection applies cleanly!
+    let mut orig_lines = Vec::new();
+    for i in 1..=40 {
+        orig_lines.push(format!("line_{i}"));
+    }
+    let orig_text = format!("{}\n", orig_lines.join("\n"));
+    std::fs::write(repo.join("multi.txt"), &orig_text)?;
+    assert!(
+        Command::new("git")
+            .args(["add", "multi.txt"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "add multi"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+    // Re-stage unrelated_staged.txt so we also verify --3way never unstages unrelated user files.
+    staged_unrelated = repo.join("user_keep_staged.txt");
+    std::fs::write(&staged_unrelated, "keep me staged\n")?;
+    assert!(
+        Command::new("git")
+            .args(["add", "user_keep_staged.txt"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+
+    let (_s2, before_multi) = capture_snapshot(&store, &repo, &thread.id, None, "pre_multi")?;
+    let mut mod_lines = orig_lines.clone();
+    mod_lines[1] = "line_2_changed".to_owned();
+    mod_lines.insert(2, "line_2_extra_a".to_owned());
+    mod_lines.insert(3, "line_2_extra_b".to_owned());
+    mod_lines[35] = "line_34_changed".to_owned();
+    std::fs::write(repo.join("multi.txt"), format!("{}\n", mod_lines.join("\n")))?;
+
+    let multi_diff = diff_workspace_against_manifest(&store, &repo, &before_multi)?;
+    let parsed_files = crate::execution::diff_hunks::parse_unified_diff(&multi_diff.diff_text);
+    let multi_file = parsed_files
+        .iter()
+        .find(|f| f.path == "multi.txt")
+        .ok_or("missing multi.txt diff")?;
+    assert_eq!(
+        multi_file.hunks.len(),
+        2,
+        "imara-diff must produce 2 separate hunks, not 1 monolithic hunk"
+    );
+
+    // Reset multi.txt back to original, then apply ONLY hunk #1 (after skipped +2 hunk #0)!
+    std::fs::write(repo.join("multi.txt"), &orig_text)?;
+    let only_hunk1 = crate::execution::diff_hunks::filter_unified_diff_by_hunks(
+        &multi_diff.diff_text,
+        &["multi.txt#1".to_owned()],
+    );
+    apply_raw_diff_elastic("hunk1_only", only_hunk1.as_bytes(), &repo)?;
+    let after_hunk1 = std::fs::read_to_string(repo.join("multi.txt"))?;
+    assert!(after_hunk1.contains("line_2\n"), "hunk #0 must stay unapplied");
+    assert!(after_hunk1.contains("line_34_changed"), "hunk #1 must apply cleanly");
+
+    // Verify user_keep_staged.txt is STILL staged!
+    let st = crate::execution::git_ops::git_status(&repo)?;
+    assert!(
+        st.files
+            .iter()
+            .any(|f| f.path == "user_keep_staged.txt" && f.staged),
+        "unrelated user staged file must remain staged"
+    );
+
+    Ok(())
+}

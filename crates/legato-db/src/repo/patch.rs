@@ -119,6 +119,32 @@ impl Store {
         })
     }
 
+    /// Store multiple blobs in a single write transaction to avoid per-file fsync amplification
+    /// during workspace snapshots.
+    pub fn put_blobs_batch(&self, blobs: &[Vec<u8>]) -> DbResult<Vec<String>> {
+        if blobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hashed: Vec<(String, &[u8])> = blobs
+            .iter()
+            .map(|b| (sha256_hex(b), b.as_slice()))
+            .collect();
+        self.with_write(|conn| {
+            let now = now_ms();
+            crate::tx::tx_immediate(conn, |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "INSERT OR IGNORE INTO blob_store (hash, size_bytes, content, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (hash, bytes) in &hashed {
+                    stmt.execute(params![hash, bytes.len() as i64, bytes, now])?;
+                }
+                Ok(())
+            })?;
+            Ok(hashed.into_iter().map(|(h, _)| h).collect())
+        })
+    }
+
     pub fn get_blob(&self, hash: &str) -> DbResult<Vec<u8>> {
         self.with_read(|conn| {
             conn.query_row(

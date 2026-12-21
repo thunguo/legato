@@ -318,7 +318,7 @@ impl McpHub {
     }
 
     pub async fn start_oauth(
-        &self,
+        self: &Arc<Self>,
         params: McpOAuthStartParams,
     ) -> Result<McpOAuthSessionView, RpcError> {
         let mut rec = self
@@ -340,6 +340,38 @@ impl McpHub {
             rec.oauth.enabled = true;
             let _ = self.config_store.upsert_record_async(rec.clone()).await?;
         }
+        let hub_weak = Arc::downgrade(self);
+        let srv_id = rec.id.clone();
+        let on_authorized: Arc<
+            dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        > = Arc::new(move || {
+            let hub_w = hub_weak.clone();
+            let sid = srv_id.clone();
+            Box::pin(async move {
+                let Some(hub) = hub_w.upgrade() else {
+                    return;
+                };
+                // Drop stale unauthenticated instances and clear cached Unauthorized status immediately.
+                let _ = hub.stop_server_instances(&sid).await;
+                {
+                    let mut snaps = hub.snapshots.write().await;
+                    let entry = snaps.entry(sid.clone()).or_default();
+                    entry.oauth_status = Some(McpOAuthStatus::Authorized);
+                    if entry.health == McpHealthStatus::Error {
+                        entry.health = McpHealthStatus::Idle;
+                        entry.health_error = None;
+                    }
+                }
+                if let Some(latest_rec) = hub.config_store.get_record(&sid) {
+                    let view = hub.view_for_record(&latest_rec).await;
+                    hub.attention
+                        .publisher()
+                        .emit(PushEvent::McpStateChanged(view));
+                }
+            })
+        });
         self.oauth
             .start_flow(
                 rec.id,
@@ -348,6 +380,7 @@ impl McpHub {
                 Arc::clone(&self.secrets),
                 self.attention.publisher().clone(),
                 params.open_browser.unwrap_or(true),
+                Some(on_authorized),
             )
             .await
     }

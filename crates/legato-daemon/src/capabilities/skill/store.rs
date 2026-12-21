@@ -279,7 +279,7 @@ impl SkillConfigStore {
         let hist_dir = self.history_dir(skill_id);
         if hist_dir.exists() {
             set_tree_writable(&hist_dir);
-            fs::remove_dir_all(&hist_dir)?;
+            crate::infra::sandbox::safe_remove_managed_skill_dir(&hist_dir)?;
         }
         Ok(count)
     }

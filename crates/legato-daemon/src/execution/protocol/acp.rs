@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
@@ -10,6 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::execution::harness::process_group::{
+    graceful_terminate_tokio, spawn_tokio_process_group,
+};
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
@@ -76,7 +80,7 @@ pub async fn run(
         }
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let mut child = spawn_tokio_process_group(cmd).map_err(|err| {
         RpcError::new(
             ErrorCode::AgentExecutionFailed,
             format!("failed to spawn {} ACP server: {err}", req.agent_id),
@@ -84,14 +88,14 @@ pub async fn run(
     })?;
 
     let mut stdin = child
-        .stdin
+        .stdin()
         .take()
         .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "ACP bridge stdin unavailable"))?;
     let stdout = child
-        .stdout
+        .stdout()
         .take()
         .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "ACP bridge stdout unavailable"))?;
-    let stderr = child.stderr.take();
+    let stderr = child.stderr().take();
 
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -147,10 +151,19 @@ pub async fn run(
     let mut tokens_in: u64 = 0;
     let mut tokens_out: u64 = 0;
     let mut prompt_error: Option<String> = None;
+    let mut saw_prompt_response = false;
+    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     loop {
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            _ = tokio::time::sleep_until(handshake_deadline), if prompt_req_id.is_none() => {
+                graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+                return Err(RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("{} ACP handshake timed out after 30s", req.agent_id),
+                ));
+            }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 if let Some(sid) = &session_id {
                     let _ = send_rpc(
@@ -163,7 +176,7 @@ pub async fn run(
                     )
                     .await;
                 }
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(800)).await;
                 return Err(RpcError::new(
                     ErrorCode::AgentExecutionFailed,
                     format!("{} ACP run cancelled", req.agent_id),
@@ -175,7 +188,7 @@ pub async fn run(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(err) => {
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                 return Err(RpcError::new(
                     ErrorCode::AgentExecutionFailed,
                     format!("{} ACP stdout read error: {err}", req.agent_id),
@@ -201,7 +214,7 @@ pub async fn run(
         if let Some(id_num) = msg.get("id").and_then(Value::as_i64) {
             if id_num == 1 {
                 if let Some(err) = msg.get("error") {
-                    let _ = child.kill().await;
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                     return Err(RpcError::new(
                         ErrorCode::AgentExecutionFailed,
                         format!("{} ACP initialize failed: {err}", req.agent_id),
@@ -279,7 +292,7 @@ pub async fn run(
                 }
             } else if id_num == 3 {
                 if let Some(err) = msg.get("error") {
-                    let _ = child.kill().await;
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                     return Err(RpcError::new(
                         ErrorCode::AgentExecutionFailed,
                         format!("{} ACP session/new failed: {err}", req.agent_id),
@@ -309,6 +322,7 @@ pub async fn run(
                 )
                 .await?;
             } else if Some(id_num) == prompt_req_id {
+                saw_prompt_response = true;
                 if let Some(err) = msg.get("error") {
                     let detail = err
                         .get("message")
@@ -338,7 +352,12 @@ pub async fn run(
         }
 
         // Case C: ACP streaming notifications (`session/update`).
+        // Fence strictly by `prompt_req_id.is_some()` so `session/load` history replay NEVER
+        // pollutes the current turn's `full_text` or emits duplicate live deltas!
         if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            if prompt_req_id.is_none() {
+                continue;
+            }
             let update = msg.pointer("/params/update").unwrap_or(&Value::Null);
             let kind = update
                 .get("sessionUpdate")
@@ -433,12 +452,39 @@ pub async fn run(
     }
 
     drop(stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let exit_status = if saw_prompt_response {
+        graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+        child.try_wait().ok().flatten()
+    } else {
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(Ok(st)) => Some(st),
+            _ => {
+                graceful_terminate_tokio(&mut child, Duration::from_millis(400)).await;
+                child.try_wait().ok().flatten()
+            }
+        }
+    };
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if let Some(err) = prompt_error {
         return Err(RpcError::new(ErrorCode::AgentExecutionFailed, err));
+    }
+    if !saw_prompt_response {
+        let detail = if !stderr_text.trim().is_empty() {
+            stderr_text.trim().to_owned()
+        } else if let Some(st) = exit_status {
+            format!(
+                "{} ACP exited prematurely before prompt completion (status {})",
+                req.agent_id,
+                st.code().unwrap_or(-1)
+            )
+        } else {
+            format!(
+                "{} ACP closed stdout prematurely before prompt completion",
+                req.agent_id
+            )
+        };
+        return Err(RpcError::new(ErrorCode::AgentExecutionFailed, detail));
     }
 
     Ok(AdapterRunOutput {

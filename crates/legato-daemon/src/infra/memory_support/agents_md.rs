@@ -1,14 +1,19 @@
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use legato_db::Store;
 use legato_protocol::{MemoryUpdatedEvent, PushEvent};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::infra::EventPublisher;
 use crate::infra::error::MemoryError;
 use crate::infra::sandbox::stays_within_workspace;
+
+static AGENTS_MD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub const LEGATO_BLOCK_BEGIN_PREFIX: &str = "<!-- legato:rules:begin";
 pub const LEGATO_BLOCK_BEGIN_LINE: &str =
@@ -181,6 +186,11 @@ pub fn write_shared_rules_to_agents_md(
         return Err(MemoryError::PathOutsideWorkspace);
     }
 
+    let _guard = AGENTS_MD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let existing = if agents_path.exists() {
         Some(
             std::fs::read_to_string(&agents_path)
@@ -194,8 +204,23 @@ pub fn write_shared_rules_to_agents_md(
         return Ok(false);
     };
 
-    std::fs::write(&agents_path, updated)
-        .map_err(|err| MemoryError::AgentsMdWrite(err.to_string()))?;
+    // Atomic temp-file-in-same-dir + sync + rename so concurrent writers or mid-write crashes
+    // can never truncate or corrupt AGENTS.md.
+    let tmp_path = workspace_root.join(format!(
+        ".AGENTS.md.legato.{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp_path, &agents_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(MemoryError::AgentsMdWrite(err.to_string()));
+    }
     Ok(true)
 }
 

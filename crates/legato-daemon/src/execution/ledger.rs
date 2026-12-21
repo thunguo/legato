@@ -289,6 +289,109 @@ pub async fn advance_thread_ledger(
         .ok()
 }
 
+/// Non-blocking post-commit enrichment of an existing `ThreadLedger` revision using `SmallModel`.
+/// Never creates a duplicate revision and never overwrites a newer revision if Turn N+1 has already committed.
+#[allow(clippy::too_many_arguments)]
+pub async fn enrich_thread_ledger_in_place(
+    store: &Store,
+    small_model: &SmallModel,
+    thread_id: &str,
+    expected_rev: i64,
+    run_id: &str,
+    prompt: &str,
+    output_summary: &str,
+    changed_files: &[String],
+) -> Option<ThreadLedger> {
+    let tid = thread_id.to_owned();
+    let current = store
+        .run_read(move |s| s.get_latest_thread_ledger(&tid))
+        .await
+        .ok()
+        .flatten()?;
+    if current.rev != expected_rev {
+        return None;
+    }
+
+    let prompt_clip: String = prompt.chars().take(600).collect();
+    let output_clip: String = output_summary.chars().take(1200).collect();
+    let files_clip = changed_files.join(", ");
+    let sm_input = format!(
+        "Current goal: {}\nUser prompt: {prompt_clip}\nTurn outcome: {output_clip}\nChanged files: {files_clip}",
+        current.goal_md
+    );
+    let instruction = "Distill this completed turn into compact JSON with optional fields: \
+        goal_md (string, updated concise goal if changed), \
+        new_decisions (string[], max 2 concrete decisions made), \
+        new_constraints (string[], max 2 hard constraints or pitfalls to avoid), \
+        open_questions (string[], max 2 unresolved questions). Omit fluff.";
+    let delta = small_model
+        .generate_json::<SmallModelLedgerDelta>(instruction, &sm_input)
+        .await
+        .ok()?;
+
+    // Re-read to confirm no newer revision arrived while waiting for the SmallModel HTTP response.
+    let tid_check = thread_id.to_owned();
+    let mut latest = store
+        .run_read(move |s| s.get_latest_thread_ledger(&tid_check))
+        .await
+        .ok()
+        .flatten()?;
+    if latest.rev != expected_rev {
+        return None;
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let mut changed = false;
+    if let Some(g) = delta
+        .goal_md
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let next_goal = truncate_one_line(&g, 180);
+        if next_goal != latest.goal_md {
+            latest.goal_md = next_goal;
+            changed = true;
+        }
+    }
+    for d in delta.new_decisions.into_iter().take(2) {
+        let before = latest.decisions.len();
+        push_unique_decision(&mut latest.decisions, &d, run_id, now);
+        if latest.decisions.len() != before {
+            changed = true;
+        }
+    }
+    for c in delta.new_constraints.into_iter().take(2) {
+        let before = latest.constraints.len();
+        push_unique_constraint(&mut latest.constraints, &c, false, run_id, now);
+        if latest.constraints.len() != before {
+            changed = true;
+        }
+    }
+    if !delta.open_questions.is_empty() {
+        let next_qs: Vec<String> = delta
+            .open_questions
+            .into_iter()
+            .map(|q| truncate_one_line(&q, 140))
+            .filter(|q| !q.is_empty())
+            .take(5)
+            .collect();
+        if !next_qs.is_empty() && next_qs != latest.open_questions {
+            latest.open_questions = next_qs;
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+
+    trim_tail(&mut latest.decisions, MAX_DECISIONS);
+    trim_tail(&mut latest.constraints, MAX_CONSTRAINTS);
+    store
+        .run_write(move |s| s.insert_thread_ledger(&latest))
+        .await
+        .ok()
+}
+
 /// Commit a Discuss room's structured `DecisionPacket` cleanly into `ThreadLedger` (G3):
 /// preserves ONLY consensus decisions, rejected pitfalls (negative constraints), verified anchors,
 /// and open trade-offs — zero conversational chatter.
@@ -625,6 +728,23 @@ pub fn format_away_delta_markdown(
         .as_ref()
         .map(|l| l.changes_digest.iter().map(String::as_str).collect())
         .unwrap_or_default();
+    let prev_anchors: HashSet<(&str, Option<u32>)> = prev
+        .as_ref()
+        .map(|l| {
+            l.verified_anchors
+                .iter()
+                .map(|a| (a.path.as_str(), a.line))
+                .collect()
+        })
+        .unwrap_or_default();
+    let prev_questions: HashSet<&str> = prev
+        .as_ref()
+        .map(|l| l.open_questions.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let goal_changed = !current.goal_md.trim().is_empty()
+        && prev
+            .as_ref()
+            .is_none_or(|p| p.goal_md.trim() != current.goal_md.trim());
 
     let new_decisions: Vec<&LedgerDecision> = current
         .decisions
@@ -641,8 +761,24 @@ pub fn format_away_delta_markdown(
         .iter()
         .filter(|c| !prev_changes.contains(c.as_str()))
         .collect();
+    let new_anchors: Vec<&LedgerAnchor> = current
+        .verified_anchors
+        .iter()
+        .filter(|a| !prev_anchors.contains(&(a.path.as_str(), a.line)))
+        .collect();
+    let new_questions: Vec<&String> = current
+        .open_questions
+        .iter()
+        .filter(|q| !prev_questions.contains(q.as_str()))
+        .collect();
 
-    if new_decisions.is_empty() && new_constraints.is_empty() && new_changes.is_empty() {
+    if !goal_changed
+        && new_decisions.is_empty()
+        && new_constraints.is_empty()
+        && new_changes.is_empty()
+        && new_anchors.is_empty()
+        && new_questions.is_empty()
+    {
         return None;
     }
 
@@ -650,6 +786,9 @@ pub fn format_away_delta_markdown(
         "# Away-Delta (Changes While You Were Away: ledger rev {} -> {})\n",
         from_rev, current.rev
     );
+    if goal_changed {
+        out.push_str(&format!("## Updated Goal\n- {}\n", current.goal_md.trim()));
+    }
     if !new_decisions.is_empty() {
         out.push_str("## New Decisions\n");
         for d in new_decisions.iter().take(6) {
@@ -663,10 +802,25 @@ pub fn format_away_delta_markdown(
             out.push_str(&format!("- {tag}{}\n", c.rule));
         }
     }
+    if !new_anchors.is_empty() {
+        out.push_str("## New Verified Code Anchors\n");
+        for a in new_anchors.iter().take(8) {
+            match a.line {
+                Some(ln) => out.push_str(&format!("- `{}:{ln}`\n", a.path)),
+                None => out.push_str(&format!("- `{}`\n", a.path)),
+            }
+        }
+    }
     if !new_changes.is_empty() {
         out.push_str("## Files Modified While You Were Away\n");
         for ch in new_changes.iter().take(8) {
             out.push_str(&format!("- {ch}\n"));
+        }
+    }
+    if !new_questions.is_empty() {
+        out.push_str("## Open Questions\n");
+        for q in new_questions.iter().take(5) {
+            out.push_str(&format!("- {q}\n"));
         }
     }
     out.push('\n');

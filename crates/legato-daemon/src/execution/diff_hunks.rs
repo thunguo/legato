@@ -79,29 +79,45 @@ pub fn filter_unified_diff_by_hunks(diff_text: &str, selected_hunk_ids: &[String
     for sec in sections {
         let mut kept_hunk_blocks: Vec<String> = Vec::new();
         let mut hunk_index = 0usize;
-        let mut current_block: Option<(String, bool)> = None;
+        let mut skipped_delta: i64 = 0;
+        let mut current_block: Option<(String, bool, u32, u32)> = None;
 
         for line in &sec.body_lines {
             if line.starts_with("@@ ") {
-                if let Some((block, keep)) = current_block.take()
-                    && keep
-                {
-                    kept_hunk_blocks.push(block);
+                if let Some((block, keep, old_lines, new_lines)) = current_block.take() {
+                    if keep {
+                        kept_hunk_blocks.push(block);
+                    } else {
+                        skipped_delta += i64::from(new_lines) - i64::from(old_lines);
+                    }
                 }
                 let id = format!("{}#{hunk_index}", sec.path);
                 hunk_index += 1;
                 let keep = wanted.contains(id.as_str());
+                let (old_start, old_lines, new_start, new_lines) = parse_hunk_header(line);
                 let mut block = String::new();
-                block.push_str(line);
-                block.push('\n');
-                current_block = Some((block, keep));
-            } else if let Some((block, _)) = current_block.as_mut() {
+                if keep && skipped_delta != 0 {
+                    let min_new = if new_lines == 0 { 0i64 } else { 1i64 };
+                    let adjusted_new = (i64::from(new_start) - skipped_delta).max(min_new);
+                    let trailing = line
+                        .find(" @@")
+                        .map(|idx| &line[idx + 3..])
+                        .unwrap_or("");
+                    block.push_str(&format!(
+                        "@@ -{old_start},{old_lines} +{adjusted_new},{new_lines} @@{trailing}\n"
+                    ));
+                } else {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                current_block = Some((block, keep, old_lines, new_lines));
+            } else if let Some((block, _, _, _)) = current_block.as_mut() {
                 block.push_str(line);
                 block.push('\n');
             }
         }
 
-        if let Some((block, keep)) = current_block.take()
+        if let Some((block, keep, _, _)) = current_block.take()
             && keep
         {
             kept_hunk_blocks.push(block);
@@ -242,17 +258,21 @@ fn infer_path_and_status(headers: &[&str]) -> (String, String) {
     }
     .to_owned();
 
-    let path = git_path
-        .or_else(|| {
-            new_path
-                .filter(|&p| p != "/dev/null")
-                .map(|p| p.trim_start_matches("b/").to_owned())
-        })
+    // Prefer `+++ b/...` and `--- a/...` over `diff --git` whitespace splitting so
+    // filenames containing spaces (e.g. `docs/My Notes.md`) are preserved intact.
+    let strip_diff_prefix = |raw: &str, prefix: &str| -> String {
+        let trimmed = raw.trim_matches('"');
+        trimmed.strip_prefix(prefix).unwrap_or(trimmed).to_owned()
+    };
+    let path = new_path
+        .filter(|&p| p != "/dev/null")
+        .map(|p| strip_diff_prefix(p, "b/"))
         .or_else(|| {
             old_path
                 .filter(|&p| p != "/dev/null")
-                .map(|p| p.trim_start_matches("a/").to_owned())
+                .map(|p| strip_diff_prefix(p, "a/"))
         })
+        .or(git_path)
         .unwrap_or_default();
 
     (path, status)

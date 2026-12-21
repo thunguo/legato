@@ -168,62 +168,83 @@ pub(super) async fn await_oauth_callback(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<McpOAuthTokenBundle, String> {
-    let (stream, _) = listener
-        .accept()
-        .await
-        .map_err(|err| format!("OAuth callback accept error: {err}"))?;
-    let io = TokioIo::new(stream);
     let expected = expected_state.to_owned();
-    let (code_tx, code_rx) = oneshot::channel::<Result<String, String>>();
+    let (code_tx, mut code_rx) = oneshot::channel::<Result<String, String>>();
     let code_tx = Arc::new(Mutex::new(Some(code_tx)));
 
-    let svc = service_fn(move |req: Request<Incoming>| {
-        let expected = expected.clone();
-        let code_tx = Arc::clone(&code_tx);
-        async move {
-            let query_map = parse_query(req.uri().query().unwrap_or(""));
-            let outcome = if let Some(err_str) = query_map.get("error") {
-                Err(format!("authorization denied: {err_str}"))
-            } else if query_map.get("state").map(String::as_str) != Some(expected.as_str()) {
-                Err("OAuth state verification failed".to_owned())
-            } else if let Some(code) = query_map.get("code").filter(|c| !c.is_empty()) {
-                Ok(code.clone())
-            } else {
-                Err("OAuth callback missing authorization code".to_owned())
-            };
-
-            let ok = outcome.is_ok();
-            if let Some(tx) = code_tx.lock().await.take() {
-                let _ = tx.send(outcome);
+    // Loop accept() so stray browser requests like `/favicon.ico` or preconnects return 404
+    // and NEVER abort the real `/callback?code=...&state=...` redirect!
+    let code = loop {
+        tokio::select! {
+            res = &mut code_rx => {
+                break res.map_err(|_| "OAuth callback channel closed".to_owned())??;
             }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted
+                    .map_err(|err| format!("OAuth callback accept error: {err}"))?;
+                let io = TokioIo::new(stream);
+                let expected = expected.clone();
+                let code_tx = Arc::clone(&code_tx);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let expected = expected.clone();
+                    let code_tx = Arc::clone(&code_tx);
+                    async move {
+                        let path = req.uri().path();
+                        let query_str = req.uri().query().unwrap_or("");
+                        let is_callback = path == "/callback"
+                            || (path == "/"
+                                && (query_str.contains("code=") || query_str.contains("error=")));
+                        if !is_callback {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .header("content-type", "text/plain; charset=utf-8")
+                                    .body(Full::new(Bytes::from("not found")))
+                                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::from("not found")))),
+                            );
+                        }
 
-            let html = if ok {
-                "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;text-align:center'><h2>授权已完成</h2><p>可以关闭此页面并返回 Legato。</p></body></html>"
-            } else {
-                "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;text-align:center'><h2>授权未完成</h2><p>请返回 Legato 查看详情或重试。</p></body></html>"
-            };
-            Ok::<_, hyper::Error>(
-                Response::builder()
-                    .status(if ok {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::BAD_REQUEST
-                    })
-                    .header("content-type", "text/html; charset=utf-8")
-                    .body(Full::new(Bytes::from(html)))
-                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::from("ok")))),
-            )
+                        let query_map = parse_query(query_str);
+                        let outcome = if let Some(err_str) = query_map.get("error") {
+                            Err(format!("authorization denied: {err_str}"))
+                        } else if query_map.get("state").map(String::as_str) != Some(expected.as_str()) {
+                            Err("OAuth state verification failed".to_owned())
+                        } else if let Some(code) = query_map.get("code").filter(|c| !c.is_empty()) {
+                            Ok(code.clone())
+                        } else {
+                            Err("OAuth callback missing authorization code".to_owned())
+                        };
+
+                        let ok = outcome.is_ok();
+                        if let Some(tx) = code_tx.lock().await.take() {
+                            let _ = tx.send(outcome);
+                        }
+
+                        let html = if ok {
+                            "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;text-align:center'><h2>授权已完成</h2><p>可以关闭此页面并返回 Legato。</p></body></html>"
+                        } else {
+                            "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;text-align:center'><h2>授权未完成</h2><p>请返回 Legato 查看详情或重试。</p></body></html>"
+                        };
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(if ok {
+                                    StatusCode::OK
+                                } else {
+                                    StatusCode::BAD_REQUEST
+                                })
+                                .header("content-type", "text/html; charset=utf-8")
+                                .body(Full::new(Bytes::from(html)))
+                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::from("ok")))),
+                        )
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
         }
-    });
-
-    let conn_task = tokio::spawn(async move {
-        let _ = http1::Builder::new().serve_connection(io, svc).await;
-    });
-
-    let code = code_rx
-        .await
-        .map_err(|_| "OAuth callback channel closed".to_owned())??;
-    let _ = tokio::time::timeout(Duration::from_millis(250), conn_task).await;
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let mut form = vec![
         ("grant_type", "authorization_code".to_owned()),
@@ -425,18 +446,22 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 }
 
 pub(super) fn open_system_browser(url: &str) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+            .args(["/C", "start", "", trimmed])
             .spawn();
     }
 }

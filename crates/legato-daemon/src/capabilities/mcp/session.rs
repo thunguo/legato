@@ -290,7 +290,11 @@ impl McpHub {
         };
 
         if let Some(existing) = self.instances.lock().await.get(&key).cloned() {
-            return Ok(existing);
+            if existing.is_alive().await {
+                return Ok(existing);
+            }
+            self.instances.lock().await.remove(&key);
+            existing.close().await;
         }
 
         let roots_list = build_roots_value(workspace_root, sess);
@@ -362,8 +366,26 @@ impl McpHub {
                     .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing server url"))?;
                 let headers = self.resolve_headers_with_secrets(rec);
                 let bearer = get_valid_oauth_access_token(&rec.id, &self.secrets).await?;
+                let srv_id = rec.id.clone();
+                let secrets = Arc::clone(&self.secrets);
+                let token_provider: crate::capabilities::mcp::transport::BearerTokenProvider =
+                    Arc::new(move || {
+                        let sid = srv_id.clone();
+                        let sec = Arc::clone(&secrets);
+                        Box::pin(async move {
+                            get_valid_oauth_access_token(&sid, &sec)
+                                .await
+                                .ok()
+                                .flatten()
+                        })
+                    });
                 McpUpstreamClient::connect_streamable_http(
-                    url, &headers, bearer, timeout, callbacks,
+                    url,
+                    &headers,
+                    bearer,
+                    Some(token_provider),
+                    timeout,
+                    callbacks,
                 )
                 .await?
             }
@@ -374,7 +396,28 @@ impl McpHub {
                     .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing SSE url"))?;
                 let headers = self.resolve_headers_with_secrets(rec);
                 let bearer = get_valid_oauth_access_token(&rec.id, &self.secrets).await?;
-                McpUpstreamClient::connect_sse(url, &headers, bearer, timeout, callbacks).await?
+                let srv_id = rec.id.clone();
+                let secrets = Arc::clone(&self.secrets);
+                let token_provider: crate::capabilities::mcp::transport::BearerTokenProvider =
+                    Arc::new(move || {
+                        let sid = srv_id.clone();
+                        let sec = Arc::clone(&secrets);
+                        Box::pin(async move {
+                            get_valid_oauth_access_token(&sid, &sec)
+                                .await
+                                .ok()
+                                .flatten()
+                        })
+                    });
+                McpUpstreamClient::connect_sse(
+                    url,
+                    &headers,
+                    bearer,
+                    Some(token_provider),
+                    timeout,
+                    callbacks,
+                )
+                .await?
             }
         };
 

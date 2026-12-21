@@ -1501,16 +1501,6 @@ export function client() {
     const titleInput=current()?.turns.length?undefined:message.titleInput;
     const previous=key();
     queue.set(false);
-    if(!checked&&session&&!selectedReview()&&!issuePick()&&/[第#] *[一二三四五六七八九十两0-9]+/.test(draft())){
-      const k=reviewKey(), before=JSON.stringify([inputKey(),target(),multi(),team(),stage,prefs]);
-      void act("goal",{action:"resolve",session,goal:goalId(),text:draft(),exclude:excluded()},(list:IssuePick[])=>{
-        if(k!==reviewKey())return;
-        clearMatch();matchKey.set(k);
-        if(list.length>1){candidates.set(list);return}
-        if(list.length)chooseIssue(list[0]);
-        setTimeout(()=>{if(k===reviewKey()&&before===JSON.stringify([inputKey(),target(),multi(),team(),staging(),config()]))send(confirmed,immediate,true,as)},0);
-      });return;
-    }
     const previousGroup=latest();
     if(!stage&&!selectedReview()&&!issuePick()&&!images().length&&!excluded().length&&!immediate&&previousGroup?.state==="choice"&&previousGroup.mode==="compare"&&multi()&&mode()==="compare"&&
       JSON.stringify(previousGroup.meta.team.map(p=>[p.harness,p.access,p.model,p.effort]))===JSON.stringify(team().map(p=>[p.harness,p.access,p.model,p.effort]))){

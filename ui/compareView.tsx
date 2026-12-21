@@ -82,7 +82,9 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
   const allCleaned = computed(
     () =>
       leases().length > 0 &&
-      leases().every((l) => l.status === "cleaned" || l.status === "adopted"),
+      leases().every(
+        (l) => l.status === "cleaned" || l.status === "adopted" || l.status === "discarded",
+      ),
   );
   const isFocusedInPanel = computed(
     () => c.visiblePanel() && c.tab() === "diff" && c.activeCompareRunId() === p.runId,

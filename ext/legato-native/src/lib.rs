@@ -262,6 +262,8 @@ mod desktop {
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => {
                             st.subscriptions.lock().await.remove(&subscription_id);
+                            // Clear stale client slot so the next RPC/subscribe immediately reconnects.
+                            *st.conn.client.lock().await = None;
                             break encode_ok(json!({ "closed": true }));
                         }
                     }
@@ -293,6 +295,30 @@ mod desktop {
         });
         rx.await
             .unwrap_or_else(|_| encode_ok(json!({ "removed": false })))
+    }
+
+    pub async fn shutdown() -> String {
+        let Ok(st) = state() else {
+            return encode_ok(json!({ "shutdown": false }));
+        };
+        let (tx, rx) = oneshot::channel();
+        st.runtime.spawn({
+            let st = Arc::clone(&st);
+            async move {
+                *st.conn.client.lock().await = None;
+                st.subscriptions.lock().await.clear();
+                let handle = st.conn.embedded.lock().await.take();
+                let did = if let Some(h) = handle {
+                    h.shutdown().await;
+                    true
+                } else {
+                    false
+                };
+                let _ = tx.send(encode_ok(json!({ "shutdown": did })));
+            }
+        });
+        rx.await
+            .unwrap_or_else(|_| encode_ok(json!({ "shutdown": false })))
     }
 
     pub async fn pick_folder() -> String {
@@ -401,6 +427,18 @@ impl Daemon {
         {
             let _ = subscription_id;
             encode_ok(json!({ "removed": false }))
+        }
+    }
+
+    /// Gracefully tear down the embedded `legatod` instance on desktop exit.
+    pub async fn shutdown() -> String {
+        #[cfg(unix)]
+        {
+            desktop::shutdown().await
+        }
+        #[cfg(not(unix))]
+        {
+            encode_ok(json!({ "shutdown": false }))
         }
     }
 

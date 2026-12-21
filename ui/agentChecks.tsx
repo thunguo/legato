@@ -21,6 +21,7 @@ import {
   v2SetupPtyWrite,
 } from "./v2Bridge";
 import {quotaTickColor} from "./brandPalette";
+import {setCodeSurfaceFocused} from "./shortcuts";
 import {center, dark, Icon, muted, row, tabular, text, theme as t} from "./common";
 import {MetricPill} from "./surfaces";
 import {AgentMark} from "./agentMark";
@@ -257,8 +258,15 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
   }
 
   void launch();
+  let miniPtyFocused=false;
+  const setMiniPtyFocused=(on:boolean)=>{
+    if(miniPtyFocused===on)return;
+    miniPtyFocused=on;
+    setCodeSurfaceFocused(on);
+  };
   cleanup(()=>{
     alive=false;
+    setMiniPtyFocused(false);
     unsub?.();
     if(sessionId())void v2SetupPtyClose(sessionId()!);
   });
@@ -289,6 +297,8 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
       lineHeight={17}
       cursorBlink
       accessibilityLabel={tr("应用内交互终端","In-App Interactive Terminal")}
+      onFocusIn={()=>setMiniPtyFocused(true)}
+      onFocusOut={()=>setMiniPtyFocused(false)}
       onData={({data})=>{const sid=sessionId();if(sid)void v2SetupPtyWrite(sid,data)}}
       onResize={({cols,rows})=>{const sid=sessionId();if(sid)void v2SetupPtyResize(sid,cols,rows)}}
     />

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use legato_protocol::{ErrorCode, RpcError};
@@ -18,6 +19,7 @@ pub(super) struct StdioTransport {
     pending: PendingRpcMap,
     child: Mutex<Option<Child>>,
     stderr_buf: Arc<Mutex<String>>,
+    closed: Arc<AtomicBool>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     stderr_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -63,6 +65,7 @@ impl StdioTransport {
         let stdin_arc = Arc::new(Mutex::new(stdin));
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let closed = Arc::new(AtomicBool::new(false));
 
         let stderr_buf_clone = Arc::clone(&stderr_buf);
         let stderr_task = tokio::spawn(async move {
@@ -71,7 +74,10 @@ impl StdioTransport {
                 while let Ok(Some(line)) = lines.next_line().await {
                     let mut guard = stderr_buf_clone.lock().await;
                     if guard.len() > 8192 {
-                        let keep_from = guard.len().saturating_sub(4096);
+                        let mut keep_from = guard.len().saturating_sub(4096);
+                        while keep_from < guard.len() && !guard.is_char_boundary(keep_from) {
+                            keep_from += 1;
+                        }
                         let drained = guard[keep_from..].to_owned();
                         *guard = drained;
                     }
@@ -84,6 +90,7 @@ impl StdioTransport {
         let pending_reader = Arc::clone(&pending);
         let stdin_reader = Arc::clone(&stdin_arc);
         let stderr_reader = Arc::clone(&stderr_buf);
+        let closed_reader = Arc::clone(&closed);
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -126,7 +133,8 @@ impl StdioTransport {
                 }
             }
 
-            // EOF: fail all still-pending requests with stderr diagnostic.
+            // EOF: mark dead and fail all still-pending requests with stderr diagnostic.
+            closed_reader.store(true, Ordering::Release);
             let diag = stderr_reader.lock().await.trim().to_owned();
             let err_msg = if diag.is_empty() {
                 "stdio MCP server closed stdout unexpectedly".to_owned()
@@ -147,9 +155,21 @@ impl StdioTransport {
             pending,
             child: Mutex::new(Some(child)),
             stderr_buf,
+            closed,
             reader_task: Mutex::new(Some(reader_task)),
             stderr_task: Mutex::new(Some(stderr_task)),
         })
+    }
+
+    pub(super) async fn is_alive(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self.child.lock().await;
+        match guard.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
     }
 
     pub(super) async fn request(
@@ -202,6 +222,7 @@ impl StdioTransport {
     }
 
     pub(super) async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;

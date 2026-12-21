@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{
     ErrorCode, Patch, PatchApplyMode, PatchApplyStatus, RpcError, VerificationStatus,
 };
+use uuid::Uuid;
 
-use super::snapshot::restore_snapshot;
 use super::worktree::{
     cleanup_worktree, git_head_sha, prepare_isolated_slot, shared_worktree_env,
 };
 use crate::execution::diff_hunks::{filter_unified_diff_by_hunks, parse_unified_diff};
+use crate::execution::harness::process_group::run_std_command_with_timeout;
 
 pub fn apply_patch_hunks_to_workspace(
     store: &Store,
@@ -55,7 +57,11 @@ pub fn apply_raw_diff_elastic(
         return Ok(PatchApplyMode::Clean);
     }
 
-    let tmp_patch = std::env::temp_dir().join(format!("legato_elastic_{patch_id}.patch"));
+    let tmp_patch = std::env::temp_dir().join(format!(
+        "legato_elastic_{}_{}.patch",
+        patch_id,
+        Uuid::new_v4().simple()
+    ));
     std::fs::write(&tmp_patch, diff_bytes)
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
@@ -118,18 +124,12 @@ pub fn apply_raw_diff_elastic(
                         .is_ok_and(|c| c.contains("<<<<<<< ") && c.contains(">>>>>>> "))
                 });
                 if !has_markers {
-                    // Unstage any index entries touched by `--3way` so working tree stays ergonomic.
-                    let _ = Command::new("git")
-                        .args(["reset", "HEAD", "--quiet"])
-                        .current_dir(workspace_root)
-                        .output();
+                    // Unstage ONLY paths touched by `--3way` so unrelated user staged files are NEVER clobbered.
+                    unstage_touched_paths(workspace_root, &touched_paths);
                     return Ok(PatchApplyMode::ThreeWay);
                 }
                 restore_file_backups(workspace_root, &backups);
-                let _ = Command::new("git")
-                    .args(["reset", "HEAD", "--quiet"])
-                    .current_dir(workspace_root)
-                    .output();
+                unstage_touched_paths(workspace_root, &touched_paths);
                 return Err(RpcError::new(
                     ErrorCode::PatchApplyConflict,
                     format!(
@@ -140,10 +140,7 @@ pub fn apply_raw_diff_elastic(
             Ok(out) => {
                 // Roll back ANY partial `--3way` markers immediately so main workspace stays 100% clean.
                 restore_file_backups(workspace_root, &backups);
-                let _ = Command::new("git")
-                    .args(["reset", "HEAD", "--quiet"])
-                    .current_dir(workspace_root)
-                    .output();
+                unstage_touched_paths(workspace_root, &touched_paths);
                 let three_way_err = String::from_utf8_lossy(&out.stderr);
                 return Err(RpcError::new(
                     ErrorCode::PatchApplyConflict,
@@ -239,7 +236,8 @@ pub fn verify_diff_in_staging_worktree(
     result
 }
 
-/// Run a verification command in `run_dir` with shared worktree env (`CARGO_TARGET_DIR`, etc.).
+/// Run a verification command in `run_dir` with shared worktree env (`CARGO_TARGET_DIR`, etc.)
+/// inside an isolated process group under a hard 60s timeout.
 pub fn run_verify_command_in_dir(
     repo_root: &Path,
     run_dir: &Path,
@@ -250,22 +248,31 @@ pub fn run_verify_command_in_dir(
     for (k, v) in shared_worktree_env(repo_root) {
         cmd.env(k, v);
     }
-    let output = cmd
-        .output()
+    let output = run_std_command_with_timeout(cmd, Duration::from_secs(60))
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let log = if stderr.is_empty() {
+    let mut log = if stderr.is_empty() {
         stdout.into_owned()
     } else if stdout.is_empty() {
         stderr.into_owned()
     } else {
         format!("{stdout}\n{stderr}")
     };
-    Ok((output.status.success(), log))
+    if output.timed_out {
+        if !log.is_empty() {
+            log.push('\n');
+        }
+        log.push_str("verification command timed out after 60s (process group terminated)");
+    }
+    Ok((output.success, log))
 }
 
-/// Revert an applied `Patch` via `git apply -R` (or fallback to run's base snapshot).
+/// Revert an applied `Patch` via `git apply -R`.
+///
+/// Never silently falls back to `restore_snapshot`, because doing so would overwrite unrelated
+/// manual edits made after the patch was applied; instead returns `PatchApplyConflict` so the
+/// user can explicitly choose a full snapshot rollback if desired.
 pub fn revert_patch_in_workspace(
     store: &Store,
     patch_id: &str,
@@ -276,7 +283,11 @@ pub fn revert_patch_in_workspace(
         .get_blob(&patch.diff_blob_hash)
         .map_err(RpcError::from)?;
 
-    let tmp_patch = std::env::temp_dir().join(format!("legato_rev_{patch_id}.patch"));
+    let tmp_patch = std::env::temp_dir().join(format!(
+        "legato_rev_{}_{}.patch",
+        patch_id,
+        Uuid::new_v4().simple()
+    ));
     std::fs::write(&tmp_patch, &diff_bytes)
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
@@ -291,21 +302,29 @@ pub fn revert_patch_in_workspace(
         Ok(out) if out.status.success() => store
             .update_patch_apply_status(patch_id, PatchApplyStatus::Reverted)
             .map_err(RpcError::from),
-        _ => {
-            let run = store.get_run(&patch.run_id).map_err(RpcError::from)?;
-            if let Some(snap_id) = run.base_snapshot_id {
-                let _ = restore_snapshot(store, &snap_id)?;
-                store
-                    .update_patch_apply_status(patch_id, PatchApplyStatus::Reverted)
-                    .map_err(RpcError::from)
-            } else {
-                Err(RpcError::new(
-                    ErrorCode::PatchApplyConflict,
-                    "unable to revert patch cleanly",
-                ))
-            }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(RpcError::new(
+                ErrorCode::PatchApplyConflict,
+                format!(
+                    "unable to revert patch cleanly without overwriting subsequent workspace edits (use explicit Snapshot Restore if you want to discard later changes): {stderr}"
+                ),
+            ))
         }
+        Err(err) => Err(RpcError::new(ErrorCode::IoError, err.to_string())),
     }
+}
+
+fn unstage_touched_paths(workspace_root: &Path, touched_paths: &[String]) {
+    if touched_paths.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["reset", "HEAD", "--quiet", "--"]);
+    for rel in touched_paths {
+        cmd.arg(rel);
+    }
+    let _ = cmd.current_dir(workspace_root).output();
 }
 
 /// Execute a verification command for a patch and persist verification status + log.

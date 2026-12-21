@@ -30,6 +30,8 @@ hyper = { version = "1.12", features = ["http1", "http2", "server", "client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "webpki-tokio", "webpki-roots"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server", "client", "client-legacy"] }
 ignore = "0.4"
+imara-diff = "0.2"
+process-wrap = { version = "11", default-features = false, features = ["std", "tokio1", "process-group", "job-object", "kill-on-drop"] }
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled", "serde_json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

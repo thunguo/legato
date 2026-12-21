@@ -146,6 +146,16 @@ impl AnthropicSseDecoder {
                 self.stopped = true;
                 out.push(CanonicalStreamEvent::MessageStop);
             }
+            "error" => {
+                let message = val
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| val["message"].as_str())
+                    .unwrap_or("upstream Anthropic stream error")
+                    .to_owned();
+                self.stopped = true;
+                out.push(CanonicalStreamEvent::Error { message });
+            }
             _ => {}
         }
         out
@@ -164,11 +174,10 @@ impl AnthropicSseDecoder {
 enum ActiveAnthropicBlock {
     Text,
     Thinking,
-    ToolCall(String),
 }
 
 /// Stateful Anthropic SSE encoder guaranteeing valid block lifecycle transitions,
-/// safe handling of interleaved tool_use + redacted_thinking, and clean finish states.
+/// safe handling of interleaved/parallel tool_use + redacted_thinking, and clean finish states.
 #[derive(Debug)]
 pub struct AnthropicSseEncoder {
     model: String,
@@ -176,6 +185,9 @@ pub struct AnthropicSseEncoder {
     finished: bool,
     next_index: usize,
     active_block: Option<(usize, ActiveAnthropicBlock)>,
+    known_tool_names: std::collections::HashMap<String, String>,
+    open_tools: std::collections::HashMap<String, usize>,
+    open_tool_order: Vec<String>,
     saw_tool_call: bool,
     last_stop_reason: Option<CanonicalStopReason>,
     usage: CanonicalUsage,
@@ -190,6 +202,9 @@ impl AnthropicSseEncoder {
             finished: false,
             next_index: 0,
             active_block: None,
+            known_tool_names: std::collections::HashMap::new(),
+            open_tools: std::collections::HashMap::new(),
+            open_tool_order: Vec::new(),
             saw_tool_call: false,
             last_stop_reason: None,
             usage: CanonicalUsage::default(),
@@ -224,11 +239,25 @@ impl AnthropicSseEncoder {
         out.push(format_sse(Some("message_start"), &payload.to_string()));
     }
 
-    fn close_active_block(&mut self, out: &mut Vec<String>) {
+    fn close_non_tool_block(&mut self, out: &mut Vec<String>) {
         if let Some((idx, _)) = self.active_block.take() {
             let payload = json!({"type": "content_block_stop", "index": idx});
             out.push(format_sse(Some("content_block_stop"), &payload.to_string()));
         }
+    }
+
+    fn close_open_tools(&mut self, out: &mut Vec<String>) {
+        for id in self.open_tool_order.drain(..) {
+            if let Some(idx) = self.open_tools.remove(&id) {
+                let payload = json!({"type": "content_block_stop", "index": idx});
+                out.push(format_sse(Some("content_block_stop"), &payload.to_string()));
+            }
+        }
+    }
+
+    fn close_active_block(&mut self, out: &mut Vec<String>) {
+        self.close_non_tool_block(out);
+        self.close_open_tools(out);
     }
 
     fn open_block(
@@ -251,6 +280,42 @@ impl AnthropicSseEncoder {
         ));
         self.active_block = Some((idx, kind));
         idx
+    }
+
+    fn open_tool_block(&mut self, id: &str, name: &str, out: &mut Vec<String>) -> usize {
+        self.close_non_tool_block(out);
+        if let Some(&idx) = self.open_tools.get(id) {
+            return idx;
+        }
+        let idx = self.next_index;
+        self.next_index = self.next_index.saturating_add(1);
+        let payload = json!({
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
+        });
+        out.push(format_sse(
+            Some("content_block_start"),
+            &payload.to_string(),
+        ));
+        self.open_tools.insert(id.to_owned(), idx);
+        self.open_tool_order.push(id.to_owned());
+        idx
+    }
+
+    pub fn emit_error(&mut self, message: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let payload = json!({
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": message
+            }
+        });
+        vec![format_sse(Some("error"), &payload.to_string())]
     }
 
     pub fn push_event(&mut self, ev: &CanonicalStreamEvent) -> Vec<String> {
@@ -344,11 +409,8 @@ impl AnthropicSseEncoder {
             CanonicalStreamEvent::ToolCallStart { id, name } => {
                 self.ensure_started(None, None, &mut out);
                 self.saw_tool_call = true;
-                self.open_block(
-                    ActiveAnthropicBlock::ToolCall(id.clone()),
-                    json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
-                    &mut out,
-                );
+                self.known_tool_names.insert(id.clone(), name.clone());
+                self.open_tool_block(id, name, &mut out);
             }
             CanonicalStreamEvent::ToolCallArgsDelta {
                 id,
@@ -358,16 +420,16 @@ impl AnthropicSseEncoder {
                     return out;
                 }
                 self.ensure_started(None, None, &mut out);
-                let idx = match &self.active_block {
-                    Some((i, ActiveAnthropicBlock::ToolCall(cur))) if cur == id => *i,
-                    _ => {
-                        self.saw_tool_call = true;
-                        self.open_block(
-                            ActiveAnthropicBlock::ToolCall(id.clone()),
-                            json!({"type": "tool_use", "id": id, "name": "tool", "input": {}}),
-                            &mut out,
-                        )
-                    }
+                let idx = if let Some(&existing_idx) = self.open_tools.get(id) {
+                    existing_idx
+                } else {
+                    self.saw_tool_call = true;
+                    let resolved_name = self
+                        .known_tool_names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| "tool".to_owned());
+                    self.open_tool_block(id, &resolved_name, &mut out)
                 };
                 let payload = json!({
                     "type": "content_block_delta",
@@ -404,6 +466,9 @@ impl AnthropicSseEncoder {
                     }
                 }
                 self.last_stop_reason = Some(*stop_reason);
+            }
+            CanonicalStreamEvent::Error { message } => {
+                out.extend(self.emit_error(message));
             }
             CanonicalStreamEvent::MessageStop => {
                 out.extend(self.finish());

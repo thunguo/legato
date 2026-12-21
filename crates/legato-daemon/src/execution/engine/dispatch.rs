@@ -8,10 +8,10 @@ use legato_protocol::{
 
 use super::RunEngine;
 use crate::execution::isolation::{
-    SnapshotManifest, WorktreeLease, capture_snapshot, diff_workspace_against_manifest,
-    prepare_isolated_slot,
+    SnapshotManifest, WorktreeLease, apply_raw_diff_elastic, capture_snapshot,
+    diff_workspace_against_manifest, prepare_isolated_slot,
 };
-use crate::execution::ledger::advance_thread_ledger;
+use crate::execution::ledger::{advance_thread_ledger, enrich_thread_ledger_in_place};
 
 impl RunEngine {
     pub(super) async fn execute_run_task(
@@ -37,7 +37,9 @@ impl RunEngine {
             PathBuf,
             Option<WorktreeLease>,
             Option<SnapshotManifest>,
-        ) = self.prepare_execution_workspace(&run, &orig_cwd).await;
+        ) = self
+            .prepare_execution_workspace(&run, &orig_cwd, ctx.seed_diff_bytes.as_deref())
+            .await;
         let exec_ctx = super::RunExecutionContext {
             cwd: exec_cwd.clone(),
             ..ctx
@@ -193,20 +195,14 @@ impl RunEngine {
                 if let Some(msg) = msg_opt {
                     self.emit(PushEvent::MessageCreated(msg));
                 }
-                // Advance Layer 1 ThreadLedger cleanly for Single & Workflow commits
-                // (Compare advances ONLY on Adopt/Fuse/Discard; Discuss commits DecisionPacket).
-                let sm_for_ledger = if self.uses_mock_only_agents()
-                    || (changed_files_summary.is_empty() && terminal_output.chars().count() < 280)
-                {
-                    None
-                } else {
-                    Some(self.small_model.as_ref())
-                };
+                // Advance Layer 1 ThreadLedger cleanly and synchronously via the instant
+                // deterministic fast path so run completion & `active_run_id` release NEVER block
+                // on an outbound SmallModel HTTP call (W0-4).
                 if status == RunStatus::Succeeded
                     && matches!(run.shape, RunShape::Single | RunShape::Dag)
                     && let Some(ledger) = advance_thread_ledger(
                         &self.store,
-                        sm_for_ledger,
+                        None,
                         &run.thread_id,
                         &run.id,
                         run.shape,
@@ -247,7 +243,39 @@ impl RunEngine {
                             })
                             .await;
                     }
+                    let expected_rev = ledger.rev;
                     self.emit(PushEvent::ThreadLedgerUpdated(ledger));
+                    // Decouple optional SmallModel ledger distillation off the critical path so
+                    // Turn 2 & queued messages are never delayed by LLM HTTP latency.
+                    if !self.uses_mock_only_agents()
+                        && (!changed_files_summary.is_empty()
+                            || terminal_output.chars().count() >= 280)
+                    {
+                        let store_bg = self.store.clone();
+                        let sm_bg = Arc::clone(&self.small_model);
+                        let events_bg = self.publisher.clone();
+                        let tid_bg = run.thread_id.clone();
+                        let rid_bg = run.id.clone();
+                        let prompt_bg = run.prompt.clone();
+                        let output_bg = terminal_output.clone();
+                        let files_bg = changed_files_summary.clone();
+                        tokio::spawn(async move {
+                            if let Some(enriched) = enrich_thread_ledger_in_place(
+                                &store_bg,
+                                sm_bg.as_ref(),
+                                &tid_bg,
+                                expected_rev,
+                                &rid_bg,
+                                &prompt_bg,
+                                &output_bg,
+                                &files_bg,
+                            )
+                            .await
+                            {
+                                events_bg.emit(PushEvent::ThreadLedgerUpdated(enriched));
+                            }
+                        });
+                    }
                 }
                 updated_run
             }
@@ -322,6 +350,7 @@ impl RunEngine {
         &self,
         run: &Run,
         cwd: &Path,
+        seed_diff_bytes: Option<&[u8]>,
     ) -> (PathBuf, Option<WorktreeLease>, Option<SnapshotManifest>) {
         if !cwd.is_dir() || run.isolation_mode == IsolationMode::ReadOnly {
             return (cwd.to_path_buf(), None, None);
@@ -333,6 +362,7 @@ impl RunEngine {
         let run_id = run.id.clone();
         let thread_id = run.thread_id.clone();
         let isolation = run.isolation_mode;
+        let seed_owned = seed_diff_bytes.map(|b| b.to_vec());
 
         tokio::task::spawn_blocking(move || {
             let mut lease = None;
@@ -357,6 +387,13 @@ impl RunEngine {
                     }
                     Err(_) => None,
                 };
+            // Carry forward interrupted `WorktreeCow` edits onto the fresh continuation worktree
+            // AFTER `pre_run` snapshot so the resulting continuation patch captures the combined diff.
+            if let Some(seed_bytes) = seed_owned
+                && !seed_bytes.is_empty()
+            {
+                let _ = apply_raw_diff_elastic("handoff_seed", &seed_bytes, &exec_dir);
+            }
             (exec_dir, lease, manifest)
         })
         .await

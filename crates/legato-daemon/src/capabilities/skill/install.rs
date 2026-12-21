@@ -491,7 +491,10 @@ async fn stage_skill_source(src: StageSkillSource<'_>) -> Result<StagedSkill, Rp
         // Retry full clone + checkout if `resolved_ref` was a commit SHA rather than branch/tag.
         if let Some(ref target_ref) = resolved_ref {
             let rm_dir = clone_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&rm_dir)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::infra::sandbox::safe_remove_temp_dir(&rm_dir)
+            })
+            .await;
             let full = Command::new("git")
                 .args(["clone", &repo_url])
                 .arg(&clone_dir)

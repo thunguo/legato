@@ -1,13 +1,18 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{ErrorCode, RpcError};
 use serde::Deserialize;
 
-use super::snapshot::SnapshotManifest;
-use crate::infra::sandbox::{is_safe_workspace_rel_path, list_safe_workspace_files};
+use super::snapshot::{MAX_SNAPSHOT_FILE_BYTES, SNAPSHOT_MAX_FILES, SnapshotManifest};
+use crate::execution::harness::process_group::run_std_command_with_timeout;
+use crate::infra::sandbox::{
+    is_safe_workspace_rel_path, list_safe_workspace_files_for_snapshot,
+    safe_remove_managed_worktree_dir,
+};
 
 const DEFAULT_SYMLINK_DIRS: &[&str] = &[
     "node_modules",
@@ -74,23 +79,24 @@ pub fn shared_worktree_env(repo_root: &Path) -> Vec<(String, String)> {
 }
 
 /// Apply dependency-ready setup inside a newly created worktree/sandbox:
-/// - Symlink read-only dependency directories (`node_modules`, `.venv`, `.pnpm-store`, etc.)
+/// - Safely isolate dependency directories via APFS zero-copy CoW (`cp -cR` on macOS) or recursive copy
+///   instead of writable symlinks into the main repo (prevents agents from mutating main `node_modules`/`.venv`)
 /// - Safe local copy of `.env`, `.env.local` (never uploaded, stays local)
-/// - Run optional project `.legato/worktree.json` `setup_command`
+/// - Run optional project `.legato/worktree.json` `setup_command` under a bounded 60s process-group timeout
 fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
     let recipe = load_worktree_recipe(repo_root);
 
-    let mut symlink_dirs: Vec<String> = DEFAULT_SYMLINK_DIRS
+    let mut dep_dirs: Vec<String> = DEFAULT_SYMLINK_DIRS
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
     for custom in recipe.symlink_dirs {
-        if !symlink_dirs.contains(&custom) {
-            symlink_dirs.push(custom);
+        if !dep_dirs.contains(&custom) {
+            dep_dirs.push(custom);
         }
     }
 
-    for rel in symlink_dirs {
+    for rel in dep_dirs {
         let rel_path = Path::new(&rel);
         if rel_path.is_absolute()
             || rel_path
@@ -105,10 +111,7 @@ fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            #[cfg(unix)]
-            {
-                let _ = std::os::unix::fs::symlink(&src, &dst);
-            }
+            clone_or_copy_dir_isolated(&src, &dst);
         }
     }
 
@@ -147,8 +150,52 @@ fn hydrate_worktree_dependencies(repo_root: &Path, worktree_path: &Path) {
         for (k, v) in shared_worktree_env(repo_root) {
             command.env(k, v);
         }
-        let _ = command.output();
+        let _ = run_std_command_with_timeout(command, Duration::from_secs(60));
     }
+}
+
+/// Clone a dependency directory into an isolated worktree without sharing mutable inodes:
+/// - macOS APFS: `cp -cR` (instant zero-copy Copy-on-Write clone!)
+/// - Other platforms / non-APFS fallback: safe recursive copy (skipping broken/escaping symlinks)
+fn clone_or_copy_dir_isolated(src: &Path, dst: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let cloned = Command::new("cp")
+            .args(["-cR"])
+            .arg(src)
+            .arg(dst)
+            .status()
+            .is_ok_and(|s| s.success());
+        if cloned {
+            return;
+        }
+    }
+    let _ = copy_dir_recursive_bounded(src, dst, 0);
+}
+
+fn copy_dir_recursive_bounded(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > 16 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let p = entry.path();
+        let out = dst.join(entry.file_name());
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            if let Ok(target) = std::fs::read_link(&p) {
+                let _ = std::os::unix::fs::symlink(&target, &out);
+            }
+        } else if meta.is_dir() {
+            let _ = copy_dir_recursive_bounded(&p, &out, depth + 1);
+        } else if meta.is_file() {
+            let _ = std::fs::copy(&p, &out);
+        }
+    }
+    Ok(())
 }
 
 pub fn prepare_worktree(
@@ -156,7 +203,7 @@ pub fn prepare_worktree(
     repo_root: &Path,
     run_id: &str,
 ) -> Result<WorktreeLease, RpcError> {
-    prepare_worktree_inner(home_dir, repo_root, run_id, true)
+    prepare_worktree_inner(home_dir, repo_root, run_id, true, true)
 }
 
 fn prepare_worktree_inner(
@@ -164,6 +211,7 @@ fn prepare_worktree_inner(
     repo_root: &Path,
     run_id: &str,
     mirror_dirty: bool,
+    hydrate: bool,
 ) -> Result<WorktreeLease, RpcError> {
     let base_ref = git_head_sha(repo_root);
     if base_ref.is_none() {
@@ -216,7 +264,9 @@ fn prepare_worktree_inner(
         }
     }
 
-    hydrate_worktree_dependencies(repo_root, &worktree_path);
+    if hydrate {
+        hydrate_worktree_dependencies(repo_root, &worktree_path);
+    }
 
     Ok(WorktreeLease {
         repo_root: repo_root.to_path_buf(),
@@ -228,7 +278,7 @@ fn prepare_worktree_inner(
 
 /// Prepare an isolated execution slot:
 /// - Git repos: dependency-ready managed `git worktree` (preserving safe dirty files)
-/// - Non-Git folders: APFS zero-copy CoW clone (`cp -c` on macOS) or safe file copy + dependency symlinks
+/// - Non-Git folders: APFS zero-copy CoW clone (`cp -c` on macOS) or safe file copy + isolated deps
 pub fn prepare_isolated_slot(
     home_dir: &Path,
     workspace_root: &Path,
@@ -243,12 +293,12 @@ pub fn prepare_isolated_slot(
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
     let sandbox_path = clones_dir.join(slot_id);
     if sandbox_path.exists() {
-        let _ = std::fs::remove_dir_all(&sandbox_path);
+        let _ = safe_remove_managed_worktree_dir(&sandbox_path, Some(workspace_root));
     }
     std::fs::create_dir_all(&sandbox_path)
         .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
 
-    let safe_files = list_safe_workspace_files(workspace_root, None, 500);
+    let (safe_files, _) = list_safe_workspace_files_for_snapshot(workspace_root, SNAPSHOT_MAX_FILES);
     for rel in safe_files {
         let src = workspace_root.join(&rel);
         let dst = sandbox_path.join(&rel);
@@ -299,14 +349,14 @@ pub fn prepare_worktree_from_snapshot(
         .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
 
     let lease = if git_head_sha(workspace_root).is_some() {
-        prepare_worktree_inner(home_dir, workspace_root, slot_id, false)?
+        prepare_worktree_inner(home_dir, workspace_root, slot_id, false, false)?
     } else {
         let clones_dir = home_dir.join("sandboxes");
         std::fs::create_dir_all(&clones_dir)
             .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
         let sandbox_path = clones_dir.join(slot_id);
         if sandbox_path.exists() {
-            let _ = std::fs::remove_dir_all(&sandbox_path);
+            let _ = safe_remove_managed_worktree_dir(&sandbox_path, Some(workspace_root));
         }
         std::fs::create_dir_all(&sandbox_path)
             .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
@@ -318,11 +368,23 @@ pub fn prepare_worktree_from_snapshot(
         }
     };
 
-    // Remove safe files present in the freshly checked-out tree that were NOT in the snapshot.
-    let current_files = list_safe_workspace_files(&lease.worktree_path, None, 500);
-    for rel in current_files {
-        if !manifest.files.contains_key(&rel) && is_safe_workspace_rel_path(Path::new(&rel)) {
-            let _ = std::fs::remove_file(lease.worktree_path.join(&rel));
+    // Remove safe files present in the freshly checked-out tree that were NOT in the snapshot,
+    // while strictly preserving large files (>1 MiB) and avoiding deletions if snapshot was truncated.
+    if !manifest.truncated {
+        let (current_files, _) =
+            list_safe_workspace_files_for_snapshot(&lease.worktree_path, SNAPSHOT_MAX_FILES);
+        for rel in current_files {
+            if manifest.files.contains_key(&rel)
+                || manifest.skipped_large_files.contains(&rel)
+                || !is_safe_workspace_rel_path(Path::new(&rel))
+            {
+                continue;
+            }
+            let full = lease.worktree_path.join(&rel);
+            if std::fs::metadata(&full).is_ok_and(|m| m.len() > MAX_SNAPSHOT_FILE_BYTES) {
+                continue;
+            }
+            let _ = std::fs::remove_file(&full);
         }
     }
 
@@ -341,9 +403,8 @@ pub fn prepare_worktree_from_snapshot(
             .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
     }
 
-    if !lease.is_git_worktree {
-        hydrate_worktree_dependencies(workspace_root, &lease.worktree_path);
-    }
+    // Hydrate dependencies AFTER restoring snapshot files so restore never interferes with them.
+    hydrate_worktree_dependencies(workspace_root, &lease.worktree_path);
 
     Ok(lease)
 }
@@ -353,12 +414,32 @@ pub fn cleanup_worktree(lease: &WorktreeLease) {
     if lease.is_git_worktree {
         cleanup_worktree_path(&lease.repo_root, &lease.worktree_path);
     } else {
-        let _ = std::fs::remove_dir_all(&lease.worktree_path);
+        let _ = safe_remove_managed_worktree_dir(&lease.worktree_path, Some(&lease.repo_root));
     }
 }
 
 /// Remove a managed worktree path cleanly by path, pruning git worktree metadata when applicable.
+///
+/// Hard-guarded against deleting `repo_root` or any real `.git/` repository checkout.
 pub fn cleanup_worktree_path(repo_root: &Path, worktree_path: &Path) {
+    if worktree_path == repo_root || worktree_path.join(".git").is_dir() {
+        tracing::warn!(
+            target = %worktree_path.display(),
+            repo = %repo_root.display(),
+            "refused cleanup_worktree_path on main repository checkout"
+        );
+        return;
+    }
+    if let (Ok(canon_wt), Ok(canon_repo)) = (worktree_path.canonicalize(), repo_root.canonicalize())
+        && (canon_wt == canon_repo || canon_repo.starts_with(&canon_wt))
+    {
+        tracing::warn!(
+            target = %canon_wt.display(),
+            repo = %canon_repo.display(),
+            "refused cleanup_worktree_path on canonical repo_root or ancestor"
+        );
+        return;
+    }
     if repo_root.is_dir() && git_head_sha(repo_root).is_some() {
         let _ = Command::new("git")
             .args(["worktree", "remove", "--force"])
@@ -371,7 +452,7 @@ pub fn cleanup_worktree_path(repo_root: &Path, worktree_path: &Path) {
             .output();
     }
     if worktree_path.exists() {
-        let _ = std::fs::remove_dir_all(worktree_path);
+        let _ = safe_remove_managed_worktree_dir(worktree_path, Some(repo_root));
     }
 }
 
@@ -391,7 +472,7 @@ pub fn reconcile_orphan_worktree_dirs(
             let path = entry.path();
             if path.is_dir()
                 && !retained_paths.contains(&path)
-                && std::fs::remove_dir_all(&path).is_ok()
+                && safe_remove_managed_worktree_dir(&path, None).is_ok()
             {
                 cleaned += 1;
             }
@@ -416,11 +497,12 @@ pub fn git_head_sha(dir: &Path) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
-/// Collect relative paths of modified/untracked files via `git status --porcelain`.
+/// Collect relative paths of modified/untracked files via `git status --porcelain -z -uall`
+/// (byte-exact for spaces, quotes, and CJK paths).
 #[must_use]
 pub fn git_dirty_paths(dir: &Path) -> Vec<String> {
     let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain", "-z", "-uall"])
         .current_dir(dir)
         .output()
     else {
@@ -429,24 +511,23 @@ pub fn git_dirty_paths(dir: &Path) -> Vec<String> {
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.get(3..)?.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(
-                    trimmed
-                        .rsplit(" -> ")
-                        .next()
-                        .unwrap_or(trimmed)
-                        .trim_matches('"')
-                        .to_owned(),
-                )
-            }
-        })
-        .collect()
+    let mut out_paths = Vec::new();
+    let mut records = out.stdout.split(|&b| b == 0);
+    while let Some(rec) = records.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _orig = records.next();
+        }
+        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        if !path.is_empty() {
+            out_paths.push(path);
+        }
+    }
+    out_paths
 }
 
 /// Summarize workspace git diff for Live Context Spine handoff packets.

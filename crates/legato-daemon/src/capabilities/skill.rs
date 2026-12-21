@@ -462,7 +462,7 @@ impl SkillHub {
             let dir = store.skill_dir(&rec.slug);
             if dir.exists() {
                 set_tree_writable(&dir);
-                fs::remove_dir_all(&dir).map_err(|e| {
+                crate::infra::sandbox::safe_remove_managed_skill_dir(&dir).map_err(|e| {
                     RpcError::new(
                         ErrorCode::InternalError,
                         format!("failed removing managed skill dir '{}': {e}", dir.display()),

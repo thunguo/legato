@@ -1,6 +1,7 @@
 mod adapters;
 mod discovery;
 pub mod injection;
+pub mod process_group;
 pub mod registry;
 pub mod subprocess;
 

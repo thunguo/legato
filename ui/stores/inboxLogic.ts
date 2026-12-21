@@ -69,11 +69,14 @@ export function moveInboxCursor(
   return ids[(idx - 1 + ids.length) % ids.length];
 }
 
-/** Only blocking items in `pending` or `needs_redo` count toward the Inbox badge. */
+/** Blocking items in `pending`, `asking`, `needs_redo`, or `awaiting_delivery` remain visible & actionable. */
 export function isActionableAttention(item: AttentionItem): boolean {
   return (
     item.blocking &&
-    (item.status === "pending" || item.status === "needs_redo" || item.status === "awaiting_delivery")
+    (item.status === "pending" ||
+      item.status === "asking" ||
+      item.status === "needs_redo" ||
+      item.status === "awaiting_delivery")
   );
 }
 
@@ -81,7 +84,10 @@ export function isActionableAttention(item: AttentionItem): boolean {
 export function countActionableAttention(items: AttentionItem[]): number {
   let count = 0;
   for (const item of items) {
-    if (item.blocking && (item.status === "pending" || item.status === "needs_redo")) {
+    if (
+      item.blocking &&
+      (item.status === "pending" || item.status === "asking" || item.status === "needs_redo")
+    ) {
       count += 1;
     }
   }

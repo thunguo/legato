@@ -1112,7 +1112,7 @@ export function Chat(p:Props) {
   const height=signal(0), form=signal({width:0,height:0});
   const remaining=()=>height()-form().height;
   const extra=()=>calloutHeight(form().width)+calloutGap;
-  const hasReadyAgent=computed(()=>c.agents().some(h=>!c.unavailable(h)));
+  const hasReadyAgent=computed(()=>c.agents().some(h=>h!=="legato-demo"&&!c.unavailable(h)));
   const guide=computed(()=>!c.sid()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
   const compactGuide=computed(()=>!c.sid()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&!guide());
   const showStarters=computed(()=>!c.sid()&&c.ready()&&hasReadyAgent()&&!c.draft().trim()&&!c.activeLivingPlan()&&(!height()||height()>=440));

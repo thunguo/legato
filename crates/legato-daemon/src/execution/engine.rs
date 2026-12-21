@@ -4,6 +4,7 @@ mod discussion;
 mod dispatch;
 mod followup;
 mod fusion;
+pub use fusion::detect_fastest_verify_command;
 pub mod planner;
 mod summary;
 
@@ -47,6 +48,8 @@ pub(super) struct RunExecutionContext {
     pub verify_command: Option<String>,
     pub dag_def: Option<WorkflowDef>,
     pub cancel_rx: watch::Receiver<bool>,
+    /// Optional partial diff carried over from an interrupted `WorktreeCow` run on `handoff_continue`.
+    pub seed_diff_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -411,6 +414,33 @@ impl RunEngine {
         initial
     }
 
+    /// Cancel actively executing runs (`Queued` / `Running`) during daemon shutdown while
+    /// preserving `WaitingApproval` DAG gates so they survive restart / hot-upgrade cleanly.
+    /// Returns the number of actively running tasks signalled.
+    pub async fn cancel_running_for_shutdown(&self) -> usize {
+        let active_ids: Vec<(String, watch::Sender<bool>)> = self
+            .active_cancels
+            .lock()
+            .await
+            .iter()
+            .map(|(id, tx)| (id.clone(), tx.clone()))
+            .collect();
+        let mut signalled = 0usize;
+        for (run_id, tx) in active_ids {
+            let rid = run_id.clone();
+            let is_waiting = self
+                .store
+                .run_read(move |s| s.get_run(&rid))
+                .await
+                .is_ok_and(|r| r.status == RunStatus::WaitingApproval);
+            if !is_waiting {
+                let _ = tx.send(true);
+                signalled += 1;
+            }
+        }
+        signalled
+    }
+
     /// Start a polymorphic Run (`single | discuss | compare | dag`) and stream real-time push events.
     pub async fn start_run(
         self: &Arc<Self>,
@@ -426,6 +456,14 @@ impl RunEngine {
     pub(crate) async fn start_with_first_message(
         self: &Arc<Self>,
         params: RunStartParams,
+    ) -> Result<(RunStartResult, bool), RpcError> {
+        self.start_with_first_message_and_seed(params, None).await
+    }
+
+    async fn start_with_first_message_and_seed(
+        self: &Arc<Self>,
+        params: RunStartParams,
+        seed_diff_bytes: Option<Vec<u8>>,
     ) -> Result<(RunStartResult, bool), RpcError> {
         let tid_lookup = params.thread_id.clone();
         let (thread, workspace) = self
@@ -559,11 +597,12 @@ impl RunEngine {
             excluded_memory_ids,
             reasoning_map,
             binding_map,
-            sandbox_auto_allow: params.sandbox_auto_allow.unwrap_or(true),
+            sandbox_auto_allow: params.sandbox_auto_allow.unwrap_or(false),
             auto_verify: params.auto_verify.unwrap_or(true),
             verify_command: params.verify_command,
             dag_def,
             cancel_rx,
+            seed_diff_bytes,
         };
         tokio::spawn(async move {
             engine.execute_run_task(run_clone, nodes_clone, ctx).await;
@@ -573,15 +612,28 @@ impl RunEngine {
     }
 
     /// Execute a 1-click mid-write failover continuation from a previously failed run onto
-    /// `params.target_slot`, preserving workspace diff and context via Live Context Spine.
+    /// `params.target_slot`, preserving workspace diff (including isolated `WorktreeCow` edits!)
+    /// and context via Live Context Spine.
     pub async fn handoff_continue(
         self: &Arc<Self>,
         params: RunHandoffContinueParams,
     ) -> Result<RunStartResult, RpcError> {
         let rid = params.run_id.clone();
-        let prev_run = self
+        let (prev_run, seed_diff_bytes) = self
             .store
-            .run_read(move |s| s.get_run(&rid))
+            .run_read(move |s| {
+                let run = s.get_run(&rid)?;
+                let seed = if run.isolation_mode == IsolationMode::WorktreeCow {
+                    s.list_patches_for_run(&run.id)
+                        .ok()
+                        .and_then(|mut patches| patches.pop())
+                        .and_then(|p| s.get_blob(&p.diff_blob_hash).ok())
+                        .filter(|b| !b.is_empty())
+                } else {
+                    None
+                };
+                Ok((run, seed))
+            })
             .await
             .map_err(RpcError::from)?;
         let continuation_prompt = format!(
@@ -589,29 +641,33 @@ impl RunEngine {
              Inspect any existing modifications in the current workspace diff and finish cleanly without duplicating completed work:\n\n{}",
             prev_run.prompt
         );
-        self.start_run(RunStartParams {
-            title_input: None,
-            thread_id: prev_run.thread_id,
-            prompt: continuation_prompt,
-            shape: RunShape::Single,
-            agents: vec![AgentSelection {
-                agent_id: params.target_slot.agent_id,
-                model: params.target_slot.model,
-                reasoning_effort: None,
-                role_tag: Some("Failover Continuation".to_owned()),
-                binding_override: Some(params.target_slot.binding),
-            }],
-            isolation_mode: prev_run.isolation_mode,
-            permission_mode: None,
-            workflow_yaml: None,
-            workflow_def_id: None,
-            references: Vec::new(),
-            excluded_memory_ids: Vec::new(),
-            sandbox_auto_allow: None,
-            auto_verify: None,
-            verify_command: None,
-        })
+        self.start_with_first_message_and_seed(
+            RunStartParams {
+                title_input: None,
+                thread_id: prev_run.thread_id,
+                prompt: continuation_prompt,
+                shape: RunShape::Single,
+                agents: vec![AgentSelection {
+                    agent_id: params.target_slot.agent_id,
+                    model: params.target_slot.model,
+                    reasoning_effort: None,
+                    role_tag: Some("Failover Continuation".to_owned()),
+                    binding_override: Some(params.target_slot.binding),
+                }],
+                isolation_mode: prev_run.isolation_mode,
+                permission_mode: None,
+                workflow_yaml: None,
+                workflow_def_id: None,
+                references: Vec::new(),
+                excluded_memory_ids: Vec::new(),
+                sandbox_auto_allow: None,
+                auto_verify: None,
+                verify_command: None,
+            },
+            seed_diff_bytes,
+        )
         .await
+        .map(|(res, _)| res)
     }
 }
 

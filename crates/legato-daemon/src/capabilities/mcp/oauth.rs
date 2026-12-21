@@ -3,6 +3,8 @@ mod protocol;
 pub use self::protocol::discover_oauth_metadata;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +56,9 @@ pub struct DiscoveredOAuthMetadata {
     pub revocation_endpoint: Option<String>,
     pub registration_endpoint: Option<String>,
 }
+
+pub type OnAuthorizedCallback =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Manages active in-app loopback OAuth 2.1 PKCE sessions so users never leave Legato
 /// except for the browser authorization consent step.
@@ -110,6 +115,7 @@ impl McpOAuthManager {
         secrets: Arc<SecretStore>,
         publisher: EventPublisher,
         open_browser: bool,
+        on_authorized: Option<OnAuthorizedCallback>,
     ) -> Result<McpOAuthSessionView, RpcError> {
         self.cancel(&server_id).await;
 
@@ -282,6 +288,11 @@ impl McpOAuthManager {
             if let Some(entry) = manager.sessions.lock().await.get_mut(&srv_id) {
                 entry.view = final_view.clone();
                 entry.cancel_tx = None;
+            }
+            if final_view.status == McpOAuthStatus::Authorized
+                && let Some(cb) = on_authorized
+            {
+                (cb)().await;
             }
             publisher.emit(PushEvent::McpOAuthUpdated(final_view));
         });

@@ -163,7 +163,7 @@ pub fn prepare_agent_context(
             target_agent_id,
         )
         .map_err(RpcError::from)?;
-    let (stored_session_id, stored_slot_key, stored_memory_rev, stored_ledger_rev) =
+    let (stored_session_id, stored_slot_key, stored_memory_rev, stored_cwd, stored_ledger_rev) =
         match binding_row {
             Some((sid, meta_json, ledger_rev)) => {
                 let meta = serde_json::from_str::<serde_json::Value>(&meta_json).ok();
@@ -174,22 +174,33 @@ pub fn prepare_agent_context(
                 let mem_rev = meta
                     .as_ref()
                     .and_then(|v| v.get("last_injected_memory_rev").and_then(|n| n.as_i64()));
-                (Some(sid), slot, mem_rev, ledger_rev)
+                let saved_cwd = meta
+                    .as_ref()
+                    .and_then(|v| v.get("cwd").and_then(|s| s.as_str()))
+                    .map(str::to_owned);
+                (Some(sid), slot, mem_rev, saved_cwd, ledger_rev)
             }
-            None => (None, None, None, 0),
+            None => (None, None, None, None, 0),
         };
 
     // Never reuse a native CLI session across different compute sources (e.g. Official <-> Gateway
-    // or Provider A <-> Provider B); cross-source native session resumption is unreliable.
-    let source_switched = match (
-        stored_session_id.is_some(),
-        stored_slot_key.as_deref(),
-        target_slot_key,
-    ) {
-        (true, Some(prev_key), Some(cur_key)) => prev_key != cur_key,
-        (true, None, Some(cur_key)) => !cur_key.ends_with("::native_official"),
-        _ => false,
-    };
+    // or Provider A <-> Provider B) OR when Claude's cwd changed (e.g. Main <-> Worktree), because
+    // Claude indexes `--resume` sessions strictly by encoded cwd directory!
+    let cwd_switched = target_agent_id == "claude"
+        && stored_cwd
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|prev| prev != cwd.display().to_string());
+    let source_switched = cwd_switched
+        || match (
+            stored_session_id.is_some(),
+            stored_slot_key.as_deref(),
+            target_slot_key,
+        ) {
+            (true, Some(prev_key), Some(cur_key)) => prev_key != cur_key,
+            (true, None, Some(cur_key)) => !cur_key.ends_with("::native_official"),
+            _ => false,
+        };
     let native_session = if source_switched {
         None
     } else {
@@ -268,6 +279,7 @@ pub fn prepare_agent_context(
         }
 
         let mut combined_delta = String::new();
+        let mut actually_injected_ids: Vec<String> = Vec::new();
         // A -> B -> A Away-Delta injection when other agents/shapes advanced the Thread Ledger!
         let mut has_away_delta = false;
         if let Some(ref ledger) = latest_ledger
@@ -287,6 +299,32 @@ pub fn prepare_agent_context(
             build_hot_resume_delta_context(&deltas, excluded_memory_ids, store)
         {
             combined_delta.push_str(&mem_delta);
+            for (item, action) in &deltas {
+                if item.state != MemoryState::Archived
+                    && action != "removed"
+                    && !actually_injected_ids.contains(&item.id)
+                {
+                    actually_injected_ids.push(item.id.clone());
+                }
+            }
+        }
+        // Surface prompt-matched on-demand memories on HotResume when a follow-up turn shifts
+        // into a topic covered by existing workspace/personal memories not yet in `deltas`.
+        let newly_relevant_memories: Vec<&MemoryItem> = memories
+            .iter()
+            .filter(|m| !actually_injected_ids.contains(&m.id))
+            .collect();
+        if !newly_relevant_memories.is_empty() {
+            combined_delta.push_str("## Relevant Memory for This Turn\n");
+            for mem in &newly_relevant_memories {
+                let scope_tag = match mem.scope {
+                    MemoryScope::Personal => "Personal",
+                    MemoryScope::Workspace => "Workspace",
+                };
+                combined_delta.push_str(&format!("- [{scope_tag}] {}\n", mem.content_md.trim()));
+                actually_injected_ids.push(mem.id.clone());
+            }
+            combined_delta.push('\n');
         }
 
         let delta_ctx = if combined_delta.trim().is_empty() {
@@ -294,7 +332,9 @@ pub fn prepare_agent_context(
         } else {
             Some(combined_delta)
         };
-        let _ = store.record_memory_usage(&active_memory_ids);
+        if !actually_injected_ids.is_empty() {
+            let _ = store.record_memory_usage(&actually_injected_ids);
+        }
 
         let summary_preview = if has_away_delta {
             format!(
@@ -303,7 +343,7 @@ pub fn prepare_agent_context(
         } else if delta_ctx.is_some() {
             format!(
                 "Resumed native {target_agent_id} session (+{} updated context items)",
-                deltas.len() + usize::from(external_drift.is_some())
+                actually_injected_ids.len() + usize::from(external_drift.is_some())
             )
         } else {
             format!("Resumed native {target_agent_id} session")
@@ -315,8 +355,8 @@ pub fn prepare_agent_context(
             from_agent_id,
             to_agent_id: target_agent_id.to_owned(),
             mode: HandoffMode::HotResume,
-            rules_count: active_memory_ids.len(),
-            memory_ids: active_memory_ids,
+            rules_count: actually_injected_ids.len(),
+            memory_ids: actually_injected_ids,
             diff_files_count,
             summary_preview,
             created_at: Utc::now().timestamp_millis(),
@@ -394,9 +434,13 @@ pub fn prepare_agent_context(
     }
 
     // Discover BOTH repo AGENTS.md and CLAUDE.md if present (fixes B7).
-    // When SharedAgentsMd rules were already rendered above, strip the managed block from AGENTS.md excerpt.
+    // Strip Legato's managed block from AGENTS.md whenever SharedAgentsMd rules were rendered
+    // above OR when the harness natively reads AGENTS.md from disk (avoiding double injection).
+    let has_rendered_shared_rules = rules_to_render
+        .iter()
+        .any(|r| r.storage == MemoryStorage::SharedAgentsMd);
     for (doc_name, raw_excerpt) in discover_repo_instructions(cwd) {
-        let excerpt = if doc_name == "AGENTS.md" && !skip_shared_agents_md {
+        let excerpt = if doc_name == "AGENTS.md" && (skip_shared_agents_md || has_rendered_shared_rules) {
             strip_managed_block(&raw_excerpt)
         } else {
             raw_excerpt

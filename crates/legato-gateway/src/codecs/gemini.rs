@@ -1,3 +1,5 @@
+use std::collections::{HashMap, VecDeque};
+
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -7,6 +9,70 @@ use crate::ir::{
     CanonicalStopReason, CanonicalStreamEvent, CanonicalSystemBlock, CanonicalTool, CanonicalUsage,
 };
 use crate::sse::{SseFrame, format_sse};
+
+/// Recursively sanitize a JSON Schema for Gemini `functionDeclarations[*].parameters`,
+/// stripping unsupported meta keywords while preserving property names inside `properties`.
+fn sanitize_gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                match k.as_str() {
+                    "$schema"
+                    | "$id"
+                    | "$comment"
+                    | "$defs"
+                    | "definitions"
+                    | "additionalProperties"
+                    | "default"
+                    | "title"
+                    | "exclusiveMinimum"
+                    | "exclusiveMaximum"
+                    | "examples"
+                    | "readOnly"
+                    | "writeOnly" => continue,
+                    "properties" => {
+                        if let Some(props) = v.as_object() {
+                            let mut cleaned_props = serde_json::Map::new();
+                            for (prop_name, prop_schema) in props {
+                                cleaned_props
+                                    .insert(prop_name.clone(), sanitize_gemini_schema(prop_schema));
+                            }
+                            out.insert(k.clone(), Value::Object(cleaned_props));
+                        }
+                    }
+                    "type" => {
+                        if let Some(arr) = v.as_array() {
+                            let mut nullable = false;
+                            let mut non_null: Option<&str> = None;
+                            for item in arr {
+                                match item.as_str() {
+                                    Some("null") => nullable = true,
+                                    Some(other) if non_null.is_none() => non_null = Some(other),
+                                    _ => {}
+                                }
+                            }
+                            if let Some(t) = non_null {
+                                out.insert("type".to_owned(), json!(t));
+                            }
+                            if nullable {
+                                out.insert("nullable".to_owned(), json!(true));
+                            }
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), sanitize_gemini_schema(v));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
 
 pub fn decode_request(body: &Value) -> Result<CanonicalRequest, CodecError> {
     let model = body["model"].as_str().unwrap_or_default().to_owned();
@@ -29,6 +95,7 @@ pub fn decode_request(body: &Value) -> Result<CanonicalRequest, CodecError> {
     }
 
     let mut messages = Vec::new();
+    let mut pending_call_ids_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
     if let Some(contents) = body["contents"].as_array() {
         for c in contents {
             let role = match c["role"].as_str() {
@@ -42,7 +109,10 @@ pub fn decode_request(body: &Value) -> Result<CanonicalRequest, CodecError> {
                         if p["thought"].as_bool() == Some(true) {
                             parts.push(CanonicalContentPart::Thinking {
                                 text: t.to_owned(),
-                                signature: None,
+                                signature: p["thoughtSignature"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned),
                             });
                         } else {
                             parts.push(CanonicalContentPart::Text(t.to_owned()));
@@ -53,16 +123,35 @@ pub fn decode_request(body: &Value) -> Result<CanonicalRequest, CodecError> {
                             .get("args")
                             .map(|a| serde_json::to_string(a).unwrap_or_else(|_| "{}".to_owned()))
                             .unwrap_or_else(|| "{}".to_owned());
+                        let id = fc["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
+                        pending_call_ids_by_name
+                            .entry(name.clone())
+                            .or_default()
+                            .push_back(id.clone());
                         parts.push(CanonicalContentPart::ToolCall {
-                            id: format!("call_{}", Uuid::new_v4().simple()),
+                            id,
                             name,
                             arguments_json: args,
                         });
                     } else if let Some(fr) = p.get("functionResponse") {
                         let name = fr["name"].as_str().unwrap_or_default().to_owned();
+                        let tool_call_id = fr["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| {
+                                pending_call_ids_by_name
+                                    .get_mut(&name)
+                                    .and_then(VecDeque::pop_front)
+                            })
+                            .unwrap_or(name);
                         let content = fr.get("response").map(Value::to_string).unwrap_or_default();
                         parts.push(CanonicalContentPart::ToolResult {
-                            tool_call_id: name,
+                            tool_call_id,
                             content,
                             is_error: false,
                         });
@@ -145,6 +234,15 @@ pub fn encode_request(req: &CanonicalRequest) -> Value {
         );
     }
 
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+    for m in &req.messages {
+        for p in &m.parts {
+            if let CanonicalContentPart::ToolCall { id, name, .. } = p {
+                call_id_to_name.insert(id.clone(), name.clone());
+            }
+        }
+    }
+
     let mut contents = Vec::new();
     for m in &req.messages {
         let role = match m.role {
@@ -155,6 +253,15 @@ pub fn encode_request(req: &CanonicalRequest) -> Value {
         for p in &m.parts {
             match p {
                 CanonicalContentPart::Text(t) => parts.push(json!({"text": t})),
+                CanonicalContentPart::Thinking { text, signature } => {
+                    let mut part = serde_json::Map::new();
+                    part.insert("text".to_owned(), json!(text));
+                    part.insert("thought".to_owned(), json!(true));
+                    if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                        part.insert("thoughtSignature".to_owned(), json!(sig));
+                    }
+                    parts.push(Value::Object(part));
+                }
                 CanonicalContentPart::ImageBase64 { media_type, data } => {
                     parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}));
                 }
@@ -172,9 +279,13 @@ pub fn encode_request(req: &CanonicalRequest) -> Value {
                     content,
                     ..
                 } => {
+                    let fn_name = call_id_to_name
+                        .get(tool_call_id)
+                        .map(String::as_str)
+                        .unwrap_or(tool_call_id.as_str());
                     parts.push(json!({
                         "functionResponse": {
-                            "name": tool_call_id,
+                            "name": fn_name,
                             "response": {"content": content}
                         }
                     }));
@@ -198,7 +309,7 @@ pub fn encode_request(req: &CanonicalRequest) -> Value {
                 if let Some(desc) = &t.description {
                     d.insert("description".to_owned(), json!(desc));
                 }
-                d.insert("parameters".to_owned(), t.input_schema.clone());
+                d.insert("parameters".to_owned(), sanitize_gemini_schema(&t.input_schema));
                 Value::Object(d)
             })
             .collect();
@@ -238,7 +349,10 @@ pub fn decode_response(body: &Value) -> Result<CanonicalResponse, CodecError> {
                 if p["thought"].as_bool() == Some(true) {
                     parts.push(CanonicalContentPart::Thinking {
                         text: t.to_owned(),
-                        signature: None,
+                        signature: p["thoughtSignature"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
                     });
                 } else {
                     parts.push(CanonicalContentPart::Text(t.to_owned()));
@@ -293,8 +407,14 @@ pub fn encode_response(resp: &CanonicalResponse) -> Value {
     let mut parts = Vec::new();
     for p in &resp.parts {
         match p {
-            CanonicalContentPart::Thinking { text, .. } => {
-                parts.push(json!({"text": text, "thought": true}));
+            CanonicalContentPart::Thinking { text, signature } => {
+                let mut part = serde_json::Map::new();
+                part.insert("text".to_owned(), json!(text));
+                part.insert("thought".to_owned(), json!(true));
+                if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                    part.insert("thoughtSignature".to_owned(), json!(sig));
+                }
+                parts.push(Value::Object(part));
             }
             CanonicalContentPart::Text(t) => parts.push(json!({"text": t})),
             CanonicalContentPart::ToolCall {
@@ -347,6 +467,18 @@ impl GeminiSseDecoder {
         let Ok(val) = serde_json::from_str::<Value>(frame.data.trim()) else {
             return Vec::new();
         };
+        if frame.event.as_deref() == Some("error")
+            || val.get("error").is_some_and(|e| !e.is_null())
+        {
+            let message = val
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| val["message"].as_str())
+                .unwrap_or("upstream Gemini stream error")
+                .to_owned();
+            self.stopped = true;
+            return vec![CanonicalStreamEvent::Error { message }];
+        }
         let mut out = Vec::new();
         if !self.started {
             self.started = true;
@@ -371,6 +503,12 @@ impl GeminiSseDecoder {
                 if let Some(t) = p["text"].as_str() {
                     if p["thought"].as_bool() == Some(true) {
                         out.push(CanonicalStreamEvent::ThinkingDelta { text: t.to_owned() });
+                        if let Some(sig) = p["thoughtSignature"].as_str().filter(|s| !s.is_empty())
+                        {
+                            out.push(CanonicalStreamEvent::ThinkingSignatureDelta {
+                                signature: sig.to_owned(),
+                            });
+                        }
                     } else if !t.is_empty() {
                         out.push(CanonicalStreamEvent::TextDelta { text: t.to_owned() });
                     }
@@ -427,7 +565,8 @@ impl GeminiSseDecoder {
 #[derive(Debug)]
 pub struct GeminiSseEncoder {
     finished: bool,
-    active_tool: Option<(String, String)>,
+    active_tools: HashMap<String, (String, String)>,
+    active_tool_order: Vec<String>,
     usage: CanonicalUsage,
 }
 
@@ -436,17 +575,42 @@ impl GeminiSseEncoder {
     pub fn new(_model: String) -> Self {
         Self {
             finished: false,
-            active_tool: None,
+            active_tools: HashMap::new(),
+            active_tool_order: Vec::new(),
             usage: CanonicalUsage::default(),
         }
     }
 
-    fn flush_tool(&mut self, out: &mut Vec<String>) {
-        if let Some((name, args_buf)) = self.active_tool.take() {
-            let args: Value = serde_json::from_str(&args_buf).unwrap_or_else(|_| json!({}));
+    pub fn emit_error(&mut self, message: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let payload = json!({
+            "error": {
+                "code": 502,
+                "message": message,
+                "status": "UNAVAILABLE"
+            }
+        });
+        vec![format_sse(Some("error"), &payload.to_string())]
+    }
+
+    fn flush_tools(&mut self, out: &mut Vec<String>) {
+        if self.active_tool_order.is_empty() {
+            return;
+        }
+        let mut parts = Vec::new();
+        for id in self.active_tool_order.drain(..) {
+            if let Some((name, args_buf)) = self.active_tools.remove(&id) {
+                let args: Value = serde_json::from_str(&args_buf).unwrap_or_else(|_| json!({}));
+                parts.push(json!({"functionCall": {"name": name, "args": args}}));
+            }
+        }
+        if !parts.is_empty() {
             let chunk = json!({
                 "candidates": [{
-                    "content": {"role": "model", "parts": [{"functionCall": {"name": name, "args": args}}]}
+                    "content": {"role": "model", "parts": parts}
                 }]
             });
             out.push(format_sse(None, &chunk.to_string()));
@@ -460,7 +624,7 @@ impl GeminiSseEncoder {
         let mut out = Vec::new();
         match ev {
             CanonicalStreamEvent::TextDelta { text } if !text.is_empty() => {
-                self.flush_tool(&mut out);
+                self.flush_tools(&mut out);
                 let chunk = json!({
                     "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]
                 });
@@ -472,19 +636,36 @@ impl GeminiSseEncoder {
                 });
                 out.push(format_sse(None, &chunk.to_string()));
             }
-            CanonicalStreamEvent::ToolCallStart { name, .. } => {
-                self.flush_tool(&mut out);
-                self.active_tool = Some((name.clone(), String::new()));
+            CanonicalStreamEvent::ThinkingSignatureDelta { signature } if !signature.is_empty() => {
+                let chunk = json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "", "thought": true, "thoughtSignature": signature}]}}]
+                });
+                out.push(format_sse(None, &chunk.to_string()));
+            }
+            CanonicalStreamEvent::ToolCallStart { id, name } => {
+                if !self.active_tools.contains_key(id) {
+                    self.active_tools
+                        .insert(id.clone(), (name.clone(), String::new()));
+                    self.active_tool_order.push(id.clone());
+                }
             }
             CanonicalStreamEvent::ToolCallArgsDelta {
-                arguments_delta, ..
+                id,
+                arguments_delta,
             } => {
-                if let Some((_, buf)) = self.active_tool.as_mut() {
+                if let Some((_, buf)) = self.active_tools.get_mut(id) {
                     buf.push_str(arguments_delta);
+                } else {
+                    self.active_tools
+                        .insert(id.clone(), ("tool".to_owned(), arguments_delta.clone()));
+                    self.active_tool_order.push(id.clone());
                 }
             }
             CanonicalStreamEvent::UsageUpdate(u) => {
                 self.usage = *u;
+            }
+            CanonicalStreamEvent::Error { message } => {
+                out.extend(self.emit_error(message));
             }
             CanonicalStreamEvent::MessageStop => {
                 out.extend(self.finish());
@@ -500,7 +681,7 @@ impl GeminiSseEncoder {
         }
         self.finished = true;
         let mut out = Vec::new();
-        self.flush_tool(&mut out);
+        self.flush_tools(&mut out);
         let done = json!({
             "candidates": [{
                 "content": {"role": "model", "parts": []},

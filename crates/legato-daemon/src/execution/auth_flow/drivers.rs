@@ -229,7 +229,7 @@ pub(super) fn run_acp_authenticate(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&cwd);
+            let _ = crate::infra::sandbox::safe_remove_temp_dir(&cwd);
             mgr.emit_auth(AgentAuthEvent {
                 agent_id: agent_id.to_owned(),
                 method_id: method_id.to_owned(),
@@ -248,12 +248,12 @@ pub(super) fn run_acp_authenticate(
 
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
-        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = crate::infra::sandbox::safe_remove_temp_dir(&cwd);
         return;
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
-        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = crate::infra::sandbox::safe_remove_temp_dir(&cwd);
         return;
     };
 
@@ -369,7 +369,7 @@ pub(super) fn run_acp_authenticate(
         if msg["id"].as_i64() == Some(2) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&cwd);
+            let _ = crate::infra::sandbox::safe_remove_temp_dir(&cwd);
             if msg["error"].is_null() {
                 finish_auth_and_refresh(
                     mgr,
@@ -399,7 +399,7 @@ pub(super) fn run_acp_authenticate(
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = crate::infra::sandbox::safe_remove_temp_dir(&cwd);
 }
 
 pub(super) fn run_claude_pty_login(
@@ -420,7 +420,7 @@ pub(super) fn run_claude_pty_login(
     let cmd_str = format!("'{}' auth login {flag}", bin.replace('\'', "'\\''"));
 
     let mut child = match Command::new("/usr/bin/python3")
-        .args(["-u", "-c", PTY_BRIDGE_PY, &cmd_str, "100", "30"])
+        .args(["-u", "-c", PTY_BRIDGE_PY, &cmd_str, "420", "30"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

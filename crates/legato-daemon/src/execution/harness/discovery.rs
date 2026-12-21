@@ -360,42 +360,27 @@ pub(super) fn build_discovered_adapters(
     gateway: Option<Arc<GatewayRuntime>>,
     orchestration: Option<Arc<OrchestrationStore>>,
 ) -> Vec<Arc<dyn AgentAdapter>> {
-    let mut adapters: Vec<Arc<dyn AgentAdapter>> = if probe_live_catalogs && live_cli_execution {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = ALL_HARNESSES
-                .iter()
-                .map(|spec| {
-                    let gw = gateway.clone();
-                    let orch = orchestration.clone();
-                    s.spawn(move || {
-                        build_one_discovered_adapter(
-                            spec,
-                            live_cli_execution,
-                            chunk_delay,
-                            probe_live_catalogs,
-                            gw,
-                            orch,
-                        )
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        })
-    } else {
-        ALL_HARNESSES
+    // Always probe all 7 harnesses in parallel so cold startup never blocks serially on slow binaries.
+    let mut adapters: Vec<Arc<dyn AgentAdapter>> = std::thread::scope(|s| {
+        let handles: Vec<_> = ALL_HARNESSES
             .iter()
             .map(|spec| {
-                build_one_discovered_adapter(
-                    spec,
-                    live_cli_execution,
-                    chunk_delay,
-                    probe_live_catalogs,
-                    gateway.clone(),
-                    orchestration.clone(),
-                )
+                let gw = gateway.clone();
+                let orch = orchestration.clone();
+                s.spawn(move || {
+                    build_one_discovered_adapter(
+                        spec,
+                        live_cli_execution,
+                        chunk_delay,
+                        probe_live_catalogs,
+                        gw,
+                        orch,
+                    )
+                })
             })
-            .collect()
-    };
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
 
     adapters.push(Arc::new(LocalStreamingAdapter::studio_demo(chunk_delay)));
     adapters
@@ -479,12 +464,10 @@ fn detect_local_auth(agent_id: &str) -> Option<String> {
 }
 
 fn probe_binary_version(path: &Path) -> Option<String> {
-    let out = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut cmd = Command::new(path);
+    cmd.arg("--version").stdin(Stdio::null());
+    let out = super::process_group::run_std_command_with_timeout(cmd, Duration::from_secs(3)).ok()?;
+    if !out.success {
         return None;
     }
     let first_line = String::from_utf8_lossy(&out.stdout)
@@ -504,13 +487,38 @@ pub(super) fn binary_in_path(binary: &str) -> Option<PathBuf> {
             }
         }
     }
-    // Also check well-known user/Homebrew install locations (e.g. `~/.kimi-code/bin/kimi`,
-    // `~/.local/bin`, `/opt/homebrew/bin`) when Legato launches outside an interactive login shell.
+    // Check well-known user/version-manager/Homebrew locations when Legato launches outside
+    // an interactive login shell (GUI `.app` launches often miss nvm/volta/mise/bun/cargo shims).
     if let Some(home) = home_dir() {
-        for rel in [".kimi-code/bin", ".local/bin"] {
+        for rel in [
+            ".kimi-code/bin",
+            ".local/bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".npm-global/bin",
+        ] {
             let candidate = home.join(rel).join(binary);
             if candidate.is_file() {
                 return Some(candidate);
+            }
+        }
+        // Scan `~/.nvm/versions/node/*/bin` (newest first by lexicographical version sort).
+        let nvm_dir = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            for ver_dir in versions.into_iter().rev() {
+                let candidate = ver_dir.join("bin").join(binary);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }

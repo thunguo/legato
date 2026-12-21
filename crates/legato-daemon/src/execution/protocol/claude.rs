@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
@@ -10,6 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::execution::harness::process_group::{
+    graceful_terminate_tokio, spawn_tokio_process_group,
+};
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
@@ -48,6 +52,7 @@ pub async fn run(
         "stream-json",
         "--output-format",
         "stream-json",
+        "--include-partial-messages",
         "--verbose",
     ]);
 
@@ -102,20 +107,20 @@ pub async fn run(
         cmd.arg(arg);
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let mut child = spawn_tokio_process_group(cmd).map_err(|err| {
         RpcError::new(
             ErrorCode::AgentExecutionFailed,
             format!("failed to spawn claude stream-json bridge: {err}"),
         )
     })?;
 
-    let mut stdin = child.stdin.take().ok_or_else(|| {
+    let mut stdin = child.stdin().take().ok_or_else(|| {
         RpcError::new(ErrorCode::InternalError, "claude bridge stdin unavailable")
     })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
+    let stdout = child.stdout().take().ok_or_else(|| {
         RpcError::new(ErrorCode::InternalError, "claude bridge stdout unavailable")
     })?;
-    let stderr = child.stderr.take();
+    let stderr = child.stderr().take();
 
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -143,6 +148,7 @@ pub async fn run(
     let mut tokens_in: u64 = 0;
     let mut tokens_out: u64 = 0;
     let mut is_result_error = false;
+    let mut saw_result = false;
     let mut result_error_text = String::new();
 
     loop {
@@ -178,7 +184,7 @@ pub async fn run(
                     "request": { "subtype": "interrupt" }
                 });
                 let _ = write_jsonl(&mut stdin, &interrupt).await;
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(800)).await;
                 return Err(RpcError::new(ErrorCode::AgentExecutionFailed, "claude run cancelled"));
             }
         };
@@ -187,7 +193,7 @@ pub async fn run(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(err) => {
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                 return Err(RpcError::new(
                     ErrorCode::AgentExecutionFailed,
                     format!("claude stdout read error: {err}"),
@@ -274,6 +280,24 @@ pub async fn run(
                                     let _ = chunks.send(t.to_owned());
                                 }
                             }
+                            Some("thinking") if !saw_stream_deltas => {
+                                if let Some(th) = block.get("thinking").and_then(Value::as_str)
+                                    && !th.is_empty()
+                                {
+                                    emit_activity(
+                                        ctx,
+                                        RunActivityKind::ThinkingDelta,
+                                        "Thinking",
+                                        Some(th.chars().take(240).collect()),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
                             Some("tool_use") => {
                                 let name = block
                                     .get("name")
@@ -348,6 +372,7 @@ pub async fn run(
                 }
             }
             Some("result") => {
+                saw_result = true;
                 if let Some(u) = val.get("usage") {
                     if let Some(i) = u.get("input_tokens").and_then(Value::as_u64) {
                         tokens_in = i;
@@ -375,7 +400,13 @@ pub async fn run(
     }
 
     drop(stdin);
-    let status = child.wait().await.ok();
+    let status = match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+        Ok(Ok(st)) => Some(st),
+        _ => {
+            graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+            child.try_wait().ok().flatten()
+        }
+    };
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if is_result_error {
@@ -391,12 +422,20 @@ pub async fn run(
 
     if let Some(st) = status
         && !st.success()
-        && full_text.trim().is_empty()
+        && (!saw_result || full_text.trim().is_empty())
     {
         let detail = if !stderr_text.trim().is_empty() {
             stderr_text.trim().to_owned()
         } else {
             format!("claude exited with status {}", st.code().unwrap_or(-1))
+        };
+        return Err(RpcError::new(ErrorCode::AgentExecutionFailed, detail));
+    }
+    if !saw_result && full_text.trim().is_empty() {
+        let detail = if !stderr_text.trim().is_empty() {
+            stderr_text.trim().to_owned()
+        } else {
+            "claude stream-json exited prematurely without returning a result".to_owned()
         };
         return Err(RpcError::new(ErrorCode::AgentExecutionFailed, detail));
     }

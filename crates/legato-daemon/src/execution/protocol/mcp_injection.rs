@@ -174,9 +174,29 @@ pub(super) fn apply_scoped_mcp_injection(
                     let tmp = std::env::temp_dir()
                         .join(format!("legato-kimi-mcp-{}", Uuid::new_v4().simple()));
                     if std::fs::create_dir_all(&tmp).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+                        }
                         if let Some(h) = base_home.as_ref() {
                             for cand in [h.join(".kimi-code"), h.join(".kimi")] {
                                 copy_kimi_non_secret_user_settings(&cand, &tmp);
+                                // In NativeOfficial mode (no Gateway override), preserve user's read-only
+                                // native auth/config inside the 0o700 ephemeral dir so Kimi stays logged in
+                                // without ever mutating `~/.kimi-code`!
+                                for auth_file in [
+                                    "config.toml",
+                                    "credentials.json",
+                                    "auth.json",
+                                    "oauth.json",
+                                ] {
+                                    let src = cand.join(auth_file);
+                                    let dst = tmp.join(auth_file);
+                                    if src.is_file() && !dst.exists() {
+                                        let _ = std::fs::copy(&src, &dst);
+                                    }
+                                }
                             }
                         }
                         env.push(("KIMI_CODE_HOME".to_owned(), tmp.display().to_string()));

@@ -195,6 +195,7 @@ impl RunEngine {
                     verify_command: None,
                     dag_def,
                     cancel_rx: cancel_rx.clone(),
+                    seed_diff_bytes: None,
                 };
                 engine
                     .execute_dag_nodes_with_completed(
@@ -344,6 +345,7 @@ impl RunEngine {
                 verify_command: None,
                 dag_def,
                 cancel_rx,
+                seed_diff_bytes: None,
             };
             let outcome = engine
                 .execute_dag_nodes_with_completed(&run_bg, &nodes_bg, completed_keys, &ctx, None)
@@ -401,7 +403,7 @@ impl RunEngine {
                 }
                 if let Some(ledger) = advance_thread_ledger(
                     &self.store,
-                    (!self.uses_mock_only_agents()).then_some(self.small_model.as_ref()),
+                    None,
                     &run_clone.thread_id,
                     &run_clone.id,
                     RunShape::Dag,
@@ -1071,6 +1073,7 @@ impl RunEngine {
             }
 
             // Merge parallel branch diffs back into the shared workflow worktree cleanly.
+            // Never swallow merge conflicts — keep conflicting branch worktree intact and fail explicitly.
             for res in &layer_results {
                 if let Some(ref diff_text) = res.branch_diff_text
                     && res.child_wt_path.is_some()
@@ -1078,10 +1081,25 @@ impl RunEngine {
                 {
                     let base = ctx.cwd.clone();
                     let diff_owned = diff_text.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let merge_res = tokio::task::spawn_blocking(move || {
                         apply_raw_diff_elastic("dag_branch_merge", diff_owned.as_bytes(), &base)
                     })
-                    .await;
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+                    if let Err(err) = merge_res {
+                        return Err(RpcError::new(
+                            ErrorCode::PatchApplyConflict,
+                            format!(
+                                "parallel workflow branch '{}' failed to merge cleanly (branch worktree preserved at {}): {}",
+                                res.key,
+                                res.child_wt_path
+                                    .as_deref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default(),
+                                err.detail
+                            ),
+                        ));
+                    }
                 }
                 if let Some(ref wt_path) = res.child_wt_path {
                     let repo = ctx.cwd.clone();
@@ -1302,8 +1320,9 @@ impl RunEngine {
         max_retries: u32,
     ) {
         let (ws_id, ws_name, thr_title) = self.thread_context_meta(&run.thread_id);
+        // Emit as non-blocking `RunFailed` activity alert (NOT a blocking `Question` with zero live waiter).
         let _ = self.attention.raise(NewAttentionItem {
-            kind: AttentionKind::Question,
+            kind: AttentionKind::RunFailed,
             workspace_id: ws_id,
             workspace_name: ws_name,
             thread_id: run.thread_id.clone(),
@@ -1314,13 +1333,13 @@ impl RunEngine {
             slot_key: None,
             slot_label: None,
             group_key: Some(run.id.clone()),
-            title: format!("工作流验证步骤「{}」需要介入", failed.node.label),
+            title: format!("工作流验证步骤「{}」失败", failed.node.label),
             question: format!(
-                "命令 `{}` 在自愈重试 {used}/{max_retries} 次后仍失败（exit {}），请在原会话查看错误并从断点续跑。",
+                "命令 `{}` 在自愈重试 {used}/{max_retries} 次后仍失败（exit {}），可回到原会话查看错误并从断点续跑。",
                 failed.command.trim(),
                 failed.exit_code
             ),
-            consequence: "你可以修复问题后点击该步骤的「从此处断点续跑」，无需重跑上游已完成节点。".to_owned(),
+            consequence: "修复问题后可点击该步骤的「从此处断点续跑」，无需重跑上游已完成节点。".to_owned(),
             evidence_json: serde_json::json!({
                 "kind": "workflow_retry_exhausted",
                 "node_key": failed.node.node_key,
@@ -1330,13 +1349,7 @@ impl RunEngine {
                 "artifact_id": failed.artifact_id,
             })
             .to_string(),
-            options: vec![AttentionOption {
-                id: "ack".to_owned(),
-                label: "知道了，回会话处理".to_owned(),
-                description: Some("跳回工作流对应步骤查看错误与产物".to_owned()),
-                action: Some("allow".to_owned()),
-                high_impact: false,
-            }],
+            options: Vec::new(),
             original_input: run.prompt.clone(),
             summary: None,
             summary_state: AttentionSummaryState::None,

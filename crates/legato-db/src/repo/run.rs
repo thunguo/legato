@@ -490,25 +490,26 @@ impl Store {
                 let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
                 mapped.collect::<Result<Vec<_>, _>>()?
             };
-            if ids.is_empty() {
-                return Ok(Vec::new());
+            if !ids.is_empty() {
+                conn.execute(
+                    "UPDATE runs
+                     SET status = 'cancelled',
+                         error_code = COALESCE(error_code, 'DAEMON_RESTARTED'),
+                         error_detail = COALESCE(error_detail, 'interrupted by daemon restart; safe to resume'),
+                         finished_at = COALESCE(finished_at, ?1),
+                         updated_at = ?1
+                     WHERE status IN ('queued', 'running')",
+                    params![now],
+                )?;
+                conn.execute(
+                    "UPDATE run_nodes
+                     SET status = 'cancelled', finished_at = COALESCE(finished_at, ?1)
+                     WHERE status = 'running'",
+                    params![now],
+                )?;
             }
-            conn.execute(
-                "UPDATE runs
-                 SET status = 'cancelled',
-                     error_code = COALESCE(error_code, 'DAEMON_RESTARTED'),
-                     error_detail = COALESCE(error_detail, 'interrupted by daemon restart; safe to resume'),
-                     finished_at = COALESCE(finished_at, ?1),
-                     updated_at = ?1
-                 WHERE status IN ('queued', 'running')",
-                params![now],
-            )?;
-            conn.execute(
-                "UPDATE run_nodes
-                 SET status = 'cancelled', finished_at = COALESCE(finished_at, ?1)
-                 WHERE status = 'running'",
-                params![now],
-            )?;
+            // ALWAYS clear stale `threads.active_run_id` even when `ids` is empty
+            // (e.g. when `attention.reconcile_on_startup()` already transitioned crashed runs to `failed`).
             conn.execute(
                 "UPDATE threads
                  SET active_run_id = NULL, updated_at = ?1
@@ -518,6 +519,9 @@ impl Store {
                    )",
                 params![now],
             )?;
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
                 if let Some(run) = conn

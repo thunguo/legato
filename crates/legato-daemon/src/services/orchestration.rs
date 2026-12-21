@@ -13,7 +13,7 @@ use legato_gateway::{
 };
 use legato_protocol::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthStartParams, AgentAuthStartResult,
-    AgentBinding, AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
+    AgentBindingEntry, AgentBindingSetParams, AgentBindingsResult,
     AgentCliSyncParams, AgentCliSyncResult, AgentInfo, AgentListResult, AgentSetupParams,
     AgentSetupResult, AutoRouteDecision, AutoRoutingGetResult, AutoRoutingPreviewParams,
     AutoRoutingResetCooldownParams, AutoRoutingSetParams, ErrorCode, GatewayStatus,
@@ -172,39 +172,16 @@ impl OrchestrationService {
         &self,
         params: AgentCliSyncParams,
     ) -> Result<AgentCliSyncResult, RpcError> {
-        let binding = self.orchestration.binding_for_agent(&params.agent_id);
-        let (target_url, default_model) = match binding {
-            AgentBinding::LegatoGateway {
-                target_id,
-                default_model,
-            } => (self.gateway.target_base_url(&target_id), default_model),
-            AgentBinding::NativeOfficial => {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidParams,
-                    "bind this agent to a Legato gateway provider before syncing global CLI config",
-                ));
-            }
-        };
-        let home_dir = self.orchestration.home_dir().to_path_buf();
-        let agent_id = params.agent_id.clone();
-        let token = self.gateway.token.clone();
-        let backup = tokio::task::spawn_blocking(move || {
-            cli_sync::sync_global_cli_config(
-                &home_dir,
-                &agent_id,
-                &target_url,
-                &token,
-                default_model.as_deref(),
-            )
-        })
-        .await
-        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
-        .map_err(RpcError::from)?;
-        Ok(AgentCliSyncResult {
-            synced: true,
-            backup_path: backup.display().to_string(),
-            message: format!("已备份原配置并同步 {} 到 Legato 网关", params.agent_id),
-        })
+        // Legato binds an ephemeral loopback port per daemon run and injects gateway config strictly
+        // per child process. Writing a random ephemeral port into global `~/.claude` / `~/.codex`
+        // would break external terminals on restart and violate Legato's zero-global-pollution rule.
+        Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "Legato uses zero-pollution process-scoped gateway injection for '{}' and will not mutate global CLI config files with ephemeral ports",
+                params.agent_id
+            ),
+        ))
     }
 
     pub async fn agent_cli_rollback(

@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
@@ -10,6 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::execution::harness::process_group::{
+    graceful_terminate_tokio, spawn_tokio_process_group,
+};
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 
 use super::{
@@ -55,7 +59,7 @@ pub async fn run(
         cmd.args(["-c", &format!("model=\"{model}\"")]);
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let mut child = spawn_tokio_process_group(cmd).map_err(|err| {
         RpcError::new(
             ErrorCode::AgentExecutionFailed,
             format!("failed to spawn codex app-server: {err}"),
@@ -63,13 +67,13 @@ pub async fn run(
     })?;
 
     let mut stdin = child
-        .stdin
+        .stdin()
         .take()
         .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "codex bridge stdin unavailable"))?;
-    let stdout = child.stdout.take().ok_or_else(|| {
+    let stdout = child.stdout().take().ok_or_else(|| {
         RpcError::new(ErrorCode::InternalError, "codex bridge stdout unavailable")
     })?;
-    let stderr = child.stderr.take();
+    let stderr = child.stderr().take();
 
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -122,11 +126,20 @@ pub async fn run(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mut turn_error: Option<String> = None;
+    let mut saw_turn_completed = false;
+    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     let mut steer_seq: i64 = 500;
     loop {
         let next_line = tokio::select! {
             line = lines.next_line() => line,
+            _ = tokio::time::sleep_until(handshake_deadline), if thread_id.is_none() => {
+                graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+                return Err(RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    "codex app-server handshake timed out after 30s",
+                ));
+            }
             Some(steer_text) = recv_steer(ctx) => {
                 if let Some(ref tid) = thread_id {
                     steer_seq += 1;
@@ -180,7 +193,7 @@ pub async fn run(
                     )
                     .await;
                 }
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(800)).await;
                 return Err(RpcError::new(ErrorCode::AgentExecutionFailed, "codex run cancelled"));
             }
         };
@@ -189,7 +202,7 @@ pub async fn run(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(err) => {
-                let _ = child.kill().await;
+                graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                 return Err(RpcError::new(
                     ErrorCode::AgentExecutionFailed,
                     format!("codex app-server read error: {err}"),
@@ -215,7 +228,7 @@ pub async fn run(
         if let Some(id_num) = msg.get("id").and_then(Value::as_i64) {
             if id_num == 1 {
                 if let Some(err) = msg.get("error") {
-                    let _ = child.kill().await;
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                     return Err(RpcError::new(
                         ErrorCode::AgentExecutionFailed,
                         format!("codex initialize failed: {err}"),
@@ -280,7 +293,7 @@ pub async fn run(
                 }
             } else if id_num == 3 {
                 if let Some(err) = msg.get("error") {
-                    let _ = child.kill().await;
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                     return Err(RpcError::new(
                         ErrorCode::AgentExecutionFailed,
                         format!("codex thread/start failed: {err}"),
@@ -293,7 +306,7 @@ pub async fn run(
                 }
             } else if id_num == 4 {
                 if let Some(err) = msg.get("error") {
-                    let _ = child.kill().await;
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                     return Err(RpcError::new(
                         ErrorCode::AgentExecutionFailed,
                         format!("codex turn/start failed: {err}"),
@@ -485,6 +498,7 @@ pub async fn run(
                 }
             }
             Some("turn/completed") => {
+                saw_turn_completed = true;
                 let turn = msg.pointer("/params/turn").unwrap_or(&Value::Null);
                 let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
                 if status == "failed" {
@@ -495,16 +509,20 @@ pub async fn run(
                         .unwrap_or("codex turn failed")
                         .to_owned();
                     turn_error = Some(err_msg);
-                } else if full_text.is_empty()
-                    && let Some(items) = turn.get("items").and_then(Value::as_array)
-                {
-                    for item in items {
-                        if item.get("type").and_then(Value::as_str) == Some("agentMessage")
-                            && let Some(t) = item.get("text").and_then(Value::as_str)
-                            && !t.is_empty()
-                        {
-                            full_text.push_str(t);
-                            let _ = chunks.send(t.to_owned());
+                } else {
+                    // Clear any earlier transient retry error now that the turn explicitly completed cleanly.
+                    turn_error = None;
+                    if full_text.is_empty()
+                        && let Some(items) = turn.get("items").and_then(Value::as_array)
+                    {
+                        for item in items {
+                            if item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                                && let Some(t) = item.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                full_text.push_str(t);
+                                let _ = chunks.send(t.to_owned());
+                            }
                         }
                     }
                 }
@@ -515,12 +533,35 @@ pub async fn run(
     }
 
     drop(stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let exit_status = if saw_turn_completed {
+        graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+        child.try_wait().ok().flatten()
+    } else {
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(Ok(st)) => Some(st),
+            _ => {
+                graceful_terminate_tokio(&mut child, Duration::from_millis(400)).await;
+                child.try_wait().ok().flatten()
+            }
+        }
+    };
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if let Some(err) = turn_error {
         return Err(RpcError::new(ErrorCode::AgentExecutionFailed, err));
+    }
+    if !saw_turn_completed {
+        let detail = if !stderr_text.trim().is_empty() {
+            stderr_text.trim().to_owned()
+        } else if let Some(st) = exit_status {
+            format!(
+                "codex app-server exited prematurely before turn completion (status {})",
+                st.code().unwrap_or(-1)
+            )
+        } else {
+            "codex app-server closed stdout prematurely before turn completion".to_owned()
+        };
+        return Err(RpcError::new(ErrorCode::AgentExecutionFailed, detail));
     }
 
     Ok(AdapterRunOutput {
