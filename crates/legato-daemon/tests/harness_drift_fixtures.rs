@@ -106,6 +106,9 @@ async fn make_bridge_env(
         slot_label: Some(agent_id.to_owned()),
         original_input: "golden drift probe".to_owned(),
         permission_mode: perm,
+        native_permission: None,
+        permission_risk_tier: perm.to_risk_tier(),
+        smart_risk_assist: perm == PermissionMode::Smart,
         cancel_rx,
         steer_rx: None,
         compacting: Some(Arc::new(AtomicBool::new(false))),
@@ -181,6 +184,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"cl_drift_1","
         binding_override: None,
         attention_ctx: Some(ctx.clone()),
         mcp_injection: None,
+        native_permission: None,
         disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -250,6 +254,7 @@ done
             binding_override: None,
             attention_ctx: Some(ctx.clone()),
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -284,6 +289,7 @@ printf '%s\n' '{"type":"agent_end"}'
             binding_override: None,
             attention_ctx: Some(ctx.clone()),
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -391,6 +397,7 @@ done
             binding_override: None,
             attention_ctx: Some(ctx.clone()),
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
         let (tx1, _rx1) = mpsc::unbounded_channel();

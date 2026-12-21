@@ -1,4 +1,7 @@
-use legato_protocol::{IsolationMode, Project, Workspace, WorkspaceMode};
+use legato_protocol::{
+    IsolationMode, NativePermissionSelection, PermissionContextKind, Project, Workspace,
+    WorkspaceHarnessPermission, WorkspaceMode,
+};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
@@ -162,8 +165,126 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
+    // Per-Workspace × Context × Harness Native Permission Defaults
+    // -----------------------------------------------------------------------
+
+    pub fn list_workspace_harness_permissions(
+        &self,
+        workspace_id: &str,
+        context_kind: Option<PermissionContextKind>,
+    ) -> DbResult<Vec<WorkspaceHarnessPermission>> {
+        self.with_read(|conn| {
+            let mut results = Vec::new();
+            if let Some(ctx) = context_kind {
+                let ctx_str = enum_to_str(&ctx)?;
+                let mut stmt = conn.prepare(
+                    "SELECT workspace_id, context_kind, agent_id, selection_json, smart_risk_assist, updated_at
+                     FROM workspace_harness_permissions
+                     WHERE workspace_id = ?1 AND context_kind = ?2
+                     ORDER BY agent_id ASC",
+                )?;
+                for row in stmt.query_map(params![workspace_id, ctx_str], map_ws_harness_perm)? {
+                    results.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT workspace_id, context_kind, agent_id, selection_json, smart_risk_assist, updated_at
+                     FROM workspace_harness_permissions
+                     WHERE workspace_id = ?1
+                     ORDER BY context_kind ASC, agent_id ASC",
+                )?;
+                for row in stmt.query_map(params![workspace_id], map_ws_harness_perm)? {
+                    results.push(row?);
+                }
+            }
+            Ok(results)
+        })
+    }
+
+    pub fn get_workspace_harness_permission(
+        &self,
+        workspace_id: &str,
+        context_kind: PermissionContextKind,
+        agent_id: &str,
+    ) -> DbResult<Option<WorkspaceHarnessPermission>> {
+        self.with_read(|conn| {
+            let ctx_str = enum_to_str(&context_kind)?;
+            conn.query_row(
+                "SELECT workspace_id, context_kind, agent_id, selection_json, smart_risk_assist, updated_at
+                 FROM workspace_harness_permissions
+                 WHERE workspace_id = ?1 AND context_kind = ?2 AND agent_id = ?3",
+                params![workspace_id, ctx_str, agent_id],
+                map_ws_harness_perm,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn upsert_workspace_harness_permission(
+        &self,
+        workspace_id: &str,
+        context_kind: PermissionContextKind,
+        agent_id: &str,
+        selection: &NativePermissionSelection,
+        smart_risk_assist: bool,
+    ) -> DbResult<WorkspaceHarnessPermission> {
+        self.with_write(|conn| {
+            let now = now_ms();
+            let ctx_str = enum_to_str(&context_kind)?;
+            let sel_json = serde_json::to_string(selection)?;
+            conn.execute(
+                "INSERT INTO workspace_harness_permissions (
+                     workspace_id, context_kind, agent_id, selection_json, smart_risk_assist, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(workspace_id, context_kind, agent_id) DO UPDATE SET
+                     selection_json = excluded.selection_json,
+                     smart_risk_assist = excluded.smart_risk_assist,
+                     updated_at = excluded.updated_at",
+                params![
+                    workspace_id,
+                    ctx_str,
+                    agent_id,
+                    sel_json,
+                    i64::from(smart_risk_assist),
+                    now,
+                ],
+            )?;
+            Ok(WorkspaceHarnessPermission {
+                workspace_id: workspace_id.to_owned(),
+                context_kind,
+                agent_id: agent_id.to_owned(),
+                selection: selection.clone(),
+                smart_risk_assist,
+                updated_at: now,
+            })
+        })
+    }
+
+    // -----------------------------------------------------------------------
     // Threads & Messages (+ FTS5 Search)
     // -----------------------------------------------------------------------
+}
+
+fn map_ws_harness_perm(row: &Row<'_>) -> rusqlite::Result<WorkspaceHarnessPermission> {
+    let ctx_raw: String = row.get(1)?;
+    let sel_raw: String = row.get(3)?;
+    let smart_raw: i64 = row.get(4)?;
+    let selection: NativePermissionSelection = serde_json::from_str(&sel_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        )
+    })?;
+    Ok(WorkspaceHarnessPermission {
+        workspace_id: row.get(0)?,
+        context_kind: str_to_enum(&ctx_raw)?,
+        agent_id: row.get(2)?,
+        selection,
+        smart_risk_assist: smart_raw != 0,
+        updated_at: row.get(5)?,
+    })
 }
 
 fn map_workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {

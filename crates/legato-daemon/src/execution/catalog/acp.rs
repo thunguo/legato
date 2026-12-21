@@ -2,13 +2,16 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use legato_protocol::{AgentAvailability, AuthMethodInfo, AuthMethodKind, ModelInfo};
+use legato_protocol::{
+    AgentAvailability, AuthMethodInfo, AuthMethodKind, CustomAcpHarnessSpec, ModelInfo,
+};
 use serde_json::{Value, json};
 
 use super::{
     JsonlChild, LiveProbeOutcome, ScratchDir, VALID_EFFORTS, dedup_models,
     default_auth_methods_for_agent, extract_release_date, list_val, normalize_efforts, str_val,
 };
+use crate::infra::harness_permissions::DiscoveredAcpMode;
 
 pub fn parse_acp_auth_methods(init: &Value) -> Vec<AuthMethodInfo> {
     let mut methods = Vec::new();
@@ -91,19 +94,49 @@ fn acp_rpc(
 }
 
 pub(super) fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveProbeOutcome> {
+    let args: Vec<String> = if agent_id == "dsh" {
+        vec!["--profile".to_owned(), "acp".to_owned()]
+    } else {
+        vec!["acp".to_owned()]
+    };
+    probe_acp_with_args(agent_id, binary_path, &args, &[])
+}
+
+pub fn probe_custom_acp_live(
+    spec: &CustomAcpHarnessSpec,
+    binary_path: &Path,
+) -> Option<LiveProbeOutcome> {
+    let args = if spec.args.is_empty() {
+        vec!["acp".to_owned()]
+    } else {
+        spec.args.clone()
+    };
+    let env_pairs: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    probe_acp_with_args(&spec.id, binary_path, &args, &env_pairs)
+}
+
+fn probe_acp_with_args(
+    agent_id: &str,
+    binary_path: &Path,
+    args: &[String],
+    extra_env: &[(String, String)],
+) -> Option<LiveProbeOutcome> {
     let tmp = ScratchDir::new(agent_id)?;
     let cwd = tmp.path().to_path_buf();
     let mut cmd = Command::new(binary_path);
-    if agent_id == "dsh" {
-        cmd.args(["--profile", "acp"]);
-    } else {
-        cmd.arg("acp");
-    }
-    cmd.current_dir(&cwd)
+    cmd.args(args)
+        .current_dir(&cwd)
         .env("NO_COLOR", "1")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
         .env("BROWSER", "/usr/bin/false");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     let mut child = JsonlChild::spawn(&mut cmd)?;
     let init_deadline = Instant::now() + Duration::from_secs(10);
@@ -145,6 +178,7 @@ pub(super) fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveP
     ) {
         Ok(session) => {
             let models = parse_acp_session_models(&session);
+            let (acp_modes, acp_current_mode_id) = parse_acp_session_modes(&session);
             Some(LiveProbeOutcome {
                 availability: AgentAvailability::Ready,
                 version,
@@ -152,6 +186,8 @@ pub(super) fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveP
                 models,
                 auth_methods,
                 diagnostics: None,
+                acp_modes,
+                acp_current_mode_id,
             })
         }
         Err((code, detail)) => {
@@ -168,6 +204,8 @@ pub(super) fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveP
                     models: Vec::new(),
                     auth_methods,
                     diagnostics: Some(format!("请先在本机完成登录 ({detail})")),
+                    acp_modes: Vec::new(),
+                    acp_current_mode_id: None,
                 })
             } else {
                 Some(LiveProbeOutcome {
@@ -177,10 +215,60 @@ pub(super) fn probe_acp_live(agent_id: &str, binary_path: &Path) -> Option<LiveP
                     models: Vec::new(),
                     auth_methods,
                     diagnostics: Some(detail),
+                    acp_modes: Vec::new(),
+                    acp_current_mode_id: None,
                 })
             }
         }
     }
+}
+
+/// Parse ACP `session/new` `modes.availableModes` + `modes.currentModeId` with zero extra RPC calls.
+#[must_use]
+pub fn parse_acp_session_modes(session: &Value) -> (Vec<DiscoveredAcpMode>, Option<String>) {
+    let current = session
+        .pointer("/modes/currentModeId")
+        .or_else(|| session.pointer("/modes/current_mode_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let raw_modes = session
+        .pointer("/modes/availableModes")
+        .or_else(|| session.pointer("/modes/available_modes"))
+        .and_then(Value::as_array);
+    let mut out = Vec::new();
+    if let Some(arr) = raw_modes {
+        for m in arr {
+            let id = m
+                .get("id")
+                .or_else(|| m.get("modeId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() || out.iter().any(|x: &DiscoveredAcpMode| x.id == id) {
+                continue;
+            }
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let description = m
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push(DiscoveredAcpMode {
+                id: id.to_owned(),
+                name,
+                description,
+            });
+        }
+    }
+    (out, current)
 }
 
 fn acp_model_option(source: &Value) -> Option<&Value> {

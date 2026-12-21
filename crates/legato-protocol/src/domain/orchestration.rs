@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
+use super::workspace::{HarnessPermissionSchema, NativePermissionSelection};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentAvailability {
@@ -14,8 +16,9 @@ pub enum AgentAvailability {
     Mock,
 }
 
-/// Explicitly declared adapter capabilities so UI degrades cleanly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+/// Explicitly declared adapter capabilities truth table so UI degrades cleanly
+/// without any hardcoded per-harness conditionals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
 pub struct AgentCapabilities {
     pub streaming: bool,
     pub native_session_resume: bool,
@@ -23,6 +26,18 @@ pub struct AgentCapabilities {
     pub structured_diff: bool,
     pub vision: bool,
     pub cost_reporting: bool,
+    #[serde(default)]
+    pub live_steer: bool,
+    #[serde(default)]
+    pub mid_session_mode_switch: bool,
+    #[serde(default)]
+    pub inline_approval_note: bool,
+    #[serde(default)]
+    pub strict_mcp_isolation: bool,
+    #[serde(default)]
+    pub mcp_list_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_limitation_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
@@ -244,6 +259,8 @@ pub struct AgentInfo {
     #[serde(default)]
     pub active_binding: Option<AgentBinding>,
     pub capabilities: AgentCapabilities,
+    #[serde(default)]
+    pub permission_schema: HarnessPermissionSchema,
     pub install_hint: Option<String>,
     pub login_hint: Option<String>,
     pub diagnostics: Option<String>,
@@ -283,6 +300,10 @@ pub struct ExecutionSlot {
     pub model: Option<String>,
     #[serde(default = "default_slot_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_permission: Option<NativePermissionSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_risk_assist: Option<bool>,
 }
 
 const fn default_slot_enabled() -> bool {

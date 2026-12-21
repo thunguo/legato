@@ -98,6 +98,8 @@ async fn g6_scoped_bindings_compare_purity_and_discard_lesson()
                     reasoning_effort: None,
                     role_tag: None,
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 }],
                 isolation_mode: IsolationMode::DirectSnapshot,
                 ..Default::default()
@@ -140,6 +142,8 @@ async fn g6_scoped_bindings_compare_purity_and_discard_lesson()
                         reasoning_effort: None,
                         role_tag: Some("A".to_owned()),
                         binding_override: None,
+                        native_permission: None,
+                        smart_risk_assist: None,
                     },
                     AgentSelection {
                         agent_id: "codex".to_owned(),
@@ -147,6 +151,8 @@ async fn g6_scoped_bindings_compare_purity_and_discard_lesson()
                         reasoning_effort: None,
                         role_tag: Some("B".to_owned()),
                         binding_override: None,
+                        native_permission: None,
+                        smart_risk_assist: None,
                     },
                 ],
                 isolation_mode: IsolationMode::WorktreeCow,
@@ -477,6 +483,8 @@ async fn d13_three_state_rollback_queue_and_sqlite_workflows()
                     reasoning_effort: None,
                     role_tag: None,
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 }],
                 isolation_mode: IsolationMode::DirectSnapshot,
                 ..Default::default()

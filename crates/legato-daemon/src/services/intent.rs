@@ -161,6 +161,8 @@ impl IntentService {
                     reasoning_effort: None,
                     role_tag: Some("Lead".to_owned()),
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 },
                 AgentSelection {
                     agent_id: secondary.clone(),
@@ -168,6 +170,8 @@ impl IntentService {
                     reasoning_effort: None,
                     role_tag: Some("Peer".to_owned()),
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 },
             ],
             _ => vec![AgentSelection {
@@ -176,6 +180,8 @@ impl IntentService {
                 reasoning_effort: None,
                 role_tag: None,
                 binding_override: None,
+                native_permission: None,
+                smart_risk_assist: None,
             }],
         };
 

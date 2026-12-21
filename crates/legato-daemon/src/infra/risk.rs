@@ -242,6 +242,33 @@ impl DefaultRiskAnalyzer {
             PermissionMode::Auto => true,
         }
     }
+
+    /// Phase 1 orthogonal risk gate separating Harness native `PermissionRiskTier` from
+    /// Legato's interactive `smart_risk_assist` toggle:
+    /// - Plan-exit gates & hard-blacklisted commands / sensitive paths NEVER auto-approve.
+    /// - `ReadOnly`: only safe `RiskTier::Read` auto-proceeds.
+    /// - `Interactive` / `AutoEdit`: when a Harness routes a prompt to `AttentionBus`,
+    ///   `smart_risk_assist == true` auto-approves safe `RiskTier::Read` while escalating writes & risks.
+    /// - `FullAccess`: auto-proceeds except hard-blocked / plan-exit invariants.
+    #[must_use]
+    pub const fn should_auto_allow_with_assist(
+        tier: legato_protocol::PermissionRiskTier,
+        smart_risk_assist: bool,
+        eval: &RiskEvaluation,
+        is_plan_exit: bool,
+    ) -> bool {
+        if is_plan_exit || eval.hard_blocked {
+            return false;
+        }
+        match tier {
+            legato_protocol::PermissionRiskTier::ReadOnly => matches!(eval.tier, RiskTier::Read),
+            legato_protocol::PermissionRiskTier::Interactive
+            | legato_protocol::PermissionRiskTier::AutoEdit => {
+                smart_risk_assist && matches!(eval.tier, RiskTier::Read)
+            }
+            legato_protocol::PermissionRiskTier::FullAccess => true,
+        }
+    }
 }
 
 impl RiskAnalyzer for DefaultRiskAnalyzer {

@@ -234,7 +234,8 @@ pub enum FuseStrategy {
     DiscardAll,
 }
 
-/// Agent + optional model, reasoning effort, discussion role tag, and optional per-run binding override.
+/// Agent + optional model, reasoning effort, discussion role tag, binding override,
+/// and per-agent native permission selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct AgentSelection {
     pub agent_id: String,
@@ -246,4 +247,8 @@ pub struct AgentSelection {
     pub role_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_override: Option<AgentBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_permission: Option<super::workspace::NativePermissionSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_risk_assist: Option<bool>,
 }

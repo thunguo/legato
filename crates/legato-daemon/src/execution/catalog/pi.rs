@@ -42,6 +42,8 @@ pub(super) fn probe_pi_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
                 models: Vec::new(),
                 auth_methods: default_auth_methods_for_agent("pi"),
                 diagnostics: Some("请在 Pi 中完成登录".to_owned()),
+                acp_modes: Vec::new(),
+                acp_current_mode_id: None,
             });
         }
         let items = if msg["data"]["models"].is_array() {
@@ -76,6 +78,8 @@ pub(super) fn probe_pi_live(binary_path: &Path) -> Option<LiveProbeOutcome> {
             models: dedup_models(models),
             auth_methods: default_auth_methods_for_agent("pi"),
             diagnostics: None,
+            acp_modes: Vec::new(),
+            acp_current_mode_id: None,
         });
     }
     None

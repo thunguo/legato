@@ -101,6 +101,9 @@ impl TestBridgeHarness {
                 slot_label: Some(agent_id.to_owned()),
                 original_input: "Write file with permission".to_owned(),
                 permission_mode: perm,
+                native_permission: None,
+                permission_risk_tier: perm.to_risk_tier(),
+                smart_risk_assist: perm == PermissionMode::Smart,
                 cancel_rx,
                 steer_rx: None,
                 compacting: None,
@@ -240,6 +243,7 @@ else:
         binding_override: None,
         attention_ctx: None,
         mcp_injection: None,
+        native_permission: None,
         disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -397,6 +401,7 @@ for line in sys.stdin:
         binding_override: None,
         attention_ctx: None,
         mcp_injection: None,
+        native_permission: None,
         disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -567,6 +572,7 @@ for line in sys.stdin:
             }),
             attention_ctx: None,
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -681,6 +687,7 @@ print(json.dumps({"type":"agent_settled"}), flush=True)
         binding_override: None,
         attention_ctx: None,
         mcp_injection: None,
+        native_permission: None,
         disable_claude_auto_memory: false,
     };
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -1421,6 +1428,7 @@ async fn live_all_seven_clis_permission_and_isolation_probe()
                 }),
                 attention_ctx: None,
                 mcp_injection: None,
+                native_permission: None,
                 disable_claude_auto_memory: false,
             };
             let (tx, _rx) = mpsc::unbounded_channel();
@@ -1483,6 +1491,7 @@ async fn live_all_seven_clis_permission_and_isolation_probe()
         }),
         attention_ctx: None,
         mcp_injection: None,
+        native_permission: None,
         disable_claude_auto_memory: false,
     };
     let (tx_pi, _rx_pi) = mpsc::unbounded_channel();

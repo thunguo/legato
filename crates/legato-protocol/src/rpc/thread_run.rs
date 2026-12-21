@@ -95,6 +95,10 @@ pub struct RunStartParams {
     pub isolation_mode: IsolationMode,
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_permission: Option<crate::domain::NativePermissionSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_risk_assist: Option<bool>,
     #[serde(default)]
     pub workflow_yaml: Option<String>,
     #[serde(default)]

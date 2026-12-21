@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{
-    AgentBinding, AgentSelection, ErrorCode, IsolationMode, NodeKind, PermissionMode,
-    PushEvent, RpcError, Run, RunHandoffContinueParams, RunNode, RunShape, RunStartParams,
-    RunStartResult, RunStatus, RunSteerResult, SteerOutcome, ThreadQueueEvent, WorkflowDef,
-    WorkflowNode,
+    AgentBinding, AgentSelection, ErrorCode, IsolationMode, NativePermissionSelection, NodeKind,
+    PermissionMode, PushEvent, RpcError, Run, RunHandoffContinueParams, RunNode, RunShape,
+    RunStartParams, RunStartResult, RunStatus, RunSteerResult, SteerOutcome, ThreadQueueEvent,
+    WorkflowDef, WorkflowNode,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -47,7 +47,11 @@ pub(super) struct RunExecutionContext {
     pub excluded_memory_ids: Vec<String>,
     pub reasoning_map: HashMap<String, Option<String>>,
     pub binding_map: HashMap<String, Option<AgentBinding>>,
-    pub sandbox_auto_allow: bool,
+    pub native_permission_map: HashMap<String, Option<NativePermissionSelection>>,
+    pub smart_risk_assist_map: HashMap<String, Option<bool>>,
+    pub default_native_permission: Option<NativePermissionSelection>,
+    pub default_smart_risk_assist: Option<bool>,
+    pub explicit_legacy_permission: bool,
     pub auto_verify: bool,
     pub verify_command: Option<String>,
     pub dag_def: Option<WorkflowDef>,
@@ -220,6 +224,8 @@ impl RunEngine {
                     reasoning_effort: None,
                     role_tag: Some("Supplementary Note".to_owned()),
                     binding_override: binding,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 }],
                 _ => Vec::new(),
             };
@@ -232,6 +238,8 @@ impl RunEngine {
                     agents,
                     isolation_mode: IsolationMode::DirectSnapshot,
                     permission_mode: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                     workflow_yaml: None,
                     workflow_def_id: None,
                     references: Vec::new(),
@@ -607,6 +615,7 @@ impl RunEngine {
             .lock()
             .await
             .insert(run.id.clone(), cancel_tx);
+        let explicit_legacy_permission = params.permission_mode.is_some();
         let eff_perm = if run.isolation_mode == IsolationMode::ReadOnly {
             PermissionMode::ReadOnly
         } else {
@@ -631,6 +640,14 @@ impl RunEngine {
         let binding_map: HashMap<String, Option<AgentBinding>> = selections
             .iter()
             .map(|s| (s.agent_id.clone(), s.binding_override.clone()))
+            .collect();
+        let native_permission_map: HashMap<String, Option<NativePermissionSelection>> = selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.native_permission.clone()))
+            .collect();
+        let smart_risk_assist_map: HashMap<String, Option<bool>> = selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.smart_risk_assist))
             .collect();
 
         if let Some(ref def) = dag_def {
@@ -661,7 +678,11 @@ impl RunEngine {
             excluded_memory_ids,
             reasoning_map,
             binding_map,
-            sandbox_auto_allow: params.sandbox_auto_allow.unwrap_or(false),
+            native_permission_map,
+            smart_risk_assist_map,
+            default_native_permission: params.native_permission,
+            default_smart_risk_assist: params.smart_risk_assist,
+            explicit_legacy_permission,
             auto_verify: params.auto_verify.unwrap_or(true),
             verify_command: params.verify_command,
             dag_def,
@@ -717,9 +738,13 @@ impl RunEngine {
                     reasoning_effort: None,
                     role_tag: Some("Failover Continuation".to_owned()),
                     binding_override: Some(params.target_slot.binding),
+                    native_permission: params.target_slot.native_permission,
+                    smart_risk_assist: params.target_slot.smart_risk_assist,
                 }],
                 isolation_mode: prev_run.isolation_mode,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 workflow_yaml: None,
                 workflow_def_id: None,
                 references: Vec::new(),
@@ -861,6 +886,8 @@ fn resolve_agent_selections(
             reasoning_effort: None,
             role_tag: Some(decision.reason),
             binding_override: Some(decision.slot.binding),
+            native_permission: decision.slot.native_permission,
+            smart_risk_assist: decision.slot.smart_risk_assist,
         }];
     }
     input
@@ -875,6 +902,11 @@ fn resolve_agent_selections(
                     reasoning_effort: sel.reasoning_effort.clone(),
                     role_tag: sel.role_tag.clone().or(Some(decision.reason)),
                     binding_override: sel.binding_override.clone().or(Some(decision.slot.binding)),
+                    native_permission: sel
+                        .native_permission
+                        .clone()
+                        .or(decision.slot.native_permission),
+                    smart_risk_assist: sel.smart_risk_assist.or(decision.slot.smart_risk_assist),
                 }
             } else {
                 sel.clone()

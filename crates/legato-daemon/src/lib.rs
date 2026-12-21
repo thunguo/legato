@@ -30,6 +30,10 @@ pub mod test_support {
         LEGATO_BLOCK_BEGIN_LINE, LEGATO_BLOCK_END_LINE,
     };
     pub use crate::infra::DefaultRiskAnalyzer;
+    pub use crate::infra::harness_permissions::{
+        DiscoveredAcpMode, downgrade_selection_for_tier, permission_schema_for_harness,
+        risk_tier_of_selection,
+    };
     pub use crate::infra::runtime_contracts::RunMcpRegistration;
     pub use crate::infra::sandbox::list_safe_workspace_files;
     pub use crate::services::memory::import_export::export_memory_to_cli;

@@ -373,6 +373,7 @@ pub(crate) fn execute_cli_subprocess_with_home(
         tokens_in,
         tokens_out,
         stderr_diagnostics: stderr_text,
+        discovered_acp_modes: None,
     })
 }
 

@@ -37,6 +37,66 @@ export type IsolationMode = "direct_snapshot" | "worktree_cow" | "read_only";
 
 export type PermissionMode = "ask" | "smart" | "auto" | "read_only";
 
+export type PermissionRiskTier = "read_only" | "interactive" | "auto_edit" | "full_access";
+
+export type PermissionControlKind = "single_select" | "multi_dimension" | "tool_set";
+
+export interface NativePermissionOption {
+  id: string;
+  label: string;
+  native_label: string;
+  description?: string | null;
+  risk_tier: PermissionRiskTier;
+  requires_confirm: boolean;
+  is_cli_default: boolean;
+}
+
+export interface NativePermissionDimension {
+  key: string;
+  label: string;
+  options: NativePermissionOption[];
+  default_option_id: string;
+}
+
+export interface NativePermissionPreset {
+  id: string;
+  label: string;
+  description: string;
+  selection: NativePermissionSelection;
+  risk_tier: PermissionRiskTier;
+  requires_confirm: boolean;
+}
+
+export interface HarnessPermissionSchema {
+  kind: PermissionControlKind;
+  supports_follow_cli_default: boolean;
+  cli_default_summary: string;
+  presets: NativePermissionPreset[];
+  dimensions: NativePermissionDimension[];
+  available_tools: string[];
+  discovered_live: boolean;
+  recommended_workspace_default: NativePermissionSelection;
+  recommended_worktree_default: NativePermissionSelection;
+}
+
+export type NativePermissionSelection =
+  | { kind: "follow_cli_default" }
+  | { kind: "mode"; mode_id: string }
+  | { kind: "dimensions"; values: Record<string, string> }
+  | { kind: "tool_set"; allowed_tools: string[]; no_builtin_tools: boolean }
+;
+
+export type PermissionContextKind = "workspace" | "worktree";
+
+export interface WorkspaceHarnessPermission {
+  workspace_id: string;
+  context_kind: PermissionContextKind;
+  agent_id: string;
+  selection: NativePermissionSelection;
+  smart_risk_assist: boolean;
+  updated_at: number;
+}
+
 export type RunShape = "single" | "discuss" | "compare" | "dag";
 
 export type RunStatus =
@@ -935,6 +995,7 @@ export interface SubRunDelegateRecord {
   prompt: string;
   depth: number;
   permission_ceiling: PermissionMode;
+  risk_tier?: PermissionRiskTier;
   status: SubRunDelegateStatus;
   output_preview: string;
   error?: string | null;
@@ -984,6 +1045,12 @@ export interface AgentCapabilities {
   structured_diff: boolean;
   vision: boolean;
   cost_reporting: boolean;
+  live_steer: boolean;
+  mid_session_mode_switch: boolean;
+  inline_approval_note: boolean;
+  strict_mcp_isolation: boolean;
+  mcp_list_changed: boolean;
+  permission_limitation_note?: string;
 }
 
 export type HandoffMode = "hot_resume" | "cross_agent_packet" | "fresh";
@@ -1160,6 +1227,7 @@ export interface AgentInfo {
   auth_methods: AuthMethodInfo[];
   active_binding?: AgentBinding | null;
   capabilities: AgentCapabilities;
+  permission_schema: HarnessPermissionSchema;
   install_hint: string | null;
   login_hint: string | null;
   diagnostics: string | null;
@@ -1266,6 +1334,8 @@ export interface AgentSelection {
   reasoning_effort?: string;
   role_tag?: string;
   binding_override?: AgentBinding;
+  native_permission?: NativePermissionSelection;
+  smart_risk_assist?: boolean;
 }
 
 export type FailoverPolicyMode = "smart_tiered" | "always_auto" | "manual_only";
@@ -1285,6 +1355,8 @@ export interface ExecutionSlot {
   binding: AgentBinding;
   model?: string | null;
   enabled: boolean;
+  native_permission?: NativePermissionSelection;
+  smart_risk_assist?: boolean;
 }
 
 export interface AutoRouteRule {
@@ -1920,6 +1992,27 @@ export interface WorkspacePackResult {
   packed_markdown: string;
 }
 
+export interface WorkspaceGetHarnessPermissionsParams {
+  workspace_id: string;
+  context_kind?: PermissionContextKind | null;
+}
+
+export interface WorkspaceGetHarnessPermissionsResult {
+  permissions: WorkspaceHarnessPermission[];
+}
+
+export interface WorkspaceSetHarnessPermissionParams {
+  workspace_id: string;
+  context_kind?: PermissionContextKind;
+  agent_id: string;
+  selection: NativePermissionSelection;
+  smart_risk_assist?: boolean;
+}
+
+export interface WorkspaceSetHarnessPermissionResult {
+  permission: WorkspaceHarnessPermission;
+}
+
 export interface ProjectCreateParams {
   workspace_id: string;
   name: string;
@@ -2020,6 +2113,8 @@ export interface RunStartParams {
   agents?: AgentSelection[];
   isolation_mode?: IsolationMode;
   permission_mode?: PermissionMode | null;
+  native_permission?: NativePermissionSelection;
+  smart_risk_assist?: boolean;
   workflow_yaml?: string | null;
   workflow_def_id?: string | null;
   references?: EntityReference[];
@@ -3478,6 +3573,8 @@ export interface RpcMethodMap {
   "workspace.write_file": { params: WorkspaceWriteFileParams; result: WorkspaceWriteFileResult };
   "workspace.open_external": { params: WorkspaceOpenExternalParams; result: WorkspaceOpenExternalResult };
   "workspace.pack": { params: WorkspacePackParams; result: WorkspacePackResult };
+  "workspace.get_harness_permissions": { params: WorkspaceGetHarnessPermissionsParams; result: WorkspaceGetHarnessPermissionsResult };
+  "workspace.set_harness_permission": { params: WorkspaceSetHarnessPermissionParams; result: WorkspaceSetHarnessPermissionResult };
   "project.create": { params: ProjectCreateParams; result: Project };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };
   "thread.create": { params: ThreadCreateParams; result: Thread };

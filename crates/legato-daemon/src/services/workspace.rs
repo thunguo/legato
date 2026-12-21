@@ -9,9 +9,11 @@ use legato_protocol::{
     GitTurnDiffResult, IsolationMode, Project, ProjectCreateParams, PushEvent, RpcError, RunShape,
     RunStartParams, RunStartResult, SnapshotListResult, SnapshotRestoreResult, SpotlightStatus,
     TerminalBlock, TerminalListResult, TerminalRunParams, TerminalTroubleshootParams, Workspace,
-    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceListFilesResult, WorkspaceListResult,
-    WorkspaceOpenExternalParams, WorkspaceOpenExternalResult, WorkspaceReadFileParams,
-    WorkspaceReadFileResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+    WorkspaceCreateParams, WorkspaceGetHarnessPermissionsParams,
+    WorkspaceGetHarnessPermissionsResult, WorkspaceListFilesParams, WorkspaceListFilesResult,
+    WorkspaceListResult, WorkspaceOpenExternalParams, WorkspaceOpenExternalResult,
+    WorkspaceReadFileParams, WorkspaceReadFileResult, WorkspaceSetHarnessPermissionParams,
+    WorkspaceSetHarnessPermissionResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
     WorktreeSpotlightEnableParams, WorktreeSpotlightWorkspaceParams,
 };
 
@@ -104,6 +106,46 @@ impl WorkspaceService {
             })
             .await
             .map_err(RpcError::from)
+    }
+
+    pub async fn get_harness_permissions(
+        &self,
+        params: WorkspaceGetHarnessPermissionsParams,
+    ) -> Result<WorkspaceGetHarnessPermissionsResult, RpcError> {
+        let permissions = self
+            .store
+            .run_read(move |s| {
+                s.list_workspace_harness_permissions(&params.workspace_id, params.context_kind)
+            })
+            .await
+            .map_err(RpcError::from)?;
+        Ok(WorkspaceGetHarnessPermissionsResult { permissions })
+    }
+
+    pub async fn set_harness_permission(
+        &self,
+        params: WorkspaceSetHarnessPermissionParams,
+    ) -> Result<WorkspaceSetHarnessPermissionResult, RpcError> {
+        if params.workspace_id.trim().is_empty() || params.agent_id.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "workspace_id and agent_id are required",
+            ));
+        }
+        let permission = self
+            .store
+            .run_write(move |s| {
+                s.upsert_workspace_harness_permission(
+                    &params.workspace_id,
+                    params.context_kind,
+                    &params.agent_id,
+                    &params.selection,
+                    params.smart_risk_assist,
+                )
+            })
+            .await
+            .map_err(RpcError::from)?;
+        Ok(WorkspaceSetHarnessPermissionResult { permission })
     }
 
     async fn workspace_root(&self, workspace_id: &str) -> Result<PathBuf, RpcError> {
@@ -347,6 +389,8 @@ impl WorkspaceService {
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
                 sandbox_auto_allow: None,

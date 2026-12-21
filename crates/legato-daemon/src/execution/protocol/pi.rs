@@ -97,8 +97,40 @@ pub async fn run(
         cmd.args(["--append-system-prompt", sys]);
     }
 
+    let effective_native = req
+        .native_permission
+        .as_ref()
+        .or(ctx.native_permission.as_ref());
     if perm_mode == PermissionMode::ReadOnly {
         cmd.args(["--tools", "read,grep,find,ls"]);
+    } else if let Some(sel) = effective_native {
+        match sel {
+            legato_protocol::NativePermissionSelection::FollowCliDefault => {
+                // Omit `--tools` / `--no-tools` to follow Pi CLI's default tool configuration.
+            }
+            legato_protocol::NativePermissionSelection::ToolSet {
+                allowed_tools,
+                no_builtin_tools,
+            } => {
+                if *no_builtin_tools || allowed_tools.is_empty() {
+                    cmd.arg("--no-tools");
+                } else {
+                    cmd.args(["--tools", &allowed_tools.join(",")]);
+                }
+            }
+            legato_protocol::NativePermissionSelection::Mode { mode_id } => {
+                if mode_id.eq_ignore_ascii_case("plan")
+                    || mode_id.eq_ignore_ascii_case("read-only")
+                {
+                    cmd.args(["--tools", "read,grep,find,ls"]);
+                } else if mode_id.eq_ignore_ascii_case("chat_only")
+                    || mode_id.eq_ignore_ascii_case("no-tools")
+                {
+                    cmd.arg("--no-tools");
+                }
+            }
+            _ => {}
+        }
     }
     if req.mcp_injection.as_ref().is_some_and(|m| m.strict_mode) {
         cmd.arg("--no-skills");
@@ -392,6 +424,7 @@ pub async fn run(
         tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
         native_session_id: effective_session_id,
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
+        discovered_acp_modes: None,
     })
 }
 

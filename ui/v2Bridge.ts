@@ -9,6 +9,7 @@ import {
   type AgentAuthStartResult,
   type AgentBinding,
   type AgentBindingEntry,
+  type AgentCapabilities,
   type AgentCliSyncResult,
   type AgentInfo,
   type AgentSelection,
@@ -65,6 +66,7 @@ import {
   type GitTurnDiffParams,
   type GitTurnDiffResult,
   type HandoffReceipt,
+  type HarnessPermissionSchema,
   type IntentAnalyzeParams,
   type IntentAnalyzeResult,
   type IsolationMode,
@@ -118,6 +120,7 @@ import {
   type MemoryScope,
   type MemoryUndoResult,
   type MemoryUpsertParams,
+  type NativePermissionSelection,
   type NodeArtifact,
   type OscTerminalBlock,
   type Patch,
@@ -125,7 +128,9 @@ import {
   type PatchQuickReviewParams,
   type PatchWalkthroughParams,
   type PatchWalkthroughResult,
+  type PermissionContextKind,
   type PermissionMode,
+  type PermissionRiskTier,
   type PlanInlineComment,
   PROTOCOL_VERSION,
   type ProviderConfigView,
@@ -215,6 +220,7 @@ import {
   type WorkflowTemplate,
   type WorkflowValidateResult,
   type Workspace,
+  type WorkspaceHarnessPermission,
   type WorktreeLeaseRecord,
   type WorktreeSpotlightEnableParams,
 } from "./generated/protocol.ts";
@@ -677,6 +683,8 @@ let helloDone = false;
 let activeWorkspaceId: string | null = null;
 let cachedWorkspaces: Workspace[] = [];
 let cachedAgents: AgentInfo[] = [];
+let cachedAutoRouting: AutoRoutingConfig | null = null;
+const cachedWsHarnessPerms = new Map<string, WorkspaceHarnessPermission[]>();
 let cachedStatus: DaemonStatus | null = null;
 let cachedTemplates: WorkflowTemplate[] = [];
 let cachedSavedWorkflows: WorkflowRecord[] = [];
@@ -1030,6 +1038,66 @@ export function v2CachedAgents(): AgentInfo[] {
   return cachedAgents;
 }
 
+export function v2AgentInfoForUi(uiAgentId: string): AgentInfo | undefined {
+  const id = daemonAgentId(uiAgentId);
+  return cachedAgents.find((a) => a.id === id);
+}
+
+export function v2CachedAutoRouting(): AutoRoutingConfig | null {
+  return cachedAutoRouting;
+}
+
+export async function v2WorkspaceGetHarnessPermissions(
+  cwdOrWsId: string,
+  contextKind?: PermissionContextKind,
+): Promise<WorkspaceHarnessPermission[]> {
+  await ensureBootstrapped();
+  const ws =
+    cachedWorkspaces.find((w) => w.id === cwdOrWsId) ?? workspaceForPath(cwdOrWsId);
+  if (!ws) return [];
+  const res = await transport.call("workspace.get_harness_permissions", {
+    workspace_id: ws.id,
+    context_kind: contextKind,
+  });
+  if (!contextKind) {
+    cachedWsHarnessPerms.set(ws.id, res.permissions);
+  }
+  return res.permissions;
+}
+
+export async function v2WorkspaceSetHarnessPermission(
+  cwdOrWsId: string,
+  contextKind: PermissionContextKind,
+  uiAgentId: string,
+  selection: NativePermissionSelection,
+  smartRiskAssist: boolean,
+): Promise<WorkspaceHarnessPermission> {
+  await ensureBootstrapped();
+  const ws =
+    cachedWorkspaces.find((w) => w.id === cwdOrWsId) ??
+    (await resolveWorkspaceByPathOrCreate(cwdOrWsId));
+  const res = await transport.call("workspace.set_harness_permission", {
+    workspace_id: ws.id,
+    context_kind: contextKind,
+    agent_id: daemonAgentId(uiAgentId),
+    selection,
+    smart_risk_assist: smartRiskAssist,
+  });
+  const prev = cachedWsHarnessPerms.get(ws.id) ?? [];
+  const next = [
+    ...prev.filter(
+      (p) =>
+        !(
+          p.context_kind === res.permission.context_kind &&
+          p.agent_id === res.permission.agent_id
+        ),
+    ),
+    res.permission,
+  ];
+  cachedWsHarnessPerms.set(ws.id, next);
+  return res.permission;
+}
+
 export function v2AgentSourceBadge(uiAgentId: string): { mode: "official" | "gateway"; name?: string } {
   const info = cachedAgents.find((a) => a.id === daemonAgentId(uiAgentId));
   const binding = info?.active_binding;
@@ -1133,7 +1201,9 @@ export async function v2DetectLocalEngines(): Promise<LocalEngineInfo[]> {
 
 export async function v2AutoRoutingGet(): Promise<AutoRoutingGetResult> {
   await ensureBootstrapped();
-  return transport.call("auto_routing.get", {});
+  const res = await transport.call("auto_routing.get", {});
+  cachedAutoRouting = res.config;
+  return res;
 }
 
 export async function v2AutoRoutingSet(
@@ -1141,6 +1211,7 @@ export async function v2AutoRoutingSet(
 ): Promise<AutoRoutingGetResult> {
   await ensureBootstrapped();
   const res = await transport.call("auto_routing.set", { config });
+  cachedAutoRouting = res.config;
   emitPush("structural");
   return res;
 }
@@ -1818,6 +1889,8 @@ function toUiAgent(agent: AgentInfo) {
     state,
     authMethods: agent.auth_methods ?? [],
     activeBinding: agent.active_binding ?? null,
+    agentCapabilities: agent.capabilities,
+    permissionSchema: agent.permission_schema,
     cap: {
       state,
       version: agent.version ?? undefined,
@@ -2650,8 +2723,19 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
     }
 
     const teamArg = Array.isArray(args.team)
-      ? (args.team as { harness: string; model?: string; effort?: string }[])
+      ? (args.team as {
+          harness: string;
+          model?: string;
+          effort?: string;
+          nativePermission?: NativePermissionSelection;
+          smartRiskAssist?: boolean;
+        }[])
       : [];
+    const singleNativePerm = (args.nativePermission ?? undefined) as
+      | NativePermissionSelection
+      | undefined;
+    const singleSmartAssist =
+      typeof args.smartRiskAssist === "boolean" ? args.smartRiskAssist : undefined;
     const multiMode = String(args.mode ?? "compare");
     let shape: RunShape = "single";
     let agents: AgentSelection[] = [];
@@ -2662,6 +2746,8 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
         agent_id: daemonAgentId(m.harness),
         model: m.model || undefined,
         reasoning_effort: m.effort || undefined,
+        native_permission: m.nativePermission,
+        smart_risk_assist: m.smartRiskAssist,
       }));
     } else {
       const rawHarness = String(args.harness ?? "auto");
@@ -2672,6 +2758,8 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
           model: typeof args.model === "string" && args.model ? args.model : undefined,
           reasoning_effort:
             typeof args.effort === "string" && args.effort ? args.effort : undefined,
+          native_permission: singleNativePerm,
+          smart_risk_assist: singleSmartAssist,
         },
       ];
     }
@@ -2739,6 +2827,8 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       agents,
       isolation_mode: isolation,
       permission_mode: permissionMode,
+      native_permission: singleNativePerm,
+      smart_risk_assist: singleSmartAssist,
       references,
       excluded_memory_ids: excludedMemoryIds,
     });

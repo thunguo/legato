@@ -1014,6 +1014,7 @@ mod claude_coexistence_tests {
             binding_override: None,
             attention_ctx: None,
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: true,
         };
         let bridge = prepare_bridge_env(

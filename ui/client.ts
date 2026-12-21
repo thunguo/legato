@@ -8,8 +8,10 @@ import {flowState,emptyWork,plannerText,explicitFlow,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import {
   onV2Push,
+  v2AgentInfoForUi,
   v2AttentionForThread,
   v2AttentionSnapshot,
+  v2DefaultIsolation,
   v2DiscussionGet,
   v2Request,
   v2RunSteer,
@@ -19,15 +21,23 @@ import {
   v2ThreadUuidForSession,
   v2TurnNumForRun,
   v2WorkflowPlanFromPrompt,
+  v2WorkspaceGetHarnessPermissions,
+  v2WorkspaceSetHarnessPermission,
 } from "./v2Bridge";
 import { onSystemNotificationPress, withdrawAllDeliveredNotifications } from "./systemNotify";
 import { findOldestBlockingItem } from "./stores/inboxLogic.ts";
 import type {
   AgentBinding,
+  AgentCapabilities,
   AttentionItem,
   AuthMethodInfo,
   FailoverOfferEvent,
+  HarnessPermissionSchema,
   LivingPlanDraft,
+  NativePermissionSelection,
+  PermissionContextKind,
+  PermissionRiskTier,
+  WorkspaceHarnessPermission,
 } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
 
@@ -44,7 +54,7 @@ export type Capabilities={
   state:string;current?:string;version?:string;issue?:string;reason?:string;models?:Model[];checked?:number;steps?:ProbeStep[];accountType?:string;error?:string;
   quota?:QuotaWindow[];balances?:Credit[];balanceAvailable?:boolean|null;quotaSource?:string;quotaAt?:number;quotaNote?:string;
 };
-export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:Capabilities;authMethods?:AuthMethodInfo[];activeBinding?:AgentBinding|null};
+export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:Capabilities;authMethods?:AuthMethodInfo[];activeBinding?:AgentBinding|null;agentCapabilities?:AgentCapabilities;permissionSchema?:HarnessPermissionSchema};
 export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
@@ -91,7 +101,7 @@ export type Receipt = { sent: InputItem[]; compressed: boolean; resumed: boolean
 const blank: MemoryData = { root: "", entries: [], materials: [], native: [], flows: [], bytes: 0, compressed: false };
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
 export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
-export type Instance={harness:Harness;model:string;effort:string;access:Access};
+export type Instance={harness:Harness;model:string;effort:string;access:Access;nativePermission?:NativePermissionSelection;smartRiskAssist?:boolean};
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{flow?:number;mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
@@ -535,18 +545,204 @@ export function client() {
   }
 
   const key=()=>[sid(),cwd(),target()].join(":");
+  const permKey=(h:Harness)=>[sid(),cwd(),h].join(":");
+  const wsPermKey=(path:string,ctx:PermissionContextKind,h:Harness)=>[path,ctx,h].join(":");
   const projectPrefs=signal<Record<string,Access>>({});
+  const wsHarnessPerms=signal<Record<string,WorkspaceHarnessPermission>>({});
+  const nativePermOverrides=signal<Record<string,NativePermissionSelection>>({});
+  const smartAssistOverrides=signal<Record<string,boolean>>({});
   const overrides=signal<Record<string,Access>>({});
-  const grants=()=>target()==="pi"?["read"]:["codex","claude","auto"].includes(target())?["read","ask","smart","full"]:["read","ask","smart"];
-  const rawAccess=computed<Access>(()=>!cwd()||choice().plan||(multi()&&mode()==="talk")?"read":instance()?.access??
-    overrides()[key()]??projectPrefs()[cwd()!]??data().sessions.find(s=>s.cwd===cwd())?.access??"read");
-  const access=computed<Access>(()=>rawAccess()==="auto"&&grants().includes("ask")?"ask":grants().includes(rawAccess())?rawAccess():"read");
-  const permission=(a:Access)=>multi()?tune({access:a}):overrides.set({...overrides(),[key()]:a});
+  const permissionContextKind=computed<PermissionContextKind>(()=>
+    (multi()&&mode()==="compare")||v2DefaultIsolation()==="worktree_cow"?"worktree":"workspace"
+  );
+  function schemaFor(h:Harness):HarnessPermissionSchema|undefined{
+    const hubMatch=data().hub.find(a=>a.id===h)?.permissionSchema;
+    return hubMatch??v2AgentInfoForUi(h)?.permission_schema;
+  }
+  function capabilitiesFor(h:Harness):AgentCapabilities|undefined{
+    const hubMatch=data().hub.find(a=>a.id===h)?.agentCapabilities;
+    return hubMatch??v2AgentInfoForUi(h)?.capabilities;
+  }
+  function riskTierOf(h:Harness,sel:NativePermissionSelection):PermissionRiskTier{
+    const schema=schemaFor(h);
+    if(sel.kind==="follow_cli_default"){
+      if(schema?.kind==="tool_set")return "full_access";
+      const dim=schema?.dimensions?.[0];
+      const defOpt=dim?.options.find(o=>o.is_cli_default||o.id===dim.default_option_id);
+      return defOpt?.risk_tier??"interactive";
+    }
+    if(sel.kind==="mode"){
+      const opt=schema?.dimensions?.[0]?.options.find(o=>o.id===sel.mode_id);
+      if(opt)return opt.risk_tier;
+      const lower=sel.mode_id.toLowerCase();
+      if(lower==="plan"||lower.startsWith("read")||lower==="dontask")return "read_only";
+      if(lower.includes("bypass")||lower==="yolo"||lower.includes("danger"))return "full_access";
+      if(lower.startsWith("accept")||lower.startsWith("auto")||lower==="build")return "auto_edit";
+      return "interactive";
+    }
+    if(sel.kind==="dimensions"){
+      const sb=sel.values["sandbox"]??"workspace-write";
+      const ap=sel.values["approval_policy"]??"on-request";
+      if(sb==="read-only")return "read_only";
+      if(sb==="danger-full-access")return "full_access";
+      return ap==="never"?"auto_edit":"interactive";
+    }
+    if(sel.no_builtin_tools||!sel.allowed_tools.length)return "read_only";
+    if(sel.allowed_tools.some(t=>t.toLowerCase()==="bash"||t.toLowerCase()==="shell"))return "full_access";
+    const readOnlySet=new Set(["read","grep","find","ls"]);
+    if(sel.allowed_tools.some(t=>!readOnlySet.has(t.toLowerCase())))return "auto_edit";
+    return "read_only";
+  }
+  function readOnlySelectionFor(h:Harness):NativePermissionSelection{
+    const schema=schemaFor(h);
+    if(!schema)return {kind:"mode",mode_id:"plan"};
+    const roPreset=schema.presets.find(p=>p.risk_tier==="read_only");
+    if(roPreset)return roPreset.selection;
+    const roOpt=schema.dimensions?.[0]?.options.find(o=>o.risk_tier==="read_only");
+    if(roOpt)return {kind:"mode",mode_id:roOpt.id};
+    if(schema.kind==="tool_set")return {kind:"tool_set",allowed_tools:["read","grep","find","ls"],no_builtin_tools:false};
+    return {kind:"mode",mode_id:"plan"};
+  }
+  function selectionForAccess(h:Harness,a:Access):NativePermissionSelection{
+    const schema=schemaFor(h);
+    if(a==="read")return readOnlySelectionFor(h);
+    if(!schema)return {kind:"follow_cli_default"};
+    const wantTier:PermissionRiskTier=a==="full"?"full_access":a==="auto"?"auto_edit":"interactive";
+    const presetMatch=schema.presets.find(p=>p.risk_tier===wantTier);
+    if(presetMatch)return presetMatch.selection;
+    const dimOpt=schema.dimensions?.[0]?.options.find(o=>o.risk_tier===wantTier);
+    if(dimOpt)return {kind:"mode",mode_id:dimOpt.id};
+    if(schema.kind==="tool_set"){
+      if(wantTier==="full_access")return {kind:"tool_set",allowed_tools:schema.available_tools.slice(),no_builtin_tools:false};
+      return readOnlySelectionFor(h);
+    }
+    return schema.recommended_workspace_default;
+  }
+  function nativePermissionFor(h:Harness=target(),ctxKind:PermissionContextKind=permissionContextKind()):NativePermissionSelection{
+    if(!cwd()||choice().plan||(multi()&&mode()==="talk"))return readOnlySelectionFor(h);
+    if(multi()){
+      const member=team().find((m,idx)=>m.harness===h&&(h!==target()||idx===index()));
+      if(member?.nativePermission)return member.nativePermission;
+    }
+    const ov=nativePermOverrides()[permKey(h)];
+    if(ov)return ov;
+    const path=cwd();
+    if(path){
+      const saved=wsHarnessPerms()[wsPermKey(path,ctxKind,h)];
+      if(saved)return saved.selection;
+    }
+    const schema=schemaFor(h);
+    if(schema){
+      return ctxKind==="worktree"?schema.recommended_worktree_default:schema.recommended_workspace_default;
+    }
+    return {kind:"follow_cli_default"};
+  }
+  function smartRiskAssistFor(h:Harness=target(),ctxKind:PermissionContextKind=permissionContextKind()):boolean{
+    if(multi()){
+      const member=team().find((m,idx)=>m.harness===h&&(h!==target()||idx===index()));
+      if(typeof member?.smartRiskAssist==="boolean")return member.smartRiskAssist;
+    }
+    const ov=smartAssistOverrides()[permKey(h)];
+    if(typeof ov==="boolean")return ov;
+    const path=cwd();
+    if(path){
+      const saved=wsHarnessPerms()[wsPermKey(path,ctxKind,h)];
+      if(saved)return saved.smart_risk_assist;
+    }
+    return true;
+  }
+  function setNativePermission(sel:NativePermissionSelection,harnessOverride?:Harness){
+    const h=harnessOverride??target();
+    const tier=riskTierOf(h,sel);
+    const compatAccess:Access=tier==="read_only"?"read":tier==="full_access"?"full":tier==="auto_edit"?"auto":smartRiskAssistFor(h)?"smart":"ask";
+    if(multi()&&!harnessOverride){
+      tune({nativePermission:sel,access:compatAccess});
+    }else if(multi()&&harnessOverride){
+      const idx=team().findIndex(m=>m.harness===harnessOverride);
+      if(idx>=0){
+        teams.set({...teams(),[sid()]:team().map((m,i)=>i===idx?{...m,nativePermission:sel,access:compatAccess}:m)});
+      }
+    }else{
+      nativePermOverrides.set({...nativePermOverrides(),[permKey(h)]:sel});
+      overrides.set({...overrides(),[permKey(h)]:compatAccess});
+    }
+  }
+  function setSmartRiskAssist(enabled:boolean,harnessOverride?:Harness){
+    const h=harnessOverride??target();
+    if(multi()&&!harnessOverride){
+      tune({smartRiskAssist:enabled});
+    }else if(multi()&&harnessOverride){
+      const idx=team().findIndex(m=>m.harness===harnessOverride);
+      if(idx>=0){
+        teams.set({...teams(),[sid()]:team().map((m,i)=>i===idx?{...m,smartRiskAssist:enabled}:m)});
+      }
+    }else{
+      smartAssistOverrides.set({...smartAssistOverrides(),[permKey(h)]:enabled});
+    }
+  }
+  async function loadWorkspaceHarnessPerms(path:string){
+    if(!path)return;
+    try{
+      const list=await v2WorkspaceGetHarnessPermissions(path);
+      if(stopped)return;
+      const next={...wsHarnessPerms()};
+      for(const row of list){
+        const uiId=row.agent_id==="agy"?"antigravity":row.agent_id;
+        next[wsPermKey(path,row.context_kind,uiId)]=row;
+      }
+      wsHarnessPerms.set(next);
+    }catch{}
+  }
+  effect(()=>{
+    const path=cwd();
+    if(!path)return;
+    queueMicrotask(()=>{if(!stopped)void loadWorkspaceHarnessPerms(path);});
+  });
+  const access=computed<Access>(()=>{
+    if(!cwd()||choice().plan||(multi()&&mode()==="talk"))return "read";
+    const h=target();
+    if(h==="auto"){
+      const ov=overrides()[key()];
+      return ov??projectPrefs()[cwd()!]??"smart";
+    }
+    const sel=nativePermissionFor(h);
+    const tier=riskTierOf(h,sel);
+    if(tier==="read_only")return "read";
+    if(tier==="full_access")return "full";
+    if(tier==="auto_edit")return "auto";
+    return smartRiskAssistFor(h)?"smart":"ask";
+  });
+  const permission=(a:Access)=>{
+    const h=target();
+    if(h==="auto"){
+      overrides.set({...overrides(),[key()]:a});
+      return;
+    }
+    const sel=selectionForAccess(h,a);
+    setNativePermission(sel);
+    if(a==="smart")setSmartRiskAssist(true);
+    else if(a==="ask")setSmartRiskAssist(false);
+  };
+  async function rememberNativePermission(ctxKind:PermissionContextKind=permissionContextKind(),harnessOverride?:Harness){
+    const path=cwd();
+    const h=harnessOverride??target();
+    if(!path||h==="auto")return false;
+    const sel=nativePermissionFor(h,ctxKind);
+    if(riskTierOf(h,sel)==="full_access")return false;
+    const smart=smartRiskAssistFor(h,ctxKind);
+    try{
+      const saved=await v2WorkspaceSetHarnessPermission(path,ctxKind,h,sel,smart);
+      if(!stopped){
+        wsHarnessPerms.set({...wsHarnessPerms(),[wsPermKey(path,ctxKind,h)]:saved});
+      }
+      return true;
+    }catch(e){
+      if(!stopped)error.set((e as Error).message);
+      return false;
+    }
+  }
   const remember=()=>{
-    const path=cwd(); if(!path||access()==="full")return;
-    void act("defaults",{session:sid(),cwd:path,access:access()},(a:Access)=>{
-      projectPrefs.set({...projectPrefs(),[path]:a});
-    });
+    void rememberNativePermission(permissionContextKind());
   };
   const configs=signal<Record<string,{model:string;effort:string}>>({});
   const previousModel=(h:Harness)=>configs()[[sid(),cwd(),h].join(":")]??{model:"",effort:""};
@@ -578,7 +774,11 @@ export function client() {
     return [{...config(),harness:target(),access:access()}];
   }
   function newRecipient(h:Harness):Instance{
-    return {harness:h,...previousModel(h),access:cwd()&&h!=="pi"&&access()==="ask"?"ask":"read"};
+    const sel=nativePermissionFor(h);
+    const tier=riskTierOf(h,sel);
+    const smart=smartRiskAssistFor(h);
+    const acc:Access=!cwd()||tier==="read_only"?"read":tier==="auto_edit"?"auto":smart?"smart":"ask";
+    return {harness:h,...previousModel(h),access:acc,nativePermission:sel,smartRiskAssist:smart};
   }
   function applyRecipients(next:Instance[]){
     if(pending()||!next.length||next.length>4||next.some(m=>m.harness==="auto"))return;
@@ -1663,8 +1863,15 @@ export function client() {
       teams.set({...teams(),[sid()]:next});mode.set(intent==="talk"?"talk":"compare");
     }
     const sendTarget=only?only.harness:target();
-    const batchTeam=multi()&&!only?team().map(p=>({...p,window:capacity(p),access:cwd()&&mode()!=="talk"?draftAccess(p.access):"read"})):immediate?[{...prefs,window:capacity({harness:sendTarget,model:prefs.model}),harness:sendTarget,access:perm==="full"?"ask":perm}]:undefined;
-    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:sendTarget,model:prefs.model}),images:images(),refs:refArgs(),route:multi()||only?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()&&!only?mode():"side"},(v:{session:number})=>{
+    const sendNativePerm=sendTarget==="auto"?undefined:nativePermissionFor(sendTarget);
+    const sendSmartAssist=sendTarget==="auto"?undefined:smartRiskAssistFor(sendTarget);
+    const batchTeam=multi()&&!only?team().map(p=>{
+      const mSel=p.nativePermission??nativePermissionFor(p.harness);
+      const mSmart=typeof p.smartRiskAssist==="boolean"?p.smartRiskAssist:smartRiskAssistFor(p.harness);
+      const isReadOnly=!cwd()||mode()==="talk";
+      return {...p,window:capacity(p),access:isReadOnly?"read":draftAccess(p.access),nativePermission:isReadOnly?readOnlySelectionFor(p.harness):mSel,smartRiskAssist:mSmart};
+    }):immediate?[{...prefs,window:capacity({harness:sendTarget,model:prefs.model}),harness:sendTarget,access:perm==="full"?"ask":perm,nativePermission:sendNativePerm,smartRiskAssist:sendSmartAssist}]:undefined;
+    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:sendTarget,model:prefs.model}),images:images(),refs:refArgs(),route:multi()||only?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,nativePermission:sendNativePerm,smartRiskAssist:sendSmartAssist,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()&&!only?mode():"side"},(v:{session:number})=>{
       clearMatch();clearPolicy();
       if(stage){organizer.set("queue");queue.set(false)}
       excluded.set([]);receipt.set(null);wf.intent.set(-1);
@@ -1678,6 +1885,11 @@ export function client() {
         delete next[previous];
         next[[v.session,cwd(),target()].join(":")]=perm==="full"?"ask":perm;
         overrides.set(next);
+        if(perm==="full"&&sendTarget!=="auto"){
+          const nextNative={...nativePermOverrides()};
+          delete nextNative[permKey(sendTarget)];
+          nativePermOverrides.set(nextNative);
+        }
         if(!(only&&only.once))configs.set({...configs(),[[v.session,cwd(),target()].join(":")]:prefs});
       }
       if(!session){reflow(dropBox,245);fadeOut(115)}
@@ -1769,7 +1981,7 @@ export function client() {
     go("inbox");
   }
   return {policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
-    pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
+    pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,schemaFor,capabilitiesFor,riskTierOf,permissionContextKind,nativePermissionFor,smartRiskAssistFor,setNativePermission,setSmartRiskAssist,rememberNativePermission,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,enterCollab,toggleStageMember,toggleWorkflowPlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,

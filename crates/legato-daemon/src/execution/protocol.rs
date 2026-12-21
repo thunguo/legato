@@ -352,14 +352,35 @@ fn prepare_bridge_env_scoped(
 
     // Even in NativeOfficial mode, OpenCode still honors `OPENCODE_CONFIG_CONTENT` for permission
     // policy while keeping the user's real XDG auth intact when we don't override XDG_DATA_HOME.
-    // For `dsh`, set `DSH_PERMISSION_MODE` cleanly in both gateway and native modes.
+    // For `dsh`, set `DSH_PERMISSION_MODE` cleanly in both gateway and native modes (fixing the
+    // historical bug where `Ask | Smart` erroneously fell back to `read-only` instead of `workspace-write`).
+    let native_sel = req
+        .native_permission
+        .as_ref()
+        .or_else(|| req.attention_ctx.as_ref().and_then(|c| c.native_permission.as_ref()));
     if req.agent_id == "dsh" {
-        let mode_str = match permission_mode {
-            PermissionMode::ReadOnly => "read-only",
-            PermissionMode::Ask | PermissionMode::Smart => "read-only",
-            PermissionMode::Auto => "danger-full-access",
-        };
+        let mode_str = crate::infra::harness_permissions::resolve_dsh_permission_env(
+            native_sel,
+            permission_mode,
+        );
+        env.retain(|(k, _)| k != "DSH_PERMISSION_MODE");
         env.push(("DSH_PERMISSION_MODE".to_owned(), mode_str.to_owned()));
+    } else if req.agent_id == "opencode" && !using_gateway {
+        let wants_auto = match native_sel {
+            Some(legato_protocol::NativePermissionSelection::Mode { mode_id }) => {
+                mode_id.eq_ignore_ascii_case("auto")
+            }
+            Some(legato_protocol::NativePermissionSelection::FollowCliDefault) => false,
+            None => permission_mode == PermissionMode::Auto,
+            _ => false,
+        };
+        if wants_auto {
+            env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
+            env.push((
+                "OPENCODE_CONFIG_CONTENT".to_owned(),
+                serde_json::json!({ "permission": { "*": "allow" } }).to_string(),
+            ));
+        }
     }
 
     // Process-scoped Legato MCP Hub injection across ALL 7 Harnesses (zero global config mutation!).

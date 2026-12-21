@@ -191,6 +191,7 @@ impl RunEngine {
             binding_override: Some(slot.binding.clone()),
             attention_ctx: None,
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
 

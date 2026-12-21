@@ -15,7 +15,7 @@ legato/
 │   ├── legato-gateway/                # Independent loopback AI gateway (`config.rs`, `secrets.rs`, `codecs/`, `resilience.rs`, `server/`)
 │   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`) with strict 6-layer DAG:
 │   │   ├── src/lib.rs                 # Minimal public lifecycle API + composition root binding `app` & `rpc`
-│   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
+│   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, harness_permissions, risk, budget, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
 │   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/discussion/fusion/dag_gate/planner/followup/summary), ledger, context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
 │   │   ├── src/services/              # L2: 8 domain facades (thread, workspace, patch, run, attention, memory/{extraction,dreaming,import_export}, intent, orchestration)
 │   │   ├── src/capabilities/          # L3: unified Capability Hub — McpHub (`mcp/`) + SkillHub (`skill/`)

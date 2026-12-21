@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use legato_protocol::{
-    ErrorCode, IsolationMode, PermissionMode, PushEvent, RpcError, RunSubrunCancelResult,
-    RunSubrunSteerResult, SteerOutcome, SubRunDelegateMode, SubRunDelegateRecord,
-    SubRunDelegateStatus,
+    ErrorCode, IsolationMode, PermissionMode, PermissionRiskTier, PushEvent, RpcError,
+    RunSubrunCancelResult, RunSubrunSteerResult, SteerOutcome, SubRunDelegateMode,
+    SubRunDelegateRecord, SubRunDelegateStatus,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -80,8 +80,20 @@ impl RunEngine {
                 req.requested_permission_mode.unwrap_or(PermissionMode::Ask)
             }
         };
-        let permission_ceiling = req.parent_permission_mode.attenuate(requested_perm);
-        let isolation_mode = if permission_ceiling == PermissionMode::ReadOnly {
+        let requested_tier = match req.mode {
+            SubRunDelegateMode::Review | SubRunDelegateMode::Plan => PermissionRiskTier::ReadOnly,
+            SubRunDelegateMode::Delegate => req
+                .requested_risk_tier
+                .unwrap_or_else(|| requested_perm.to_risk_tier()),
+        };
+        let risk_tier_ceiling = req.parent_risk_tier.attenuate(requested_tier);
+        let permission_ceiling = req
+            .parent_permission_mode
+            .attenuate(requested_perm)
+            .attenuate(risk_tier_ceiling.to_compat_permission_mode(false));
+        let isolation_mode = if risk_tier_ceiling == PermissionRiskTier::ReadOnly
+            || permission_ceiling == PermissionMode::ReadOnly
+        {
             IsolationMode::ReadOnly
         } else {
             IsolationMode::DirectSnapshot
@@ -101,6 +113,7 @@ impl RunEngine {
             prompt: req.prompt.clone(),
             depth: next_depth,
             permission_ceiling,
+            risk_tier: Some(risk_tier_ceiling),
             status: SubRunDelegateStatus::Running,
             output_preview: String::new(),
             error: None,
@@ -158,6 +171,10 @@ impl RunEngine {
             ledger_brief.unwrap_or_default()
         ));
 
+        let subrun_native_perm = crate::infra::harness_permissions::selection_from_legacy_permission(
+            &req.agent_id,
+            permission_ceiling,
+        );
         let adapter_req = AdapterRunRequest {
             agent_id: req.agent_id.clone(),
             model: req.model.clone(),
@@ -171,6 +188,7 @@ impl RunEngine {
             binding_override: None,
             attention_ctx: None,
             mcp_injection: None,
+            native_permission: Some(subrun_native_perm),
             disable_claude_auto_memory: false,
         };
 

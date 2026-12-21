@@ -665,7 +665,11 @@ impl RunEngine {
                     excluded_memory_ids: Vec::new(),
                     reasoning_map: reasoning_map.clone(),
                     binding_map: binding_map.clone(),
-                    sandbox_auto_allow: true,
+                    native_permission_map: HashMap::new(),
+                    smart_risk_assist_map: HashMap::new(),
+                    default_native_permission: None,
+                    default_smart_risk_assist: None,
+                    explicit_legacy_permission: false,
                     auto_verify,
                     verify_command: verify_command.clone(),
                     dag_def: None,
@@ -1121,6 +1125,7 @@ impl RunEngine {
                 },
                 attention_ctx: None,
                 mcp_injection: None,
+                native_permission: None,
                 disable_claude_auto_memory: false,
             };
 
@@ -1455,6 +1460,8 @@ fn select_default_fusion_chef(
             reasoning_effort: None,
             role_tag: Some("Fusion Chef".to_owned()),
             binding_override: None,
+            native_permission: None,
+            smart_risk_assist: None,
         });
     }
 
@@ -1465,6 +1472,8 @@ fn select_default_fusion_chef(
             reasoning_effort: None,
             role_tag: Some("Fusion Chef".to_owned()),
             binding_override: None,
+            native_permission: None,
+            smart_risk_assist: None,
         });
     }
 
@@ -1475,6 +1484,8 @@ fn select_default_fusion_chef(
             reasoning_effort: None,
             role_tag: Some("Fusion Chef".to_owned()),
             binding_override: None,
+            native_permission: None,
+            smart_risk_assist: None,
         })
     })
 }

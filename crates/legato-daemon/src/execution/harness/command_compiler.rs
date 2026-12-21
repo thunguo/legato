@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use legato_protocol::{CustomAcpHarnessSpec, PermissionMode};
+use legato_protocol::{CustomAcpHarnessSpec, NativePermissionSelection, PermissionMode};
 
 /// Pure, declarative launch plan compiled for any built-in or user-registered ACP CLI harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub fn compile_acp_launch(
     agent_id: &str,
     cwd: &Path,
     perm_mode: PermissionMode,
+    native_permission: Option<&NativePermissionSelection>,
     mcp_cli_args: &[String],
     scoped_file_arg: Option<&(String, std::path::PathBuf)>,
     custom_spec: Option<&CustomAcpHarnessSpec>,
@@ -72,7 +73,15 @@ pub fn compile_acp_launch(
         "agy" => {
             args.push("acp".to_owned());
             args.push("--disable-telemetry".to_owned());
-            if perm_mode == PermissionMode::Auto {
+            let agy_bypass = match native_permission {
+                Some(NativePermissionSelection::Mode { mode_id }) => {
+                    mode_id.eq_ignore_ascii_case("bypass")
+                }
+                Some(NativePermissionSelection::FollowCliDefault) => false,
+                None => perm_mode == PermissionMode::Auto,
+                _ => false,
+            };
+            if agy_bypass && perm_mode != PermissionMode::ReadOnly {
                 args.push("--dangerously-skip-permissions".to_owned());
             }
             args.extend(mcp_cli_args.iter().cloned());
@@ -143,6 +152,7 @@ mod tests {
             &spec.id,
             Path::new("/tmp"),
             PermissionMode::Ask,
+            None,
             &[],
             None,
             Some(&spec),

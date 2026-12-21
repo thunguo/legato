@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +62,153 @@ impl PermissionMode {
             self
         }
     }
+
+    /// Map legacy `PermissionMode` onto internal read-only `PermissionRiskTier`.
+    #[must_use]
+    pub const fn to_risk_tier(self) -> PermissionRiskTier {
+        match self {
+            Self::ReadOnly => PermissionRiskTier::ReadOnly,
+            Self::Ask | Self::Smart => PermissionRiskTier::Interactive,
+            Self::Auto => PermissionRiskTier::FullAccess,
+        }
+    }
+}
+
+/// Internal read-only safety tier used strictly for preventing silent escalation on failover,
+/// `legato_delegate` monotonic attenuation, read-only bypass/plan routing, and high-risk confirm.
+/// Never used to collapse or restrict user-visible native Harness options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRiskTier {
+    ReadOnly,
+    #[default]
+    Interactive,
+    AutoEdit,
+    FullAccess,
+}
+
+impl PermissionRiskTier {
+    /// Monotonic permission attenuation: child/failover target NEVER exceeds parent/source ceiling.
+    #[must_use]
+    pub const fn attenuate(self, requested: Self) -> Self {
+        if (requested as u8) <= (self as u8) {
+            requested
+        } else {
+            self
+        }
+    }
+
+    /// Map risk tier + orthogonal `smart_risk_assist` toggle to compatibility `PermissionMode`.
+    #[must_use]
+    pub const fn to_compat_permission_mode(self, smart_risk_assist: bool) -> PermissionMode {
+        match self {
+            Self::ReadOnly => PermissionMode::ReadOnly,
+            Self::Interactive => {
+                if smart_risk_assist {
+                    PermissionMode::Smart
+                } else {
+                    PermissionMode::Ask
+                }
+            }
+            Self::AutoEdit | Self::FullAccess => PermissionMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionControlKind {
+    #[default]
+    SingleSelect,
+    MultiDimension,
+    ToolSet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct NativePermissionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub native_label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub risk_tier: PermissionRiskTier,
+    #[serde(default)]
+    pub requires_confirm: bool,
+    #[serde(default)]
+    pub is_cli_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct NativePermissionDimension {
+    pub key: String,
+    pub label: String,
+    pub options: Vec<NativePermissionOption>,
+    pub default_option_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct NativePermissionPreset {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub selection: NativePermissionSelection,
+    pub risk_tier: PermissionRiskTier,
+    #[serde(default)]
+    pub requires_confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
+pub struct HarnessPermissionSchema {
+    pub kind: PermissionControlKind,
+    pub supports_follow_cli_default: bool,
+    pub cli_default_summary: String,
+    #[serde(default)]
+    pub presets: Vec<NativePermissionPreset>,
+    #[serde(default)]
+    pub dimensions: Vec<NativePermissionDimension>,
+    #[serde(default)]
+    pub available_tools: Vec<String>,
+    #[serde(default)]
+    pub discovered_live: bool,
+    pub recommended_workspace_default: NativePermissionSelection,
+    pub recommended_worktree_default: NativePermissionSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativePermissionSelection {
+    #[default]
+    FollowCliDefault,
+    Mode {
+        mode_id: String,
+    },
+    Dimensions {
+        values: BTreeMap<String, String>,
+    },
+    ToolSet {
+        allowed_tools: Vec<String>,
+        #[serde(default)]
+        no_builtin_tools: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionContextKind {
+    #[default]
+    Workspace,
+    Worktree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspaceHarnessPermission {
+    pub workspace_id: String,
+    pub context_kind: PermissionContextKind,
+    pub agent_id: String,
+    pub selection: NativePermissionSelection,
+    pub smart_risk_assist: bool,
+    pub updated_at: i64,
 }
 
 /// Core Concept 1: Workspace / Project.

@@ -41,7 +41,9 @@ struct WarmAcpKey {
     binary_path: PathBuf,
     cwd: PathBuf,
     using_gateway: bool,
-    perm_mode: PermissionMode,
+    /// Fingerprint of ONLY launch-level CLI flags / env vars so `session/set_mode(modeId)`
+    /// switches reuse the live warm ACP process at 0ms latency!
+    launch_perm_fingerprint: String,
 }
 
 struct WarmAcpConn {
@@ -181,13 +183,23 @@ pub async fn run(
         None => req.prompt.clone(),
     };
 
+    let effective_native = req
+        .native_permission
+        .as_ref()
+        .or(ctx.native_permission.as_ref());
+    let launch_perm_fingerprint =
+        crate::infra::harness_permissions::acp_launch_perm_fingerprint(
+            &req.agent_id,
+            effective_native,
+            perm_mode,
+        );
     let warm_key = WarmAcpKey {
         thread_id: ctx.thread_id.clone(),
         agent_id: req.agent_id.clone(),
         binary_path: binary_path.to_path_buf(),
         cwd: req.cwd.clone(),
         using_gateway: prepared.using_gateway,
-        perm_mode,
+        launch_perm_fingerprint,
     };
 
     // Only reuse a warm connection when resuming the exact session (never reuse across fresh/forked runs
@@ -220,6 +232,7 @@ pub async fn run(
             &sid,
             &warm.session_meta,
             perm_mode,
+            effective_native,
             prepared.resolved_model.as_deref(),
             &effective_prompt,
             &mut n_id,
@@ -429,6 +442,7 @@ pub async fn run(
                         &sid,
                         &result,
                         perm_mode,
+                        effective_native,
                         prepared.resolved_model.as_deref(),
                         &effective_prompt,
                         &mut next_req_id,
@@ -464,6 +478,7 @@ pub async fn run(
                     &sid,
                     &result,
                     perm_mode,
+                    effective_native,
                     prepared.resolved_model.as_deref(),
                     &effective_prompt,
                     &mut next_req_id,
@@ -715,6 +730,10 @@ pub async fn run(
 
     cleanup_host_terminals(&mut host_terminals).await;
 
+    let (parsed_modes, parsed_cur_mode) =
+        crate::execution::catalog::parse_acp_session_modes(&session_meta);
+    let discovered_acp_modes = (!parsed_modes.is_empty()).then_some((parsed_modes, parsed_cur_mode));
+
     // If the turn completed cleanly and warm pooling is allowed, park the live ACP server
     // in `AcpWarmPool` so Turn 2 executes with zero process spawn latency!
     if saw_prompt_response
@@ -748,6 +767,7 @@ pub async fn run(
             tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
             native_session_id: Some(sid),
             stderr_diagnostics: None,
+            discovered_acp_modes,
         });
     }
 
@@ -796,6 +816,7 @@ pub async fn run(
         tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
         native_session_id: session_id,
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
+        discovered_acp_modes,
     })
 }
 
@@ -825,10 +846,15 @@ async fn spawn_cold_acp(
         .await
         .map_err(|_| RpcError::new(ErrorCode::InternalError, "ACP startup gate closed"))?;
 
+    let effective_native = req
+        .native_permission
+        .as_ref()
+        .or(ctx.native_permission.as_ref());
     let compiled = compile_acp_launch(
         &req.agent_id,
         &req.cwd,
         perm_mode,
+        effective_native,
         &prepared.mcp_cli_args,
         prepared.scoped_file_arg.as_ref(),
         ctx.custom_acp_spec.as_ref(),
@@ -918,30 +944,59 @@ async fn configure_session_and_prompt(
     sid: &str,
     session_result: &Value,
     perm_mode: PermissionMode,
+    native_permission: Option<&legato_protocol::NativePermissionSelection>,
     resolved_model: Option<&str>,
     prompt: &str,
     next_req_id: &mut i64,
     prompt_req_id: &mut Option<i64>,
     last_config_seq: &mut u64,
 ) -> Result<(), RpcError> {
-    // 1. Set ACP session mode if the server advertises matching availableModes (`plan` / `auto` / `default`).
+    // 1. Set ACP session mode:
+    //    - ReadOnly isolation ALWAYS enforces `plan` if advertised.
+    //    - Explicit `NativePermissionSelection::Mode { mode_id }` passes exact `modeId` via `session/set_mode`.
+    //    - `NativePermissionSelection::FollowCliDefault` leaves the ACP server's current mode untouched.
+    //    - Legacy `PermissionMode` falls back to candidate matching.
     if let Some(avail) = session_result
         .pointer("/modes/availableModes")
         .and_then(Value::as_array)
     {
-        let desired_candidates: &[&str] = match perm_mode {
-            PermissionMode::ReadOnly => &["plan"],
-            PermissionMode::Auto => &["auto", "accept-edits", "yolo"],
-            PermissionMode::Ask | PermissionMode::Smart => &["default"],
-        };
         let current = session_result
             .pointer("/modes/currentModeId")
             .and_then(Value::as_str);
-        if let Some(target_mode) = desired_candidates.iter().find_map(|cand| {
-            avail
-                .iter()
-                .find_map(|m| m.get("id").and_then(Value::as_str).filter(|id| id == cand))
-        }) && current != Some(target_mode)
+        let target_mode: Option<&str> = if perm_mode == PermissionMode::ReadOnly {
+            avail.iter().find_map(|m| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| *id == "plan")
+            })
+        } else if let Some(sel) = native_permission {
+            match sel {
+                legato_protocol::NativePermissionSelection::FollowCliDefault => None,
+                legato_protocol::NativePermissionSelection::Mode { mode_id } => avail
+                    .iter()
+                    .find_map(|m| {
+                        m.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| *id == mode_id.as_str())
+                    }),
+                _ => None,
+            }
+        } else {
+            let desired_candidates: &[&str] = match perm_mode {
+                PermissionMode::ReadOnly => &["plan"],
+                PermissionMode::Auto => &["auto", "accept-edits", "yolo"],
+                PermissionMode::Ask | PermissionMode::Smart => &["default"],
+            };
+            desired_candidates.iter().find_map(|cand| {
+                avail.iter().find_map(|m| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| id == cand)
+                })
+            })
+        };
+        if let Some(target_mode) = target_mode
+            && current != Some(target_mode)
         {
             let id = *next_req_id;
             *next_req_id += 1;
@@ -1736,8 +1791,18 @@ async fn handle_acp_permission(
         || tc_title.to_lowercase().contains("exitplan");
     let risk_eval =
         crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(None, tc_cmd, tc_path);
+    let eff_tier = if perm_mode == PermissionMode::ReadOnly {
+        legato_protocol::PermissionRiskTier::ReadOnly
+    } else {
+        ctx.permission_risk_tier
+    };
 
-    if crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, is_plan_exit) {
+    if crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+        eff_tier,
+        ctx.smart_risk_assist,
+        &risk_eval,
+        is_plan_exit,
+    ) {
         let outcome = match pick_option(&["allow_once", "allow_always"]) {
             Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
             None => json!({ "outcome": "cancelled" }),

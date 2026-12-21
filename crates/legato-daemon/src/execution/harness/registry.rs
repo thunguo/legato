@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -12,9 +13,13 @@ use super::adapters::{CliStreamingAdapter, LocalStreamingAdapter};
 pub(super) use super::discovery::binary_in_path;
 use super::discovery::{build_discovered_adapters, resolve_gateway_target_models};
 pub use super::discovery::{extract_https_url, run_setup_command_streaming};
+use crate::execution::catalog::probe_custom_acp_live;
 use crate::execution::types::{AgentAdapter, CliDialect};
 use crate::infra::OrchestrationStore;
+use crate::infra::harness_permissions::{DiscoveredAcpMode, permission_schema_for_harness};
 use crate::infra::harness_specs::ALL_HARNESSES;
+
+type CachedAcpModes = (Vec<DiscoveredAcpMode>, Option<String>);
 
 /// Registry holding discovered CLI adapters, user-registered custom ACP adapters,
 /// plus the built-in Studio Demo adapter.
@@ -22,6 +27,7 @@ use crate::infra::harness_specs::ALL_HARNESSES;
 pub struct AgentRegistry {
     adapters: RwLock<Vec<Arc<dyn AgentAdapter>>>,
     custom_acp_specs: RwLock<Vec<CustomAcpHarnessSpec>>,
+    discovered_acp_modes: RwLock<HashMap<String, CachedAcpModes>>,
     gateway: Option<Arc<GatewayRuntime>>,
     orchestration: Option<Arc<OrchestrationStore>>,
     allow_mock_fallback: bool,
@@ -49,11 +55,28 @@ impl AgentRegistry {
         Self {
             adapters: RwLock::new(adapters),
             custom_acp_specs: RwLock::new(Vec::new()),
+            discovered_acp_modes: RwLock::new(HashMap::new()),
             gateway,
             orchestration,
             allow_mock_fallback,
             live_cli_execution,
             chunk_delay,
+        }
+    }
+
+    /// Record dynamically discovered ACP `modes.availableModes` from a live `session/new`
+    /// handshake so `AgentInfo.permission_schema` stays live-accurate with zero extra probes.
+    pub fn record_discovered_acp_modes(
+        &self,
+        agent_id: &str,
+        modes: Vec<DiscoveredAcpMode>,
+        current_mode_id: Option<String>,
+    ) {
+        if modes.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.discovered_acp_modes.write() {
+            guard.insert(agent_id.to_owned(), (modes, current_mode_id));
         }
     }
 
@@ -117,6 +140,30 @@ impl AgentRegistry {
                 release_date: None,
             })
             .collect();
+        let mut live_modes_pair = self
+            .discovered_acp_modes
+            .read()
+            .ok()
+            .and_then(|g| g.get(&spec.id).cloned());
+        if live_modes_pair.is_none()
+            && self.live_cli_execution
+            && let Some(ref bin_path) = resolved_bin
+            && let Some(outcome) = probe_custom_acp_live(spec, bin_path)
+            && !outcome.acp_modes.is_empty()
+        {
+            self.record_discovered_acp_modes(
+                &spec.id,
+                outcome.acp_modes.clone(),
+                outcome.acp_current_mode_id.clone(),
+            );
+            live_modes_pair = Some((outcome.acp_modes, outcome.acp_current_mode_id));
+        }
+        let permission_schema = match live_modes_pair {
+            Some((ref modes, ref cur)) => {
+                permission_schema_for_harness(&spec.id, Some(modes.as_slice()), cur.as_deref())
+            }
+            None => permission_schema_for_harness(&spec.id, None, None),
+        };
         let info = AgentInfo {
             id: spec.id.clone(),
             display_name: spec.display_name.clone(),
@@ -137,7 +184,14 @@ impl AgentRegistry {
                 structured_diff: true,
                 vision: false,
                 cost_reporting: false,
+                live_steer: false,
+                mid_session_mode_switch: true,
+                inline_approval_note: false,
+                strict_mcp_isolation: false,
+                mcp_list_changed: false,
+                permission_limitation_note: None,
             },
+            permission_schema,
             install_hint: Some(format!("Ensure `{}` is executable and in PATH", spec.binary)),
             login_hint: None,
             diagnostics: (availability == AgentAvailability::MissingCli)
@@ -179,8 +233,16 @@ impl AgentRegistry {
         self.list()
     }
 
-    /// Dynamically overlay any active Legato Gateway binding onto `base` in 0ms without re-probing CLIs.
+    /// Dynamically overlay any active Legato Gateway binding & cached live ACP modes onto `base` in 0ms.
     fn project_info(&self, mut info: AgentInfo) -> AgentInfo {
+        if !info.permission_schema.discovered_live
+            && let Ok(modes_guard) = self.discovered_acp_modes.read()
+            && let Some((modes, cur)) = modes_guard.get(&info.id)
+            && !modes.is_empty()
+        {
+            info.permission_schema =
+                permission_schema_for_harness(&info.id, Some(modes.as_slice()), cur.as_deref());
+        }
         let Some(gw) = &self.gateway else {
             return info;
         };

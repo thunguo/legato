@@ -74,6 +74,7 @@ pub(super) struct RunMcpSession {
     pub(super) active_skills: Vec<ActiveRunSkill>,
     pub(super) allow_similar_tools: ToolGrantSet,
     pub(super) permission_mode: legato_protocol::PermissionMode,
+    pub(super) risk_tier: legato_protocol::PermissionRiskTier,
     pub(super) action_surface: legato_protocol::ActionSurface,
     pub(super) subrun_depth: u8,
 }

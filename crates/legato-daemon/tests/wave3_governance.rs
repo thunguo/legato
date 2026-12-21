@@ -81,6 +81,8 @@ async fn wave3_end_to_end_delegation_budget_mcp_governance_dag_and_cli_rpcs()
                 shape: RunShape::Single,
                 isolation_mode: IsolationMode::DirectSnapshot,
                 permission_mode: Some(PermissionMode::Smart),
+                native_permission: None,
+                smart_risk_assist: None,
                 agents: Vec::new(),
                 workflow_def_id: None,
                 workflow_yaml: None,

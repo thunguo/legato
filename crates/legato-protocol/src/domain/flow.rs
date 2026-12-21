@@ -651,6 +651,8 @@ pub struct SubRunDelegateRecord {
     pub prompt: String,
     pub depth: u8,
     pub permission_ceiling: super::workspace::PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_tier: Option<super::workspace::PermissionRiskTier>,
     pub status: SubRunDelegateStatus,
     #[serde(default)]
     pub output_preview: String,

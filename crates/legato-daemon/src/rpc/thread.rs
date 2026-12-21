@@ -7,8 +7,9 @@ use legato_protocol::{
     ThreadGoalStopParams, ThreadLedgerGetParams, ThreadListParams, ThreadQueueDeleteParams,
     ThreadQueueMessageParams, ThreadQueueReorderParams, ThreadQueueUpdateParams,
     ThreadRenameParams, ThreadRollbackParams, ThreadSearchParams, ThreadSummarizeContinueParams,
-    WorkspaceCreateParams, WorkspaceListFilesParams, WorkspaceOpenExternalParams,
-    WorkspacePackParams, WorkspaceReadFileParams, WorkspaceWriteFileParams,
+    WorkspaceCreateParams, WorkspaceGetHarnessPermissionsParams, WorkspaceListFilesParams,
+    WorkspaceOpenExternalParams, WorkspacePackParams, WorkspaceReadFileParams,
+    WorkspaceSetHarnessPermissionParams, WorkspaceWriteFileParams,
 };
 use serde_json::Value;
 
@@ -44,6 +45,24 @@ pub(super) async fn handle(
         "workspace.pack" => {
             let p: WorkspacePackParams = decode_params(params)?;
             encode_result(state.workspace_service.pack(p).await?)
+        }
+        "workspace.get_harness_permissions" => {
+            let p: WorkspaceGetHarnessPermissionsParams = decode_params(params)?;
+            encode_result(
+                state
+                    .workspace_service
+                    .get_harness_permissions(p)
+                    .await?,
+            )
+        }
+        "workspace.set_harness_permission" => {
+            let p: WorkspaceSetHarnessPermissionParams = decode_params(params)?;
+            encode_result(
+                state
+                    .workspace_service
+                    .set_harness_permission(p)
+                    .await?,
+            )
         }
         "project.create" => {
             let p: ProjectCreateParams = decode_params(params)?;

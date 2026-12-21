@@ -3,6 +3,7 @@ mod claude;
 mod codex;
 mod pi;
 
+pub use acp::{parse_acp_session_modes, probe_custom_acp_live};
 #[cfg(test)]
 pub use acp::parse_acp_session_models;
 #[cfg(test)]
@@ -55,6 +56,8 @@ pub struct LiveProbeOutcome {
     pub models: Vec<ModelInfo>,
     pub auth_methods: Vec<AuthMethodInfo>,
     pub diagnostics: Option<String>,
+    pub acp_modes: Vec<crate::infra::harness_permissions::DiscoveredAcpMode>,
+    pub acp_current_mode_id: Option<String>,
 }
 
 /// Default structured authentication methods offered in-app for each known CLI.

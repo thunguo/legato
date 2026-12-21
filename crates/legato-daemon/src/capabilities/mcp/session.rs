@@ -37,6 +37,7 @@ impl RunCapabilityBridge for McpHub {
         &self,
         run_token: &str,
         permission_mode: legato_protocol::PermissionMode,
+        risk_tier: legato_protocol::PermissionRiskTier,
         action_surface: legato_protocol::ActionSurface,
         subrun_depth: u8,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -44,6 +45,7 @@ impl RunCapabilityBridge for McpHub {
         Box::pin(async move {
             if let Some(sess) = self.run_sessions.write().await.get_mut(&tok) {
                 sess.permission_mode = permission_mode;
+                sess.risk_tier = risk_tier;
                 sess.action_surface = action_surface;
                 sess.subrun_depth = subrun_depth;
             }
@@ -265,6 +267,7 @@ impl McpHub {
             active_skills,
             allow_similar_tools: grants,
             permission_mode: legato_protocol::PermissionMode::Ask,
+            risk_tier: legato_protocol::PermissionRiskTier::Interactive,
             action_surface: legato_protocol::ActionSurface::AgentMcp,
             subrun_depth: 0,
         };

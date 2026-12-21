@@ -2,6 +2,7 @@ pub mod attention_bus;
 pub mod budget;
 pub mod error;
 pub mod event_bus;
+pub mod harness_permissions;
 pub mod harness_specs;
 pub mod memory_support;
 pub mod orchestration_store;

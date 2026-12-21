@@ -67,6 +67,7 @@ impl legato_daemon::test_support::AgentAdapter for ScriptedAttentionAdapter {
                     tokens_out: 24,
                     native_session_id: None,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
             if req.role_label == "LegatoBypassAsk" {
@@ -81,6 +82,7 @@ impl legato_daemon::test_support::AgentAdapter for ScriptedAttentionAdapter {
                     tokens_out: 16,
                     native_session_id: Some("bypass_session_MUST_NOT_BE_SAVED".to_owned()),
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
             let text = format!("Primary work done by {} for: {}", self.info.id, req.prompt);
@@ -91,6 +93,7 @@ impl legato_daemon::test_support::AgentAdapter for ScriptedAttentionAdapter {
                 tokens_out: 20,
                 native_session_id: Some(format!("native_sid_{}", self.info.id)),
                 stderr_diagnostics: None,
+                discovered_acp_modes: None,
             })
         })
     }
@@ -406,6 +409,8 @@ nodes:
                 workflow_yaml: Some(yaml.to_owned()),
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
                 ..Default::default()
@@ -620,11 +625,15 @@ async fn attention_bus_followup_ask_bypass_zero_pollution_and_queued_drain()
                     reasoning_effort: None,
                     role_tag: None,
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 }],
                 isolation_mode: IsolationMode::ReadOnly,
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
                 ..Default::default()
@@ -888,11 +897,15 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
                     reasoning_effort: None,
                     role_tag: None,
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 }],
                 isolation_mode: IsolationMode::ReadOnly,
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
                 ..Default::default()
@@ -998,6 +1011,8 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
                         binding: legato_protocol::AgentBinding::NativeOfficial,
                         model: Some("test-model".to_owned()),
                         enabled: true,
+                        native_permission: None,
+                        smart_risk_assist: None,
                     }],
                     failover_policy: legato_protocol::FailoverPolicyMode::SmartTiered,
                 },
@@ -1019,11 +1034,15 @@ async fn attention_bus_model_summary_strict_json_no_rule_fallback_failover_and_r
                     reasoning_effort: None,
                     role_tag: None,
                     binding_override: None,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 }],
                 isolation_mode: IsolationMode::ReadOnly,
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: Vec::new(),
                 excluded_memory_ids: Vec::new(),
                 ..Default::default()
@@ -1278,6 +1297,7 @@ impl legato_daemon::test_support::AgentAdapter for ParallelInteractiveAdapter {
                     tokens_out: 18,
                     native_session_id: None,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
             if req.role_label == "LegatoBypassAsk" {
@@ -1293,6 +1313,7 @@ impl legato_daemon::test_support::AgentAdapter for ParallelInteractiveAdapter {
                     tokens_out: 10,
                     native_session_id: Some("bypass_sid_must_not_persist".to_owned()),
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
 
@@ -1353,6 +1374,7 @@ impl legato_daemon::test_support::AgentAdapter for ParallelInteractiveAdapter {
                         tokens_out: 20,
                         native_session_id: Some(format!("{agent_id}_native_sid_1")),
                         stderr_diagnostics: None,
+                        discovered_acp_modes: None,
                     })
                 }
                 "question" => {
@@ -1399,6 +1421,7 @@ impl legato_daemon::test_support::AgentAdapter for ParallelInteractiveAdapter {
                         tokens_out: 15,
                         native_session_id: Some(format!("{agent_id}_native_sid_1")),
                         stderr_diagnostics: None,
+                        discovered_acp_modes: None,
                     })
                 }
                 _ => {
@@ -1445,6 +1468,7 @@ impl legato_daemon::test_support::AgentAdapter for ParallelInteractiveAdapter {
                         tokens_out: 9,
                         native_session_id: Some(format!("{agent_id}_native_sid_1")),
                         stderr_diagnostics: None,
+                        discovered_acp_modes: None,
                     })
                 }
             }
@@ -1489,7 +1513,9 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
             structured_diff: true,
             vision: false,
             cost_reporting: false,
+            ..Default::default()
         },
+        permission_schema: Default::default(),
         install_hint: None,
         login_hint: None,
         diagnostics: None,
@@ -1612,9 +1638,13 @@ async fn three_session_parallel_attention_bus_e2e() -> Result<(), Box<dyn std::e
                         reasoning_effort: None,
                         role_tag: None,
                         binding_override: None,
+                        native_permission: None,
+                        smart_risk_assist: None,
                     }],
                     isolation_mode: IsolationMode::DirectSnapshot,
                     permission_mode: Some(PermissionMode::Ask),
+                    native_permission: None,
+                    smart_risk_assist: None,
                     workflow_yaml: None,
                     workflow_def_id: None,
                     references: Vec::new(),

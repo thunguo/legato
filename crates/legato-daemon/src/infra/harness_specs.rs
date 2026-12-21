@@ -17,6 +17,43 @@ pub enum NativeMcpFormat {
     CodexToml,
 }
 
+/// Const-friendly capability declaration embedded in `ALL_HARNESSES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessCapabilitiesSpec {
+    pub streaming: bool,
+    pub native_session_resume: bool,
+    pub tool_permissions: bool,
+    pub structured_diff: bool,
+    pub vision: bool,
+    pub cost_reporting: bool,
+    pub live_steer: bool,
+    pub mid_session_mode_switch: bool,
+    pub inline_approval_note: bool,
+    pub strict_mcp_isolation: bool,
+    pub mcp_list_changed: bool,
+    pub permission_limitation_note: Option<&'static str>,
+}
+
+impl HarnessCapabilitiesSpec {
+    #[must_use]
+    pub fn to_protocol(self) -> AgentCapabilities {
+        AgentCapabilities {
+            streaming: self.streaming,
+            native_session_resume: self.native_session_resume,
+            tool_permissions: self.tool_permissions,
+            structured_diff: self.structured_diff,
+            vision: self.vision,
+            cost_reporting: self.cost_reporting,
+            live_steer: self.live_steer,
+            mid_session_mode_switch: self.mid_session_mode_switch,
+            inline_approval_note: self.inline_approval_note,
+            strict_mcp_isolation: self.strict_mcp_isolation,
+            mcp_list_changed: self.mcp_list_changed,
+            permission_limitation_note: self.permission_limitation_note.map(str::to_owned),
+        }
+    }
+}
+
 /// Single canonical declarative specification for one supported external CLI Harness.
 ///
 /// Every subsystem in Legato (adapter discovery, protocol bridging, gateway env injection,
@@ -32,7 +69,7 @@ pub struct HarnessSpec {
     pub default_model: &'static str,
     pub models: &'static [&'static str],
     pub reasoning_efforts: &'static [&'static str],
-    pub capabilities: AgentCapabilities,
+    pub capabilities: HarnessCapabilitiesSpec,
     pub install_hint: &'static str,
     pub login_hint: &'static str,
     /// Whether this CLI automatically reads `<workspace>/AGENTS.md` on startup.
@@ -69,6 +106,11 @@ impl HarnessSpec {
     pub fn global_rules_display_label(&self) -> String {
         format!("~/{}", self.global_rules_rel_path.join("/"))
     }
+
+    #[must_use]
+    pub fn agent_capabilities(&self) -> AgentCapabilities {
+        self.capabilities.to_protocol()
+    }
 }
 
 pub const ALL_HARNESSES: &[HarnessSpec] = &[
@@ -81,13 +123,19 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "claude-sonnet-4-6",
         models: &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
         reasoning_efforts: &["low", "medium", "high"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             tool_permissions: true,
             structured_diff: true,
             vision: true,
             cost_reporting: true,
+            live_steer: true,
+            mid_session_mode_switch: false,
+            inline_approval_note: true,
+            strict_mcp_isolation: true,
+            mcp_list_changed: true,
+            permission_limitation_note: None,
         },
         install_hint: "npm install -g @anthropic-ai/claude-code",
         login_hint: "claude login",
@@ -112,13 +160,19 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "gpt-5.3-codex",
         models: &["gpt-5.3-codex", "gpt-5.2", "o4-mini"],
         reasoning_efforts: &["low", "medium", "high"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             tool_permissions: true,
             structured_diff: true,
             vision: true,
             cost_reporting: true,
+            live_steer: true,
+            mid_session_mode_switch: false,
+            inline_approval_note: false,
+            strict_mcp_isolation: true,
+            mcp_list_changed: true,
+            permission_limitation_note: None,
         },
         install_hint: "npm install -g @openai/codex",
         login_hint: "codex login",
@@ -140,13 +194,19 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "gemini-2.5-pro",
         models: &["gemini-2.5-pro", "gemini-2.5-flash"],
         reasoning_efforts: &["medium", "high"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             tool_permissions: true,
             structured_diff: true,
             vision: true,
             cost_reporting: false,
+            live_steer: false,
+            mid_session_mode_switch: true,
+            inline_approval_note: false,
+            strict_mcp_isolation: false,
+            mcp_list_changed: false,
+            permission_limitation_note: None,
         },
         install_hint: "Install Antigravity CLI and ensure `agy` is in PATH",
         login_hint: "agy",
@@ -181,13 +241,19 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "default",
         models: &["default"],
         reasoning_efforts: &["medium"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             tool_permissions: true,
             structured_diff: true,
             vision: false,
             cost_reporting: true,
+            live_steer: false,
+            mid_session_mode_switch: true,
+            inline_approval_note: false,
+            strict_mcp_isolation: true,
+            mcp_list_changed: true,
+            permission_limitation_note: None,
         },
         install_hint: "brew install anomalyco/tap/opencode",
         login_hint: "opencode auth login",
@@ -212,13 +278,19 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "kimi-k2",
         models: &["kimi-k2"],
         reasoning_efforts: &["medium"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             tool_permissions: true,
             structured_diff: false,
             vision: true,
             cost_reporting: false,
+            live_steer: false,
+            mid_session_mode_switch: true,
+            inline_approval_note: false,
+            strict_mcp_isolation: false,
+            mcp_list_changed: false,
+            permission_limitation_note: None,
         },
         install_hint: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
         login_hint: "kimi login",
@@ -243,13 +315,19 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "deepseek-reasoner",
         models: &["deepseek-reasoner", "deepseek-chat"],
         reasoning_efforts: &["medium", "high"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             tool_permissions: true,
             structured_diff: false,
             vision: false,
             cost_reporting: false,
+            live_steer: false,
+            mid_session_mode_switch: true,
+            inline_approval_note: false,
+            strict_mcp_isolation: false,
+            mcp_list_changed: false,
+            permission_limitation_note: None,
         },
         install_hint: "npm install -g @deepseek-ai/dsh",
         login_hint: "Set DEEPSEEK_API_KEY in environment or configure dsh account",
@@ -271,15 +349,23 @@ pub const ALL_HARNESSES: &[HarnessSpec] = &[
         default_model: "default",
         models: &["default"],
         reasoning_efforts: &["medium"],
-        capabilities: AgentCapabilities {
+        capabilities: HarnessCapabilitiesSpec {
             streaming: true,
             native_session_resume: true,
             // Verified against Pi v1.10.0 (`docs/security.md`): built-in tools execute without
-            // a per-tool approval prompt (read-only mode enforces `--tools read,grep,find,ls`).
+            // a per-tool approval prompt; control execution scope via `--tools` / `--no-tools`.
             tool_permissions: false,
             structured_diff: true,
             vision: false,
             cost_reporting: false,
+            live_steer: true,
+            mid_session_mode_switch: false,
+            inline_approval_note: true,
+            strict_mcp_isolation: true,
+            mcp_list_changed: false,
+            permission_limitation_note: Some(
+                "Pi 内置工具不支持单次执行确认，通过启用/关闭工具集控制执行边界。",
+            ),
         },
         install_hint: "npm install -g @earendil-works/pi-coding-agent",
         login_hint: "pi login",

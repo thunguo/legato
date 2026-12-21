@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 36, "tables: {tables:?}");
+    assert_eq!(tables.len(), 37, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -50,6 +50,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "threads",
             "workflow_defs",
             "workflow_frozen_defs",
+            "workspace_harness_permissions",
             "workspaces",
             "worktree_leases",
         ]
@@ -1385,6 +1386,7 @@ fn wave3_budget_subruns_goals_schema_quarantine_and_rolling_backups()
         prompt: "Audit auth diff".to_owned(),
         depth: 1,
         permission_ceiling: legato_protocol::PermissionMode::ReadOnly,
+        risk_tier: Some(legato_protocol::PermissionRiskTier::ReadOnly),
         status: legato_protocol::SubRunDelegateStatus::Running,
         output_preview: "Inspecting...".to_owned(),
         error: None,

@@ -405,11 +405,11 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 
 ## [ui/options.tsx](../../ui/options.tsx)
 
-权限、完整访问确认、撤销授权及返回
+7 Harness + 自定义 ACP 原生权限透传单面板弹窗、Codex 双维微调、Pi 工具集勾选、能力说明、智能风控辅助开关及主工作区/Worktree 分作用域记忆
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Permission](../../ui/options.tsx#L16) | Button | Icon、Sheet、Button | 路径 |
+| [Permission](../../ui/options.tsx#L105) | Popover、Button、Select、Field、FieldLabel、Checkbox、Switch | AgentMark、Icon、Button | 路径 · 单面板原生权限透传、高危二次确认、中英文标签与主工作区/Worktree 独立默认 |
 
 ## [ui/outline.tsx](../../ui/outline.tsx)
 

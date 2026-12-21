@@ -2,7 +2,8 @@ use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    DaemonStatus, ExternalEditor, IsolationMode, Project, SnapshotSummary, Workspace, WorkspaceMode,
+    DaemonStatus, ExternalEditor, IsolationMode, NativePermissionSelection, PermissionContextKind,
+    Project, SnapshotSummary, Workspace, WorkspaceHarnessPermission, WorkspaceMode,
 };
 use crate::events::PushEvent;
 
@@ -188,4 +189,36 @@ pub struct WorkspacePackResult {
     pub files_included: usize,
     pub truncated: bool,
     pub packed_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspaceGetHarnessPermissionsParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub context_kind: Option<PermissionContextKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspaceGetHarnessPermissionsResult {
+    pub permissions: Vec<WorkspaceHarnessPermission>,
+}
+
+const fn default_smart_risk_assist() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspaceSetHarnessPermissionParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub context_kind: PermissionContextKind,
+    pub agent_id: String,
+    pub selection: NativePermissionSelection,
+    #[serde(default = "default_smart_risk_assist")]
+    pub smart_risk_assist: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct WorkspaceSetHarnessPermissionResult {
+    pub permission: WorkspaceHarnessPermission,
 }

@@ -5,9 +5,9 @@ use std::time::Duration;
 use legato_db::NewAttentionItem;
 use legato_protocol::{
     AgentBinding, AttentionKind, AttentionOption, AttentionSummaryState, BindingScopeKind,
-    ErrorCode, FailoverOfferEvent, FailoverPolicyMode, HandoffMode, IsolationMode, NodeStatus,
-    PermissionMode, PushEvent, RpcError, Run, RunActivityEvent, RunActivityKind, RunDeltaEvent,
-    RunNode, RunShape,
+    ErrorCode, FailoverOfferEvent, FailoverPolicyMode, HandoffMode, IsolationMode,
+    NativePermissionSelection, NodeStatus, PermissionContextKind, PermissionMode,
+    PermissionRiskTier, PushEvent, RpcError, Run, RunDeltaEvent, RunNode, RunShape,
 };
 use tokio::sync::mpsc;
 
@@ -49,6 +49,8 @@ impl RunEngine {
         );
         let mut tried_keys: Vec<String> = Vec::new();
         let mut failover_banner: Option<(String, String)> = None;
+        let mut failover_perm_override: Option<(NativePermissionSelection, PermissionRiskTier)> =
+            None;
         let mut carry_over_mcp_grants = None;
 
         let nid_running = node.id.clone();
@@ -189,38 +191,110 @@ impl RunEngine {
                     });
 
                     let (ws_id, ws_name, thr_title) = self.thread_context_meta(&run.thread_id);
-                    let mut perm_mode = self
+                    let legacy_perm_mode = self
                         .permission_mode_for_run(&run.id, run.isolation_mode)
                         .await;
-                    // D11 / G10: Inside an isolated Worktree sandbox, routine file read/write and
-                    // local tests default to transparent `SandboxAutoAllowed` (user can opt back
-                    // into strict `Ask` via `sandbox_auto_allow = false`).
-                    if run.isolation_mode == IsolationMode::WorktreeCow
-                        && ctx.sandbox_auto_allow
-                        && perm_mode == PermissionMode::Ask
+                    let perm_ctx_kind = if run.isolation_mode == IsolationMode::WorktreeCow {
+                        PermissionContextKind::Worktree
+                    } else {
+                        PermissionContextKind::Workspace
+                    };
+                    let agent_schema = self
+                        .agents
+                        .info_for(&agent_id)
+                        .map(|a| a.permission_schema)
+                        .unwrap_or_else(|| {
+                            crate::infra::harness_permissions::permission_schema_for_harness(
+                                &agent_id, None, None,
+                            )
+                        });
+                    let ws_id_perm = ws_id.clone();
+                    let aid_perm = agent_id.clone();
+                    let saved_ws_perm = self
+                        .store
+                        .run_read(move |s| {
+                            s.get_workspace_harness_permission(&ws_id_perm, perm_ctx_kind, &aid_perm)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                    // Transparent native permission resolution (zero silent `Ask -> Auto` rewrite in WorktreeCow!):
+                    // UI displays & persists Workspace vs Worktree defaults separately via `workspace_harness_permissions`.
+                    let (effective_native_perm, active_risk_tier, effective_smart_assist) =
+                        if run.isolation_mode == IsolationMode::ReadOnly {
+                            (
+                                crate::infra::harness_permissions::selection_from_legacy_permission(
+                                    &agent_id,
+                                    PermissionMode::ReadOnly,
+                                ),
+                                PermissionRiskTier::ReadOnly,
+                                false,
+                            )
+                        } else if let Some((fo_sel, fo_tier)) = failover_perm_override.take() {
+                            let assist = ctx
+                                .smart_risk_assist_map
+                                .get(&agent_id)
+                                .copied()
+                                .flatten()
+                                .or(ctx.default_smart_risk_assist)
+                                .or(current_slot.smart_risk_assist)
+                                .or_else(|| saved_ws_perm.as_ref().map(|p| p.smart_risk_assist))
+                                .unwrap_or(legacy_perm_mode != PermissionMode::Ask);
+                            (fo_sel, fo_tier, assist)
+                        } else {
+                            let explicit_sel = ctx
+                                .native_permission_map
+                                .get(&agent_id)
+                                .cloned()
+                                .flatten()
+                                .or_else(|| ctx.default_native_permission.clone())
+                                .or_else(|| current_slot.native_permission.clone());
+                            let sel = if let Some(s) = explicit_sel {
+                                s
+                            } else if let Some(ref saved) = saved_ws_perm {
+                                saved.selection.clone()
+                            } else if ctx.explicit_legacy_permission {
+                                crate::infra::harness_permissions::selection_from_legacy_permission(
+                                    &agent_id,
+                                    legacy_perm_mode,
+                                )
+                            } else if perm_ctx_kind == PermissionContextKind::Worktree {
+                                agent_schema.recommended_worktree_default.clone()
+                            } else {
+                                agent_schema.recommended_workspace_default.clone()
+                            };
+                            let tier = crate::infra::harness_permissions::risk_tier_of_selection(
+                                &agent_id,
+                                &agent_schema,
+                                &sel,
+                            );
+                            let assist = ctx
+                                .smart_risk_assist_map
+                                .get(&agent_id)
+                                .copied()
+                                .flatten()
+                                .or(ctx.default_smart_risk_assist)
+                                .or(current_slot.smart_risk_assist)
+                                .or_else(|| saved_ws_perm.as_ref().map(|p| p.smart_risk_assist))
+                                .unwrap_or(legacy_perm_mode != PermissionMode::Ask);
+                            (sel, tier, assist)
+                        };
+                    let perm_mode = if run.isolation_mode == IsolationMode::ReadOnly {
+                        PermissionMode::ReadOnly
+                    } else if ctx.explicit_legacy_permission
+                        && ctx.default_native_permission.is_none()
+                        && ctx
+                            .native_permission_map
+                            .get(&agent_id)
+                            .and_then(Option::as_ref)
+                            .is_none()
+                        && saved_ws_perm.is_none()
                     {
-                        perm_mode = PermissionMode::Auto;
-                        self.emit(PushEvent::RunActivity(RunActivityEvent {
-                            id: format!("act_{}_{}", node.id, chrono::Utc::now().timestamp_millis()),
-                            run_id: run.id.clone(),
-                            node_id: node.id.clone(),
-                            thread_id: run.thread_id.clone(),
-                            agent_id: Some(agent_id.clone()),
-                            kind: RunActivityKind::SandboxAutoAllowed,
-                            label: "沙盒自动放行".to_owned(),
-                            detail: Some(
-                                "Isolated Worktree auto-allows in-sandbox file edits & local tests; main-workspace apply still requires explicit approval."
-                                    .to_owned(),
-                            ),
-                            path: Some(cwd.display().to_string()),
-                            command: None,
-                            status: Some("active".to_owned()),
-                            duration_ms: None,
-                            additions: None,
-                            deletions: None,
-                            created_at: chrono::Utc::now().timestamp_millis(),
-                        }));
-                    }
+                        legacy_perm_mode
+                    } else {
+                        active_risk_tier.to_compat_permission_mode(effective_smart_assist)
+                    };
                     let slot_label = current_slot.label.clone().unwrap_or_else(|| {
                         format_slot_label(&self.agents, &agent_id, &current_slot.binding)
                     });
@@ -262,6 +336,7 @@ impl RunEngine {
                         .set_run_governance(
                             &run_mcp_token,
                             perm_mode,
+                            active_risk_tier,
                             legato_protocol::ActionSurface::AgentMcp,
                             0,
                         )
@@ -361,16 +436,26 @@ impl RunEngine {
                             slot_label: Some(slot_label),
                             original_input: run.prompt.clone(),
                             permission_mode: perm_mode,
+                            native_permission: Some(effective_native_perm.clone()),
+                            permission_risk_tier: active_risk_tier,
+                            smart_risk_assist: effective_smart_assist,
                             cancel_rx: cancel_rx.clone(),
                             steer_rx: Some(Arc::new(tokio::sync::Mutex::new(steer_rx))),
                             compacting: Some(compacting_flag),
                             custom_acp_spec,
                         }),
                         mcp_injection: Some(mcp_inj),
+                        native_permission: Some(effective_native_perm.clone()),
                         disable_claude_auto_memory,
                     };
 
                     let run_res = adapter.run_streaming(req, chunk_tx).await;
+                    if let Ok(ref out) = run_res
+                        && let Some((ref modes, ref cur)) = out.discovered_acp_modes
+                    {
+                        self.agents
+                            .record_discovered_acp_modes(&agent_id, modes.clone(), cur.clone());
+                    }
                     if run.shape == RunShape::Single {
                         self.active_steers.lock().await.remove(&run.id);
                     }
@@ -386,10 +471,11 @@ impl RunEngine {
                         done: true,
                     }));
 
-                    run_res
+                    (run_res, active_risk_tier)
                 }
-                Err(err) => Err(err),
+                Err(err) => (Err(err), PermissionRiskTier::Interactive),
             };
+            let (result, attempt_risk_tier) = result;
 
             if *cancel_rx.borrow() {
                 let nid_c = node.id.clone();
@@ -490,11 +576,81 @@ impl RunEngine {
                                 };
 
                             let policy = orch.get_auto_routing().failover_policy;
-                            let auto_proceed = match policy {
+                            let mut auto_proceed = match policy {
                                 FailoverPolicyMode::AlwaysAuto => true,
                                 FailoverPolicyMode::SmartTiered => changed_files_count == 0,
                                 FailoverPolicyMode::ManualOnly => false,
                             };
+
+                            // Phase 1 Failover Non-Escalation Guard (§2.3):
+                            // Never silently escalate `PermissionRiskTier` when handing off to `next_slot`.
+                            // Prefer automatic safe downgrade to the highest native option <= `attempt_risk_tier`;
+                            // if no non-escalating native mode exists, force `FailoverOffer` confirmation!
+                            let next_schema = self
+                                .agents
+                                .info_for(&next_slot.agent_id)
+                                .map(|a| a.permission_schema)
+                                .unwrap_or_else(|| {
+                                    crate::infra::harness_permissions::permission_schema_for_harness(
+                                        &next_slot.agent_id,
+                                        None,
+                                        None,
+                                    )
+                                });
+                            let perm_ctx_kind = if run.isolation_mode == IsolationMode::WorktreeCow {
+                                PermissionContextKind::Worktree
+                            } else {
+                                PermissionContextKind::Workspace
+                            };
+                            let ws_id_fo = workspace_id.to_owned();
+                            let next_aid_fo = next_slot.agent_id.clone();
+                            let next_saved_perm = self
+                                .store
+                                .run_read(move |s| {
+                                    s.get_workspace_harness_permission(
+                                        &ws_id_fo,
+                                        perm_ctx_kind,
+                                        &next_aid_fo,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            let desired_next_sel = next_slot
+                                .native_permission
+                                .clone()
+                                .or_else(|| next_saved_perm.map(|p| p.selection))
+                                .unwrap_or_else(|| {
+                                    if perm_ctx_kind == PermissionContextKind::Worktree {
+                                        next_schema.recommended_worktree_default.clone()
+                                    } else {
+                                        next_schema.recommended_workspace_default.clone()
+                                    }
+                                });
+                            let downgrade_check =
+                                crate::infra::harness_permissions::downgrade_selection_for_tier(
+                                    &next_slot.agent_id,
+                                    &next_schema,
+                                    &desired_next_sel,
+                                    attempt_risk_tier,
+                                );
+                            let mut permission_boundary_note = String::new();
+                            let mut escalation_blocked = false;
+                            match downgrade_check {
+                                Some((safe_sel, safe_tier, was_downgraded)) => {
+                                    if was_downgraded {
+                                        let desc = crate::infra::harness_permissions::describe_selection_short(&safe_sel);
+                                        permission_boundary_note = format!(
+                                            " · 权限已安全降档为 `{desc}`（不高于原权限等级）"
+                                        );
+                                    }
+                                    failover_perm_override = Some((safe_sel, safe_tier));
+                                }
+                                None => {
+                                    auto_proceed = false;
+                                    escalation_blocked = true;
+                                }
+                            }
 
                             let from_label = current_slot.label.clone().unwrap_or_else(|| {
                                 format_slot_label(
@@ -512,8 +668,9 @@ impl RunEngine {
                             });
 
                             if auto_proceed {
-                                let summary =
-                                    format!("自动接力：{from_label} 触发限额/异常 → {to_label}");
+                                let summary = format!(
+                                    "自动接力：{from_label} 触发限额/异常 → {to_label}{permission_boundary_note}"
+                                );
                                 let (ws_id, ws_name, thr_title) =
                                     self.thread_context_meta(&run.thread_id);
                                 let _ = self.attention.raise(NewAttentionItem {
@@ -600,9 +757,15 @@ impl RunEngine {
                                 slot_label: Some(from_label.clone()),
                                 group_key: Some(run.id.clone()),
                                 title: format!("{from_label} 受限，是否由 {to_label} 接力继续？"),
-                                question: format!(
-                                    "当前工作区已有 {changed_files_count} 个文件改动。确认后将携带 Context Spine 与当前 Diff 交给 {to_label} 继续完成。"
-                                ),
+                                question: if escalation_blocked {
+                                    format!(
+                                        "目标槽位 {to_label} 没有不高于原权限等级的原生档位，已暂停自动接力以防静默提权。确认后将以 {to_label} 的配置继续执行（当前改动文件数：{changed_files_count}）。"
+                                    )
+                                } else {
+                                    format!(
+                                        "当前工作区已有 {changed_files_count} 个文件改动。确认后将携带 Context Spine 与当前 Diff 交给 {to_label} 继续完成。"
+                                    )
+                                },
                                 consequence: format!(
                                     "将以 {to_label} 发起新原生会话并接着处理未完成的改动。"
                                 ),

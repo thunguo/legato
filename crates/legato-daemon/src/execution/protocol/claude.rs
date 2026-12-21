@@ -65,24 +65,74 @@ pub async fn run(
         cmd.args(["--setting-sources", ""]);
     }
 
-    match perm_mode {
-        PermissionMode::Ask | PermissionMode::Smart => {
-            cmd.args([
-                "--permission-mode",
-                "manual",
-                "--permission-prompt-tool",
-                "stdio",
-            ]);
+    let effective_native = req
+        .native_permission
+        .as_ref()
+        .or(ctx.native_permission.as_ref());
+    if perm_mode == PermissionMode::ReadOnly {
+        cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
+    } else if let Some(sel) = effective_native {
+        match sel {
+            legato_protocol::NativePermissionSelection::FollowCliDefault => {
+                // Omit `--permission-mode` so user's local `~/.claude` setting is respected,
+                // while still attaching `--permission-prompt-tool stdio` to bridge interactive approvals.
+                cmd.args(["--permission-prompt-tool", "stdio"]);
+            }
+            legato_protocol::NativePermissionSelection::Mode { mode_id } => {
+                match mode_id.as_str() {
+                    "plan" => {
+                        cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
+                    }
+                    "dontAsk" => {
+                        cmd.args(["--permission-mode", "dontAsk", "--permission-prompts", "none"]);
+                    }
+                    "bypassPermissions" => {
+                        cmd.args([
+                            "--permission-mode",
+                            "bypassPermissions",
+                            "--allow-dangerously-skip-permissions",
+                        ]);
+                    }
+                    other => {
+                        let id = if other.is_empty() { "manual" } else { other };
+                        cmd.args([
+                            "--permission-mode",
+                            id,
+                            "--permission-prompt-tool",
+                            "stdio",
+                        ]);
+                    }
+                }
+            }
+            _ => {
+                cmd.args([
+                    "--permission-mode",
+                    "manual",
+                    "--permission-prompt-tool",
+                    "stdio",
+                ]);
+            }
         }
-        PermissionMode::Auto => {
-            cmd.args([
-                "--permission-mode",
-                "bypassPermissions",
-                "--allow-dangerously-skip-permissions",
-            ]);
-        }
-        PermissionMode::ReadOnly => {
-            cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
+    } else {
+        match perm_mode {
+            PermissionMode::Ask | PermissionMode::Smart => {
+                cmd.args([
+                    "--permission-mode",
+                    "manual",
+                    "--permission-prompt-tool",
+                    "stdio",
+                ]);
+            }
+            PermissionMode::Auto => {
+                cmd.args([
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--allow-dangerously-skip-permissions",
+                ]);
+            }
+            PermissionMode::ReadOnly => {
+                cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
+            }
         }
     }
 
@@ -486,6 +536,7 @@ pub async fn run(
         tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
         native_session_id,
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
+        discovered_acp_modes: None,
     })
 }
 
@@ -555,11 +606,22 @@ async fn handle_claude_control_request(
         raw_path_hint,
     );
 
-    // Non-interactive & Smart policies consult L0 RiskAnalyzer:
+    // Orthogonal risk gate (`PermissionRiskTier` × `smart_risk_assist`):
     // - Plan-exit gates and hard-blacklisted commands / sensitive paths NEVER auto-approve!
-    // - Smart mode auto-approves safe read-only operations while escalating writes & risks.
+    // - When `smart_risk_assist` is enabled in interactive/auto-edit tiers, safe read-only operations
+    //   auto-proceed while writes and high-risk actions escalate to the Inbox.
+    let eff_tier = if perm_mode == PermissionMode::ReadOnly {
+        legato_protocol::PermissionRiskTier::ReadOnly
+    } else {
+        ctx.permission_risk_tier
+    };
     if tool_name != "AskUserQuestion"
-        && crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, is_plan_exit)
+        && crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+            eff_tier,
+            ctx.smart_risk_assist,
+            &risk_eval,
+            is_plan_exit,
+        )
     {
         let resp = json!({
             "type": "control_response",

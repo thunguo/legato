@@ -50,6 +50,8 @@ pub fn current_slot_for_run(
         binding,
         model: model.map(ToOwned::to_owned),
         enabled: true,
+        native_permission: None,
+        smart_risk_assist: None,
     }
 }
 
@@ -161,6 +163,8 @@ pub fn resolve_auto_route(
                     binding,
                     model: agent.default_model.clone(),
                     enabled: true,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 },
                 "本机已就绪执行者".to_owned(),
                 None,
@@ -216,6 +220,8 @@ pub fn resolve_auto_route(
                     binding: AgentBinding::NativeOfficial,
                     model: Some("studio-v2-preview".to_owned()),
                     enabled: true,
+                    native_permission: None,
+                    smart_risk_assist: None,
                 },
                 "使用内置演示执行者".to_owned(),
                 None,

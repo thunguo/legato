@@ -5,8 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use legato_protocol::{
-    ActionSurface, McpTransportKind, PermissionMode, RpcError, SubRunDelegateMode,
-    SubRunDelegateRecord,
+    ActionSurface, McpTransportKind, PermissionMode, PermissionRiskTier, RpcError,
+    SubRunDelegateMode, SubRunDelegateRecord,
 };
 use tokio::sync::Mutex;
 
@@ -85,6 +85,8 @@ pub struct SubRunDelegateRequest {
     pub parent_depth: u8,
     pub parent_permission_mode: PermissionMode,
     pub requested_permission_mode: Option<PermissionMode>,
+    pub parent_risk_tier: PermissionRiskTier,
+    pub requested_risk_tier: Option<PermissionRiskTier>,
 }
 
 /// Decoupled in-turn cross-harness sub-run delegation bridge.
@@ -112,6 +114,7 @@ pub trait RunCapabilityBridge: Send + Sync + std::fmt::Debug {
         &self,
         _run_token: &str,
         _permission_mode: PermissionMode,
+        _risk_tier: PermissionRiskTier,
         _action_surface: ActionSurface,
         _subrun_depth: u8,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {

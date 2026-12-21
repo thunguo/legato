@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use legato_protocol::{
-    AgentBinding, AgentInfo, CustomAcpHarnessSpec, IsolationMode, PermissionMode, RpcError,
+    AgentBinding, AgentInfo, CustomAcpHarnessSpec, IsolationMode, NativePermissionSelection,
+    PermissionMode, PermissionRiskTier, RpcError,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -31,6 +32,9 @@ pub struct BridgeAttentionContext {
     pub slot_label: Option<String>,
     pub original_input: String,
     pub permission_mode: PermissionMode,
+    pub native_permission: Option<NativePermissionSelection>,
+    pub permission_risk_tier: PermissionRiskTier,
+    pub smart_risk_assist: bool,
     pub cancel_rx: watch::Receiver<bool>,
     pub steer_rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
     /// Shared flag flipped to `true` while a protocol bridge is actively compacting context
@@ -58,6 +62,8 @@ pub struct AdapterRunRequest {
     pub attention_ctx: Option<BridgeAttentionContext>,
     /// Optional process-scoped Legato MCP Hub injection carried across failover handoffs.
     pub mcp_injection: Option<McpRunInjection>,
+    /// Optional explicit native Harness permission selection (persisted per workspace/worktree or per-turn).
+    pub native_permission: Option<NativePermissionSelection>,
     /// Per-process `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` toggle when `ClaudeNativeMemoryMode::StrictDisable` is set.
     pub disable_claude_auto_memory: bool,
 }
@@ -69,6 +75,12 @@ pub struct AdapterRunOutput {
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub stderr_diagnostics: Option<String>,
+    /// Optional live ACP `modes.availableModes` discovered during `session/new` so `AgentRegistry`
+    /// caches them with zero extra subprocess probes.
+    pub discovered_acp_modes: Option<(
+        Vec<crate::infra::harness_permissions::DiscoveredAcpMode>,
+        Option<String>,
+    )>,
 }
 
 pub trait AgentAdapter: Send + Sync + std::fmt::Debug {

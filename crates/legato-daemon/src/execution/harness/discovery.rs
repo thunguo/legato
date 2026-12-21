@@ -15,6 +15,7 @@ use super::adapters::{CliStreamingAdapter, LocalStreamingAdapter};
 use crate::execution::catalog::{default_auth_methods_for_agent, probe_cli_live};
 use crate::execution::types::AgentAdapter;
 use crate::infra::OrchestrationStore;
+use crate::infra::harness_permissions::{DiscoveredAcpMode, permission_schema_for_harness};
 use crate::infra::harness_specs::{ALL_HARNESSES, HarnessSpec};
 use crate::infra::sandbox::home_dir;
 
@@ -220,42 +221,35 @@ fn build_one_discovered_adapter(
     orchestration: Option<Arc<OrchestrationStore>>,
 ) -> Arc<dyn AgentAdapter> {
     let binary_path = binary_in_path(spec.binary_name);
-    let (availability, auth_source, version, diagnostics, model_catalog, auth_methods) =
-        match &binary_path {
-            Some(path) => {
-                if probe_live_catalogs && live_cli_execution {
-                    if let Some(outcome) = probe_cli_live(spec.id, path) {
-                        let ver = outcome.version.or_else(|| probe_binary_version(path));
-                        let methods: Vec<AuthMethodInfo> = if outcome.auth_methods.is_empty() {
-                            default_auth_methods_for_agent(spec.id)
-                        } else {
-                            outcome.auth_methods
-                        };
-                        (
-                            outcome.availability,
-                            outcome.auth_source,
-                            ver,
-                            outcome.diagnostics,
-                            outcome.models,
-                            methods,
-                        )
+    let (
+        availability,
+        auth_source,
+        version,
+        diagnostics,
+        model_catalog,
+        auth_methods,
+        acp_modes,
+        acp_current_mode_id,
+    ) = match &binary_path {
+        Some(path) => {
+            if probe_live_catalogs && live_cli_execution {
+                if let Some(outcome) = probe_cli_live(spec.id, path) {
+                    let ver = outcome.version.or_else(|| probe_binary_version(path));
+                    let methods: Vec<AuthMethodInfo> = if outcome.auth_methods.is_empty() {
+                        default_auth_methods_for_agent(spec.id)
                     } else {
-                        let ver = probe_binary_version(path);
-                        let auth = detect_local_auth(spec.id);
-                        let avail = if auth.is_some() {
-                            AgentAvailability::Ready
-                        } else {
-                            AgentAvailability::NeedsAuth
-                        };
-                        (
-                            avail,
-                            auth,
-                            ver,
-                            None,
-                            Vec::new(),
-                            default_auth_methods_for_agent(spec.id),
-                        )
-                    }
+                        outcome.auth_methods
+                    };
+                    (
+                        outcome.availability,
+                        outcome.auth_source,
+                        ver,
+                        outcome.diagnostics,
+                        outcome.models,
+                        methods,
+                        outcome.acp_modes,
+                        outcome.acp_current_mode_id,
+                    )
                 } else {
                     let ver = probe_binary_version(path);
                     let auth = detect_local_auth(spec.id);
@@ -264,30 +258,53 @@ fn build_one_discovered_adapter(
                     } else {
                         AgentAvailability::NeedsAuth
                     };
-                    let catalog = if live_cli_execution {
-                        Vec::new()
-                    } else {
-                        static_catalog(spec)
-                    };
                     (
                         avail,
                         auth,
                         ver,
                         None,
-                        catalog,
+                        Vec::new(),
                         default_auth_methods_for_agent(spec.id),
+                        Vec::<DiscoveredAcpMode>::new(),
+                        None::<String>,
                     )
                 }
+            } else {
+                let ver = probe_binary_version(path);
+                let auth = detect_local_auth(spec.id);
+                let avail = if auth.is_some() {
+                    AgentAvailability::Ready
+                } else {
+                    AgentAvailability::NeedsAuth
+                };
+                let catalog = if live_cli_execution {
+                    Vec::new()
+                } else {
+                    static_catalog(spec)
+                };
+                (
+                    avail,
+                    auth,
+                    ver,
+                    None,
+                    catalog,
+                    default_auth_methods_for_agent(spec.id),
+                    Vec::<DiscoveredAcpMode>::new(),
+                    None::<String>,
+                )
             }
-            None => (
-                AgentAvailability::MissingCli,
-                None,
-                None,
-                Some(format!("`{}` not found in PATH", spec.binary_name)),
-                Vec::new(),
-                default_auth_methods_for_agent(spec.id),
-            ),
-        };
+        }
+        None => (
+            AgentAvailability::MissingCli,
+            None,
+            None,
+            Some(format!("`{}` not found in PATH", spec.binary_name)),
+            Vec::new(),
+            default_auth_methods_for_agent(spec.id),
+            Vec::<DiscoveredAcpMode>::new(),
+            None::<String>,
+        ),
+    };
 
     let (default_model, models, reasoning_efforts) = if !model_catalog.is_empty() {
         let def = model_catalog
@@ -321,6 +338,10 @@ fn build_one_discovered_adapter(
         (None, Vec::new(), Vec::new())
     };
 
+    let live_modes_opt = (!acp_modes.is_empty()).then_some(acp_modes.as_slice());
+    let permission_schema =
+        permission_schema_for_harness(spec.id, live_modes_opt, acp_current_mode_id.as_deref());
+
     let info = AgentInfo {
         id: spec.id.to_owned(),
         display_name: spec.display_name.to_owned(),
@@ -334,7 +355,8 @@ fn build_one_discovered_adapter(
         reasoning_efforts,
         auth_methods,
         active_binding: Some(AgentBinding::NativeOfficial),
-        capabilities: spec.capabilities,
+        capabilities: spec.agent_capabilities(),
+        permission_schema,
         install_hint: Some(spec.install_hint.to_owned()),
         login_hint: Some(spec.login_hint.to_owned()),
         diagnostics,

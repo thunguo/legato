@@ -59,7 +59,9 @@ pub fn make_test_agent_info(id: &str) -> legato_protocol::AgentInfo {
             structured_diff: true,
             vision: false,
             cost_reporting: false,
+            ..Default::default()
         },
+        permission_schema: Default::default(),
         install_hint: None,
         login_hint: None,
         diagnostics: None,

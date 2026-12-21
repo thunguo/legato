@@ -66,6 +66,8 @@ pub(super) fn probe_claude_live(binary_path: &Path) -> Option<LiveProbeOutcome> 
                 models: Vec::new(),
                 auth_methods: default_auth_methods_for_agent("claude"),
                 diagnostics: Some(reason),
+                acp_modes: Vec::new(),
+                acp_current_mode_id: None,
             });
         }
         let payload = &inner["response"];
@@ -92,6 +94,8 @@ pub(super) fn probe_claude_live(binary_path: &Path) -> Option<LiveProbeOutcome> 
             models,
             auth_methods: default_auth_methods_for_agent("claude"),
             diagnostics: None,
+            acp_modes: Vec::new(),
+            acp_current_mode_id: None,
         });
     }
     None

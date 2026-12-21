@@ -600,6 +600,7 @@ else:
             }),
             attention_ctx: None,
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
 
@@ -718,6 +719,7 @@ async fn live_all_seven_real_clis_route_through_legato_gateway_without_global_mu
             }),
             attention_ctx: None,
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
 

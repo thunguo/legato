@@ -297,6 +297,7 @@ impl McpHub {
                             _ => None,
                         }),
                 };
+                let requested_tier = requested_perm.map(PermissionMode::to_risk_tier);
                 let req = crate::infra::SubRunDelegateRequest {
                     parent_run_id: active.run_id.clone(),
                     thread_id: active.thread_id.clone(),
@@ -309,6 +310,8 @@ impl McpHub {
                     parent_depth: active.subrun_depth,
                     parent_permission_mode: active.permission_mode,
                     requested_permission_mode: requested_perm,
+                    parent_risk_tier: active.risk_tier,
+                    requested_risk_tier: requested_tier,
                 };
                 bridge
                     .spawn_delegated_subrun(req)

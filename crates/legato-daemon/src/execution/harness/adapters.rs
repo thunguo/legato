@@ -52,7 +52,18 @@ impl LocalStreamingAdapter {
                     structured_diff: true,
                     vision: false,
                     cost_reporting: true,
+                    live_steer: true,
+                    mid_session_mode_switch: true,
+                    inline_approval_note: true,
+                    strict_mcp_isolation: true,
+                    mcp_list_changed: true,
+                    permission_limitation_note: None,
                 },
+                permission_schema: crate::infra::harness_permissions::permission_schema_for_harness(
+                    "legato-demo",
+                    None,
+                    None,
+                ),
                 install_hint: None,
                 login_hint: None,
                 diagnostics: None,
@@ -114,6 +125,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                     tokens_in: 32,
                     tokens_out: 48,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
 
@@ -133,6 +145,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                     tokens_in: 36,
                     tokens_out: 44,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
 
@@ -174,6 +187,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                     tokens_in: 24,
                     tokens_out: 28,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
 
@@ -191,6 +205,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                     tokens_in: 42,
                     tokens_out: 56,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
 
@@ -205,6 +220,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                     tokens_in: 24,
                     tokens_out: 28,
                     stderr_diagnostics: None,
+                    discovered_acp_modes: None,
                 });
             }
 
@@ -303,6 +319,7 @@ impl AgentAdapter for LocalStreamingAdapter {
                 tokens_in,
                 tokens_out,
                 stderr_diagnostics: None,
+                discovered_acp_modes: None,
             })
         })
     }

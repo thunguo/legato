@@ -603,6 +603,7 @@ CREATE TABLE IF NOT EXISTS sub_runs (
     prompt             TEXT NOT NULL,
     depth              INTEGER NOT NULL DEFAULT 1,
     permission_ceiling TEXT NOT NULL DEFAULT 'read_only',
+    risk_tier          TEXT,
     status             TEXT NOT NULL DEFAULT 'queued',
     output_preview     TEXT NOT NULL DEFAULT '',
     error              TEXT,
@@ -667,3 +668,16 @@ CREATE TABLE IF NOT EXISTS workflow_frozen_defs (
     created_at         INTEGER NOT NULL,
     updated_at         INTEGER NOT NULL
 );
+
+-- 36. Per-Workspace × Context (workspace | worktree) × Harness Native Permission Defaults
+CREATE TABLE IF NOT EXISTS workspace_harness_permissions (
+    workspace_id      TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    context_kind      TEXT NOT NULL DEFAULT 'workspace',
+    agent_id          TEXT NOT NULL,
+    selection_json    TEXT NOT NULL,
+    smart_risk_assist INTEGER NOT NULL DEFAULT 1,
+    updated_at        INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, context_kind, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ws_harness_perms_ws
+    ON workspace_harness_permissions(workspace_id, context_kind);

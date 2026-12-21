@@ -1,6 +1,6 @@
 use legato_protocol::{
-    PermissionMode, PlanInlineComment, SubRunDelegateMode, SubRunDelegateRecord,
-    SubRunDelegateStatus,
+    PermissionMode, PermissionRiskTier, PlanInlineComment, SubRunDelegateMode,
+    SubRunDelegateRecord, SubRunDelegateStatus,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -25,14 +25,15 @@ impl Store {
     pub fn upsert_sub_run(&self, record: &SubRunDelegateRecord) -> DbResult<()> {
         let mode_str = enum_to_str(&record.mode)?;
         let perm_str = enum_to_str(&record.permission_ceiling)?;
+        let tier_str = record.risk_tier.as_ref().map(enum_to_str).transpose()?;
         let status_str = enum_to_str(&record.status)?;
         self.with_write_tx(|conn| {
             conn.execute(
                 "INSERT INTO sub_runs (
                     id, parent_run_id, thread_id, agent_id, model, mode, prompt,
-                    depth, permission_ceiling, status, output_preview, error,
+                    depth, permission_ceiling, risk_tier, status, output_preview, error,
                     created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     output_preview = excluded.output_preview,
@@ -48,6 +49,7 @@ impl Store {
                     record.prompt,
                     i64::from(record.depth),
                     perm_str,
+                    tier_str,
                     status_str,
                     record.output_preview,
                     record.error,
@@ -63,7 +65,7 @@ impl Store {
         self.with_read(|conn| {
             conn.query_row(
                 "SELECT id, parent_run_id, thread_id, agent_id, model, mode, prompt,
-                        depth, permission_ceiling, status, output_preview, error,
+                        depth, permission_ceiling, risk_tier, status, output_preview, error,
                         created_at, updated_at
                  FROM sub_runs WHERE id = ?1",
                 params![id],
@@ -84,7 +86,7 @@ impl Store {
             if let Some(pid) = parent_run_id {
                 let mut stmt = conn.prepare(
                     "SELECT id, parent_run_id, thread_id, agent_id, model, mode, prompt,
-                            depth, permission_ceiling, status, output_preview, error,
+                            depth, permission_ceiling, risk_tier, status, output_preview, error,
                             created_at, updated_at
                      FROM sub_runs WHERE parent_run_id = ?1 ORDER BY created_at ASC",
                 )?;
@@ -94,7 +96,7 @@ impl Store {
             } else if let Some(tid) = thread_id {
                 let mut stmt = conn.prepare(
                     "SELECT id, parent_run_id, thread_id, agent_id, model, mode, prompt,
-                            depth, permission_ceiling, status, output_preview, error,
+                            depth, permission_ceiling, risk_tier, status, output_preview, error,
                             created_at, updated_at
                      FROM sub_runs WHERE thread_id = ?1 ORDER BY updated_at DESC LIMIT 50",
                 )?;
@@ -104,7 +106,7 @@ impl Store {
             } else {
                 let mut stmt = conn.prepare(
                     "SELECT id, parent_run_id, thread_id, agent_id, model, mode, prompt,
-                            depth, permission_ceiling, status, output_preview, error,
+                            depth, permission_ceiling, risk_tier, status, output_preview, error,
                             created_at, updated_at
                      FROM sub_runs ORDER BY updated_at DESC LIMIT 50",
                 )?;
@@ -292,6 +294,11 @@ impl Store {
 }
 
 fn row_to_sub_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubRunDelegateRecord> {
+    let tier_raw: Option<String> = row.get(9)?;
+    let risk_tier = match tier_raw {
+        Some(s) if !s.is_empty() => Some(str_to_enum::<PermissionRiskTier>(&s)?),
+        _ => None,
+    };
     Ok(SubRunDelegateRecord {
         id: row.get(0)?,
         parent_run_id: row.get(1)?,
@@ -302,11 +309,12 @@ fn row_to_sub_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubRunDelegateRec
         prompt: row.get(6)?,
         depth: row.get::<_, i64>(7)?.clamp(0, 255) as u8,
         permission_ceiling: str_to_enum::<PermissionMode>(&row.get::<_, String>(8)?)?,
-        status: str_to_enum::<SubRunDelegateStatus>(&row.get::<_, String>(9)?)?,
-        output_preview: row.get(10)?,
-        error: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        risk_tier,
+        status: str_to_enum::<SubRunDelegateStatus>(&row.get::<_, String>(10)?)?,
+        output_preview: row.get(11)?,
+        error: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 

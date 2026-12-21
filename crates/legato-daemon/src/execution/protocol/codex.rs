@@ -106,14 +106,59 @@ pub async fn run(
     )
     .await?;
 
-    let approval_policy = match perm_mode {
-        PermissionMode::Ask | PermissionMode::Smart => "untrusted",
-        PermissionMode::Auto | PermissionMode::ReadOnly => "never",
-    };
-    let sandbox_mode = match perm_mode {
-        PermissionMode::ReadOnly => "read-only",
-        PermissionMode::Ask | PermissionMode::Smart | PermissionMode::Auto => "workspace-write",
-    };
+    let effective_native = req
+        .native_permission
+        .as_ref()
+        .or(ctx.native_permission.as_ref());
+    let (approval_policy, sandbox_mode): (Option<String>, Option<String>) =
+        if perm_mode == PermissionMode::ReadOnly {
+            (Some("untrusted".to_owned()), Some("read-only".to_owned()))
+        } else if let Some(sel) = effective_native {
+            match sel {
+                legato_protocol::NativePermissionSelection::FollowCliDefault => (None, None),
+                legato_protocol::NativePermissionSelection::Dimensions { values } => (
+                    values.get("approval_policy").cloned(),
+                    values.get("sandbox").cloned(),
+                ),
+                legato_protocol::NativePermissionSelection::Mode { mode_id } => {
+                    match mode_id.as_str() {
+                        "read-only" | "plan" => {
+                            (Some("untrusted".to_owned()), Some("read-only".to_owned()))
+                        }
+                        "danger-full-access" | "bypass" | "yolo" => (
+                            Some("never".to_owned()),
+                            Some("danger-full-access".to_owned()),
+                        ),
+                        "auto" | "accept-edits" => (
+                            Some("never".to_owned()),
+                            Some("workspace-write".to_owned()),
+                        ),
+                        _ => (
+                            Some("on-request".to_owned()),
+                            Some("workspace-write".to_owned()),
+                        ),
+                    }
+                }
+                _ => (
+                    Some("on-request".to_owned()),
+                    Some("workspace-write".to_owned()),
+                ),
+            }
+        } else {
+            match perm_mode {
+                PermissionMode::Ask | PermissionMode::Smart => (
+                    Some("untrusted".to_owned()),
+                    Some("workspace-write".to_owned()),
+                ),
+                PermissionMode::Auto => (
+                    Some("never".to_owned()),
+                    Some("workspace-write".to_owned()),
+                ),
+                PermissionMode::ReadOnly => {
+                    (Some("never".to_owned()), Some("read-only".to_owned()))
+                }
+            }
+        };
     let cwd_str = req.cwd.display().to_string();
 
     let mut lines = BufReader::new(stdout).lines();
@@ -264,9 +309,13 @@ pub async fn run(
                     let mut params = json!({
                         "threadId": res_id,
                         "cwd": cwd_str,
-                        "approvalPolicy": approval_policy,
-                        "sandbox": sandbox_mode,
                     });
+                    if let Some(ap) = approval_policy.as_deref() {
+                        params["approvalPolicy"] = Value::String(ap.to_owned());
+                    }
+                    if let Some(sb) = sandbox_mode.as_deref() {
+                        params["sandbox"] = Value::String(sb.to_owned());
+                    }
                     if let Some(m) = prepared.resolved_model.as_deref().filter(|s| !s.is_empty()) {
                         params["model"] = Value::String(m.to_owned());
                     }
@@ -287,8 +336,8 @@ pub async fn run(
                         &mut stdin,
                         2,
                         &cwd_str,
-                        approval_policy,
-                        sandbox_mode,
+                        approval_policy.as_deref(),
+                        sandbox_mode.as_deref(),
                         prepared.resolved_model.as_deref(),
                         req.system_context.as_deref(),
                     )
@@ -301,16 +350,24 @@ pub async fn run(
                         &mut stdin,
                         3,
                         &cwd_str,
-                        approval_policy,
-                        sandbox_mode,
+                        approval_policy.as_deref(),
+                        sandbox_mode.as_deref(),
                         prepared.resolved_model.as_deref(),
                         req.system_context.as_deref(),
                     )
                     .await?;
                 } else if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
                     thread_id = Some(tid.to_owned());
-                    send_turn_start(&mut stdin, 4, tid, req, prepared.resolved_model.as_deref())
-                        .await?;
+                    send_turn_start(
+                        &mut stdin,
+                        4,
+                        tid,
+                        req,
+                        prepared.resolved_model.as_deref(),
+                        approval_policy.as_deref(),
+                        sandbox_mode.as_deref(),
+                    )
+                    .await?;
                 }
             } else if id_num == 3 {
                 if let Some(err) = msg.get("error") {
@@ -322,8 +379,16 @@ pub async fn run(
                 }
                 if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
                     thread_id = Some(tid.to_owned());
-                    send_turn_start(&mut stdin, 4, tid, req, prepared.resolved_model.as_deref())
-                        .await?;
+                    send_turn_start(
+                        &mut stdin,
+                        4,
+                        tid,
+                        req,
+                        prepared.resolved_model.as_deref(),
+                        approval_policy.as_deref(),
+                        sandbox_mode.as_deref(),
+                    )
+                    .await?;
                 }
             } else if id_num == 4 {
                 if let Some(err) = msg.get("error") {
@@ -604,6 +669,7 @@ pub async fn run(
         tokens_out: i64::try_from(tokens_out).unwrap_or(i64::MAX),
         native_session_id: thread_id,
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
+        discovered_acp_modes: None,
     })
 }
 
@@ -611,16 +677,20 @@ async fn send_thread_start(
     stdin: &mut tokio::process::ChildStdin,
     id: i64,
     cwd: &str,
-    approval_policy: &str,
-    sandbox_mode: &str,
+    approval_policy: Option<&str>,
+    sandbox_mode: Option<&str>,
     model: Option<&str>,
     system_context: Option<&str>,
 ) -> Result<(), RpcError> {
     let mut params = json!({
         "cwd": cwd,
-        "approvalPolicy": approval_policy,
-        "sandbox": sandbox_mode,
     });
+    if let Some(ap) = approval_policy {
+        params["approvalPolicy"] = Value::String(ap.to_owned());
+    }
+    if let Some(sb) = sandbox_mode {
+        params["sandbox"] = Value::String(sb.to_owned());
+    }
     if let Some(m) = model.filter(|s| !s.is_empty()) {
         params["model"] = Value::String(m.to_owned());
     }
@@ -640,11 +710,19 @@ async fn send_turn_start(
     thread_id: &str,
     req: &AdapterRunRequest,
     model: Option<&str>,
+    approval_policy: Option<&str>,
+    sandbox_mode: Option<&str>,
 ) -> Result<(), RpcError> {
     let mut params = json!({
         "threadId": thread_id,
         "input": [{ "type": "text", "text": req.prompt }],
     });
+    if let Some(ap) = approval_policy {
+        params["approvalPolicy"] = Value::String(ap.to_owned());
+    }
+    if let Some(sb) = sandbox_mode {
+        params["sandbox"] = Value::String(sb.to_owned());
+    }
     if let Some(m) = model.filter(|s| !s.is_empty()) {
         params["model"] = Value::String(m.to_owned());
     }
@@ -676,7 +754,17 @@ async fn handle_codex_server_request(
                 .unwrap_or("(command)");
             let risk_eval =
                 crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(None, command, None);
-            if crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, false) {
+            let eff_tier = if perm_mode == PermissionMode::ReadOnly {
+                legato_protocol::PermissionRiskTier::ReadOnly
+            } else {
+                ctx.permission_risk_tier
+            };
+            if crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+                eff_tier,
+                ctx.smart_risk_assist,
+                &risk_eval,
+                false,
+            ) {
                 return send_rpc(
                     stdin,
                     &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
@@ -825,7 +913,17 @@ async fn handle_codex_server_request(
                     Some(grant_root)
                 },
             );
-            if crate::infra::DefaultRiskAnalyzer::should_auto_allow(perm_mode, &risk_eval, false) {
+            let eff_tier = if perm_mode == PermissionMode::ReadOnly {
+                legato_protocol::PermissionRiskTier::ReadOnly
+            } else {
+                ctx.permission_risk_tier
+            };
+            if crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+                eff_tier,
+                ctx.smart_risk_assist,
+                &risk_eval,
+                false,
+            ) {
                 return send_rpc(
                     stdin,
                     &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),

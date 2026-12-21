@@ -1141,12 +1141,16 @@ impl RunEngine {
                 slot_label: Some(slot_label),
                 original_input: run.prompt.clone(),
                 permission_mode: PermissionMode::ReadOnly,
+                native_permission: None,
+                permission_risk_tier: legato_protocol::PermissionRiskTier::ReadOnly,
+                smart_risk_assist: false,
                 cancel_rx,
                 steer_rx: None,
                 compacting: None,
                 custom_acp_spec: self.agents.custom_acp_spec_for(agent_id),
             }),
             mcp_injection: None,
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
 

@@ -309,6 +309,25 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    // 8. Phase 1 additive `risk_tier` column on `sub_runs` for PermissionRiskTier monotonic attenuation.
+    let has_sub_runs: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sub_runs')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_sub_runs {
+        let mut stmt = conn.prepare("PRAGMA table_info(sub_runs)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "risk_tier") {
+            conn.execute("ALTER TABLE sub_runs ADD COLUMN risk_tier TEXT", [])?;
+        }
+    }
+
     Ok(())
 }
 

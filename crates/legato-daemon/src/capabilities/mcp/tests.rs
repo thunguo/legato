@@ -1963,6 +1963,7 @@ async fn mcp_hub_native_scanner_dedup_strict_mode_and_all_seven_harness_scoped_i
             binding_override: None,
             attention_ctx: None,
             mcp_injection: Some(inj),
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
         let prepared = prepare_bridge_env(
@@ -2995,6 +2996,9 @@ async fn live_all_seven_clis_mcp_hub_injection_probe() -> Result<(), Box<dyn std
             slot_label: Some(agent_id.to_owned()),
             original_input: "Call live_probe__echo".to_owned(),
             permission_mode: PermissionMode::Auto,
+            native_permission: None,
+            permission_risk_tier: legato_protocol::PermissionRiskTier::FullAccess,
+            smart_risk_assist: false,
             cancel_rx,
             steer_rx: None,
             compacting: None,
@@ -3016,6 +3020,7 @@ async fn live_all_seven_clis_mcp_hub_injection_probe() -> Result<(), Box<dyn std
             }),
             attention_ctx: None,
             mcp_injection: Some(inj.clone()),
+            native_permission: None,
             disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();

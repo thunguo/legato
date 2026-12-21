@@ -193,6 +193,8 @@ impl PatchService {
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: vec![EntityReference {
                     kind: ReferenceKind::Patch,
                     id: patch.id,

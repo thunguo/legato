@@ -190,6 +190,8 @@ impl RunService {
                         reasoning_effort: None,
                         role_tag: Some(n.label.clone()),
                         binding_override: None,
+                        native_permission: None,
+                        smart_risk_assist: None,
                     })
                 })
                 .collect()
@@ -234,6 +236,8 @@ impl RunService {
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: refs,
                 excluded_memory_ids: Vec::new(),
                 sandbox_auto_allow: None,
@@ -268,6 +272,8 @@ impl RunService {
                 workflow_yaml: None,
                 workflow_def_id: None,
                 permission_mode: None,
+                native_permission: None,
+                smart_risk_assist: None,
                 references: vec![],
                 excluded_memory_ids: Vec::new(),
                 sandbox_auto_allow: None,
@@ -1437,6 +1443,8 @@ impl RunService {
             shape: RunShape::Dag,
             isolation_mode: IsolationMode::WorktreeCow,
             permission_mode: Some(legato_protocol::PermissionMode::Ask),
+            native_permission: None,
+            smart_risk_assist: None,
             agents: Vec::new(),
             workflow_def_id: Some(wf.id.clone()),
             workflow_yaml: Some(wf.yaml_source.clone()),
