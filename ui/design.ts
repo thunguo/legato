@@ -12,7 +12,7 @@ setTranslator(key=>labels[key]??null);
 // Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
 // in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
 export const design={
-  reading:692, control:30,
+  reading:760, control:30,
   space:{inline:4,tight:6,row:8,block:12,panel:16,section:24},
   radius:{mark:2,small:4,round:999,button:9,field:8,inner:6,sheet:10,composer:18,tag:6},
   type:{caption:11,detail:12,body:13,message:15,input:16,heading:21},

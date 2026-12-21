@@ -5,6 +5,7 @@ import { type Client, folderName } from "./client";
 import { Permission } from "./options";
 import { Sheet, WhisperTip } from "./surfaces";
 import { searchText } from "./formControls";
+import { tr } from "./i18n/index.ts";
 import { fadeOut, Icon, IconButton, motion, row, center, text, muted, theme as t } from "./common";
 
 type GitMarkKind = "branch" | "open" | "merged" | "closed";
@@ -225,28 +226,36 @@ function WorktreeControl(p: { c: Client; focus: () => void }) {
     void c.loadRepoBrief();
   };
   return <View ref={v => anchor = v} style={{ flexShrink: 0 }}>
-    <WhisperTip title={isWt() ? "工作树" : "本地"} detail={isWt() ? "当前运行于隔离工作树" : "当前运行于本地目录"} disabled={open()}>
+    <WhisperTip
+      title={isWt() ? tr("工作树", "Worktree") : tr("本地", "Local")}
+      detail={
+        isWt()
+          ? tr("当前运行于隔离工作树", "Running in an isolated git worktree")
+          : tr("当前运行于本地目录", "Running in the local workspace directory")
+      }
+      disabled={open()}
+    >
       <ActionButton variant="ghost" size="sm" testID="dock-worktree"
-        accessibilityLabel={isWt() ? "工作树" : "本地"}
+        accessibilityLabel={isWt() ? tr("工作树", "Worktree") : tr("本地", "Local")}
         expanded={open()} disabled={c.repoBusy()} onPress={toggle}
         style={[actionLayout.row, { ...dockBtn(), backgroundColor: open() ? t().hover : "transparent" }]}
         hoverStyle={{ backgroundColor: t().hover }}>
         <Icon name={isWt() ? "octicon_git_branch" : "laptop"} size={13.5} color={t().muted}/>
-        <Text style={muted(12.5, 450)}>{isWt() ? "工作树" : "本地"}</Text>
+        <Text style={muted(12.5, 450)}>{isWt() ? tr("工作树", "Worktree") : tr("本地", "Local")}</Text>
         <Icon name="chevron_down" size={11} color={t().muted}/>
       </ActionButton>
     </WhisperTip>
     <If when={open()}>
       <Sheet anchor={anchor} width={236} top={!!c.sid()} close={close}>
         <View style={{ padding: 2, gap: 1 }}>
-          <Text style={menuLabel()}>工作区</Text>
+          <Text style={menuLabel()}>{tr("工作区", "Workspace")}</Text>
           <If when={trees().length > 1} else={
             <ActionButton variant="ghost" size="sm" testID="wt-local" selected={!isWt()}
               onPress={close}
               style={[actionLayout.row, { ...menuItem(), backgroundColor: !isWt() ? t().hover : "transparent" }]}
               hoverStyle={{ backgroundColor: t().hover }}>
               <Icon name="laptop" size={13.5} color={!isWt() ? t().primary : t().muted}/>
-              <Text style={{ ...text(12.5, !isWt() ? 520 : 450), flex: 1 }}>本地</Text>
+              <Text style={{ ...text(12.5, !isWt() ? 520 : 450), flex: 1 }}>{tr("本地", "Local")}</Text>
               <If when={!isWt()}><Icon name="check" size={13} color={t().primary}/></If>
             </ActionButton>
           }>

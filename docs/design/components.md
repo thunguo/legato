@@ -119,7 +119,9 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [ComposerModeRibbon](../../ui/chat.tsx#L56) | Button | Icon、WhisperTip | 路径、主界面 |
+| [ScrollEdgeFade](../../ui/chat.tsx#L78) | — | Canvas | 主界面 · 输入框上方 24px 透明渐隐柔化滚动边缘 |
+| [ShapeTransitionDivider](../../ui/chat.tsx#L92) | — | 主题排版与布局 | 主界面 · 四态跨形态切换极轻发丝线章节标尺 |
+| [ComposerModeRibbon](../../ui/chat.tsx#L108) | Button | Icon、WhisperTip | 路径、主界面 |
 | [ComposerStatus](../../ui/chat.tsx#L152) | — | Button、IconButton、QuietButton | 路径、主界面 |
 | [Composer](../../ui/chat.tsx#L220) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、WorkspaceDock、ContextButton、ComposerModeRibbon、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
 | [UserBody](../../ui/chat.tsx#L331) | — | Body | 路径 |
@@ -543,6 +545,14 @@
 |---|---|---|---|
 | [SeatChips](../../ui/seats.tsx#L7) | Button | Icon | 路径、主界面 |
 
+## [ui/sessionOverview.tsx](../../ui/sessionOverview.tsx)
+
+会话脉络侧栏：实时 ThreadLedger 目标、已拍板决议、红线与坑点、代码锚点及四态产物索引
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [SessionOverviewPanel](../../ui/sessionOverview.tsx#L36) | Button | AgentMark、Empty、Icon | 主界面 · Layer 1 线程脉络（Goal/Decisions/Pitfalls/Anchors）与讨论/对比/工作流/文件产物一键跳转 |
+
 ## [ui/settings.tsx](../../ui/settings.tsx)
 
 外观、快捷键、搜索、存储与关于
@@ -655,8 +665,8 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [DiscussionCompactCard](../../ui/discussionRoom.tsx#L63) | Badge、Button、Spinner | Icon | 主会话实时讨论缩略卡、一键权衡拍板与后续动作（实现/拆步/融合） |
-| [DiscussionRoomPanel](../../ui/discussionRoom.tsx#L325) | Badge、Button、Textarea | AgentMark、Button、Empty、Icon | 右侧 2A 讨论室（AI 居左带主持/锚点、人居右抢占）、折叠争议黑板与底部插话 |
+| [DiscussionCompactCard](../../ui/discussionRoom.tsx#L67) | Button、Spinner | AgentMark、Icon | 主会话实时讨论缩略卡、右侧展开时动态退让为紧凑锚点与一键权衡拍板 |
+| [DiscussionRoomPanel](../../ui/discussionRoom.tsx#L385) | Button、Textarea | AgentMark、Button、Empty、Icon、Canvas | 右侧 2A 讨论室（AI 居左带主持/锚点、人居右抢占）、底部滚动柔化渐变、折叠争议黑板与实时插话 |
 
 ## [ui/flowControls.tsx](../../ui/flowControls.tsx)
 
@@ -664,11 +674,12 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [LiveActivityStrip](../../ui/flowControls.tsx#L30) | Button、Spinner | Icon | 聚合折叠实时活动流与 D11 沙盒自动放行一键切换 |
-| [SilentQueueBar](../../ui/flowControls.tsx#L167) | Badge、Button | Icon、IconButton | D7 静默排队消息条与「改为立即引导」/移除 |
-| [TurnEscalationBar](../../ui/flowControls.tsx#L273) | Button | Icon | D2 回合底部升级三连（找人挑刺/另写一版/拆步执行）与 D13 三态回滚菜单 |
-| [AutoMemoryToast](../../ui/flowControls.tsx#L497) | Button | Icon、IconButton | D14 后台静默记住微提示条（1 键撤销 / 查看记忆） |
-| [IntentShapeBar](../../ui/flowControls.tsx#L583) | Badge、Button | 主题排版与布局 | D1 极轻 1 行内联形态建议条（自然语言 + 个人编排习惯记忆） |
+| [LiveActivityStrip](../../ui/flowControls.tsx#L30) | Button、Spinner | Icon | 去盒化折叠实时活动流与 D11 沙盒自动放行一键切换 |
+| [SilentQueueBar](../../ui/flowControls.tsx#L167) | Button | IconButton | D7 静默排队连体托盘行与「立即引导」/移除 |
+| [TurnEscalationBar](../../ui/flowControls.tsx#L273) | Button | Icon | D2 回合底部升级入口与 D13 三态回滚（活跃前沿常驻、历史静默悬停显露） |
+| [AutoMemoryToast](../../ui/flowControls.tsx#L497) | Button | Icon、IconButton | D14 后台静默记住微提示行（连体托盘内 1 键撤销 / 查看） |
+| [IntentShapeBar](../../ui/flowControls.tsx#L583) | Button | IconButton | D1 极轻内联形态建议行（连体托盘内自然语言 + 个人编排习惯记忆） |
+| [ComposerAttachedTray](../../ui/flowControls.tsx#L735) | — | AutoMemoryToast、IntentShapeBar、SilentQueueBar | 输入框顶部单一连体附属托盘，收敛底部多条独立横幅 |
 
 ## [ui/livingPlan.tsx](../../ui/livingPlan.tsx)
 
@@ -676,7 +687,7 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [LivingPlanCard](../../ui/livingPlan.tsx#L39) | Badge、Button | AgentMark、Icon、IconButton | D10 活计划卡：3–5 步、原地换执行者/删步、一步确认开跑与画布展开 |
+| [LivingPlanCard](../../ui/livingPlan.tsx#L72) | Button、Input | AgentMark、Icon、IconButton | D10 会话流内活计划卡：原地编辑步骤名、新增/移除步骤、换执行者、一步确认开跑与画布展开 |
 | [WorkflowCompactProgress](../../ui/livingPlan.tsx#L204) | Button、Spinner | Icon | 主会话内工作流折叠进度条与单步下钻入口 |
 | [WorkflowStepPanel](../../ui/livingPlan.tsx#L287) | Badge、Button | Empty、Icon | 右侧工作流步骤产物（NodeArtifact）下钻与一键断点续跑 |
 

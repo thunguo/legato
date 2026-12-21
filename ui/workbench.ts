@@ -15,6 +15,7 @@ export function terminalReply(body:string){
 }
 
 export function toolLabel(tab:Tab){
+  if(tab==="overview")return tr("脉络","Overview");
   if(tab==="room")return tr("讨论室","Room");
   if(tab==="flow")return tr("工作流","Workflow");
   if(tab==="files")return tr("文件","Files");
@@ -24,6 +25,7 @@ export function toolLabel(tab:Tab){
   return tr("执行记录","Logs");
 }
 export const tools: Record<Tab,{label:string;icon:string}>={
+  overview:{label:"脉络",icon:"layers"},
   room:{label:"讨论室",icon:"corner_down_right"},
   flow:{label:"工作流",icon:"workflow"},files:{label:"文件",icon:"files"},
   diff:{label:"差异",icon:"file_diff"},git:{label:"Git",icon:"git_branch"},

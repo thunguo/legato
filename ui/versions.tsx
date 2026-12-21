@@ -6,7 +6,7 @@ import {revisionPrefs} from "./workbench";
 import {type Client,type Turn,nameOf,accessName} from "./client";
 import { motion, muted, text, row, IconButton, Button, theme as t } from "./common";
 
-export function Versions(p:{c:Client;turn:Turn}){
+export function Versions(p:{c:Client;turn:Turn;revealed?:boolean}){
  const c=p.c;
  const id=()=>p.turn.turn;
  const family=computed(()=>{
@@ -52,15 +52,18 @@ export function Versions(p:{c:Client;turn:Turn}){
       setTimeout(()=>c.jumpTurn(v.session,v.turn),0);
    });
  }
- return <View style={{gap:7,marginTop:-13}}>
-   <View style={{...row,gap:2,justifyContent:"flex-end"}}>
-     <If when={family().length>1}>
-       <If when={at()>0}><IconButton id={"version-prev-"+id()} label="上一版本" icon="chevron_left" size={13} action={()=>go(-1)}/></If>
-       <Text style={muted(12,500)}>{at()+1} / {family().length}</Text>
-       <If when={at()+1<family().length}><IconButton id={"version-next-"+id()} label="下一版本" icon="chevron_right" size={13} action={()=>go(1)}/></If>
-     </If>
-     <If when={p.turn.state==="done"&&(!p.turn.round||p.turn.round.state==="done")}><IconButton id={"edit-turn-"+id()} icon="square_pen" label="编辑并创建新版本" size={13} action={start}/></If>
-   </View>
+ const showControls=()=>!!p.revealed||!!current()||family().length>1;
+ return <View style={{gap:7,marginTop:-6}}>
+   <If when={showControls()}>
+     <View style={{...row,gap:2,justifyContent:"flex-end",height:22}}>
+       <If when={family().length>1}>
+         <If when={at()>0}><IconButton id={"version-prev-"+id()} label="上一版本" icon="chevron_left" size={13} action={()=>go(-1)}/></If>
+         <Text style={muted(12,500)}>{at()+1} / {family().length}</Text>
+         <If when={at()+1<family().length}><IconButton id={"version-next-"+id()} label="下一版本" icon="chevron_right" size={13} action={()=>go(1)}/></If>
+       </If>
+       <If when={p.turn.state==="done"&&(!p.turn.round||p.turn.round.state==="done")}><IconButton id={"edit-turn-"+id()} icon="square_pen" label="编辑并创建新版本" size={13} action={start}/></If>
+     </View>
+   </If>
    <If when={current()}>{e=>
      <View style={{borderColor:t().border,borderWidth:1,borderRadius:radii.sheet,padding:12,gap:9}}>
        <Text style={text(13,600)}>编辑历史消息 · 原对话保留</Text>

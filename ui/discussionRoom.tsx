@@ -1,9 +1,10 @@
-import { Badge, Button as ActionButton, Spinner, Textarea } from "nsh-longbridge";
-import { View, Text, Scroll, signal, computed, effect } from "nsh";
+import { Button as ActionButton, Spinner, Textarea } from "nsh-longbridge";
+import { View, Text, Scroll, Canvas, signal, computed, effect } from "nsh";
+import { TextView } from "nsh/base";
 import type { DiscussionRoom, RoomMessage } from "./generated/protocol.ts";
-import { actionLayout, design, markdownOptions, markdownStyles, radii } from "./design";
+import { actionLayout, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
-import { Button, Empty, Icon, IconButton, muted, row, text, theme as t } from "./common";
+import { Button, Empty, Icon, muted, row, text, theme as t } from "./common";
 import { formField } from "./formControls";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
@@ -20,6 +21,15 @@ import {
   v2ThreadUuidForSession,
   v2WorkflowPlanFromPrompt,
 } from "./v2Bridge";
+
+function alphaHex(hex: string, a: number): string {
+  return (
+    hex.slice(0, 7) +
+    Math.round(Math.max(0, Math.min(1, a)) * 255)
+      .toString(16)
+      .padStart(2, "0")
+  );
+}
 
 function statusLabel(status: DiscussionRoom["status"]): string {
   if (status === "running") return tr("讨论进行中", "Discussing");
@@ -41,7 +51,7 @@ function reactionTag(kind: RoomMessage["reaction_kind"]): string {
     case "converge":
       return tr("收束", "Converge");
     case "human_preempt":
-      return tr("你的插话", "Your Input");
+      return tr("插话", "Interjection");
     default:
       return tr("无异议", "Pass");
   }
@@ -59,8 +69,9 @@ function openCodeAnchor(c: Client, rawRef: string): void {
 }
 
 /**
- * Compact Discuss Room summary card embedded directly in the main chat timeline (D3).
- * Clicking "展开讨论室" opens the full 2A room in the right-hand work panel (`panel.tsx`).
+ * Editorial Discuss Turn embedded directly in the main chat timeline (D3).
+ * Uses the unified four-shape Turn Header and calm borderless rhythm; highlights subtly
+ * when this room is currently open in the right-hand inspector.
  */
 export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
   const { c } = p;
@@ -82,12 +93,16 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
       .then(() => c.flowRevision.update((n) => n + 1))
       .catch(() => {});
   });
+
   const packet = computed(() => room().decision_packet ?? null);
   const openTradeoffs = computed(() =>
     (packet()?.open_tradeoffs ?? []).filter((trItem) => !trItem.chosen_option_id),
   );
   const effectiveMessages = computed(() =>
     messages().filter((m) => m.reaction_kind !== "pass_badge"),
+  );
+  const isFocusedInPanel = computed(
+    () => c.visiblePanel() && c.tab() === "room" && c.activeRoomId() === room().id,
   );
 
   async function pickTradeoff(tradeoffId: string, optionId: string) {
@@ -175,44 +190,50 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
     }
   }
 
+  const statusColor = () =>
+    room().status === "awaiting_decision"
+      ? t().warning
+      : room().status === "running"
+        ? t().primary
+        : t().success;
+
   return (
-    <View
-      testID={"discuss-card-" + room().id}
-      style={{
-        gap: 10,
-        paddingHorizontal: 14,
-        paddingVertical: 12,
-        borderRadius: radii.sheet,
-        borderWidth: 1,
-        borderColor:
-          room().status === "running" || room().status === "awaiting_decision"
-            ? t().primary + "44"
-            : t().line,
-        backgroundColor: t().fill,
-      }}
-    >
-      <View style={{ ...row, gap: 8, flexWrap: "wrap" }}>
-        <If
-          when={room().status === "running"}
-          else={
-            <Icon
-              name={room().status === "awaiting_decision" ? "circle_help" : "check"}
-              size={14}
-              color={room().status === "awaiting_decision" ? t().warning : t().success}
-            />
-          }
-        >
-          <Spinner size="sm" />
-        </If>
-        <Text style={{ ...text(13, 600), flex: 1, minWidth: 120, numberOfLines: 1 }}>
-          {statusLabel(room().status)} ·{" "}
+    <View testID={"discuss-card-" + room().id} style={{ gap: 10 }}>
+      {/* Unified Four-Shape Turn Header */}
+      <View style={{ ...row, gap: 8, alignItems: "center" }}>
+        <View style={{ ...row, gap: 3 }}>
+          <Each of={room().participants.slice(0, 3)} key={(id) => id}>
+            {(aid) => <AgentMark id={aid()} size={16} />}
+          </Each>
+        </View>
+        <Text style={text(13, 600)}>{tr("多模型讨论", "Discussion")}</Text>
+        <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>
           {room()
             .participants.map((id) => nameOf(id))
-            .join(" / ")}
-        </Text>
-        <Badge variant="outline">
+            .join(" · ")}
+          {" · "}
           {tr(`${effectiveMessages().length} 条发言`, `${effectiveMessages().length} msgs`)}
-        </Badge>
+        </Text>
+        <View style={{ ...row, gap: 5, alignItems: "center" }}>
+          <If
+            when={room().status === "running"}
+            else={
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: radii.round,
+                  backgroundColor: statusColor(),
+                }}
+              />
+            }
+          >
+            <Spinner size="sm" />
+          </If>
+          <Text style={text(12, 500, room().status === "awaiting_decision" ? t().warning : t().muted)}>
+            {statusLabel(room().status)}
+          </Text>
+        </View>
         <ActionButton
           variant="ghost"
           size="xs"
@@ -220,128 +241,180 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
           onPress={() => c.openDiscussionRoom(room().id)}
           style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
         >
-          <Text style={text(12, 550, t().primary)}>
-            {tr("展开讨论室", "Open Room")}
+          <Text style={text(12, 540, t().primary)}>
+            {isFocusedInPanel()
+              ? tr("右侧查看中", "Viewing")
+              : tr("展开讨论室", "Open Room")}
           </Text>
-          <Icon name="external_link" size={12} color={t().primary} />
+          <Icon name="external_link" size={11.5} color={t().primary} />
         </ActionButton>
       </View>
 
-      <If when={packet()?.summary_md}>
-        <Text style={{ ...text(13, 430, t().copy), lineHeight: 20, numberOfLines: 3 }}>
-          {packet()?.summary_md}
-        </Text>
-      </If>
+      {/* Calm Editorial Summary & Focused Decision Surface (Yields to right-pane room when open) */}
+      <View
+        style={{
+          gap: isFocusedInPanel() ? 6 : 10,
+          paddingHorizontal: 14,
+          paddingVertical: isFocusedInPanel() ? 10 : 12,
+          borderRadius: radii.sheet,
+          borderWidth: 1,
+          borderColor: isFocusedInPanel() ? t().primary + "55" : t().line,
+          backgroundColor: isFocusedInPanel() ? t().faint : t().raised,
+        }}
+      >
+        <If when={packet()?.summary_md}>
+          <Text
+            style={{
+              ...text(13.5, 420, t().copy),
+              lineHeight: 21,
+              numberOfLines: isFocusedInPanel() ? 2 : undefined,
+            }}
+          >
+            {packet()?.summary_md}
+          </Text>
+        </If>
 
-      <If when={(packet()?.evidence_anchors?.length ?? 0) > 0}>
-        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-          <Each of={(packet()?.evidence_anchors ?? []).slice(0, 4)} key={(a) => a}>
-            {(anchor) => (
-              <ActionButton
-                variant="outline"
-                size="xs"
-                onPress={() => openCodeAnchor(c, anchor())}
-              >
-                <Text style={{ fontFamily: "Menlo", fontSize: 11 }}>{anchor()}</Text>
-              </ActionButton>
-            )}
-          </Each>
-        </View>
-      </If>
+        <If when={isFocusedInPanel()}>
+          <View style={{ ...row, gap: 6, alignItems: "center" }}>
+            <Icon name="corner_down_right" size={12} color={t().primary} />
+            <Text style={text(12, 500, t().primary)}>
+              {openTradeoffs().length > 0
+                ? tr(
+                    "正在右侧讨论室展开 · 可在右侧插话或直接拍板",
+                    "Open in right room · interject or decide on the right",
+                  )
+                : tr(
+                    "正在右侧讨论室查看完整发言与证据锚点",
+                    "Viewing full debate transcript & code anchors on the right",
+                  )}
+            </Text>
+          </View>
+        </If>
 
-      <If when={openTradeoffs().length > 0}>
-        <View
-          style={{
-            gap: 8,
-            paddingTop: 8,
-            borderTopWidth: 1,
-            borderColor: t().line,
-          }}
-        >
-          <Each of={openTradeoffs()} key={(item) => item.id}>
-            {(tradeoff) => (
-              <View style={{ gap: 6 }}>
-                <Text style={text(12.5, 560, t().ink)}>
-                  {tr("待拍板权衡：", "Decision needed: ")}
-                  {tradeoff().question}
-                </Text>
-                <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-                  <Each of={tradeoff().options} key={(o) => o.id}>
-                    {(opt) => (
-                      <ActionButton
-                        variant="outline"
-                        size="sm"
-                        disabled={busy()}
-                        testID={"tradeoff-" + tradeoff().id + "-" + opt().id}
-                        onPress={() => void pickTradeoff(tradeoff().id, opt().id)}
-                      >
-                        {opt().label}
-                      </ActionButton>
-                    )}
-                  </Each>
+        <If when={!isFocusedInPanel() && (packet()?.evidence_anchors?.length ?? 0) > 0}>
+          <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+            <Each of={(packet()?.evidence_anchors ?? []).slice(0, 4)} key={(a) => a}>
+              {(anchor) => (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  onPress={() => openCodeAnchor(c, anchor())}
+                  style={[
+                    actionLayout.row,
+                    {
+                      ...row,
+                      gap: 4,
+                      paddingHorizontal: 7,
+                      paddingVertical: 2,
+                      borderRadius: radii.tag,
+                      backgroundColor: t().fill,
+                    },
+                  ]}
+                >
+                  <Icon name="files" size={11} color={t().muted} />
+                  <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().copy }}>
+                    {anchor()}
+                  </Text>
+                </ActionButton>
+              )}
+            </Each>
+          </View>
+        </If>
+
+        <If when={!isFocusedInPanel() && openTradeoffs().length > 0}>
+          <View
+            style={{
+              gap: 8,
+              paddingTop: 10,
+              borderTopWidth: 1,
+              borderColor: t().line,
+            }}
+          >
+            <Each of={openTradeoffs()} key={(item) => item.id}>
+              {(tradeoff) => (
+                <View style={{ gap: 8 }}>
+                  <Text style={text(12.5, 560, t().ink)}>
+                    {tradeoff().question}
+                  </Text>
+                  <View style={{ ...row, gap: 8, flexWrap: "wrap" }}>
+                    <Each of={tradeoff().options} key={(o) => o.id}>
+                      {(opt) => (
+                        <ActionButton
+                          variant="outline"
+                          size="sm"
+                          disabled={busy()}
+                          testID={"tradeoff-" + tradeoff().id + "-" + opt().id}
+                          onPress={() => void pickTradeoff(tradeoff().id, opt().id)}
+                        >
+                          {opt().label}
+                        </ActionButton>
+                      )}
+                    </Each>
+                  </View>
                 </View>
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
+              )}
+            </Each>
+          </View>
+        </If>
 
-      <If when={room().status === "settled" && openTradeoffs().length === 0}>
-        <View
-          style={{
-            ...row,
-            gap: 8,
-            flexWrap: "wrap",
-            paddingTop: 6,
-            borderTopWidth: 1,
-            borderColor: t().line,
-          }}
-        >
-          <If when={room().parked_compare_run_id}>
+        <If when={!isFocusedInPanel() && room().status === "settled" && openTradeoffs().length === 0}>
+          <View
+            style={{
+              ...row,
+              gap: 8,
+              flexWrap: "wrap",
+              paddingTop: 8,
+              borderTopWidth: 1,
+              borderColor: t().line,
+            }}
+          >
+            <If when={room().parked_compare_run_id}>
+              <ActionButton
+                variant="default"
+                size="sm"
+                disabled={busy()}
+                testID={"room-fuse-parked-" + room().id}
+                onPress={() => void fuseParkedCompare()}
+              >
+                {tr("按结论融合原对比方案", "Fuse Parked Candidates")}
+              </ActionButton>
+            </If>
             <ActionButton
-              variant="default"
+              variant={room().parked_compare_run_id ? "outline" : "default"}
               size="sm"
               disabled={busy()}
-              testID={"room-fuse-parked-" + room().id}
-              onPress={() => void fuseParkedCompare()}
+              testID={"room-implement-" + room().id}
+              onPress={() => void implementConclusion()}
             >
-              {tr("按结论融合原对比方案", "Fuse Parked Candidates")}
+              {tr("按此结论实现", "Implement Conclusion")}
             </ActionButton>
-          </If>
-          <ActionButton
-            variant={room().parked_compare_run_id ? "outline" : "default"}
-            size="sm"
-            disabled={busy()}
-            testID={"room-implement-" + room().id}
-            onPress={() => void implementConclusion()}
-          >
-            {tr("按此结论实现", "Implement Conclusion")}
-          </ActionButton>
-          <ActionButton
-            variant="ghost"
-            size="sm"
-            disabled={busy()}
-            testID={"room-plan-" + room().id}
-            onPress={() => void planFromConclusion()}
-          >
-            {tr("拆步执行", "Break into Workflow")}
-          </ActionButton>
-        </View>
-      </If>
+            <ActionButton
+              variant="ghost"
+              size="sm"
+              disabled={busy()}
+              testID={"room-plan-" + room().id}
+              onPress={() => void planFromConclusion()}
+            >
+              {tr("拆步执行", "Break into Workflow")}
+            </ActionButton>
+          </View>
+        </If>
+      </View>
     </View>
   );
 }
 
 /**
- * Full 2A Discussion Room inside the right-hand work panel (`ui/panel.tsx` `room` tab, D3 + D4).
- * - All AI members (host + participants) on the LEFT with avatar, role badge, and clickable `file:line` anchors.
- * - Human interjections ALWAYS on the RIGHT with highest preempt priority.
+ * De-boxed 2A Discussion Room inside the right-hand inspector (`ui/panel.tsx` `room` tab, D3 + D4).
+ * - All AI turns flow as borderless editorial entries on the left (typographic metadata, zero card-in-card).
+ * - Human interjections stand out cleanly on the right with a gentle tinted bubble and highest priority.
+ * - Claims Board collapses to a 1-line summary by default so the debate gets maximum vertical room.
  */
 export function DiscussionRoomPanel(p: { c: Client }) {
   const { c } = p;
   const note = signal("");
   const sending = signal(false);
-  const showBoard = signal(true);
+  const showBoard = signal(false);
   const showInvite = signal(false);
 
   const roomId = computed(() => c.activeRoomId());
@@ -451,6 +524,10 @@ export function DiscussionRoomPanel(p: { c: Client }) {
     >
       {(activeRoom) => {
         const claims = () => activeRoom().claims_board?.entries ?? [];
+        const consensusCount = () =>
+          claims().filter((cl) => cl.status === "consensus").length;
+        const disputeCount = () =>
+          claims().filter((cl) => cl.status !== "consensus").length;
         const openTradeoffs = () =>
           (activeRoom().decision_packet?.open_tradeoffs ?? []).filter(
             (item) => !item.chosen_option_id,
@@ -464,69 +541,73 @@ export function DiscussionRoomPanel(p: { c: Client }) {
 
         return (
           <View testID="discussion-room-panel" style={{ flex: 1, minHeight: 0 }}>
-            {/* Top Member & Control Strip */}
+            {/* Calm Flat Header (Zero pill-in-pill clutter) */}
             <View
               style={{
-                paddingHorizontal: 14,
-                paddingVertical: 10,
-                gap: 8,
+                paddingHorizontal: 16,
+                paddingVertical: 11,
+                gap: 7,
                 borderBottomWidth: 1,
                 borderColor: t().line,
               }}
             >
-              <View style={{ ...row, gap: 8, flexWrap: "wrap" }}>
-                <Text style={{ ...text(13, 600), flex: 1, numberOfLines: 1 }}>
+              <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                <Text style={{ ...text(13.5, 600), flex: 1, numberOfLines: 1 }}>
                   {activeRoom().topic}
                 </Text>
-                <Badge
-                  variant={
-                    activeRoom().status === "running"
-                      ? "default"
-                      : activeRoom().status === "awaiting_decision"
-                        ? "outline"
-                        : "secondary"
-                  }
-                >
-                  {statusLabel(activeRoom().status)}
-                </Badge>
+                <View style={{ ...row, gap: 5, alignItems: "center" }}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: radii.round,
+                      backgroundColor:
+                        activeRoom().status === "awaiting_decision"
+                          ? t().warning
+                          : activeRoom().status === "running"
+                            ? t().primary
+                            : t().success,
+                    }}
+                  />
+                  <Text
+                    style={text(
+                      11.5,
+                      520,
+                      activeRoom().status === "awaiting_decision" ? t().warning : t().muted,
+                    )}
+                  >
+                    {statusLabel(activeRoom().status)}
+                  </Text>
+                </View>
               </View>
 
-              <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+              <View style={{ ...row, gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                 <Each of={activeRoom().participants} key={(id) => id}>
                   {(aid) => (
-                    <View
-                      style={{
-                        ...row,
-                        gap: 5,
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: radii.round,
-                        backgroundColor: t().fill,
-                        borderWidth: 1,
-                        borderColor:
-                          aid() === activeRoom().moderator_agent_id ? t().primary + "55" : t().line,
-                      }}
-                    >
+                    <View style={{ ...row, gap: 5, alignItems: "center" }}>
                       <AgentMark id={aid()} size={13} />
-                      <Text style={text(11.5, 520)}>{nameOf(aid())}</Text>
-                      <If when={aid() === activeRoom().moderator_agent_id}>
-                        <Text style={text(10.5, 540, t().primary)}>
-                          {tr("主持", "Host")}
-                        </Text>
-                      </If>
+                      <Text style={text(12, 500, t().copy)}>
+                        {nameOf(aid())}
+                        {aid() === activeRoom().moderator_agent_id
+                          ? tr("（主持）", " (Host)")
+                          : ""}
+                      </Text>
                     </View>
                   )}
                 </Each>
                 <View style={{ flex: 1 }} />
                 <If when={activeRoom().status === "running"}>
                   <ActionButton
-                    variant="outline"
+                    variant="ghost"
                     size="xs"
                     testID="room-converge"
                     disabled={sending()}
                     onPress={() => void converge()}
+                    style={[actionLayout.row, { paddingHorizontal: 6 }]}
                   >
-                    {tr("立即收束", "Converge Now")}
+                    <Text style={text(12, 520, t().primary)}>
+                      {tr("立即收束", "Converge")}
+                    </Text>
                   </ActionButton>
                 </If>
                 <If when={activeRoom().status !== "running"}>
@@ -536,8 +617,9 @@ export function DiscussionRoomPanel(p: { c: Client }) {
                     testID="room-extend"
                     disabled={sending()}
                     onPress={() => void converge(3)}
+                    style={[actionLayout.row, { paddingHorizontal: 6 }]}
                   >
-                    {tr("再辩 3 轮", "+3 Rounds")}
+                    <Text style={muted(12, 500)}>{tr("再辩 3 轮", "+3 Rounds")}</Text>
                   </ActionButton>
                 </If>
                 <If when={invitable().length > 0}>
@@ -546,14 +628,15 @@ export function DiscussionRoomPanel(p: { c: Client }) {
                     size="xs"
                     testID="room-invite-toggle"
                     onPress={() => showInvite.update((v) => !v)}
+                    style={[actionLayout.row, { paddingHorizontal: 6 }]}
                   >
-                    {tr("+ 拉入", "+ Invite")}
+                    <Text style={muted(12, 500)}>{tr("+ 拉入", "+ Invite")}</Text>
                   </ActionButton>
                 </If>
               </View>
 
               <If when={showInvite()}>
-                <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+                <View style={{ ...row, gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
                   <Each of={invitable()} key={(a) => a}>
                     {(aid) => (
                       <Button
@@ -567,15 +650,15 @@ export function DiscussionRoomPanel(p: { c: Client }) {
               </If>
             </View>
 
-            {/* Collapsible Claims Board */}
+            {/* Collapsed-by-default 1-Line Claims Board */}
             <If when={claims().length > 0}>
               <View
                 style={{
                   borderBottomWidth: 1,
                   borderColor: t().line,
                   backgroundColor: t().fill,
-                  paddingHorizontal: 14,
-                  paddingVertical: 8,
+                  paddingHorizontal: 16,
+                  paddingVertical: 7,
                   gap: 6,
                 }}
               >
@@ -586,36 +669,38 @@ export function DiscussionRoomPanel(p: { c: Client }) {
                   onPress={() => showBoard.update((v) => !v)}
                   style={[actionLayout.row, { ...row, gap: 6, paddingHorizontal: 0 }]}
                 >
-                  <Icon name="layers" size={13} color={t().primary} />
-                  <Text style={{ ...text(12, 560), flex: 1 }}>
+                  <Icon name="layers" size={12.5} color={t().muted} />
+                  <Text style={text(12, 540, t().copy)}>
+                    {tr("争议黑板", "Claims Board")}
+                  </Text>
+                  <Text style={{ ...muted(11.5), flex: 1 }}>
                     {tr(
-                      `争议黑板（${claims().length} 项）`,
-                      `Claims Board (${claims().length})`,
+                      `${consensusCount()} 项共识 · ${disputeCount()} 项争议`,
+                      `${consensusCount()} consensus · ${disputeCount()} open`,
                     )}
                   </Text>
-                  <Icon name={showBoard() ? "chevron_down" : "chevron_right"} size={12} />
+                  <Icon name={showBoard() ? "chevron_down" : "chevron_right"} size={12} color={t().muted} />
                 </ActionButton>
                 <If when={showBoard()}>
-                  <View style={{ gap: 5 }}>
+                  <View style={{ gap: 6, paddingTop: 2 }}>
                     <Each of={claims()} key={(cl) => cl.id}>
                       {(cl) => (
-                        <View style={{ ...row, gap: 6, alignItems: "flex-start" }}>
-                          <Badge
-                            variant={
-                              cl().status === "consensus"
-                                ? "secondary"
-                                : cl().status === "refuted"
-                                  ? "destructive"
-                                  : "outline"
-                            }
-                          >
-                            {cl().status === "consensus"
-                              ? tr("共识", "Consensus")
-                              : cl().status === "refuted"
-                                ? tr("已证伪", "Refuted")
-                                : tr("争议", "Dispute")}
-                          </Badge>
-                          <Text style={{ ...text(12, 440, t().copy), flex: 1, lineHeight: 17 }}>
+                        <View style={{ ...row, gap: 8, alignItems: "flex-start" }}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              marginTop: 6,
+                              borderRadius: radii.round,
+                              backgroundColor:
+                                cl().status === "consensus"
+                                  ? t().success
+                                  : cl().status === "refuted"
+                                    ? t().danger
+                                    : t().warning,
+                            }}
+                          />
+                          <Text style={{ ...text(12, 440, t().copy), flex: 1, lineHeight: 18 }}>
                             {cl().text}
                           </Text>
                         </View>
@@ -626,15 +711,18 @@ export function DiscussionRoomPanel(p: { c: Client }) {
               </View>
             </If>
 
-            {/* 2A Room Transcript: All AI LEFT, Human ALWAYS RIGHT (D4) */}
+            {/* 2A Transcript: Flat Borderless AI Stream LEFT · Warm Tinted Human Bubble RIGHT + Soft Bottom Fade */}
+            <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
             <Scroll
               style={{ flex: 1, minHeight: 0 }}
-              contentStyle={{ paddingHorizontal: 14, paddingVertical: 14, gap: 12 }}
+              contentStyle={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 32, gap: 12 }}
             >
               <Each of={messages()} key={(m) => m.id}>
                 {(msg) => {
                   const isHuman = () => msg().sender_kind === "human";
                   const isPass = () => msg().reaction_kind === "pass_badge";
+                  const isHost = () =>
+                    !isHuman() && msg().agent_id === activeRoom().moderator_agent_id;
                   return (
                     <If
                       when={!isPass()}
@@ -655,127 +743,184 @@ export function DiscussionRoomPanel(p: { c: Client }) {
                         </View>
                       }
                     >
-                      <View
-                        testID={"room-msg-" + msg().seq}
-                        style={{
-                          alignSelf: isHuman() ? "flex-end" : "flex-start",
-                          maxWidth: isHuman() ? "84%" : "94%",
-                          gap: 6,
-                          paddingHorizontal: 12,
-                          paddingVertical: 10,
-                          borderRadius: radii.sheet,
-                          borderWidth: 1,
-                          borderColor: isHuman() ? t().primary + "44" : t().line,
-                          backgroundColor: isHuman() ? t().faint : t().raised,
-                        }}
-                      >
-                        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-                          <If when={!isHuman() && msg().agent_id}>
-                            <AgentMark id={msg().agent_id!} size={14} />
-                          </If>
-                          <Text style={text(12, 600)}>
-                            {isHuman()
-                              ? tr("你", "You")
-                              : msg().agent_id
-                                ? nameOf(msg().agent_id!)
-                                : tr("系统", "System")}
-                          </Text>
-                          <If
-                            when={
-                              !isHuman() &&
-                              msg().agent_id === activeRoom().moderator_agent_id
-                            }
+                      <If
+                        when={isHuman()}
+                        else={
+                          <View
+                            testID={"room-msg-" + msg().seq}
+                            style={{
+                              alignSelf: "stretch",
+                              gap: 4,
+                              paddingBottom: 10,
+                              borderBottomWidth: 1,
+                              borderColor: t().line,
+                            }}
                           >
-                            <Badge variant="secondary">{tr("主持", "Host")}</Badge>
-                          </If>
-                          <Badge variant="outline">{reactionTag(msg().reaction_kind)}</Badge>
-                        </View>
+                            <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                              <If when={msg().agent_id}>
+                                <AgentMark id={msg().agent_id!} size={15} />
+                              </If>
+                              <Text style={text(12.5, 600)}>
+                                {msg().agent_id
+                                  ? nameOf(msg().agent_id!)
+                                  : tr("系统", "System")}
+                              </Text>
+                              <Text style={muted(11.5)}>
+                                {[
+                                  isHost() ? tr("主持", "Host") : "",
+                                  reactionTag(msg().reaction_kind),
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </Text>
+                            </View>
 
-                        <Text style={{ ...text(13, 420, t().ink), lineHeight: 20 }}>
-                          {msg().content_md}
-                        </Text>
+                            <View style={{ paddingLeft: 21 }}>
+                              <TextView
+                                markdown={msg().content_md}
+                                selectable
+                                links="report"
+                                options={markdownOptions()}
+                                styles={markdownStyles(true)}
+                              />
+                            </View>
 
-                        <If when={msg().evidence_refs.length > 0}>
-                          <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-                            <Each of={msg().evidence_refs} key={(r) => r}>
-                              {(refStr) => (
-                                <ActionButton
-                                  variant="ghost"
-                                  size="xs"
-                                  onPress={() => openCodeAnchor(c, refStr())}
-                                  style={[
-                                    actionLayout.row,
-                                    {
-                                      paddingHorizontal: 7,
-                                      paddingVertical: 2,
-                                      gap: 4,
-                                      borderRadius: radii.tag,
-                                      backgroundColor: t().fill,
-                                      borderWidth: 1,
-                                      borderColor: t().line,
-                                    },
-                                  ]}
-                                >
-                                  <Icon name="files" size={11} color={t().primary} />
-                                  <Text
-                                    style={{
-                                      fontFamily: "Menlo",
-                                      fontSize: 11,
-                                      color: t().primary,
-                                    }}
-                                  >
-                                    {refStr()}
-                                  </Text>
-                                </ActionButton>
-                              )}
-                            </Each>
+                            <If when={msg().evidence_refs.length > 0}>
+                              <View style={{ ...row, gap: 6, flexWrap: "wrap", paddingLeft: 21, paddingTop: 2 }}>
+                                <Each of={msg().evidence_refs} key={(r) => r}>
+                                  {(refStr) => (
+                                    <ActionButton
+                                      variant="ghost"
+                                      size="xs"
+                                      onPress={() => openCodeAnchor(c, refStr())}
+                                      style={[
+                                        actionLayout.row,
+                                        {
+                                          ...row,
+                                          gap: 4,
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 1,
+                                          borderRadius: radii.tag,
+                                          backgroundColor: t().fill,
+                                        },
+                                      ]}
+                                    >
+                                      <Icon name="files" size={11} color={t().primary} />
+                                      <Text
+                                        style={{
+                                          fontFamily: "Menlo",
+                                          fontSize: 11,
+                                          color: t().primary,
+                                        }}
+                                      >
+                                        {refStr()}
+                                      </Text>
+                                    </ActionButton>
+                                  )}
+                                </Each>
+                              </View>
+                            </If>
                           </View>
-                        </If>
-                      </View>
+                        }
+                      >
+                        <View
+                          testID={"room-msg-" + msg().seq}
+                          style={{
+                            alignSelf: "flex-end",
+                            maxWidth: "84%",
+                            gap: 4,
+                            paddingHorizontal: 13,
+                            paddingVertical: 9,
+                            borderRadius: radii.composer,
+                            backgroundColor: t().faint,
+                          }}
+                        >
+                          <Text style={{ ...text(11, 560, t().primary), textAlign: "right" }}>
+                            {tr("你的插话", "Your Input")}
+                          </Text>
+                          <Text style={{ ...text(13, 440, t().ink), lineHeight: 20 }}>
+                            {msg().content_md}
+                          </Text>
+                        </View>
+                      </If>
                     </If>
                   );
                 }}
               </Each>
-
-              {/* Inline 1-Click Trade-off Decision inside Room */}
-              <If when={openTradeoffs().length > 0}>
-                <View
-                  style={{
-                    gap: 8,
-                    padding: 12,
-                    borderRadius: radii.sheet,
-                    borderWidth: 1,
-                    borderColor: t().warning + "55",
-                    backgroundColor: t().fill,
-                  }}
-                >
-                  <Text style={text(12.5, 600, t().ink)}>
-                    {tr("请拍板以下分歧项", "Resolve open trade-offs")}
-                  </Text>
-                  <Each of={openTradeoffs()} key={(trItem) => trItem.id}>
-                    {(trItem) => (
-                      <View style={{ gap: 6 }}>
-                        <Text style={text(12.5, 480, t().copy)}>{trItem().question}</Text>
-                        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-                          <Each of={trItem().options} key={(o) => o.id}>
-                            {(opt) => (
-                              <ActionButton
-                                variant="default"
-                                size="sm"
-                                disabled={sending()}
-                                onPress={() => void decideTradeoff(trItem().id, opt().id)}
-                              >
-                                {opt().label}
-                              </ActionButton>
-                            )}
-                          </Each>
-                        </View>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </If>
             </Scroll>
+            <Canvas
+              style={{
+                position: "absolute",
+                bottom: 0,
+                left: 0,
+                right: 0,
+                height: 24,
+                pointerEvents: "none",
+              }}
+              draw={(g, { width: w, height: ch }) => {
+                if (w <= 0 || ch <= 0) return;
+                const base = t().paper.slice(0, 7);
+                const grad = g.createLinearGradient(0, 0, 0, ch);
+                grad.addColorStop(0, alphaHex(base, 0));
+                grad.addColorStop(0.55, alphaHex(base, 0.72));
+                grad.addColorStop(1, alphaHex(base, 1));
+                g.fillStyle = grad;
+                g.fillRect(0, 0, w, ch);
+              }}
+            />
+            </View>
+
+            {/* Sticky Actionable Trade-off Strip docked right above interjection input */}
+            <If when={openTradeoffs().length > 0}>
+              <View
+                style={{
+                  gap: 7,
+                  paddingHorizontal: 14,
+                  paddingVertical: 10,
+                  borderTopWidth: 1,
+                  borderColor: t().line,
+                  backgroundColor: t().faint,
+                }}
+              >
+                <View style={{ ...row, gap: 6, alignItems: "center" }}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: radii.round,
+                      backgroundColor: t().warning,
+                    }}
+                  />
+                  <Text style={text(12, 600, t().ink)}>
+                    {tr("待拍板权衡", "Open trade-off")}
+                  </Text>
+                </View>
+                <Each of={openTradeoffs()} key={(trItem) => trItem.id}>
+                  {(trItem) => (
+                    <View style={{ gap: 7 }}>
+                      <Text style={{ ...text(12.5, 440, t().copy), lineHeight: 18 }}>
+                        {trItem().question}
+                      </Text>
+                      <View style={{ ...row, gap: 8, flexWrap: "wrap" }}>
+                        <Each of={trItem().options} key={(o) => o.id}>
+                          {(opt) => (
+                            <ActionButton
+                              variant="outline"
+                              size="sm"
+                              testID={"tradeoff-" + trItem().id + "-" + opt().id}
+                              disabled={sending()}
+                              onPress={() => void decideTradeoff(trItem().id, opt().id)}
+                            >
+                              {opt().label}
+                            </ActionButton>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
 
             {/* Bottom Dedicated Room Interjection Composer (Preempt <500ms) */}
             <View
@@ -798,13 +943,13 @@ export function DiscussionRoomPanel(p: { c: Client }) {
                   "输入新约束、裁决或追问（立即抢占发言权）…",
                   "Add a constraint, tie-breaker, or question (preempts immediately)…",
                 )}
-                style={formField(54, true)}
+                style={formField(48, true)}
               />
               <View style={{ ...row, justifyContent: "space-between", gap: 8 }}>
                 <Text style={muted(11.5)}>
                   {tr(
-                    "AI 观点居左 · 你的插话居右并拥有最高优先级",
-                    "AI left · Your interjection right with top priority",
+                    "你的插话居右并拥有最高优先级",
+                    "Your interjection appears right with top priority",
                   )}
                 </Text>
                 <ActionButton

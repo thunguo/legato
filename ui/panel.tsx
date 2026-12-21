@@ -10,6 +10,7 @@ import {FlowPanel} from "./workflow";
 import {DiscussionRoomPanel} from "./discussionRoom";
 import {CompareDetailPanel} from "./compareView";
 import {WorkflowStepPanel} from "./livingPlan";
+import {SessionOverviewPanel} from "./sessionOverview";
 import {Inspector} from "./memory";
 import {toolLabel,tools} from "./workbench";
 import {tr} from "./i18n/index.ts";
@@ -113,23 +114,20 @@ function Contents(props:Props){
       </ActionButton>
       <If when={menu.open()}><NavigationMenu trigger={menu} items={toolsMenu()} width={224}/></If>
       <View style={{flex:1}}/>
+      <If when={c.tab()==="flow"&&!!c.activeWorkflowRunId()}>
+        <ActionButton variant="ghost" size="xs" testID="wf-switch-canvas" onPress={()=>c.activeWorkflowRunId.set("")}
+          style={[actionLayout.row,{paddingHorizontal:8}]}>
+          <Text style={muted(12,500)}>{tr("切换画布","Canvas")}</Text>
+        </ActionButton>
+      </If>
       <If when={!c.floating()}><IconButton id="expand-panel" icon={c.maximized()?"shrink":"expand"} label={c.maximized()?tr("还原工作面板","Restore Panel"):tr("放大工作面板","Maximize Panel")} action={()=>c.maximized.update(v=>!v)}/></If>
       <IconButton id="close-panel" icon="x" label={tr("收起工作面板","Close Panel")} action={c.closePanel}/>
     </View>
+    <If when={c.tab()==="overview"}><SessionOverviewPanel c={c}/></If>
     <If when={c.tab()==="room"}><DiscussionRoomPanel c={c}/></If>
     <If when={c.tab()==="flow"}>
       <If when={c.activeWorkflowRunId()} else={<FlowPanel c={c}/>}>
-        {rid=>
-          <View style={{flex:1,minHeight:0}}>
-            <View style={{...row,paddingHorizontal:12,paddingVertical:6,borderBottomWidth:1,borderColor:t().line,gap:8}}>
-              <Text style={{...muted(11.5,520),flex:1}}>{tr("工作流步骤产物与断点续跑","Workflow Step Artifacts & Resume")}</Text>
-              <ActionButton variant="ghost" size="xs" testID="wf-switch-canvas" onPress={()=>c.activeWorkflowRunId.set("")}>
-                {tr("切换画布","Open Canvas")}
-              </ActionButton>
-            </View>
-            <WorkflowStepPanel c={c} runId={rid()}/>
-          </View>
-        }
+        {rid=><WorkflowStepPanel c={c} runId={rid()}/>}
       </If>
     </If>
     <If when={c.tab()==="context"}><Inspector c={c}/></If>

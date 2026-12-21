@@ -3576,7 +3576,11 @@ export async function v2ThreadLedgerGet(
   rev?: number,
 ): Promise<ThreadLedgerGetResult> {
   await ensureBootstrapped();
-  return transport.call("thread.ledger_get", { thread_id: threadId, rev });
+  const res = await transport.call("thread.ledger_get", { thread_id: threadId, rev });
+  if (res.ledger && rev === undefined) {
+    ledgerByThread.set(threadId, res.ledger);
+  }
+  return res;
 }
 
 export async function v2WorkflowPlanFromPrompt(

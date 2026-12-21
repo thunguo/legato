@@ -27,14 +27,13 @@ import { SeatChips } from "./seats";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
 import { DiscussionCompactCard } from "./discussionRoom";
-import { CompareLimboBar, CompareMatrixCard } from "./compareView";
+import { CompareMatrixCard } from "./compareView";
 import { LivingPlanCard, WorkflowCompactProgress } from "./livingPlan";
 import {
-  AutoMemoryToast,
-  IntentShapeBar,
+  ComposerAttachedTray,
   LiveActivityStrip,
-  SilentQueueBar,
   TurnEscalationBar,
+  tryAcceptActiveIntentSuggestion,
 } from "./flowControls";
 import { WorkspaceDock } from "./workspaceDock";
 import { HarnessCallout, calloutGap, calloutHeight } from "./harnessCallout";
@@ -74,6 +73,36 @@ type ModeItem={id:string;label:string;color:string;tipTitle:string;tipSub:string
 
 function alphaHex(hex:string,a:number){
   return hex.slice(0,7)+Math.round(Math.max(0,Math.min(1,a))*255).toString(16).padStart(2,"0");
+}
+
+function ScrollEdgeFade(p:{height?:number}){
+  const h=p.height??24;
+  return <Canvas style={{position:"absolute",bottom:0,left:0,right:0,height:h,pointerEvents:"none"}} draw={(g,{width:w,height:ch})=>{
+    if(w<=0||ch<=0)return;
+    const base=t().paper.slice(0,7);
+    const grad=g.createLinearGradient(0,0,0,ch);
+    grad.addColorStop(0,alphaHex(base,0));
+    grad.addColorStop(0.55,alphaHex(base,0.72));
+    grad.addColorStop(1,alphaHex(base,1));
+    g.fillStyle=grad;
+    g.fillRect(0,0,w,ch);
+  }}/>;
+}
+
+function ShapeTransitionDivider(p:{shape:"single"|"discuss"|"compare"|"dag"}){
+  const label=()=>
+    p.shape==="discuss"
+      ? tr("切入多模型讨论 · 携带当前上下文与规则","Shifted to Discussion · carrying current context & rules")
+      : p.shape==="compare"
+        ? tr("展开并行方案对比 · 独立工作树隔离","Shifted to Parallel Compare · isolated worktrees")
+        : p.shape==="dag"
+          ? tr("进入多步工作流 · 自动验证与断点续跑","Shifted to Workflow · auto-verify & checkpoints")
+          : tr("回到主线对话 · 已同步本轮决议与脉络","Back to Main Thread · ledger & decisions synced");
+  return <View testID={"shape-transition-"+p.shape} style={{...row,gap:10,paddingBottom:12,paddingTop:2,alignItems:"center"}}>
+    <View style={{flex:1,height:1,backgroundColor:t().line,opacity:0.7}}/>
+    <Text style={muted(11,480)}>{label()}</Text>
+    <View style={{flex:1,height:1,backgroundColor:t().line,opacity:0.7}}/>
+  </View>;
 }
 
 function ComposerModeRibbon(p:{c:Client;focus:()=>void}){
@@ -235,7 +264,7 @@ function Composer(p:Props) {
   effect(()=>{if(c.missionOpen())input?.blur()});
   const Picker=composerPicker(c,focus);
   const suggest=suggestions(c,()=>input,focused,token);
-  const keys={onEnter:()=>suggest.submit(c.draft()),onSteer:()=>void c.steerNow(),onArrow:suggest.move,onEscape:()=>suggest.dismiss()||c.softPauseRun()};
+  const keys={onEnter:()=>suggest.submit(c.draft()),onSteer:()=>void c.steerNow(),onTab:()=>!token()&&tryAcceptActiveIntentSuggestion(),onArrow:suggest.move,onEscape:()=>suggest.dismiss()||c.softPauseRun()};
   const Choices=suggest.Choices;
   effect(()=>{
     const id=c.target(),content=c.draft();
@@ -286,7 +315,7 @@ function Composer(p:Props) {
     const f=requestAnimationFrame(focus);
     return ()=>cancelAnimationFrame(f);
   });
-  return <View style={{...column,gap:9}}>
+  return <View style={{...column,maxWidth:c.visiblePanel()||c.chatWidth()<540?undefined:design.reading,gap:9}}>
     <MissionBar c={c}/>
     <Goals c={c}/>
     <Organizer c={c}/>
@@ -327,29 +356,27 @@ function Composer(p:Props) {
       </View>
     </If>
     <MemoryCaptureSheet c={c} onDone={focus}/>
-    <AutoMemoryToast c={c}/>
-    <IntentShapeBar c={c}/>
-    <SilentQueueBar c={c}/>
-    <CompareLimboBar c={c}/>
-    <LivingPlanCard c={c}/>
+    <If when={!c.sid()}><LivingPlanCard c={c}/></If>
     <ComposerStatus c={c} focus={focus}/>
     <Proposal c={c}/>
     <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
       style={{
         width:"100%",
-        borderRadius:design.radius.composer+3,
-        backgroundColor:t().dock,
-        borderWidth:1,
-        borderColor:t().line,
-        padding:3
-      }}>
-      <InputGroup style={{
-        width:"100%",borderRadius:design.radius.composer,
+        borderRadius:design.radius.composer,
         backgroundColor:t().raised,
+        borderWidth:1,
         borderColor:c.into()?t().primary:focused()?t().ring+"88":t().border,
         boxShadow:c.into()||focused()?t().focusShadow:t().shadow,
+        overflow:"hidden",
         ...motion(120,"borderColor")
+      }}>
+      <ComposerAttachedTray c={c}/>
+      <InputGroup style={{
+        width:"100%",borderRadius:0,
+        backgroundColor:"transparent",
+        borderWidth:0,
+        boxShadow:"none"
       }}>
         <If when={c.choice().plan||c.planning()||!!c.policy()||c.staging()||c.materials().length||c.importIssues().length||c.called().length}>
           <InputGroupAddon align="blockStart" style={{height:"auto",minHeight:0,flexDirection:"column",alignItems:"stretch",paddingStart:0,paddingEnd:0,paddingLeft:0,paddingRight:0,paddingTop:0,paddingBottom:0}}>
@@ -393,8 +420,8 @@ function Composer(p:Props) {
           </ActionButton>
         </InputGroupAddon>
       </InputGroup>
-      <WorkspaceDock c={c} focus={focus}/>
     </View>
+    <WorkspaceDock c={c} focus={focus}/>
   </View>;
 }
 
@@ -685,6 +712,13 @@ function Conversation(p:Props) {
     const list=h.matches;
     c.jumpTurn(session,list[(list.indexOf(h.turn)+list.length+delta)%list.length],list,h.query);
   };
+  const latestDoneTurn=computed(()=>{
+    const done=shown().filter(item=>item.state==="done");
+    return done.length?done[done.length-1]!.turn:0;
+  });
+  const readingColumn=()=>c.visiblePanel()||c.chatWidth()<540
+    ? {width:"100%" as const,maxWidth:undefined}
+    : {width:"100%" as const,maxWidth:design.reading,alignSelf:"center" as const};
   return <View style={{flex:1,minHeight:0}}>
     <If when={hit()?.query}>{q=>
       <View style={{...row,paddingHorizontal:18,gap:7,height:35}}>
@@ -697,7 +731,7 @@ function Conversation(p:Props) {
     }</If>
     <List ref={v=>scroll=v} style={{flex:1}} testID="history" each={shown()} keyExtractor={turn=>String(turn.turn)}
       estimatedItemSize={288} initialScrollAtEnd={!saved&&!hit()} maintainVisibleContentPosition={{autoscrollToBottomThreshold:0.08,animated:false}}
-      header={()=><View style={{...column,paddingHorizontal:22,gap:10}}>
+      header={()=><View style={{...column,...readingColumn(),gap:10}}>
         <FlowCards c={c} after={0}/>
         <Each of={unlinkedAttention()} key={item=>item.id}>{item=>
           <InlineAttentionCard c={c} item={item()}/>
@@ -706,7 +740,10 @@ function Conversation(p:Props) {
           <Request c={c} q={q()} inline/>
         }</Each>
       </View>}
-      contentStyle={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<520?16:36,paddingTop:20,paddingBottom:48}}
+      footer={()=><View style={{...column,...readingColumn(),paddingTop:4,paddingBottom:8}}>
+        <LivingPlanCard c={c}/>
+      </View>}
+      contentStyle={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingTop:20,paddingBottom:44}}
       onScroll={e=>{
         if(c.sid()!==session||!c.current()||!e.size.height||restoring)return;
         const id=++scrollSerial;
@@ -728,10 +765,33 @@ function Conversation(p:Props) {
       }}>
       {item=><Each of={[item()]} key={v=>v.turn}>{turn=>{
           const inboxLocated=()=>hit()?.turn===turn().turn&&!hit()?.query;
-          return <View testID={"turn-"+turn().turn} style={{
+          const hovered=signal(false);
+          const isFrontier=()=>turn().turn===latestDoneTurn();
+          const shapeOf=(tItem:Turn):"single"|"discuss"|"compare"|"dag"=>{
+            const rid=tItem.handoff?.runUuid||v2RunUuidForTurn(tItem.turn)||"";
+            const tid=v2ThreadUuidForSession(c.sid())||"";
+            const run=tid&&rid?v2RunsForThread(tid).find(r=>r.id===rid):undefined;
+            if(run)return run.shape;
+            if(tItem.round)return tItem.round.mode==="talk"?"discuss":"compare";
+            return "single";
+          };
+          const transitionShape=computed(()=>{
+            c.flowRevision();
+            const list=shown();
+            const idx=list.findIndex(x=>x.turn===turn().turn);
+            if(idx<=0)return null;
+            const cur=shapeOf(list[idx]!);
+            const prev=shapeOf(list[idx-1]!);
+            return cur!==prev?cur:null;
+          });
+          return <View testID={"turn-"+turn().turn}
+            onMouseEnter={()=>hovered.set(true)}
+            onMouseLeave={()=>hovered.set(false)}
+            style={{
             ...column,
-            gap:13,
-            paddingBottom:28,
+            ...readingColumn(),
+            gap:12,
+            paddingBottom:30,
             ...(inboxLocated()?{
               borderWidth:1,
               borderColor:t().primary+"44",
@@ -743,6 +803,7 @@ function Conversation(p:Props) {
               marginBottom:14,
             }:{})
           }}>
+            <If when={transitionShape()}>{sh=><ShapeTransitionDivider shape={sh()}/>}</If>
             <If when={inboxLocated()}>
               <View testID={"turn-located-"+turn().turn} style={{...row,gap:8,alignItems:"center"}}>
                 <Icon name="inbox" size={13} color={t().primary}/>
@@ -771,7 +832,7 @@ function Conversation(p:Props) {
                 <Text style={{...muted(11),marginTop:5,numberOfLines:1}}>↳ {part().split("]")[0]}</Text>
               }</Each>
             </View>
-            <Versions c={c} turn={turn()}/>
+            <Versions c={c} turn={turn()} revealed={hovered()}/>
             <Each of={c.current()?.guidance?.filter(g=>g.turn===turn().turn)||[]} key={g=>g.id}>{g=>
               <View selectable style={{alignSelf:"flex-end",gap:4,maxWidth:"86%"}}>
                 <Text style={text(14)}>{g().body}</Text>
@@ -808,14 +869,25 @@ function Conversation(p:Props) {
               </View>;
             }}</If>
             <If when={!turn().round}>
-            <View style={{gap:10}}>
-              <View style={{gap:4}}>
-                <View style={{...row,gap:8,flexWrap:"wrap",alignItems:"center"}}>
-                  <Icon name={turn().harness} size={20}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
-                  <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
+            {()=>{
+              const runUuid=()=>turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||"";
+              const threadUuid=()=>v2ThreadUuidForSession(c.sid())||"";
+              const v2Run=computed(()=>{
+                c.flowRevision();
+                const tid=threadUuid(),rid=runUuid();
+                return tid&&rid?v2RunsForThread(tid).find(r=>r.id===rid):undefined;
+              });
+              const isDag=()=>v2Run()?.shape==="dag";
+              return <View style={{gap:10}}>
+              <If when={!isDag()}>
+                <View style={{gap:4}}>
+                  <View style={{...row,gap:8,flexWrap:"wrap",alignItems:"center"}}>
+                    <Icon name={turn().harness} size={18}/><Text style={text(13,600)}>{nameOf(turn().harness)}</Text>
+                    <Text style={{...muted(12),flexShrink:1,minWidth:0,numberOfLines:1}}>{modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}</Text>
+                  </View>
+                  <MemoryUsageChip c={c} turn={turn().turn} memoryIds={turn().handoff?.memoryIds||[]}/>
                 </View>
-                <MemoryUsageChip c={c} turn={turn().turn} memoryIds={turn().handoff?.memoryIds||[]}/>
-              </View>
+              </If>
               <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
                 {()=>{
                   const h=()=>turn().handoff!;
@@ -898,23 +970,12 @@ function Conversation(p:Props) {
               <If when={!turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer")&&(!!turn().partial||!!c.feedback(turn().turn)?.items.length)}>
                 <ReplyStream c={c} turn={turn()} body={turn().partial||""} live/>
               </If>
-              {()=>{
-                const runUuid=()=>turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||"";
-                const threadUuid=()=>v2ThreadUuidForSession(c.sid())||"";
-                const v2Run=computed(()=>{
-                  c.flowRevision();
-                  const tid=threadUuid(),rid=runUuid();
-                  return tid&&rid?v2RunsForThread(tid).find(r=>r.id===rid):undefined;
-                });
-                return <View style={{gap:6}}>
-                  <If when={v2Run()?.shape==="dag"&&runUuid()}>
-                    <WorkflowCompactProgress c={c} runId={runUuid()}/>
-                  </If>
-                  <If when={runUuid()}>
-                    <LiveActivityStrip c={c} runId={runUuid()} active={turn().state==="running"}/>
-                  </If>
-                </View>;
-              }}
+              <If when={isDag()&&runUuid()}>
+                <WorkflowCompactProgress c={c} runId={runUuid()}/>
+              </If>
+              <If when={runUuid()}>
+                <LiveActivityStrip c={c} runId={runUuid()} active={turn().state==="running"}/>
+              </If>
               <Each of={turn().messages.filter(m=>(m.role!=="user"||m.tag==="followup_question")&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
                 <If when={m().tag==="followup_question"||m().tag==="followup_answer"} else={
                   <If when={m().role==="assistant"} else={<View selectable><Text style={muted(13)}>{m().role==="question"?"提问 · ":"你的回答 · "}{questionText(m().role,m().body)}</Text></View>}>
@@ -953,22 +1014,25 @@ function Conversation(p:Props) {
               <If when={turn().written||turn().checks||turn().assessment||c.changes().some(e=>e.turn===turn().turn)}>
                 <ResultSummary c={c} turn={turn()}/>
               </If>
-              <TurnActions c={c} turn={turn()}>
-              <View style={{...row,gap:3,flexWrap:"wrap"}}>
-              <If when={turn().messages.find(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>{m=><View style={{...row,gap:2}}>
-                    <Copy value={m().body}/>
-                    <IconButton id={"remember-turn-"+turn().turn} icon="layers" size={14} label={tr("记住这条内容","Remember this")} action={()=>c.openMemoryCapture({text:m().body.slice(0,240),defaultScope:c.cwd()?"workspace":"personal",defaultKind:inferMemoryKind(m().body),source:"selection"})}/>
-                    <If when={turn().handoff?.items!==undefined}><IconButton id={"receipt-"+turn().turn} icon="layers" size={14} label="核对此轮输入" action={()=>void c.inspectTurn(turn().turn)}/></If>
-                    <IconButton id={"branch-"+m().seq} label="从此回答创建分支" icon="git_branch" size={14} action={()=>c.manage("分支",m().seq)}/>
-                    <Pin c={c} id={"pin-"+m().seq} source={{kind:"answer",session:c.sid(),id:turn().turn}}/>
-                    <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
-
-              </View>}</If>
-              <ExecutionToggle c={c} turn={turn()}/>
-              <If when={turn().options.access&&turn().options.access!=="read"}><Text style={text(11,500,t().warning)}>{accessName[turn().options.access!]}</Text></If>
+              <View style={{...row,gap:6,flexWrap:"wrap",alignItems:"center",opacity:isFrontier()||hovered()||!!c.expanded()[turn().turn]?1:0}}>
+                <TurnActions c={c} turn={turn()}>
+                <View style={{...row,gap:2,flexWrap:"wrap",alignItems:"center"}}>
+                <If when={turn().messages.find(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>{m=><View style={{...row,gap:2}}>
+                      <Copy value={m().body}/>
+                      <IconButton id={"remember-turn-"+turn().turn} icon="layers" size={14} label={tr("记住这条内容","Remember this")} action={()=>c.openMemoryCapture({text:m().body.slice(0,240),defaultScope:c.cwd()?"workspace":"personal",defaultKind:inferMemoryKind(m().body),source:"selection"})}/>
+                      <If when={turn().handoff?.items!==undefined}><IconButton id={"receipt-"+turn().turn} icon="layers" size={14} label="核对此轮输入" action={()=>void c.inspectTurn(turn().turn)}/></If>
+                      <Pin c={c} id={"pin-"+m().seq} source={{kind:"answer",session:c.sid(),id:turn().turn}}/>
+                      <Source c={c} label={"回答 #"+m().seq} value={m().body}/>
+                </View>}</If>
+                <ExecutionToggle c={c} turn={turn()}/>
+                <If when={turn().state!=="done"&&turn().options.access&&turn().options.access!=="read"}><Text style={text(11,500,t().warning)}>{accessName[turn().options.access!]}</Text></If>
+                </View>
+                </TurnActions>
+                <If when={turn().state==="done"&&!!runUuid()}>
+                  <View style={{width:1,height:11,backgroundColor:t().line,marginHorizontal:2}}/>
+                </If>
+                <TurnEscalationBar c={c} turn={turn()} runId={runUuid()} shape={isDag()?"dag":"single"} activeFrontier={isFrontier()} hovered={hovered()}/>
               </View>
-              </TurnActions>
-              <TurnEscalationBar c={c} turn={turn()} runId={turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||""}/>
               <If when={c.expanded()[turn().turn]}>
                 <View style={{gap:8,padding:12,borderRadius:radii.sheet,backgroundColor:t().fill}}>
                   <Text style={{...muted(12),lineHeight:20}}>{[turn().elapsed!=null?turn().elapsed+" 秒":"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
@@ -980,7 +1044,8 @@ function Conversation(p:Props) {
                 </View>
               </If>
               <If when={turn().state!=="done"&&!(turn().state==="waiting"&&attentionForTurn(turn().turn).length>0)}><InProgress c={c} turn={turn()} hasAttentionCard={attentionForTurn(turn().turn).length>0}/></If>
-            </View>
+            </View>;
+            }}
             </If>
             </If>
             <Each of={attentionForTurn(turn().turn)} key={item=>item.id}>{item=>
@@ -1013,8 +1078,11 @@ function Conversation(p:Props) {
           </View>;
       }}</Each>}
     </List>
-    <If when={!follow()}><View style={{position:"absolute",bottom:10,alignSelf:"center",backgroundColor:t().raised,borderRadius:radii.composer,boxShadow:t().shadow}}>
-      <IconButton id="jump-latest" icon="arrow_down" label="回到最新消息" action={()=>{c.location.set(null);follow.set(true);end();}}/>
+    <ScrollEdgeFade height={26}/>
+    <If when={!follow()}><View style={{position:"absolute",bottom:10,left:0,right:0,alignItems:"center",pointerEvents:"box-none"}}>
+      <View style={{backgroundColor:t().raised,borderWidth:1,borderColor:t().line,borderRadius:radii.round,boxShadow:t().shadow}}>
+        <IconButton id="jump-latest" icon="arrow_down" label={tr("回到最新消息","Jump to latest")} action={()=>{c.location.set(null);follow.set(true);end();}}/>
+      </View>
     </View></If>
   </View>;
 }
@@ -1025,13 +1093,13 @@ export function Chat(p:Props) {
   const remaining=()=>height()-form().height;
   const extra=()=>calloutHeight(form().width)+calloutGap;
   const guide=computed(()=>!c.sid()&&c.ready()&&!c.agents().some(h=>!c.unavailable(h))&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
-  const bottom=()=>c.sid()?22:Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16));
+  const bottom=()=>c.sid()?10:Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16));
   // Keep the composer in its original position while there is room below it.
   const top=()=>guide()?Math.min(extra()-bottom(),remaining()-extra()-16):0;
   return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
     <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
-    <View style={{paddingHorizontal:c.visiblePanel()?16:36,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
-      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:30}}>
+    <View style={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
+      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:30,...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:design.reading,alignSelf:"center"})}}>
         <If when={!c.sid()&&(!height()||height()>360)}><Image src={dark()?Dark:Light} accessibilityLabel="Legato"
           style={{alignSelf:"center",width:168,height:61,objectFit:"contain"}}/></If>
         <Composer c={c}/>

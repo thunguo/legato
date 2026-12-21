@@ -1,4 +1,4 @@
-import { Badge, Button as ActionButton, Spinner } from "nsh-longbridge";
+import { Button as ActionButton, Kbd, Spinner } from "nsh-longbridge";
 import { View, Text, signal, computed, effect, cleanup } from "nsh";
 import type {
   IntentSuggestion,
@@ -28,10 +28,8 @@ import {
 } from "./v2Bridge";
 
 /**
- * Grouped collapsible live `RunActivityEvent` stream (M2.1 + D11).
- * While running, displays active tool/file operations plus a transparent
- * `沙盒自动放行` pill (D11) that can be toggled back to strict Ask in 1 click.
- * When done, collapses cleanly to a crisp 1-line summary.
+ * Calm, borderless collapsible `RunActivityEvent` stream (Zed / Codex / Claude style).
+ * Collapses to a single quiet typographic status line when finished; zero heavy box chrome.
  */
 export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean }) {
   const { c } = p;
@@ -82,20 +80,9 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
 
   return (
     <If when={events().length > 0}>
-      <View
-        testID={"live-activity-" + p.runId}
-        style={{
-          gap: 6,
-          paddingHorizontal: 10,
-          paddingVertical: 7,
-          borderRadius: radii.field,
-          borderWidth: 1,
-          borderColor: t().line,
-          backgroundColor: t().fill,
-        }}
-      >
-        <View style={{ ...row, gap: 7, flexWrap: "wrap" }}>
-          <If when={p.active} else={<Icon name="check" size={13} color={t().success} />}>
+      <View testID={"live-activity-" + p.runId} style={{ gap: 6, paddingVertical: 2 }}>
+        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+          <If when={p.active} else={<Icon name="check" size={12.5} color={t().success} />}>
             <Spinner size="sm" />
           </If>
           <ActionButton
@@ -105,22 +92,23 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
             onPress={() => open.update((v) => !v)}
             style={[actionLayout.row, { ...row, gap: 5, flex: 1, paddingHorizontal: 2 }]}
           >
-            <Text style={{ ...muted(12, 520), flexShrink: 1, numberOfLines: 1 }}>
+            <Text style={{ ...muted(12, 500), flexShrink: 1, numberOfLines: 1 }}>
               {summaryLine()}
             </Text>
-            <Icon name={open() ? "chevron_down" : "chevron_right"} size={12} />
+            <Icon name={open() ? "chevron_down" : "chevron_right"} size={11.5} color={t().muted} />
           </ActionButton>
           <If when={hasSandboxAuto() || p.active}>
             <ActionButton
-              variant="outline"
+              variant="ghost"
               size="xs"
               testID={"sandbox-auto-toggle-" + p.runId}
               onPress={() => c.sandboxAutoAllow.update((v) => !v)}
+              style={[actionLayout.row, { paddingHorizontal: 6 }]}
             >
-              <Text style={muted(11)}>
+              <Text style={muted(11.5)}>
                 {c.sandboxAutoAllow()
-                  ? tr("沙盒自动放行 · 切回逐次确认", "Sandbox auto-allow · Switch to Ask")
-                  : tr("已切回逐次确认", "Strict Ask mode")}
+                  ? tr("沙盒放行 · 切回询问", "Sandbox auto · Ask")
+                  : tr("已切回逐次询问", "Strict Ask")}
               </Text>
             </ActionButton>
           </If>
@@ -128,10 +116,11 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
         <If when={open() || p.active}>
           <View
             style={{
-              gap: 3,
+              gap: 4,
+              marginLeft: 6,
               paddingLeft: 10,
               borderLeftWidth: 1,
-              borderColor: t().border,
+              borderColor: t().line,
             }}
           >
             <Each of={events().slice(-6)} key={(e) => e.id}>
@@ -145,10 +134,10 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
                           ? "shield_check"
                           : "activity"
                     }
-                    size={12}
+                    size={11.5}
                     color={t().muted}
                   />
-                  <Text style={{ ...text(11.5, 480, t().copy), numberOfLines: 1, flex: 1 }}>
+                  <Text style={{ ...text(11.5, 450, t().copy), numberOfLines: 1, flex: 1 }}>
                     {ev().label}
                     {ev().path ? ` · ${ev().path}` : ""}
                   </Text>
@@ -166,11 +155,10 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
 }
 
 /**
- * D7 Silent Queue Bar above the composer:
- * Shows messages silently queued via plain `Enter` while a run is active,
- * with 1-click "改为立即引导" (promote_to_steer) or delete.
+ * D7 Silent Queue Shelf — designed to dock flush inside `ComposerAttachedTray`
+ * (zero standalone boxed banner!).
  */
-export function SilentQueueBar(p: { c: Client }) {
+export function SilentQueueBar(p: { c: Client; docked?: boolean }) {
   const { c } = p;
   const busyId = signal("");
 
@@ -208,23 +196,26 @@ export function SilentQueueBar(p: { c: Client }) {
 
   return (
     <If when={items().length > 0 || !!c.steerBanner()}>
-      <View testID="silent-queue-bar" style={{ gap: 6 }}>
+      <View testID="silent-queue-bar" style={{ gap: 2 }}>
         <If when={c.steerBanner()}>
           <View
             testID="steer-feedback-pill"
             style={{
               ...row,
               gap: 6,
-              paddingHorizontal: 10,
+              paddingHorizontal: 12,
               paddingVertical: 5,
-              borderRadius: radii.field,
-              backgroundColor: t().faint,
-              borderWidth: 1,
-              borderColor: t().primary + "33",
             }}
           >
-            <Icon name="activity" size={12} color={t().primary} />
-            <Text style={text(11.5, 500, t().primary)}>{c.steerBanner()}</Text>
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: radii.round,
+                backgroundColor: t().primary,
+              }}
+            />
+            <Text style={text(12, 500, t().primary)}>{c.steerBanner()}</Text>
           </View>
         </If>
         <Each of={items()} key={(q) => q.id}>
@@ -235,15 +226,20 @@ export function SilentQueueBar(p: { c: Client }) {
                 ...row,
                 gap: 8,
                 paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: radii.field,
-                borderWidth: 1,
-                borderColor: t().line,
-                backgroundColor: t().fill,
+                paddingVertical: 5,
+                minHeight: 30,
               }}
             >
-              <Badge variant="outline">{tr("已排队", "Queued")}</Badge>
-              <Text style={{ ...text(12, 460, t().ink), flex: 1, numberOfLines: 1 }}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: radii.round,
+                  backgroundColor: t().queue,
+                }}
+              />
+              <Text style={muted(11.5, 550)}>{tr("排队中", "Queued")}</Text>
+              <Text style={{ ...text(12, 440, t().copy), flex: 1, numberOfLines: 1 }}>
                 {q().prompt}
               </Text>
               <ActionButton
@@ -252,15 +248,16 @@ export function SilentQueueBar(p: { c: Client }) {
                 testID={"queue-promote-" + q().id}
                 disabled={busyId() === q().id}
                 onPress={() => void promoteToSteer(q().id)}
+                style={[actionLayout.row, { paddingHorizontal: 6 }]}
               >
                 <Text style={text(11.5, 540, t().primary)}>
-                  {tr("改为立即引导", "Steer Now")}
+                  {tr("立即引导", "Steer")}
                 </Text>
               </ActionButton>
               <IconButton
                 id={"queue-del-" + q().id}
                 icon="x"
-                size={12}
+                size={11.5}
                 label={tr("移除排队消息", "Remove queued message")}
                 action={() => void removeQueued(q().id)}
               />
@@ -273,10 +270,19 @@ export function SilentQueueBar(p: { c: Client }) {
 }
 
 /**
- * D2 Post-Turn Seamless Escalation (3 primary buttons) + D13 3-State Rollback secondary menu.
- * Placed cleanly below every completed Single turn in `ui/chat.tsx`.
+ * D2 Post-Turn Seamless Escalation + D13 3-State Rollback (Decision 2A: Quiet History / Active Frontier).
+ * - On the active frontier turn (latest completed turn), renders a single whisper-quiet inline strip.
+ * - On historical turns, gently recedes unless hovered or rollback drawer is open.
+ * - Never renders "拆步执行" on an already-Workflow (`dag`) turn.
  */
-export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
+export function TurnEscalationBar(p: {
+  c: Client;
+  turn: Turn;
+  runId: string;
+  shape?: "single" | "dag";
+  activeFrontier?: boolean;
+  hovered?: boolean;
+}) {
   const { c } = p;
   const busy = signal(false);
   const showRollback = signal(false);
@@ -393,10 +399,18 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
     }
   }
 
+  const visible = () => !!p.activeFrontier || !!p.hovered || showRollback() || !!notice();
+
   return (
     <If when={p.turn.state === "done" && !!p.runId}>
-      <View testID={"turn-escalate-" + p.turn.turn} style={{ gap: 6, paddingTop: 2 }}>
-        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+      <View
+        testID={"turn-escalate-" + p.turn.turn}
+        style={{
+          gap: 6,
+          opacity: visible() ? 1 : 0,
+        }}
+      >
+        <View style={{ ...row, gap: 4, flexWrap: "wrap", alignItems: "center" }}>
           <ActionButton
             variant="ghost"
             size="xs"
@@ -406,7 +420,7 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
             style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
           >
             <Icon name="corner_down_right" size={12} color={t().muted} />
-            <Text style={muted(12, 520)}>{tr("找人挑刺", "Critique")}</Text>
+            <Text style={muted(12, 500)}>{tr("找人挑刺", "Critique")}</Text>
           </ActionButton>
           <ActionButton
             variant="ghost"
@@ -417,32 +431,46 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
             style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
           >
             <Icon name="file_diff" size={12} color={t().muted} />
-            <Text style={muted(12, 520)}>{tr("另写一版", "Alt Version")}</Text>
+            <Text style={muted(12, 500)}>{tr("另写一版", "Alt Version")}</Text>
           </ActionButton>
-          <ActionButton
-            variant="ghost"
-            size="xs"
-            testID={"escalate-workflow-" + p.turn.turn}
-            disabled={busy()}
-            onPress={() => void escalateToWorkflow()}
-            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
-          >
-            <Icon name="workflow" size={12} color={t().muted} />
-            <Text style={muted(12, 520)}>{tr("拆步执行", "Break Steps")}</Text>
-          </ActionButton>
+          <If when={p.shape !== "dag"}>
+            <ActionButton
+              variant="ghost"
+              size="xs"
+              testID={"escalate-workflow-" + p.turn.turn}
+              disabled={busy()}
+              onPress={() => void escalateToWorkflow()}
+              style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
+            >
+              <Icon name="workflow" size={12} color={t().muted} />
+              <Text style={muted(12, 500)}>{tr("拆步执行", "Break Steps")}</Text>
+            </ActionButton>
+          </If>
+          <View style={{ width: 1, height: 11, backgroundColor: t().line, marginHorizontal: 2 }} />
           <ActionButton
             variant="ghost"
             size="xs"
             testID={"rollback-menu-" + p.turn.turn}
             disabled={busy()}
             onPress={() => showRollback.update((v) => !v)}
-            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 7 }]}
+            style={[
+              actionLayout.row,
+              {
+                ...row,
+                gap: 4,
+                paddingHorizontal: 7,
+                backgroundColor: showRollback() ? t().faint : undefined,
+                borderRadius: radii.tag,
+              },
+            ]}
           >
-            <Icon name="rotate_ccw" size={12} color={t().muted} />
-            <Text style={muted(12, 500)}>{tr("回滚", "Rollback")}</Text>
+            <Icon name="rotate_ccw" size={12} color={showRollback() ? t().primary : t().muted} />
+            <Text style={showRollback() ? text(12, 520, t().primary) : muted(12, 480)}>
+              {tr("回滚", "Rollback")}
+            </Text>
           </ActionButton>
           <If when={notice()}>
-            <Text style={text(11.5, 500, t().success)}>{notice()}</Text>
+            <Text style={{ ...text(11.5, 500, t().success), marginLeft: 4 }}>{notice()}</Text>
           </If>
         </View>
 
@@ -454,30 +482,34 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
               gap: 6,
               flexWrap: "wrap",
               paddingHorizontal: 10,
-              paddingVertical: 8,
+              paddingVertical: 7,
               borderRadius: radii.field,
-              borderWidth: 1,
-              borderColor: t().line,
               backgroundColor: t().fill,
             }}
           >
             <ActionButton
-              variant="outline"
+              variant="ghost"
               size="xs"
               testID={"rollback-code-chat-" + p.turn.turn}
               disabled={busy()}
               onPress={() => void doRollback("code_and_chat")}
+              style={[actionLayout.row, { paddingHorizontal: 8, backgroundColor: t().raised, borderRadius: radii.tag }]}
             >
-              {tr("回滚代码与对话", "Rollback Code & Chat")}
+              <Text style={text(11.5, 500, t().ink)}>
+                {tr("回滚代码与对话", "Rollback Code & Chat")}
+              </Text>
             </ActionButton>
             <ActionButton
-              variant="outline"
+              variant="ghost"
               size="xs"
               testID={"rollback-code-only-" + p.turn.turn}
               disabled={busy()}
               onPress={() => void doRollback("code_only_keep_memory")}
+              style={[actionLayout.row, { paddingHorizontal: 8, backgroundColor: t().raised, borderRadius: radii.tag }]}
             >
-              {tr("只回滚代码（保留踩坑记忆）", "Code Only (Keep Lesson)")}
+              <Text style={text(11.5, 500, t().ink)}>
+                {tr("只回滚代码（保留踩坑记忆）", "Code Only (Keep Lesson)")}
+              </Text>
             </ActionButton>
             <ActionButton
               variant="ghost"
@@ -485,8 +517,11 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
               testID={"rollback-fork-" + p.turn.turn}
               disabled={busy()}
               onPress={() => void doRollback("fork_thread")}
+              style={[actionLayout.row, { paddingHorizontal: 8 }]}
             >
-              {tr("从此节点开分支", "Fork Thread")}
+              <Text style={muted(11.5, 500)}>
+                {tr("从此节点开分支", "Fork Thread")}
+              </Text>
             </ActionButton>
           </View>
         </If>
@@ -496,9 +531,7 @@ export function TurnEscalationBar(p: { c: Client; turn: Turn; runId: string }) {
 }
 
 /**
- * D14 Quiet 1-Line Auto-Memory Micro-Toast:
- * Appears calmly above the composer whenever a low-risk memory was auto-remembered in the
- * background (`auto_active`), with 1-click Undo or Inspect in Rules & Memory.
+ * D14 Quiet 1-Line Auto-Memory Undo Strip — sits flush inside `ComposerAttachedTray`.
  */
 export function AutoMemoryToast(p: { c: Client }) {
   const { c } = p;
@@ -532,16 +565,13 @@ export function AutoMemoryToast(p: { c: Client }) {
             ...row,
             gap: 8,
             paddingHorizontal: 12,
-            paddingVertical: 6,
-            borderRadius: radii.field,
-            borderWidth: 1,
-            borderColor: t().line,
-            backgroundColor: t().fill,
+            paddingVertical: 5,
+            minHeight: 30,
             alignItems: "center",
           }}
         >
           <Icon name="layers" size={12} color={t().primary} />
-          <Text style={{ ...text(12, 480, t().ink), flex: 1, numberOfLines: 1 }}>
+          <Text style={{ ...text(12, 460, t().copy), flex: 1, numberOfLines: 1 }}>
             {tr(`已记住：${mem().content_md}`, `Remembered: ${mem().content_md}`)}
           </Text>
           <ActionButton
@@ -550,8 +580,9 @@ export function AutoMemoryToast(p: { c: Client }) {
             testID="auto-memory-undo"
             disabled={undoing() === mem().id}
             onPress={() => void undoMemory(mem())}
+            style={[actionLayout.row, { paddingHorizontal: 6 }]}
           >
-            <Text style={text(11.5, 520, t().primary)}>{tr("撤销", "Undo")}</Text>
+            <Text style={text(11.5, 540, t().primary)}>{tr("撤销", "Undo")}</Text>
           </ActionButton>
           <ActionButton
             variant="ghost"
@@ -562,6 +593,7 @@ export function AutoMemoryToast(p: { c: Client }) {
               c.openSettings("记忆");
               v2DismissAutoSavedMemory(mem().id);
             }}
+            style={[actionLayout.row, { paddingHorizontal: 6 }]}
           >
             <Text style={muted(11.5)}>{tr("查看", "View")}</Text>
           </ActionButton>
@@ -581,16 +613,43 @@ export function AutoMemoryToast(p: { c: Client }) {
   );
 }
 
+let activeIntentAcceptor: (() => void) | null = null;
+const activeIntentPresent = signal(false);
+
 /**
- * D1 Ultra-Light 1-Line Inline Shape Suggestion Bar:
- * Powered by `intent.analyze` (natural language + personal `orchestration_pref` habits).
- * Zero modal popups and zero silent 3x token fan-out: user chooses with 1 click or stays Single.
+ * Triggered by pressing `Tab` in `ComposerField` when no mention popup is active.
+ * Returns true if an active inline shape suggestion was accepted.
+ */
+export function tryAcceptActiveIntentSuggestion(): boolean {
+  if (!activeIntentAcceptor) return false;
+  activeIntentAcceptor();
+  return true;
+}
+
+/**
+ * D1 Ultra-Light Inline Shape Suggestion Strip — sits flush inside `ComposerAttachedTray`
+ * (no bordered box wall, no modal, zero extra visual elevation, Tab-acceptable!).
  */
 export function IntentShapeBar(p: { c: Client }) {
   const { c } = p;
   const suggestion = signal<IntentSuggestion | null>(null);
   const dismissedPrompt = signal("");
   const running = signal(false);
+
+  effect(() => {
+    const sug = suggestion();
+    if (sug) {
+      activeIntentAcceptor = () => void acceptSuggestion(sug);
+      activeIntentPresent.set(true);
+    } else {
+      activeIntentAcceptor = null;
+      activeIntentPresent.set(false);
+    }
+  });
+  cleanup(() => {
+    activeIntentAcceptor = null;
+    activeIntentPresent.set(false);
+  });
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let reqSeq = 0;
@@ -675,7 +734,7 @@ export function IntentShapeBar(p: { c: Client }) {
     }
   }
 
-  const shapeBadge = (shape: IntentSuggestion["suggested_shape"]) =>
+  const shapeLabel = (shape: IntentSuggestion["suggested_shape"]) =>
     shape === "discuss"
       ? tr("多模型讨论", "Discuss")
       : shape === "compare"
@@ -691,42 +750,78 @@ export function IntentShapeBar(p: { c: Client }) {
             ...row,
             gap: 8,
             paddingHorizontal: 12,
-            paddingVertical: 6,
-            borderRadius: radii.field,
-            borderWidth: 1,
-            borderColor: t().primary + "44",
-            backgroundColor: t().fill,
+            paddingVertical: 5,
+            minHeight: 30,
             alignItems: "center",
           }}
         >
-          <Badge variant="secondary">{shapeBadge(sug().suggested_shape)}</Badge>
-          <Text style={{ ...text(12, 480, t().ink), flex: 1, numberOfLines: 1 }}>
-            {sug().reason}
-          </Text>
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: radii.round,
+              backgroundColor: t().primary,
+            }}
+          />
+          <Text style={text(11.5, 600, t().primary)}>{shapeLabel(sug().suggested_shape)}</Text>
+          <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>{sug().reason}</Text>
           <ActionButton
-            variant="outline"
+            variant="ghost"
             size="xs"
             testID="intent-shape-accept"
             disabled={running()}
             onPress={() => void acceptSuggestion(sug())}
+            style={[actionLayout.row, { ...row, gap: 5, paddingHorizontal: 6 }]}
           >
-            <Text style={text(11.5, 540, t().primary)}>
-              {tr("按此形态执行", "Run this way")}
+            <Text style={text(11.5, 560, t().primary)}>
+              {tr("按此执行", "Switch")}
             </Text>
+            <Kbd>Tab</Kbd>
           </ActionButton>
-          <ActionButton
-            variant="ghost"
-            size="xs"
-            testID="intent-shape-dismiss"
-            onPress={() => {
+          <IconButton
+            id="intent-shape-dismiss"
+            icon="x"
+            size={11.5}
+            label={tr("保持单模型", "Stay Single")}
+            action={() => {
               dismissedPrompt.set(c.draft().trim());
               suggestion.set(null);
             }}
-          >
-            <Text style={muted(11.5)}>{tr("保持单模型", "Stay Single")}</Text>
-          </ActionButton>
+          />
         </View>
       )}
     </If>
+  );
+}
+
+/**
+ * Unified Flush Tray docked directly inside the top edge of `composer-box` (no stacked boxes!).
+ * Renders AutoMemoryToast, IntentShapeBar, and SilentQueueBar cleanly inside ONE continuous surface.
+ */
+export function ComposerAttachedTray(p: { c: Client }) {
+  const { c } = p;
+  const hasVisibleRows = computed(() => {
+    c.flowRevision();
+    c.data();
+    const tid = v2ThreadUuidForSession(c.sid());
+    const hasQueue = (tid ? v2QueuedMessagesForThread(tid).length > 0 : false) || !!c.steerBanner();
+    const hasMem = v2AutoSavedMemories().length > 0;
+    return hasQueue || hasMem || activeIntentPresent();
+  });
+  return (
+    <View
+      testID="composer-attached-tray"
+      style={{
+        gap: 1,
+        backgroundColor: hasVisibleRows() ? t().fill : "transparent",
+        borderBottomWidth: hasVisibleRows() ? 1 : 0,
+        borderColor: t().line,
+        paddingVertical: hasVisibleRows() ? 3 : 0,
+      }}
+    >
+      <AutoMemoryToast c={c} />
+      <IntentShapeBar c={c} />
+      <SilentQueueBar c={c} docked />
+    </View>
   );
 }

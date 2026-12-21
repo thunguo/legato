@@ -48,7 +48,7 @@ const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kim
 export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
 export type Access="read"|"ask"|"auto"|"full";
 export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;defaultEffort?:string;releaseDate?:string|null};
-export type Tab="room"|"context"|"flow"|"diff"|"files"|"log"|"git";
+export type Tab="overview"|"room"|"context"|"flow"|"diff"|"files"|"log"|"git";
 export type Activity={id:number;turn:number;kind:"action"|"tool"|"diff";data:{status?:string;via?:string;tail?:string;label:string;root?:string;path:string;key:string;ok:boolean;body:string}};
 export const accessName={read:"只读",ask:"询问",auto:"自动",full:"完全访问"};
 type Page = "desk" | "automation" | "notifications" | "chat" | "inbox" | "running" | "personal" | "project";
@@ -257,6 +257,10 @@ export function client() {
   const sandboxAutoAllow = signal<boolean>(true);
   const steerBanner = signal<string>("");
   const flowRevision = signal<number>(0);
+
+  function openOverviewPanel() {
+    show("overview");
+  }
 
   function openDiscussionRoom(roomId: string) {
     if (!roomId) return;
@@ -1620,7 +1624,7 @@ export function client() {
     attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
     memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
     activeRoomId,activeCompareRunId,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
-    openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};
+    openOverviewPanel,openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};
 }
 export type Client = ReturnType<typeof client>;
 

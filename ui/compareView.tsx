@@ -1,4 +1,4 @@
-import { Badge, Button as ActionButton, Checkbox, Spinner, Textarea } from "nsh-longbridge";
+import { Button as ActionButton, Checkbox, Spinner, Textarea } from "nsh-longbridge";
 import { View, Text, Scroll, signal, computed, effect } from "nsh";
 import { DiffView } from "nsh/base";
 import type {
@@ -10,7 +10,7 @@ import type {
 } from "./generated/protocol.ts";
 import { actionLayout, codeMetrics, diffStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
-import { Button, Empty, Icon, muted, row, text, theme as t } from "./common";
+import { Empty, Icon, muted, row, text, theme as t } from "./common";
 import { Segments } from "./controls";
 import { formField } from "./formControls";
 import { tr } from "./i18n/index.ts";
@@ -28,11 +28,15 @@ import {
   v2WorktreeLeasesForThread,
 } from "./v2Bridge";
 
-function verifyBadgeLabel(status: VerificationStatus): string {
-  if (status === "passed") return tr("检查通过", "Verified");
-  if (status === "failed") return tr("检查未通过", "Failed");
+function verifyStatusText(status: VerificationStatus): string {
+  if (status === "passed") return tr("已通过", "Verified");
+  if (status === "failed") return tr("未通过", "Failed");
   if (status === "running") return tr("验货中…", "Verifying…");
   return tr("待验货", "Pending");
+}
+
+function formatCandidateTitle(raw: string): string {
+  return raw.replace(/^Candidate\s+/i, tr("方案 ", "Candidate "));
 }
 
 function patchTotals(patch?: Patch): { files: number; add: number; del: number } {
@@ -47,9 +51,8 @@ function patchTotals(patch?: Patch): { files: number; add: number; del: number }
 }
 
 /**
- * Clean 2–3 column Compare Verification Matrix Card embedded in the main chat timeline (D8/D9).
- * Replaces the cluttered 8-button candidate wall with 3 crisp exits: Adopt / Fuse / Discard
- * plus 1 secondary "Discuss Differences" (G2 parked worktrees).
+ * Zero-nested-card Compare Verification List embedded in the main chat timeline (D8/D9).
+ * Uses macOS Golden Gate hairline-divided rows inside ONE calm outer frame + unified Turn Header.
  */
 export function CompareMatrixCard(p: { c: Client; runId: string }) {
   const { c } = p;
@@ -72,7 +75,6 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
   const activeNodeId = computed(() => {
     const sel = selectedNodeId();
     if (sel && nodes().some((n) => n.id === sel)) return sel;
-    // Default to first verification-passed candidate, else first node.
     const green = leases().find((l) => l.verify_status === "passed")?.node_id;
     return green || nodes()[0]?.id || "";
   });
@@ -81,6 +83,12 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
     () =>
       leases().length > 0 &&
       leases().every((l) => l.status === "cleaned" || l.status === "adopted"),
+  );
+  const isFocusedInPanel = computed(
+    () => c.visiblePanel() && c.tab() === "diff" && c.activeCompareRunId() === p.runId,
+  );
+  const passedCount = computed(
+    () => leases().filter((l) => l.verify_status === "passed").length,
   );
 
   async function adoptSelected() {
@@ -134,7 +142,6 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
       });
       c.flowRevision.update((n) => n + 1);
       if (started?.run?.id) {
-        // Right-panel room opens automatically once room push arrives.
         c.refresh(true);
       }
     } catch (e) {
@@ -145,24 +152,20 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
   }
 
   return (
-    <View
-      testID={"compare-matrix-" + p.runId}
-      style={{
-        gap: 10,
-        padding: 14,
-        borderRadius: radii.sheet,
-        borderWidth: 1,
-        borderColor: t().line,
-        backgroundColor: t().fill,
-      }}
-    >
-      <View style={{ ...row, gap: 8 }}>
-        <Icon name="file_diff" size={14} color={t().primary} />
-        <Text style={{ ...text(13, 600), flex: 1 }}>
-          {tr(
-            `方案对比矩阵 · ${nodes().length} 个隔离候选`,
-            `Compare Matrix · ${nodes().length} isolated candidates`,
-          )}
+    <View testID={"compare-matrix-" + p.runId} style={{ gap: 10 }}>
+      {/* Unified Four-Shape Turn Header */}
+      <View style={{ ...row, gap: 8, alignItems: "center" }}>
+        <View style={{ ...row, gap: 3 }}>
+          <Each of={nodes().slice(0, 3)} key={(n) => n.id}>
+            {(n) => <AgentMark id={n().agent_id || "claude"} size={16} />}
+          </Each>
+        </View>
+        <Text style={text(13, 600)}>{tr("方案对比", "Compare")}</Text>
+        <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>
+          {tr(`${nodes().length} 份隔离方案`, `${nodes().length} isolated candidates`)}
+          {passedCount() > 0
+            ? ` · ${tr(`${passedCount()}/${nodes().length} 通过验货`, `${passedCount()}/${nodes().length} verified`)}`
+            : ""}
         </Text>
         <ActionButton
           variant="ghost"
@@ -172,22 +175,38 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
           style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
         >
           <Text style={text(12, 540, t().primary)}>
-            {tr("并排 Diff 与混选", "Diff & Hunk Mix")}
+            {isFocusedInPanel()
+              ? tr("右侧查看中", "Viewing")
+              : tr("查看 Diff 与混选", "Diff & Mix")}
           </Text>
-          <Icon name="external_link" size={12} color={t().primary} />
+          <Icon name="external_link" size={11.5} color={t().primary} />
         </ActionButton>
       </View>
 
-      {/* Candidate Cards */}
-      <View style={{ gap: 8 }}>
+      {/* Single Hairline-Grouped Candidate List (Zero Card-in-Card!) */}
+      <View
+        style={{
+          borderRadius: radii.sheet,
+          borderWidth: 1,
+          borderColor: isFocusedInPanel() ? t().primary + "55" : t().line,
+          backgroundColor: t().raised,
+          overflow: "hidden",
+        }}
+      >
         <Each of={nodes()} key={(n) => n.id}>
-          {(node) => {
+          {(node, idx) => {
             const lease = () => leases().find((l) => l.node_id === node().id);
             const patch = () => patches().find((pt) => pt.node_id === node().id);
             const stats = () => patchTotals(patch());
             const vStatus = (): VerificationStatus =>
               lease()?.verify_status ?? patch()?.verification_status ?? "pending";
             const isPicked = () => activeNodeId() === node().id;
+            const statusColor = () =>
+              vStatus() === "passed"
+                ? t().success
+                : vStatus() === "failed"
+                  ? t().danger
+                  : t().muted;
             return (
               <ActionButton
                 variant="ghost"
@@ -197,43 +216,74 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
                 style={[
                   actionLayout.stack,
                   {
-                    paddingHorizontal: 12,
-                    paddingVertical: 10,
-                    gap: 6,
-                    borderRadius: radii.field,
-                    borderWidth: 1,
-                    borderColor: isPicked() ? t().primary : t().line,
-                    backgroundColor: isPicked() ? t().raised : t().paper,
+                    paddingHorizontal: 14,
+                    paddingVertical: 11,
+                    gap: 4,
+                    borderRadius: 0,
+                    borderTopWidth: idx() > 0 ? 1 : 0,
+                    borderColor: t().line,
+                    backgroundColor: isPicked() ? t().faint : "transparent",
                     alignItems: "stretch",
                   },
                 ]}
               >
-                <View style={{ ...row, gap: 8, flexWrap: "wrap" }}>
-                  <AgentMark id={node().agent_id || "claude"} size={15} />
+                <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                  <View
+                    style={{
+                      width: 14,
+                      height: 14,
+                      borderRadius: radii.round,
+                      borderWidth: isPicked() ? 4 : 1.5,
+                      borderColor: isPicked() ? t().primary : t().border,
+                      backgroundColor: "transparent",
+                    }}
+                  />
+                  <AgentMark id={node().agent_id || "claude"} size={14} />
                   <Text style={{ ...text(12.5, 600), flex: 1, numberOfLines: 1 }}>
-                    {node().label}
+                    {formatCandidateTitle(node().label)}
                   </Text>
-                  <If when={vStatus() === "running"}>
-                    <Spinner size="sm" />
-                  </If>
-                  <Badge
-                    variant={
-                      vStatus() === "passed"
-                        ? "secondary"
-                        : vStatus() === "failed"
-                          ? "destructive"
-                          : "outline"
-                    }
-                  >
-                    {verifyBadgeLabel(vStatus())}
-                  </Badge>
-                  <If when={stats().files > 0}>
-                    <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().muted }}>
-                      {stats().files}f +{stats().add}/-{stats().del}
+                  <View style={{ ...row, gap: 5, alignItems: "center" }}>
+                    <If
+                      when={vStatus() === "running"}
+                      else={
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: radii.round,
+                            backgroundColor: statusColor(),
+                          }}
+                        />
+                      }
+                    >
+                      <Spinner size="sm" />
+                    </If>
+                    <Text style={text(11.5, 500, statusColor())}>
+                      {verifyStatusText(vStatus())}
                     </Text>
+                  </View>
+                  <If when={stats().files > 0}>
+                    <View style={{ ...row, gap: 4 }}>
+                      <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().muted }}>
+                        {stats().files}f
+                      </Text>
+                      <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().success }}>
+                        +{stats().add}
+                      </Text>
+                      <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().danger }}>
+                        −{stats().del}
+                      </Text>
+                    </View>
                   </If>
                 </View>
-                <Text style={{ ...muted(12), numberOfLines: 2, lineHeight: 17 }}>
+                <Text
+                  style={{
+                    ...muted(12),
+                    numberOfLines: 2,
+                    lineHeight: 18,
+                    paddingLeft: 22,
+                  }}
+                >
                   {lease()?.strategy_summary ||
                     patch()?.summary ||
                     node().output_md.split("\n")[0] ||
@@ -245,7 +295,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
         </Each>
       </View>
 
-      {/* 3 Clean Primary Exits + 1 Secondary G2 Discuss Link */}
+      {/* Clean Single Footer Bar */}
       <If
         when={!allCleaned()}
         else={
@@ -254,7 +304,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
           </Text>
         }
       >
-        <View style={{ ...row, gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+        <View style={{ ...row, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <ActionButton
             variant="default"
             size="sm"
@@ -291,7 +341,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             disabled={busy()}
             onPress={() => void discardAll()}
           >
-            <Text style={text(12, 500, t().muted)}>{tr("放弃", "Discard")}</Text>
+            <Text style={muted(12, 500)}>{tr("放弃", "Discard")}</Text>
           </ActionButton>
         </View>
       </If>
@@ -300,12 +350,11 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
 }
 
 /**
- * D12 Gentle Parallel Limbo Reminder Bar above the composer when a thread has unresolved
- * `awaiting_decision` Compare worktrees. Never blocks sending new messages on main workspace!
+ * Kept exported for backwards compatibility if referenced externally; primary UI now lives
+ * in the session top bar (`ui/navigation.tsx`, Decision 3A).
  */
 export function CompareLimboBar(p: { c: Client }) {
   const { c } = p;
-  const busy = signal(false);
   const pendingLeases = computed<WorktreeLeaseRecord[]>(() => {
     c.flowRevision();
     const tid = v2ThreadUuidForSession(c.sid());
@@ -314,70 +363,39 @@ export function CompareLimboBar(p: { c: Client }) {
   });
   const latestCompareRunId = computed(() => pendingLeases()[0]?.run_id || "");
 
-  async function discardLatest() {
-    const rid = latestCompareRunId();
-    if (!rid || busy()) return;
-    busy.set(true);
-    try {
-      await v2RunDiscardCompare({ source_run_id: rid });
-      c.flowRevision.update((n) => n + 1);
-    } catch (e) {
-      c.error.set((e as Error).message);
-    } finally {
-      busy.set(false);
-    }
-  }
-
   return (
     <If when={pendingLeases().length > 0}>
-      <View
+      <ActionButton
+        variant="ghost"
+        size="xs"
         testID="compare-limbo-bar"
-        style={{
-          ...row,
-          gap: 8,
-          paddingHorizontal: 12,
-          paddingVertical: 7,
-          borderRadius: radii.field,
-          borderWidth: 1,
-          borderColor: t().line,
-          backgroundColor: t().fill,
-          flexWrap: "wrap",
-        }}
+        onPress={() => c.openComparePanel(latestCompareRunId())}
+        style={[
+          actionLayout.row,
+          {
+            ...row,
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: radii.round,
+            backgroundColor: t().faint,
+          },
+        ]}
       >
-        <Icon name="file_diff" size={13} color={t().primary} />
-        <Text style={{ ...text(12, 480, t().copy), flex: 1, minWidth: 140, numberOfLines: 1 }}>
-          {tr(
-            `${pendingLeases().length} 个待决策候选方案（可随时继续发新消息）`,
-            `${pendingLeases().length} candidate(s) awaiting decision · chat freely`,
-          )}
+        <View style={{ width: 6, height: 6, borderRadius: radii.round, backgroundColor: t().primary }} />
+        <Text style={text(12, 520, t().primary)}>
+          {tr(`${pendingLeases().length} 份待决策`, `${pendingLeases().length} pending`)}
         </Text>
-        <ActionButton
-          variant="outline"
-          size="xs"
-          testID="limbo-open-compare"
-          onPress={() => c.openComparePanel(latestCompareRunId())}
-        >
-          {tr("回到对比矩阵", "View Compare")}
-        </ActionButton>
-        <ActionButton
-          variant="ghost"
-          size="xs"
-          testID="limbo-discard-compare"
-          disabled={busy()}
-          onPress={() => void discardLatest()}
-        >
-          {tr("全部放弃", "Discard")}
-        </ActionButton>
-      </View>
+      </ActionButton>
     </If>
   );
 }
 
 /**
  * Right-hand Compare Detail Panel (`ui/panel.tsx` `diff` tab when `activeCompareRunId` is set):
- * - Sub-tab 0: Side-by-side / Unified Diff + 1-click Re-verify (`run.reverify_compare`)
- * - Sub-tab 1: Surgical Hunk Mix (`FuseStrategy::MixByHunk`) with staging verification
- * - Sub-tab 2: Verification-Guided Semantic Fusion (`FuseStrategy::AgentSynthesize`) with D9 Chef Picker
+ * - Sub-tab 0: Unified / Split Diff + 1-click Re-verify (`run.reverify_compare`)
+ * - Sub-tab 1: Surgical Hunk Mix (`FuseStrategy::MixByHunk`) — flat hairline-grouped files
+ * - Sub-tab 2: Verification-Guided Semantic Fusion (`FuseStrategy::AgentSynthesize`)
  */
 export function CompareDetailPanel(p: { c: Client; runId: string }) {
   const { c } = p;
@@ -409,7 +427,6 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
     return patches().find((pt) => pt.id === id) ?? patches()[0];
   });
 
-  // Auto-load unified diffs + parsed hunks for all patches of this Compare run.
   effect(() => {
     const list = patches();
     for (const pt of list) {
@@ -436,6 +453,21 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
         : cur.filter((h) => h !== hunkId);
       return { ...prev, [patchId]: next };
     });
+  }
+
+  function seedRevisionComment(candidateTitle: string, filePath: string) {
+    const label = formatCandidateTitle(candidateTitle);
+    const prefix = tr(
+      `关于「${label}」对 ${filePath} 的改动，请调整：`,
+      `Regarding ${label} changes in ${filePath}, please adjust: `,
+    );
+    c.draft.set(prefix);
+    statusMsg.set(
+      tr(
+        `已将 ${filePath} 填入底部输入框，可直接补充修改意见`,
+        `Seeded ${filePath} into composer for targeted revision`,
+      ),
+    );
   }
 
   async function reverifyLease(leaseId: string) {
@@ -535,7 +567,7 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
         style={{
           ...row,
           paddingHorizontal: 14,
-          paddingVertical: 10,
+          paddingVertical: 9,
           gap: 8,
           borderBottomWidth: 1,
           borderColor: t().line,
@@ -560,8 +592,11 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
             variant="ghost"
             size="xs"
             onPress={() => splitMode.update((v) => !v)}
+            style={[actionLayout.row, { paddingHorizontal: 6 }]}
           >
-            {splitMode() ? tr("单栏", "Unified") : tr("并排", "Split")}
+            <Text style={muted(12, 500)}>
+              {splitMode() ? tr("单栏", "Unified") : tr("并排", "Split")}
+            </Text>
           </ActionButton>
         </If>
       </View>
@@ -606,26 +641,60 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                 <View
                   style={{
                     ...row,
-                    gap: 6,
+                    gap: 4,
                     paddingHorizontal: 14,
-                    paddingVertical: 8,
+                    paddingVertical: 7,
                     flexWrap: "wrap",
                     borderBottomWidth: 1,
                     borderColor: t().line,
+                    backgroundColor: t().fill,
                   }}
                 >
                   <Each of={patches()} key={(pt) => pt.id}>
-                    {(pt) => (
-                      <ActionButton
-                        variant={pt().id === patch().id ? "default" : "outline"}
-                        size="xs"
-                        onPress={() => selectedPatchId.set(pt().id)}
-                      >
-                        {pt().title}
-                      </ActionButton>
-                    )}
+                    {(pt) => {
+                      const active = () => pt().id === patch().id;
+                      return (
+                        <ActionButton
+                          variant="ghost"
+                          size="xs"
+                          onPress={() => selectedPatchId.set(pt().id)}
+                          style={[
+                            actionLayout.row,
+                            {
+                              paddingHorizontal: 9,
+                              paddingVertical: 4,
+                              borderRadius: radii.tag,
+                              backgroundColor: active() ? t().raised : "transparent",
+                            },
+                          ]}
+                        >
+                          <Text style={active() ? text(12, 600) : muted(12, 500)}>
+                            {formatCandidateTitle(pt().title)}
+                          </Text>
+                        </ActionButton>
+                      );
+                    }}
                   </Each>
                   <View style={{ flex: 1 }} />
+                  <If when={patch().files_changed[0]?.path}>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID={"compare-revise-" + patch().id}
+                      onPress={() =>
+                        seedRevisionComment(
+                          patch().title,
+                          patch().files_changed[0]!.path,
+                        )
+                      }
+                      style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+                    >
+                      <Icon name="square_pen" size={11.5} color={t().primary} />
+                      <Text style={text(12, 500, t().primary)}>
+                        {tr("提意见", "Revise")}
+                      </Text>
+                    </ActionButton>
+                  </If>
                   <If when={lease()}>
                     {(l) => (
                       <ActionButton
@@ -634,8 +703,9 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                         disabled={busy()}
                         testID="compare-reverify"
                         onPress={() => void reverifyLease(l().id)}
+                        style={[actionLayout.row, { paddingHorizontal: 6 }]}
                       >
-                        {tr("重新验货", "Re-verify")}
+                        <Text style={muted(12, 500)}>{tr("重新验货", "Re-verify")}</Text>
                       </ActionButton>
                     )}
                   </If>
@@ -668,14 +738,14 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
         </If>
       </If>
 
-      {/* Tab 1: Surgical Hunk Mix */}
+      {/* Tab 1: Surgical Hunk Mix (Flat Hairline Groups, Zero Nested Boxes) */}
       <If when={subTab() === 1}>
         <View style={{ flex: 1, minHeight: 0 }}>
-          <Scroll style={{ flex: 1 }} contentStyle={{ padding: 14, gap: 12 }}>
-            <Text style={muted(12)}>
+          <Scroll style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 14 }}>
+            <Text style={{ ...muted(12), lineHeight: 18 }}>
               {tr(
-                "按 Hunk 精细勾选不同候选的代码块，Legato 会在独立沙盒预验证后再安全合入。",
-                "Pick individual hunks across candidates; Legato verifies the combined result in a staging worktree before applying.",
+                "勾选不同候选中的代码块（Hunk），Legato 会在独立沙盒预验证后再合入主工作区。",
+                "Pick hunks across candidates; Legato verifies the combined result in a staging worktree before applying.",
               )}
             </Text>
             <Each of={patches()} key={(pt) => pt.id}>
@@ -683,52 +753,159 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
                 const parsed = () => diffCache()[pt().id]?.files ?? [];
                 return (
                   <View style={{ gap: 8 }}>
-                    <Text style={text(12.5, 600)}>{pt().title}</Text>
-                    <Each of={parsed()} key={(f) => f.path}>
-                      {(f) => (
-                        <View
-                          style={{
-                            gap: 6,
-                            padding: 10,
-                            borderRadius: radii.field,
-                            borderWidth: 1,
-                            borderColor: t().line,
-                          }}
-                        >
-                          <Text style={{ fontFamily: "Menlo", fontSize: 12, color: t().ink }}>
-                            {f().path} (+{f().additions}/-{f().deletions})
-                          </Text>
-                          <Each of={f().hunks} key={(h) => h.hunk_id}>
-                            {(h) => {
-                              const checked = () =>
-                                (selectedHunks()[pt().id] ?? []).includes(h().hunk_id);
-                              return (
-                                <View style={{ ...row, gap: 8 }}>
-                                  <Checkbox
-                                    checked={checked()}
-                                    accessibilityLabel={h().hunk_id}
-                                    onChange={({ checked: on }) =>
-                                      toggleHunk(pt().id, h().hunk_id, on)
-                                    }
-                                  />
-                                  <Text
-                                    style={{
-                                      fontFamily: "Menlo",
-                                      fontSize: 11,
-                                      color: t().muted,
-                                      flex: 1,
-                                      numberOfLines: 1,
-                                    }}
-                                  >
-                                    {h().header}
-                                  </Text>
-                                </View>
-                              );
+                    <Text style={text(12.5, 600)}>{formatCandidateTitle(pt().title)}</Text>
+                    <View
+                      style={{
+                        borderRadius: radii.field,
+                        borderWidth: 1,
+                        borderColor: t().line,
+                        overflow: "hidden",
+                      }}
+                    >
+                      <Each of={parsed()} key={(f) => f.path}>
+                        {(f, idx) => (
+                          <View
+                            style={{
+                              gap: 6,
+                              paddingHorizontal: 12,
+                              paddingVertical: 10,
+                              borderTopWidth: idx() > 0 ? 1 : 0,
+                              borderColor: t().line,
                             }}
-                          </Each>
-                        </View>
-                      )}
-                    </Each>
+                          >
+                            <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                              <Text style={{ fontFamily: "Menlo", fontSize: 12, color: t().ink, flex: 1, numberOfLines: 1 }}>
+                                {f().path}
+                              </Text>
+                              <View style={{ ...row, gap: 4 }}>
+                                <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().success }}>
+                                  +{f().additions}
+                                </Text>
+                                <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().danger }}>
+                                  −{f().deletions}
+                                </Text>
+                              </View>
+                              <ActionButton
+                                variant="ghost"
+                                size="xs"
+                                testID={"compare-revise-file-" + pt().id + "-" + idx()}
+                                onPress={() => seedRevisionComment(pt().title, f().path)}
+                                style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+                              >
+                                <Icon name="square_pen" size={11} color={t().primary} />
+                                <Text style={text(11.5, 500, t().primary)}>
+                                  {tr("提意见", "Revise")}
+                                </Text>
+                              </ActionButton>
+                            </View>
+                            <Each of={f().hunks} key={(h) => h.hunk_id}>
+                              {(h) => {
+                                const checked = () =>
+                                  (selectedHunks()[pt().id] ?? []).includes(h().hunk_id);
+                                const previewLines = () => (h().lines ?? []).slice(0, 10);
+                                const hiddenCount = () =>
+                                  Math.max(0, (h().lines ?? []).length - previewLines().length);
+                                return (
+                                  <View style={{ gap: 5, paddingTop: 4 }}>
+                                    <View style={{ ...row, gap: 8, alignItems: "center" }}>
+                                      <Checkbox
+                                        checked={checked()}
+                                        accessibilityLabel={h().hunk_id}
+                                        onChange={({ checked: on }) =>
+                                          toggleHunk(pt().id, h().hunk_id, on)
+                                        }
+                                      />
+                                      <Text
+                                        style={{
+                                          fontFamily: "Menlo",
+                                          fontSize: 11,
+                                          color: t().muted,
+                                          flex: 1,
+                                          numberOfLines: 1,
+                                        }}
+                                      >
+                                        {h().header}
+                                      </Text>
+                                      <Text style={{ fontFamily: "Menlo", fontSize: 10.5, color: t().success }}>
+                                        +{h().additions}
+                                      </Text>
+                                      <Text style={{ fontFamily: "Menlo", fontSize: 10.5, color: t().danger }}>
+                                        −{h().deletions}
+                                      </Text>
+                                    </View>
+                                    <If when={previewLines().length > 0}>
+                                      <View
+                                        style={{
+                                          marginLeft: 24,
+                                          borderRadius: radii.tag,
+                                          borderWidth: 1,
+                                          borderColor: checked() ? t().primary + "55" : t().line,
+                                          backgroundColor: t().fill,
+                                          overflow: "hidden",
+                                          paddingVertical: 4,
+                                        }}
+                                      >
+                                        <Each of={previewLines()} key={(line, li) => h().hunk_id + "-" + li + "-" + line.slice(0, 12)}>
+                                          {(line) => {
+                                            const isAdd = () => line().startsWith("+") && !line().startsWith("+++");
+                                            const isDel = () => line().startsWith("-") && !line().startsWith("---");
+                                            return (
+                                              <View
+                                                style={{
+                                                  paddingHorizontal: 8,
+                                                  paddingVertical: 1,
+                                                  backgroundColor: isAdd()
+                                                    ? t().success + "16"
+                                                    : isDel()
+                                                      ? t().danger + "16"
+                                                      : "transparent",
+                                                }}
+                                              >
+                                                <Text
+                                                  style={{
+                                                    fontFamily: "Menlo",
+                                                    fontSize: 11,
+                                                    lineHeight: 16,
+                                                    color: isAdd()
+                                                      ? t().success
+                                                      : isDel()
+                                                        ? t().danger
+                                                        : t().copy,
+                                                    numberOfLines: 1,
+                                                  }}
+                                                >
+                                                  {line()}
+                                                </Text>
+                                              </View>
+                                            );
+                                          }}
+                                        </Each>
+                                        <If when={hiddenCount() > 0}>
+                                          <Text
+                                            style={{
+                                              fontFamily: "Menlo",
+                                              fontSize: 10.5,
+                                              color: t().muted,
+                                              paddingHorizontal: 8,
+                                              paddingTop: 2,
+                                            }}
+                                          >
+                                            {tr(
+                                              `… 其余 ${hiddenCount()} 行`,
+                                              `… ${hiddenCount()} more lines`,
+                                            )}
+                                          </Text>
+                                        </If>
+                                      </View>
+                                    </If>
+                                  </View>
+                                );
+                              }}
+                            </Each>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
                   </View>
                 );
               }}
@@ -760,40 +937,52 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
 
       {/* Tab 2: D9 Verification-Guided Semantic Fusion */}
       <If when={subTab() === 2}>
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 14, gap: 14 }}>
-          <View style={{ gap: 6 }}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 16 }}>
+          <View style={{ gap: 8 }}>
             <Text style={text(13, 600)}>
-              {tr("融合主厨（默认已选验货最优候选，1 秒可换）", "Fusion Chef (defaults to best verified candidate)")}
+              {tr("融合主厨", "Fusion Chef")}
+            </Text>
+            <Text style={muted(12)}>
+              {tr("默认已选验货最优候选，点击可随时切换。", "Defaults to the best verified candidate; click to switch.")}
             </Text>
             <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
               <Each of={c.agents()} key={(a) => a}>
-                {(aid) => (
-                  <ActionButton
-                    variant={defaultChefId() === aid() ? "default" : "outline"}
-                    size="sm"
-                    testID={"fusion-chef-" + aid()}
-                    disabled={!!c.unavailable(aid())}
-                    onPress={() => chefAgent.set(aid())}
-                    style={[actionLayout.row, { ...row, gap: 6 }]}
-                  >
-                    <AgentMark id={aid()} size={14} />
-                    <Text
-                      style={text(
-                        12,
-                        540,
-                        defaultChefId() === aid() ? t().contrast : t().ink,
-                      )}
+                {(aid) => {
+                  const chosen = () => defaultChefId() === aid();
+                  return (
+                    <ActionButton
+                      variant="ghost"
+                      size="sm"
+                      testID={"fusion-chef-" + aid()}
+                      disabled={!!c.unavailable(aid())}
+                      onPress={() => chefAgent.set(aid())}
+                      style={[
+                        actionLayout.row,
+                        {
+                          ...row,
+                          gap: 6,
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: radii.field,
+                          borderWidth: 1,
+                          borderColor: chosen() ? t().primary : t().line,
+                          backgroundColor: chosen() ? t().faint : "transparent",
+                        },
+                      ]}
                     >
-                      {nameOf(aid())}
-                    </Text>
-                  </ActionButton>
-                )}
+                      <AgentMark id={aid()} size={14} />
+                      <Text style={text(12, chosen() ? 600 : 480, chosen() ? t().primary : t().ink)}>
+                        {nameOf(aid())}
+                      </Text>
+                    </ActionButton>
+                  );
+                }}
               </Each>
             </View>
           </View>
 
           <View style={{ gap: 6 }}>
-            <Text style={text(12.5, 560)}>
+            <Text style={text(12.5, 600)}>
               {tr("融合指引（可选）", "Fusion Directives (optional)")}
             </Text>
             <Textarea
@@ -803,15 +992,15 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
               onChange={({ value }) => fusionNote.set(value)}
               submitBehavior="newline"
               placeholder={tr(
-                "例如：采用 A 的接口设计与 B 的边界异常处理，保持测试全绿…",
-                "e.g., Take A's API surface and B's edge-case error handling, keep all tests green…",
+                "例如：采用方案 A 的接口设计与方案 B 的边界异常处理，保持测试全绿…",
+                "e.g., Take Candidate A's API surface and Candidate B's edge-case error handling…",
               )}
               style={formField(72, true)}
             />
-            <Text style={muted(11.5)}>
+            <Text style={{ ...muted(11.5), lineHeight: 17 }}>
               {tr(
-                "主厨将在独立 Fusion Worktree 中获得全量零截断 Diff，自动验货并在报错时最多自愈 2 轮。",
-                "The chef operates in an isolated Fusion Worktree with zero-truncation diffs and up to 2 self-fix rounds on verification errors.",
+                "主厨将在独立 Fusion Worktree 中读取全量 Diff，自动验货并在报错时最多自愈 2 轮。",
+                "The chef operates in an isolated Fusion Worktree with full diffs and up to 2 self-fix rounds on verification errors.",
               )}
             </Text>
           </View>

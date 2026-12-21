@@ -2,8 +2,24 @@ import { actionLayout, radii } from "./design";
 import { Button as ActionButton, DropdownMenu, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from "nsh-longbridge";
 import { View, Text, Scroll, signal } from "nsh";
 import { type Client, type Access, accessName, nameOf } from "./client";
+import { tr } from "./i18n/index.ts";
 import { fadeOut, Icon, Button, text, muted, theme as t, row } from "./common";
 type Props={c:Client;compact?:boolean};
+
+function accessLabel(a: Access): string {
+  switch (a) {
+    case "read":
+      return tr("只读", "Read-only");
+    case "ask":
+      return tr("询问", "Ask");
+    case "auto":
+      return tr("自动编辑", "Auto Edit");
+    case "full":
+      return tr("完全访问", "Full Access");
+    default:
+      return accessName[a];
+  }
+}
 
 const details:Record<Access,string>={
   read:"读取、搜索并审查项目文件",
@@ -36,7 +52,7 @@ export function Permission(props:Props){
         backgroundColor:c.access()==="full"?t().warning+"16":open()?t().hover:"transparent"}]}
       hoverStyle={{backgroundColor:c.access()==="full"?t().warning+"22":t().hover}}>
       <If when={c.chatWidth()>530||props.compact}><Icon name="shield_check" size={13.5} color={c.access()==="full"?t().warning:open()?t().primary:t().muted}/></If>
-      <Text style={c.access()==="full"?text(12.5,500,t().warning):open()?text(12.5,500,t().primary):muted(12.5,450)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessName[c.access()]}</Text>
+      <Text style={c.access()==="full"?text(12.5,500,t().warning):open()?text(12.5,500,t().primary):muted(12.5,450)}>{c.multi()?nameOf(c.target()).replace(" Code","")+(c.team().filter(m=>m.harness===c.target()).length>1?" "+c.team().slice(0,c.index()+1).filter(m=>m.harness===c.target()).length:"")+" · ":""}{accessLabel(c.access())}</Text>
       <If when={props.compact}><Icon name="chevron_down" size={11} color={c.access()==="full"?t().warning:t().muted}/></If>
     </ActionButton>}>
     <If when={saved()}>{list=>

@@ -11,7 +11,15 @@ import {dragReference} from "./references";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
 import { locale, setLocale, toggleLocale, tr } from "./i18n/index.ts";
-import { v2AttentionMarkRead, v2DaemonStatus, v2ProbeAgents, v2Workspaces } from "./v2Bridge";
+import {
+  v2AttentionMarkRead,
+  v2DaemonStatus,
+  v2DiscussionsForThread,
+  v2ProbeAgents,
+  v2ThreadUuidForSession,
+  v2Workspaces,
+  v2WorktreeLeasesForThread,
+} from "./v2Bridge";
 import { theme as t, Icon, IconButton, text, muted, row, dark, ring } from "./common";
 import type { IconName } from "./icons";
 
@@ -38,6 +46,7 @@ export function navigation(c:Client) {
         {label:tr("会话","Session"),submenu:[{label:tr("收件箱","Inbox"),shortcut:"mod+i",onSelect:()=>c.go("inbox")},
           {label:tr("规则与记忆","Rules & Memory"),shortcut:"mod+shift+m",onSelect:()=>c.openSettings("记忆")},
           {label:tr("运行中","Running"),onSelect:()=>c.go("running")},sep,
+          {label:tr("会话脉络","Session Overview"),shortcut:"mod+shift+o",onSelect:c.openOverviewPanel},
           {label:tr("本轮上下文","Turn Context"),shortcut:"mod+shift+i",onSelect:c.inspector},
           {label:tr("工作流画布","Workflow Canvas"),shortcut:"mod+shift+w",onSelect:c.toggleFlow},
           {label:tr("新建工作流","New Workflow"),onSelect:()=>c.planWith(0)},
@@ -92,6 +101,16 @@ export function Sidebar(p:Props) {
     return <Each of={q.items} key={s=>s.session}>{s=>{
       const active=()=>c.sid()===s().session&&c.page()==="chat"&&(!q.link||q.link===s().cwd);
       const job=()=>c.data().active.find(a=>a.session===s().session);
+      const liveHint=computed(()=>{
+        c.flowRevision();
+        const tid=v2ThreadUuidForSession(s().session);
+        if(!tid)return null;
+        const needsRoom=v2DiscussionsForThread(tid).some(r=>r.status==="awaiting_decision");
+        if(needsRoom)return {kind:"warning" as const,tip:tr("讨论室待拍板","Discussion awaiting decision")};
+        const pendingCmp=v2WorktreeLeasesForThread(tid).filter(l=>l.status==="awaiting_decision").length;
+        if(pendingCmp>0)return {kind:"primary" as const,count:pendingCmp,tip:tr(`${pendingCmp} 份对比方案待决策`,`${pendingCmp} compare candidate(s) pending`)};
+        return null;
+      });
       const source=()=>({kind:"session" as const,session:s().session});
       const drag=dragReference(c,source);
       return <ContextMenu trigger={<View {...drag} testID={q.link&&q.link!==s().cwd?"linked-"+q.link+"-"+s().session:"session-"+s().session} role="button" onPress={()=>c.switchTo(s().session)} tooltip={s().title}
@@ -99,7 +118,13 @@ export function Sidebar(p:Props) {
           paddingRight:10,height:34,gap:6}} hoverStyle={{backgroundColor:active()?t().selected:t().hover}}>
         <Text style={{...text(13,active()?550:400,t().copy),numberOfLines:1,flex:1}}>{s().title}</Text>
         <If when={c.desk().branches.some(b=>b.session===s().session)}><Icon name="git_branch" size={13}/></If>
-        <If when={job()}>{a=><View tooltip={states[a().state]}><Icon name={a().state==="waiting"?"inbox":a().state==="blocked"||a().state==="queued"?"clock_3":"activity"}
+        <If when={job()} else={
+          <If when={liveHint()}>{h=>
+            <View testID={"session-liveness-"+s().session} tooltip={h().tip} style={{...row,gap:3,alignItems:"center"}}>
+              <View style={{width:6,height:6,borderRadius:radii.round,backgroundColor:h().kind==="warning"?t().warning:t().primary}}/>
+            </View>
+          }</If>
+        }>{a=><View tooltip={states[a().state]}><Icon name={a().state==="waiting"?"inbox":a().state==="blocked"||a().state==="queued"?"clock_3":"activity"}
           size={14} color={a().state==="waiting"?t().warning:t().primary}/></View>}</If>
       </View>}>
         <DropdownMenuItem onSelect={()=>c.pin(source())}><Text>引用到当前会话</Text></DropdownMenuItem>
@@ -227,11 +252,19 @@ export function Header(p:Props) {
     const ws=c.inboxWorkspace();
     return c.attentionItems().filter(i=>!i.blocking&&i.read_at==null&&(ws==="__all__"||i.workspace_id===ws));
   });
+  const pendingCompareLeases=computed(()=>{
+    c.flowRevision();
+    if(c.page()!=="chat"||!c.sid())return [];
+    const tid=v2ThreadUuidForSession(c.sid());
+    if(!tid)return [];
+    return v2WorktreeLeasesForThread(tid).filter(l=>l.status==="awaiting_decision");
+  });
   function commands():MenuRow[]{
     const chat=c.page()==="chat"&&!!c.sid(),root=c.selected()?.cwd;
     const list:MenuRow[]=[
       {id:"more-commands",label:tr("命令面板","Command Palette"),icon:"search",hint:"⌘K",action:()=>c.launcher.set("all")},
       {id:"more-mode",label:c.focusMode()?tr("切换到工程模式","Switch to Engineering Mode"):tr("切换到专注模式","Switch to Focus Mode"),icon:"sliders_horizontal",hint:c.focusMode()?tr("当前专注","Focus"):tr("当前工程","Eng"),action:()=>c.setFocusMode(!c.focusMode())},
+      {id:"more-theme",label:dark()?tr("切换到浅色外观","Switch to Light Mode"):tr("切换到深色外观","Switch to Dark Mode"),icon:dark()?"sun":"moon",action:nav.toggleTheme},
       {id:"more-locale",label:tr("切换为 English","Switch to 简体中文"),icon:"layers",hint:locale()==="zh-CN"?"EN":"中文",action:()=>setLocale(locale()==="zh-CN"?"en-US":"zh-CN")},
     ];
     if(chat)list.push(
@@ -313,7 +346,47 @@ export function Header(p:Props) {
     </If>
     <If when={c.page()==="chat"&&c.pages().length>0}><IconButton id="previous-page" icon="chevron_left" label="返回上一页" action={c.back}/></If>
     <If when={!c.visibleSide()&&c.badge()}><IconButton id="top-inbox" icon="inbox" label="收件箱" color={t().primary} action={()=>c.go("inbox")}/></If>
+    <If when={pendingCompareLeases().length>0}>
+      <ActionButton
+        variant="ghost"
+        size="xs"
+        testID="compare-limbo-bar"
+        accessibilityLabel={tr("查看待决策的对比方案","Inspect pending compare candidates")}
+        tooltip={tr("隔离工作树已保留，可随时继续发消息或回来拍板","Isolated worktrees preserved · chat freely or review anytime")}
+        onPress={()=>{
+          const rid=pendingCompareLeases()[0]?.run_id;
+          if(rid)c.openComparePanel(rid);
+        }}
+        style={[
+          actionLayout.row,
+          {
+            ...row,
+            height:28,
+            paddingHorizontal:10,
+            gap:6,
+            borderRadius:radii.round,
+            borderWidth:1,
+            borderColor:t().primary+"38",
+            backgroundColor:t().faint,
+          },
+        ]}
+      >
+        <View style={{width:6,height:6,borderRadius:radii.round,backgroundColor:t().primary}}/>
+        <Text style={text(12,540,t().primary)}>
+          {tr(`${pendingCompareLeases().length} 份待决策`,`${pendingCompareLeases().length} pending`)}
+        </Text>
+        <Icon name="external_link" size={11} color={t().primary}/>
+      </ActionButton>
+    </If>
     <View style={{...row,borderRadius:radii.round,borderColor:t().line,borderWidth:1,backgroundColor:t().raised,padding:1,boxShadow:t().shadow}}>
+      <If when={!c.focusMode()&&c.page()==="chat"&&c.sid()}>
+        <ActionButton variant="ghost" size="sm" testID="overview-panel" accessibilityLabel={tr("会话脉络","Session Overview")} tooltip={tr("会话脉络与产物索引  ⌘⇧O","Session Overview & Artifacts  ⌘⇧O")}
+          onPress={()=>c.visiblePanel()&&c.tab()==="overview"?c.closePanel():c.openOverviewPanel()}
+      style={[actionLayout.row, {...row,gap:5,height:30,paddingHorizontal:8}]}>
+          <Icon name="layers" size={15} color={c.visiblePanel()&&c.tab()==="overview"?t().primary:t().muted}/>
+          <If when={c.chatWidth()>640}><Text style={c.visiblePanel()&&c.tab()==="overview"?text(12.5,560,t().primary):muted(12.5,500)}>{tr("脉络","Overview")}</Text></If>
+        </ActionButton>
+      </If>
       <If when={!c.focusMode()&&c.page()==="chat"&&!c.flowVisible()}>
         <ActionButton variant="ghost" size="sm" testID="flow-panel" accessibilityLabel={tr("工作流","Workflow")} tooltip={tr("打开工作流  ⌘⇧W","Open Workflow  ⌘⇧W")}
           onPress={()=>!c.sid()&&c.wf.intent()<0&&!c.wf.items().length?c.planWith(0):c.toggleFlow()}
@@ -325,7 +398,6 @@ export function Header(p:Props) {
         <If when={c.cwd()}><IconButton id="dock" icon="terminal" label={tr("终端  ⌃`","Terminal  ⌃`")} color={c.consoleOpen()?t().primary:t().muted} action={()=>c.consoleOpen.update(x=>!x)}/></If>
         <IconButton id="work" icon="panel_right" label={c.panel()?tr("收起工作面板","Close Workspace Panel"):tr("打开工作面板","Open Workspace Panel")} color={c.panel()?t().primary:t().muted} action={c.togglePanel}/>
       </If>
-      <IconButton id="theme-toggle" icon={dark()?"sun":"moon"} label={dark()?tr("切换到浅色","Switch to Light"):tr("切换到深色","Switch to Dark")} action={nav.toggleTheme}/>
       <View ref={more.ref}><IconButton id="more-options" icon="ellipsis" label={tr("更多选项","More Options")} action={more.toggle}/></View>
       <If when={more.open()}><NavigationMenu trigger={more} width={258} align="end" items={commands()}/></If>
     </View>
