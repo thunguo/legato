@@ -2496,6 +2496,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
   const hub = visibleAgents.map(toUiAgent);
 
   const tools: Record<string, boolean> = {
+    auto: readyReal > 0 || hub.some((a) => a.usable),
     codex: false,
     claude: false,
     node: true,

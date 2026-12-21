@@ -360,9 +360,12 @@ export function client() {
   const tools = computed(() => data().tools);
   const agents=computed(()=>data().hub.filter(h=>h.usable||h.id==="codex"||h.id==="claude").map(h=>h.id));
   const choices=computed(()=>[...agents(),"auto"]);
-  const unavailable = (h: Harness) => !tools()[h] ? stateNames[data().hub.find(a=>a.id===h)?.state||""]||"执行者不可用" :
-    h === "claude" && !tools().node ? "缺少 Node.js" :
-    h === "claude" && !tools().sdk ? "缺少 Agent SDK" : "";
+  const unavailable = (h: Harness) =>
+    h === "auto"
+      ? (agents().some((id) => id !== "legato-demo" && !!tools()[id]) || tools().auto ? "" : tr("暂无可用执行者", "No ready agent available"))
+      : !tools()[h] ? stateNames[data().hub.find(a=>a.id===h)?.state||""]||tr("执行者不可用","Agent unavailable") :
+        h === "claude" && !tools().node ? tr("缺少 Node.js","Missing Node.js") :
+        h === "claude" && !tools().sdk ? tr("缺少 Agent SDK","Missing Agent SDK") : "";
   const missing = computed(() => !ready() ? "" : team().map((x,i)=>{const reason=unavailable(x.harness);return reason?letter(i)+" · "+nameOf(x.harness)+" · "+reason:""}).find(Boolean)||unavailable(target()) ||
     (!data().worker && !tools().runtime ? "未找到 Runtime" : ""));
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
