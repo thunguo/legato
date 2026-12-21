@@ -54,11 +54,13 @@ impl RunEngine {
         let mut carry_over_mcp_grants = None;
 
         let nid_running = node.id.clone();
-        if let Ok(running) = self
+        let mut attempt_epoch = node.attempt_epoch;
+        if let Ok(legato_db::CasOutcome::Applied(running)) = self
             .store
             .run_write(move |s| {
-                s.update_run_node(
+                s.update_run_node_if_epoch(
                     &nid_running,
+                    attempt_epoch,
                     NodeStatus::Running,
                     None,
                     None,
@@ -69,10 +71,22 @@ impl RunEngine {
             })
             .await
         {
+            attempt_epoch = running.attempt_epoch;
             self.emit(PushEvent::RunNodeUpdated(running));
         }
 
-        for _attempt in 0..MAX_FAILOVER_ATTEMPTS {
+        for attempt_idx in 0..MAX_FAILOVER_ATTEMPTS {
+            if attempt_idx > 0 {
+                // Fence out any late callback from the previous attempt before launching failover.
+                let nid_adv = node.id.clone();
+                if let Ok(advanced) = self
+                    .store
+                    .run_write(move |s| s.advance_node_attempt_epoch(&nid_adv))
+                    .await
+                {
+                    attempt_epoch = advanced.attempt_epoch;
+                }
+            }
             let slot_key = execution_slot_key(&current_slot);
             tried_keys.push(slot_key.clone());
             let agent_id = current_slot.agent_id.clone();
@@ -479,11 +493,12 @@ impl RunEngine {
 
             if *cancel_rx.borrow() {
                 let nid_c = node.id.clone();
-                if let Ok(cancelled) = self
+                if let Ok(legato_db::CasOutcome::Applied(cancelled)) = self
                     .store
                     .run_write(move |s| {
-                        s.update_run_node(
+                        s.update_run_node_if_epoch(
                             &nid_c,
+                            attempt_epoch,
                             NodeStatus::Cancelled,
                             None,
                             None,
@@ -523,10 +538,22 @@ impl RunEngine {
                         "cwd": cwd_str,
                     })
                     .to_string();
-                    if let Ok(done_node) = self
+                    if let Ok(legato_db::CasOutcome::Applied(done_node)) = self
                         .store
                         .run_write(move |s| {
-                            if let Some(native_sid) = native_sid_opt.as_deref() {
+                            let cas = s.update_run_node_if_epoch(
+                                &nid_s,
+                                attempt_epoch,
+                                NodeStatus::Succeeded,
+                                Some(&full_text_db),
+                                Some(0),
+                                Some(tokens_in),
+                                Some(tokens_out),
+                                None,
+                            )?;
+                            if cas.is_applied()
+                                && let Some(native_sid) = native_sid_opt.as_deref()
+                            {
                                 let _ = s.upsert_scoped_native_binding(
                                     &tid_s,
                                     binding_scope_kind,
@@ -538,15 +565,7 @@ impl RunEngine {
                                     &meta_json,
                                 );
                             }
-                            s.update_run_node(
-                                &nid_s,
-                                NodeStatus::Succeeded,
-                                Some(&full_text_db),
-                                Some(0),
-                                Some(tokens_in),
-                                Some(tokens_out),
-                                None,
-                            )
+                            Ok(cas)
                         })
                         .await
                     {
@@ -713,6 +732,7 @@ impl RunEngine {
                                 run_id: run.id.clone(),
                                 node_id: node.id.clone(),
                                 thread_id: run.thread_id.clone(),
+                                attempt_epoch,
                                 from_slot: current_slot.clone(),
                                 suggested_slot: next_slot.clone(),
                                 failure_kind,
@@ -796,11 +816,12 @@ impl RunEngine {
                     }
 
                     let nid_f = node.id.clone();
-                    if let Ok(failed_node) = self
+                    if let Ok(legato_db::CasOutcome::Applied(failed_node)) = self
                         .store
                         .run_write(move |s| {
-                            s.update_run_node(
+                            s.update_run_node_if_epoch(
                                 &nid_f,
+                                attempt_epoch,
                                 NodeStatus::Failed,
                                 None,
                                 Some(1),

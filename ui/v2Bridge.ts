@@ -365,6 +365,10 @@ const streamByNode = new Map<string, string>();
 const streamByRun = new Map<string, string>();
 const handoffByRun = new Map<string, HandoffReceipt>();
 const failoverOfferByRun = new Map<string, FailoverOfferEvent>();
+const lastRunEpochById = new Map<string, number>();
+const lastNodeEpochById = new Map<string, number>();
+const lastLeaseEpochById = new Map<string, number>();
+const lastFailoverEpochByRun = new Map<string, number>();
 const setupLogsByAgent = new Map<string, string[]>();
 const authStateByAgent = new Map<string, AgentAuthEvent>();
 const ptyListenersBySession = new Map<string, Set<(ev: SetupPtyOutputEvent) => void>>();
@@ -427,9 +431,17 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
     streamByNode.set(ev.data.node_id, (streamByNode.get(ev.data.node_id) ?? "") + ev.data.chunk);
     streamByRun.set(ev.data.run_id, (streamByRun.get(ev.data.run_id) ?? "") + ev.data.chunk);
   } else if (ev.event === "run_node_updated") {
+    const incomingEpoch = ev.data.attempt_epoch ?? 1;
+    const prevEpoch = lastNodeEpochById.get(ev.data.id) ?? 0;
+    if (incomingEpoch < prevEpoch) return "delta";
+    lastNodeEpochById.set(ev.data.id, incomingEpoch);
     kind = "structural";
     if (ev.data.output_md) streamByNode.set(ev.data.id, ev.data.output_md);
   } else if (ev.event === "run_updated") {
+    const incomingEpoch = ev.data.run_epoch ?? 1;
+    const prevEpoch = lastRunEpochById.get(ev.data.id) ?? 0;
+    if (incomingEpoch < prevEpoch) return "delta";
+    lastRunEpochById.set(ev.data.id, incomingEpoch);
     kind = "structural";
     if (
       ev.data.status === "succeeded" ||
@@ -442,6 +454,10 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
     kind = "structural";
     handoffByRun.set(ev.data.run_id, ev.data);
   } else if (ev.event === "failover_offered") {
+    const incomingEpoch = ev.data.attempt_epoch ?? 1;
+    const prevEpoch = lastFailoverEpochByRun.get(ev.data.run_id) ?? 0;
+    if (incomingEpoch < prevEpoch) return "delta";
+    lastFailoverEpochByRun.set(ev.data.run_id, incomingEpoch);
     kind = "structural";
     failoverOfferByRun.set(ev.data.run_id, ev.data);
   } else if (ev.event === "attention_changed") {
@@ -540,6 +556,10 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
       roomMessagesByRoom.set(ev.data.room_id, [...list, ev.data]);
     }
   } else if (ev.event === "worktree_lease_updated") {
+    const incomingEpoch = ev.data.lease_epoch ?? 1;
+    const prevEpoch = lastLeaseEpochById.get(ev.data.id) ?? 0;
+    if (incomingEpoch < prevEpoch) return "delta";
+    lastLeaseEpochById.set(ev.data.id, incomingEpoch);
     kind = "structural";
     const tList = leasesByThread.get(ev.data.thread_id) ?? [];
     const tIdx = tList.findIndex((l) => l.id === ev.data.id);

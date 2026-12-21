@@ -33,11 +33,12 @@ CREATE TABLE IF NOT EXISTS threads (
     title         TEXT NOT NULL,
     title_source  TEXT NOT NULL DEFAULT 'manual',
     mode          TEXT NOT NULL DEFAULT 'calm',
-    pinned        INTEGER NOT NULL DEFAULT 0,
-    archived      INTEGER NOT NULL DEFAULT 0,
-    active_run_id TEXT,
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+    pinned           INTEGER NOT NULL DEFAULT 0,
+    archived         INTEGER NOT NULL DEFAULT 0,
+    active_run_id    TEXT,
+    active_run_epoch INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_threads_workspace_updated ON threads(workspace_id, updated_at DESC);
 
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS runs (
     thread_id        TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     shape            TEXT NOT NULL,
     status           TEXT NOT NULL,
+    run_epoch        INTEGER NOT NULL DEFAULT 1,
     isolation_mode   TEXT NOT NULL,
     prompt           TEXT NOT NULL,
     primary_agent_id TEXT,
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS run_nodes (
     agent_id      TEXT,
     model         TEXT,
     status        TEXT NOT NULL,
+    attempt_epoch INTEGER NOT NULL DEFAULT 1,
     deps_json     TEXT NOT NULL DEFAULT '[]',
     worktree_path TEXT,
     input_text    TEXT,
@@ -460,6 +463,7 @@ CREATE TABLE IF NOT EXISTS worktree_leases (
     base_ref         TEXT,
     base_snapshot_id TEXT,
     status           TEXT NOT NULL DEFAULT 'running',
+    lease_epoch      INTEGER NOT NULL DEFAULT 1,
     verify_status    TEXT NOT NULL DEFAULT 'pending',
     verify_command   TEXT,
     verify_log       TEXT,

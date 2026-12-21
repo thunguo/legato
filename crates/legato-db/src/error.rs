@@ -17,6 +17,8 @@ pub enum DbError {
     ApprovalAlreadyResolved(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 impl From<DbError> for RpcError {
@@ -27,6 +29,7 @@ impl From<DbError> for RpcError {
                 RpcError::new(ErrorCode::ApprovalAlreadyResolved, id)
             }
             DbError::Invalid(msg) => RpcError::new(ErrorCode::InvalidParams, msg),
+            DbError::Conflict(msg) => RpcError::new(ErrorCode::Conflict, msg),
             DbError::Sqlite(err) => RpcError::new(ErrorCode::DatabaseError, err.to_string()),
             DbError::Serde(err) => RpcError::new(ErrorCode::InternalError, err.to_string()),
             DbError::Join(msg) => RpcError::new(ErrorCode::InternalError, msg),

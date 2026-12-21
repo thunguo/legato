@@ -29,7 +29,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust unit, integration, MCP, hot-upgrade & performance tests
+        env:
+          PROPTEST_CASES: "1000"
         run: cargo test --workspace
+
+      - name: Verify Quint formal concurrency specifications
+        run: bash scripts/check-specs.sh
 
       - name: Verify TypeScript protocol contract is synchronized
         run: cargo run -p legato-cli -- export-types --check

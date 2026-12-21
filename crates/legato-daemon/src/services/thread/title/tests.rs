@@ -283,10 +283,23 @@ async fn two_parallel_first_sends_issue_one_title_job_with_gateway_fallback() ->
         .upsert_provider(provider("titles", &mock.url()?, &["mini", "nano"]), None)?;
     let second = DaemonClient::connect(&handle.socket_path).await?;
     let chat = new_chat(&first, &ws, "Draft").await?;
-    tokio::try_join!(
+    let (r1, r2) = tokio::join!(
         start(&first, &chat.id, "First candidate", "single"),
         start(&second, &chat.id, "Second candidate", "single"),
-    )?;
+    );
+    // Phase 2 CAS (`NoDualActiveRun`): under concurrent sends on the same thread, at least one
+    // wins ownership and any colliding send while busy cleanly receives `Conflict`.
+    assert!(
+        r1.is_ok() || r2.is_ok(),
+        "at least one concurrent start must win ownership: r1={r1:?}, r2={r2:?}"
+    );
+    for err in [r1.err(), r2.err()].into_iter().flatten() {
+        assert!(
+            err.to_string().contains("already has active run")
+                || err.to_string().contains("Conflict"),
+            "unexpected non-conflict error under concurrent start: {err}"
+        );
+    }
     let original = mock.next().await?;
     let input = original.body["messages"][1]["content"].clone();
     let first_msg = handle

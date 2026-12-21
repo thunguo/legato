@@ -11,7 +11,9 @@ pub use pool::Store;
 pub use repo::{
     McpToolSchemaRecord, NewContextReceipt, NewMcpAuditLog, WorkflowFrozenDefRecord,
 };
-pub use types::{AttentionOutboxEntry, BeginResolveOutcome, CreateAskOutcome, NewAttentionItem};
+pub use types::{
+    AttentionOutboxEntry, BeginResolveOutcome, CasOutcome, CreateAskOutcome, NewAttentionItem,
+};
 
 #[cfg(test)]
 mod tests;

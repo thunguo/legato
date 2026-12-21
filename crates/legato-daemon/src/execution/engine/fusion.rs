@@ -198,6 +198,7 @@ impl RunEngine {
     pub(super) async fn finalize_candidate_verification(
         &self,
         lease_id: &str,
+        expected_lease_epoch: i64,
         patch_id: Option<&str>,
         worktree_dir: &Path,
         repo_root: &Path,
@@ -213,12 +214,21 @@ impl RunEngine {
             .await;
         let lid_s = lease_id.to_owned();
         let strat_c = strategy.clone();
-        if let Ok(rec) = self
+        match self
             .store
-            .run_write(move |s| s.update_worktree_lease_strategy(&lid_s, &strat_c))
+            .run_write(move |s| {
+                s.update_worktree_lease_strategy_if_epoch(&lid_s, expected_lease_epoch, &strat_c)
+            })
             .await
         {
-            self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+            Ok(legato_db::CasOutcome::Applied(rec)) => {
+                self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+            }
+            Ok(legato_db::CasOutcome::Stale { .. }) => {
+                // Lease has already transitioned (e.g. adopted/discarded/cleaned); drop stale write.
+                return;
+            }
+            Err(_) => {}
         }
 
         // 2. Run lightweight auto-verification (<= 30s timeout) if enabled.
@@ -231,14 +241,26 @@ impl RunEngine {
 
         let lid_r = lease_id.to_owned();
         let cmd_r = cmd.clone();
-        if let Ok(rec) = self
+        match self
             .store
             .run_write(move |s| {
-                s.update_worktree_lease_verify(&lid_r, VerificationStatus::Running, Some(&cmd_r), None)
+                s.update_worktree_lease_verify_if_epoch(
+                    &lid_r,
+                    expected_lease_epoch,
+                    VerificationStatus::Running,
+                    Some(&cmd_r),
+                    None,
+                )
             })
             .await
         {
-            self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+            Ok(legato_db::CasOutcome::Applied(rec)) => {
+                self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+            }
+            Ok(legato_db::CasOutcome::Stale { .. }) => {
+                return;
+            }
+            Err(_) => {}
         }
         if let Some(pid) = patch_id {
             let pid_r = pid.to_owned();
@@ -259,16 +281,26 @@ impl RunEngine {
         let lid_f = lease_id.to_owned();
         let cmd_f = cmd.clone();
         let log_f = log.clone();
-        if let Ok(rec) = self
+        let applied_verify = match self
             .store
             .run_write(move |s| {
-                s.update_worktree_lease_verify(&lid_f, status, Some(&cmd_f), Some(&log_f))
+                s.update_worktree_lease_verify_if_epoch(
+                    &lid_f,
+                    expected_lease_epoch,
+                    status,
+                    Some(&cmd_f),
+                    Some(&log_f),
+                )
             })
             .await
         {
-            self.emit(PushEvent::WorktreeLeaseUpdated(rec));
-        }
-        if let Some(pid) = patch_id {
+            Ok(legato_db::CasOutcome::Applied(rec)) => {
+                self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+                true
+            }
+            _ => false,
+        };
+        if applied_verify && let Some(pid) = patch_id {
             let pid_f = pid.to_owned();
             let log_p = log.clone();
             if let Ok(p) = self
@@ -364,16 +396,32 @@ impl RunEngine {
             )
         })?;
 
+        let captured_epoch = lease.lease_epoch;
         let lid_r = lease.id.clone();
         let cmd_r = cmd.clone();
-        if let Ok(rec) = self
+        match self
             .store
             .run_write(move |s| {
-                s.update_worktree_lease_verify(&lid_r, VerificationStatus::Running, Some(&cmd_r), None)
+                s.update_worktree_lease_verify_if_epoch(
+                    &lid_r,
+                    captured_epoch,
+                    VerificationStatus::Running,
+                    Some(&cmd_r),
+                    None,
+                )
             })
             .await
         {
-            self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+            Ok(legato_db::CasOutcome::Applied(rec)) => {
+                self.emit(PushEvent::WorktreeLeaseUpdated(rec));
+            }
+            Ok(legato_db::CasOutcome::Stale { current_status, .. }) => {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    format!("worktree lease {} is already {current_status}", lease.id),
+                ));
+            }
+            Err(e) => return Err(RpcError::from(e)),
         }
 
         let (status, log) =
@@ -382,14 +430,33 @@ impl RunEngine {
         let lid_f = lease.id.clone();
         let cmd_f = cmd.clone();
         let log_f = log.clone();
-        let updated = self
+        let cas_done = self
             .store
             .run_write(move |s| {
-                s.update_worktree_lease_verify(&lid_f, status, Some(&cmd_f), Some(&log_f))
+                s.update_worktree_lease_verify_if_epoch(
+                    &lid_f,
+                    captured_epoch,
+                    status,
+                    Some(&cmd_f),
+                    Some(&log_f),
+                )
             })
             .await
             .map_err(RpcError::from)?;
-        self.emit(PushEvent::WorktreeLeaseUpdated(updated.clone()));
+        let updated = match cas_done {
+            legato_db::CasOutcome::Applied(rec) => {
+                self.emit(PushEvent::WorktreeLeaseUpdated(rec.clone()));
+                rec
+            }
+            legato_db::CasOutcome::Stale { .. } => {
+                let lid_latest = lease.id.clone();
+                return self
+                    .store
+                    .run_read(move |s| s.get_worktree_lease(&lid_latest))
+                    .await
+                    .map_err(RpcError::from);
+            }
+        };
 
         if let Some(nid) = lease.node_id.clone() {
             let rid = lease.run_id.clone();
@@ -808,8 +875,15 @@ impl RunEngine {
                     }
 
                     if let Some(ref lid) = lease_id_opt {
+                        let lid_chk = lid.clone();
+                        let captured_epoch = eng
+                            .store
+                            .run_read(move |s| s.get_worktree_lease(&lid_chk).map(|l| l.lease_epoch))
+                            .await
+                            .unwrap_or(1);
                         eng.finalize_candidate_verification(
                             lid,
+                            captured_epoch,
                             patch_id_saved.as_deref(),
                             &slot_ctx.cwd,
                             &ws_c,
@@ -821,11 +895,13 @@ impl RunEngine {
                         )
                         .await;
                         let lid_u = lid.clone();
-                        if let Ok(rec) = eng
+                        if let Ok(legato_db::CasOutcome::Applied(rec)) = eng
                             .store
                             .run_write(move |s| {
-                                s.update_worktree_lease_status(
+                                s.transition_worktree_lease_cas(
                                     &lid_u,
+                                    Some(captured_epoch),
+                                    &[WorktreeLeaseStatus::Running],
                                     WorktreeLeaseStatus::AwaitingDecision,
                                 )
                             })
@@ -851,11 +927,12 @@ impl RunEngine {
             let rid_f = run_bg.id.clone();
             let tid_f = run_bg.thread_id.clone();
             if let Some(err_detail) = failed_err {
-                if let Ok(r) = engine
+                if let Ok(legato_db::CasOutcome::Applied(r)) = engine
                     .store
                     .run_write(move |s| {
-                        s.update_run_status(
+                        s.transition_run_status_cas(
                             &rid_f,
+                            &[RunStatus::Queued, RunStatus::Running],
                             RunStatus::Failed,
                             None,
                             Some("COMPARE_ESCALATION_FAILED"),
@@ -866,14 +943,22 @@ impl RunEngine {
                 {
                     engine.emit(PushEvent::RunUpdated(r));
                 }
-            } else if let Ok((msg_opt, r)) = engine
+            } else if let Ok((msg_opt, legato_db::CasOutcome::Applied(r))) = engine
                 .store
                 .run_write(move |s| {
                     let placeholder = format!(
                         "已基于原方案发起 {total_cands} 个隔离对比方案（挑战者从原任务前基线干净起步），请在对比矩阵中验货决策。"
                     );
-                    let m = s
-                        .append_tagged_message(
+                    let cas = s.transition_run_status_cas(
+                        &rid_f,
+                        &[RunStatus::Queued, RunStatus::Running],
+                        RunStatus::Succeeded,
+                        Some(&placeholder),
+                        None,
+                        None,
+                    )?;
+                    let m = if cas.is_applied() {
+                        s.append_tagged_message(
                             &tid_f,
                             Some(&rid_f),
                             None,
@@ -882,15 +967,11 @@ impl RunEngine {
                             &placeholder,
                             Some("compare_pending"),
                         )
-                        .ok();
-                    let u = s.update_run_status(
-                        &rid_f,
-                        RunStatus::Succeeded,
-                        Some(&placeholder),
-                        None,
-                        None,
-                    )?;
-                    Ok((m, u))
+                        .ok()
+                    } else {
+                        None
+                    };
+                    Ok((m, cas))
                 })
                 .await
             {
@@ -902,9 +983,10 @@ impl RunEngine {
             }
 
             let tid_clr = run_bg.thread_id.clone();
-            if let Ok(t) = engine
+            let rid_clr = run_bg.id.clone();
+            if let Ok(legato_db::CasOutcome::Applied(t)) = engine
                 .store
-                .run_write(move |s| s.set_thread_active_run(&tid_clr, None))
+                .run_write(move |s| s.clear_thread_active_run_if(&tid_clr, &rid_clr))
                 .await
             {
                 engine.emit(PushEvent::ThreadUpdated(t));
@@ -1649,6 +1731,7 @@ mod fusion_eval_tests {
                 thread_id: "thr_eval".to_owned(),
                 shape: RunShape::Compare,
                 status: RunStatus::Succeeded,
+                run_epoch: 1,
                 isolation_mode: IsolationMode::WorktreeCow,
                 prompt: "Combine A logic with B tests".to_owned(),
                 primary_agent_id: Some("claude".to_owned()),
@@ -1669,6 +1752,7 @@ mod fusion_eval_tests {
                 kind: NodeKind::Agent,
                 label: "Claude".to_owned(),
                 status: NodeStatus::Succeeded,
+                attempt_epoch: 1,
                 agent_id: Some("claude".to_owned()),
                 model: None,
                 deps: Vec::new(),

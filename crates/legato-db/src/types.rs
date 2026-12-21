@@ -3,6 +3,30 @@ use legato_protocol::{
     AttentionSummary, AttentionSummaryState,
 };
 
+/// Unified atomic compare-and-swap outcome across thread active-run claims,
+/// run status transitions, node attempt epochs, and worktree lease epochs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasOutcome<T> {
+    Applied(T),
+    Stale {
+        current_epoch: i64,
+        current_status: String,
+    },
+}
+
+impl<T> CasOutcome<T> {
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied(_))
+    }
+
+    pub fn into_applied(self) -> Option<T> {
+        match self {
+            Self::Applied(v) => Some(v),
+            Self::Stale { .. } => None,
+        }
+    }
+}
+
 /// Input descriptor for creating a new `AttentionItem` via `AttentionBus::raise`.
 #[derive(Debug, Clone)]
 pub struct NewAttentionItem {

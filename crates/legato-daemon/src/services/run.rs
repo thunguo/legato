@@ -741,6 +741,40 @@ impl RunService {
             .unwrap_or_default();
         let mut cleaned = 0usize;
         for lease in leases {
+            // Quint invariant `ParkedOrFusingNeverReaped`: never delete or overwrite a lease
+            // that is actively parked in a DiscussionRoom or executing Semantic Fusion.
+            if matches!(
+                lease.status,
+                WorktreeLeaseStatus::ParkedInDiscuss | WorktreeLeaseStatus::Fusing
+            ) {
+                continue;
+            }
+            let next_status = if adopted_node_id.is_some()
+                && lease.node_id.as_deref() == adopted_node_id
+            {
+                WorktreeLeaseStatus::Adopted
+            } else {
+                WorktreeLeaseStatus::Discarded
+            };
+            let lid = lease.id.clone();
+            let expected_epoch = lease.lease_epoch;
+            let cas = self
+                .store
+                .run_write(move |s| {
+                    s.transition_worktree_lease_cas(
+                        &lid,
+                        Some(expected_epoch),
+                        &[
+                            WorktreeLeaseStatus::Running,
+                            WorktreeLeaseStatus::AwaitingDecision,
+                        ],
+                        next_status,
+                    )
+                })
+                .await;
+            let Ok(legato_db::CasOutcome::Applied(updated)) = cas else {
+                continue;
+            };
             let repo_root = PathBuf::from(&lease.repo_root);
             let wt_path = PathBuf::from(&lease.worktree_path);
             let is_main_checkout = wt_path == repo_root
@@ -755,22 +789,8 @@ impl RunService {
                 })
                 .await;
             }
-            let next_status = if adopted_node_id.is_some()
-                && lease.node_id.as_deref() == adopted_node_id
-            {
-                WorktreeLeaseStatus::Adopted
-            } else {
-                WorktreeLeaseStatus::Discarded
-            };
-            let lid = lease.id.clone();
-            if let Ok(updated) = self
-                .store
-                .run_write(move |s| s.update_worktree_lease_status(&lid, next_status))
-                .await
-            {
-                self.publisher.emit(PushEvent::WorktreeLeaseUpdated(updated));
-                cleaned += 1;
-            }
+            self.publisher.emit(PushEvent::WorktreeLeaseUpdated(updated));
+            cleaned += 1;
         }
         cleaned
     }

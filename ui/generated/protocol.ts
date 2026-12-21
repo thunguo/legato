@@ -335,6 +335,7 @@ export interface Thread {
   pinned: boolean;
   archived: boolean;
   active_run_id: string | null;
+  active_run_epoch: number;
   created_at: number;
   updated_at: number;
 }
@@ -344,6 +345,7 @@ export interface Run {
   thread_id: string;
   shape: RunShape;
   status: RunStatus;
+  run_epoch: number;
   isolation_mode: IsolationMode;
   prompt: string;
   primary_agent_id: string | null;
@@ -367,6 +369,7 @@ export interface RunNode {
   agent_id: string | null;
   model: string | null;
   status: NodeStatus;
+  attempt_epoch: number;
   deps: string[];
   worktree_path: string | null;
   input_text: string | null;
@@ -801,6 +804,7 @@ export interface WorktreeLeaseRecord {
   base_ref?: string | null;
   base_snapshot_id?: string | null;
   status: WorktreeLeaseStatus;
+  lease_epoch: number;
   verify_status: VerificationStatus;
   verify_command?: string | null;
   verify_log?: string | null;
@@ -1406,6 +1410,7 @@ export interface FailoverOfferEvent {
   run_id: string;
   node_id: string;
   thread_id: string;
+  attempt_epoch: number;
   from_slot: ExecutionSlot;
   suggested_slot: ExecutionSlot;
   failure_kind: ExecutionFailureKind;

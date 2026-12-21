@@ -45,7 +45,7 @@ test("chat shows the generated title and persists a manual rename through the da
             thread = {
               id: "thr", workspace_id: "ws", project_id: null, title: params.title,
               title_source: params.title_is_placeholder ? "placeholder" : "manual", mode: "calm",
-              pinned: false, archived: false, active_run_id: null, created_at: 1, updated_at: 1,
+              pinned: false, archived: false, active_run_id: null, active_run_epoch: 0, created_at: 1, updated_at: 1,
             };
             return ok(thread);
           case "run.start":

@@ -384,8 +384,20 @@ impl RunEngine {
                 let (msg_opt, res) = self
                     .store
                     .run_write(move |s| {
-                        let msg_opt = s
-                            .append_message(
+                        let cas = s.transition_run_status_cas(
+                            &rid,
+                            &[
+                                RunStatus::Queued,
+                                RunStatus::Running,
+                                RunStatus::WaitingApproval,
+                            ],
+                            RunStatus::Succeeded,
+                            Some(&summary_db),
+                            None,
+                            None,
+                        )?;
+                        let msg_opt = if cas.is_applied() {
+                            s.append_message(
                                 &tid,
                                 Some(&rid),
                                 None,
@@ -393,15 +405,11 @@ impl RunEngine {
                                 primary.as_deref(),
                                 &summary_db,
                             )
-                            .ok();
-                        let updated = s.update_run_status(
-                            &rid,
-                            RunStatus::Succeeded,
-                            Some(&summary_db),
-                            None,
-                            None,
-                        )?;
-                        Ok((msg_opt, updated))
+                            .ok()
+                        } else {
+                            None
+                        };
+                        Ok((msg_opt, cas.into_applied()))
                     })
                     .await
                     .map(|(m, u)| (m, Ok(u)))
@@ -432,13 +440,19 @@ impl RunEngine {
                 let res = self
                     .store
                     .run_write(move |s| {
-                        s.update_run_status(
+                        let cas = s.transition_run_status_cas(
                             &rid,
+                            &[
+                                RunStatus::Queued,
+                                RunStatus::Running,
+                                RunStatus::WaitingApproval,
+                            ],
                             RunStatus::Failed,
                             None,
                             Some("AGENT_EXECUTION_FAILED"),
                             Some(&detail),
-                        )
+                        )?;
+                        Ok(cas.into_applied())
                     })
                     .await;
                 (
@@ -449,7 +463,7 @@ impl RunEngine {
                 )
             }
         };
-        if let Ok(updated) = final_run {
+        if let Ok(Some(updated)) = final_run {
             self.emit(PushEvent::RunUpdated(updated.clone()));
             if let Some(kind) = terminal_kind {
                 self.raise_terminal_activity_and_summarize(super::summary::TerminalActivityInput {
@@ -465,20 +479,33 @@ impl RunEngine {
             }
         }
         let tid_clear = run_clone.thread_id.clone();
-        if let Ok(t) = self
+        let rid_clear = run_clone.id.clone();
+        let released = match self
             .store
-            .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
+            .run_write(move |s| s.clear_thread_active_run_if(&tid_clear, &rid_clear))
             .await
         {
-            self.emit(PushEvent::ThreadUpdated(t));
-        }
+            Ok(legato_db::CasOutcome::Applied(t)) => {
+                self.emit(PushEvent::ThreadUpdated(t));
+                true
+            }
+            _ => false,
+        };
         self.active_cancels.lock().await.remove(&run_clone.id);
-        self.drain_queued_asks_for_thread(&run_clone.thread_id)
-            .await;
-        self.drain_queued_notes_for_thread(&run_clone.thread_id)
-            .await;
-        self.drain_queued_thread_messages(&run_clone.thread_id)
-            .await;
+        if released
+            || self
+                .store
+                .get_thread(&run_clone.thread_id)
+                .ok()
+                .is_some_and(|t| t.active_run_id.is_none())
+        {
+            self.drain_queued_asks_for_thread(&run_clone.thread_id)
+                .await;
+            self.drain_queued_notes_for_thread(&run_clone.thread_id)
+                .await;
+            self.drain_queued_thread_messages(&run_clone.thread_id)
+                .await;
+        }
     }
 
     async fn resolve_dag_def(&self, run: &Run) -> Option<WorkflowDef> {

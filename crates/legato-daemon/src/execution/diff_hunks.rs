@@ -183,13 +183,21 @@ struct FileSection<'a> {
     body_lines: Vec<&'a str>,
 }
 
+/// Split strictly on `'\n'` (preserving any trailing `'\r'` on CRLF patch body lines so
+/// `filter_unified_diff_by_hunks` and `extract_file_diff_section` remain byte-exact for `git apply`).
+fn split_lf_preserving_cr(text: &str) -> impl Iterator<Item = &str> {
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let is_empty = text.is_empty();
+    trimmed.split('\n').filter(move |_| !is_empty)
+}
+
 fn split_file_sections(diff_text: &str) -> Vec<FileSection<'_>> {
     let mut sections: Vec<FileSection<'_>> = Vec::new();
     let mut current_headers: Vec<&str> = Vec::new();
     let mut current_body: Vec<&str> = Vec::new();
     let mut in_body = false;
 
-    for line in diff_text.lines() {
+    for line in split_lf_preserving_cr(diff_text) {
         if line.starts_with("diff --git ")
             || (line.starts_with("--- ") && current_headers.is_empty())
         {

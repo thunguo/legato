@@ -30,6 +30,16 @@ pub enum RunStatus {
     Cancelled,
 }
 
+impl RunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+fn default_epoch_one() -> i64 {
+    1
+}
+
 /// Polymorphic node kinds in Legato v2's declarative DAG model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TsExport)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +96,8 @@ pub struct Thread {
     pub pinned: bool,
     pub archived: bool,
     pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub active_run_epoch: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -97,6 +109,8 @@ pub struct Run {
     pub thread_id: String,
     pub shape: RunShape,
     pub status: RunStatus,
+    #[serde(default = "default_epoch_one")]
+    pub run_epoch: i64,
     pub isolation_mode: IsolationMode,
     pub prompt: String,
     pub primary_agent_id: Option<String>,
@@ -121,6 +135,8 @@ pub struct RunNode {
     pub agent_id: Option<String>,
     pub model: Option<String>,
     pub status: NodeStatus,
+    #[serde(default = "default_epoch_one")]
+    pub attempt_epoch: i64,
     pub deps: Vec<String>,
     pub worktree_path: Option<String>,
     pub input_text: Option<String>,

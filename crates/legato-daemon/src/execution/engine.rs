@@ -438,20 +438,55 @@ impl RunEngine {
         tokio::spawn(fut);
     }
 
-    /// Cancel an active run if it is still running.
+    /// Cancel an active run if it is still running. Uses atomic CAS so terminal states
+    /// (`Succeeded | Failed | Cancelled`) are never overwritten, fences in-flight node attempts
+    /// by advancing `attempt_epoch`, and releases `threads.active_run_id` via conditional CAS.
     pub async fn cancel_run(&self, run_id: &str) -> Result<RunStatus, RpcError> {
         let cancel_tx = self.active_cancels.lock().await.get(run_id).cloned();
         if let Some(tx) = cancel_tx {
             let _ = tx.send(true);
             let rid = run_id.to_owned();
-            let updated = self
+            let outcome = self
                 .store
                 .run_write(move |s| {
-                    s.update_run_status(&rid, RunStatus::Cancelled, None, None, None)
+                    let cas = s.transition_run_status_cas(
+                        &rid,
+                        &[
+                            RunStatus::Queued,
+                            RunStatus::Running,
+                            RunStatus::WaitingApproval,
+                        ],
+                        RunStatus::Cancelled,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    match cas {
+                        legato_db::CasOutcome::Applied(updated) => {
+                            let cancelled_nodes = s.cancel_non_terminal_nodes_for_run(&rid)?;
+                            let cleared_thread = s
+                                .clear_thread_active_run_if(&updated.thread_id, &rid)?
+                                .into_applied();
+                            Ok((updated, cancelled_nodes, cleared_thread, true))
+                        }
+                        legato_db::CasOutcome::Stale { .. } => {
+                            let latest = s.get_run(&rid)?;
+                            Ok((latest, Vec::new(), None, false))
+                        }
+                    }
                 })
                 .await
                 .map_err(RpcError::from)?;
-            self.emit(PushEvent::RunUpdated(updated.clone()));
+            let (updated, cancelled_nodes, cleared_thread, applied) = outcome;
+            if applied {
+                self.emit(PushEvent::RunUpdated(updated.clone()));
+                for n in cancelled_nodes {
+                    self.emit(PushEvent::RunNodeUpdated(n));
+                }
+                if let Some(thr) = cleared_thread {
+                    self.emit(PushEvent::ThreadUpdated(thr));
+                }
+            }
             return Ok(updated.status);
         }
         let rid = run_id.to_owned();
@@ -580,9 +615,19 @@ impl RunEngine {
         let (user_msg, first_user, run, updated_thread, nodes) = self
             .store
             .run_write(move |s| {
+                // Heal stale active_run_id only if the referenced run is already terminal/missing.
+                if let Ok(cur_thr) = s.get_thread(&thread_id_for_db)
+                    && let Some(existing_rid) = cur_thr.active_run_id.as_deref()
+                {
+                    let is_inactive = match s.get_run(existing_rid) {
+                        Ok(r) => r.status.is_terminal(),
+                        Err(_) => true,
+                    };
+                    if is_inactive {
+                        let _ = s.clear_thread_active_run_if(&thread_id_for_db, existing_rid);
+                    }
+                }
                 let primary_agent = selections_for_db.first().map(|sel| sel.agent_id.as_str());
-                let (user_msg, first_user) =
-                    s.append_user_prompt(&thread_id_for_db, &prompt_for_db)?;
                 let run = s.create_run(
                     &thread_id_for_db,
                     shape_for_db,
@@ -591,7 +636,24 @@ impl RunEngine {
                     primary_agent,
                     workflow_def_id_for_db.as_deref(),
                 )?;
-                let updated_thread = s.set_thread_active_run(&thread_id_for_db, Some(&run.id))?;
+                let updated_thread = match s.claim_thread_active_run(&thread_id_for_db, &run.id)? {
+                    legato_db::CasOutcome::Applied(t) => t,
+                    legato_db::CasOutcome::Stale { current_status, .. } => {
+                        let _ = s.transition_run_status_cas(
+                            &run.id,
+                            &[RunStatus::Queued],
+                            RunStatus::Cancelled,
+                            None,
+                            Some("CONFLICT"),
+                            Some("thread already has an active run"),
+                        );
+                        return Err(legato_db::DbError::Conflict(format!(
+                            "thread {thread_id_for_db} already has active run {current_status}"
+                        )));
+                    }
+                };
+                let (user_msg, first_user) =
+                    s.append_user_prompt(&thread_id_for_db, &prompt_for_db)?;
                 let nodes = materialize_nodes(
                     s,
                     &run,

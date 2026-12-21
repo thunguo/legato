@@ -509,6 +509,10 @@ pub struct DoctorReport {
     pub path_shadows: Vec<PathShadowWarning>,
 }
 
+fn default_offer_epoch_one() -> i64 {
+    1
+}
+
 /// Server push event emitted when SmartTiered (mid-write) or ManualOnly pauses a failed run
 /// and offers a 1-click Live Context Spine handoff to the next healthy slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -516,6 +520,8 @@ pub struct FailoverOfferEvent {
     pub run_id: String,
     pub node_id: String,
     pub thread_id: String,
+    #[serde(default = "default_offer_epoch_one")]
+    pub attempt_epoch: i64,
     pub from_slot: ExecutionSlot,
     pub suggested_slot: ExecutionSlot,
     pub failure_kind: ExecutionFailureKind,

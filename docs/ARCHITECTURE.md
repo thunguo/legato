@@ -22,6 +22,8 @@ legato/
 │   │   ├── src/app/                   # L4: DaemonState (`context.rs`), TaskTracker + cooperative memory worker + teardown (`lifecycle.rs`), unified UDS/WS `run_session_loop` (`transport.rs`)
 │   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory+intent, orchestration, capabilities)
 │   │   ├── tests/architecture_layers.rs # Static guard: zero mod.rs, strict 6-layer DAG, CLI isolation, strict lints
+│   │   ├── tests/concurrency_invariants.rs # Deterministic Rust concurrency invariants matching the 3 Quint specs
+│   │   ├── tests/pbt_*.rs             # Property-based tests (`proptest`): Diff/AGENTS.md, AttentionBus/Risk, Gateway SSE, Workflow DAG, SQLite CAS
 │   │   └── tests/integration/         # End-to-end integration & eval suites (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf, flow_foundation, four_shapes, memory_eval)
 │   └── legato-cli/                    # Lightweight `legato` CLI (`daemon`, `status`, `ping`, `agents`, `threads`, `mcp`, `upgrade-stop`, `export-types`) — depends only on `legato-client` + `legato-protocol`
 ├── ext/legato-native/                 # Thin NSH desktop bridge (zero SQLite, zero polling, `init_lock`-serialized cold start & auto hot-upgrade)
@@ -32,7 +34,9 @@ legato/
 │   ├── transport/daemon.ts            # NativeDaemonTransport (UDS push) + WebSocketDaemonTransport
 │   ├── stores/                        # Focused NSH context() stores + PushEventBatcher (32ms) + pure logic modules
 │   └── *.tsx                          # Idiomatic nsh-longbridge views (Chat, Inbox, Memory, Providers, AutoRouting, Capabilities, Settings, Workbench)
+├── docs/specs/                        # Executable Quint formal concurrency specs (`run_scheduler_handoff`, `compare_worktree_lease`, `attention_bus_outbox`)
 ├── scripts/
+│   ├── check-specs.sh                 # Quint typecheck + 10,000-sample invariant verification gate (local + CI)
 │   ├── check-ui.py                    # nsh-longbridge UI boundary & component registry audit
 │   ├── setup-nsh.py                   # Safe NSH override setup (respects local `.cargo/config.toml`)
 │   └── release-macos.sh               # macOS release build, hardened-runtime codesign, notarization & checksum
@@ -65,9 +69,9 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 
 1. `workspaces` — Calm Studio / Engineering ADE roots
 2. `projects` — Git repositories inside a workspace
-3. `threads` — primary conversation & task container
-4. `runs` — polymorphic execution (`single | discuss | compare | dag`)
-5. `run_nodes` — `agent`, `command`, or `gate` nodes (with per-candidate `worktree_path`)
+3. `threads` — primary conversation & task container (with monotonic `active_run_epoch` CAS fence)
+4. `runs` — polymorphic execution (`single | discuss | compare | dag`) with monotonic `run_epoch` & terminal CAS protection
+5. `run_nodes` — `agent`, `command`, or `gate` nodes (with per-candidate `worktree_path` & `attempt_epoch` failover/cancel fence)
 6. `messages` (+ `messages_fts` virtual index & triggers) — full-text + CJK searchable history
 7. `events` — sequenced append-only run, handoff, and `events.replay` push log
 8. `snapshots` — atomic pre/post-run rollback manifests
@@ -81,7 +85,7 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 16. `workflow_defs` — saved declarative workflows with validated 5-field cron schedules
 17. `thread_ledgers` — Layer 1 Git-style versioned per-thread working memory (`decisions`, `constraints`, `verified_anchors`, `workspace_fingerprint`)
 18. `discussion_rooms` / `room_messages` — persisted shared-bus multi-Harness Discussion Rooms, Claims Board, and structured `DecisionPacket`
-19. `worktree_leases` — dependency-ready Compare / Fusion / Workflow worktree lifecycle & restart reconciliation
+19. `worktree_leases` — dependency-ready Compare / Fusion / Workflow worktree lifecycle, `lease_epoch` CAS verify fence & restart reconciliation
 20. `node_artifacts` — typed upstream → downstream Workflow DAG artifacts & resume checkpoints
 21. `thread_message_queue` — silent `Enter` message queue while Single runs are active
 22. `memory_auto_settings` — global settings for background `SmallModel` extraction, Dreaming, and native memory coexistence

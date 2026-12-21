@@ -328,6 +328,50 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    // 9. Phase 2 monotonic fencing-token epoch columns for atomic CAS concurrency safety.
+    let epoch_alters: &[(&str, &str, &str)] = &[
+        (
+            "threads",
+            "active_run_epoch",
+            "ALTER TABLE threads ADD COLUMN active_run_epoch INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "runs",
+            "run_epoch",
+            "ALTER TABLE runs ADD COLUMN run_epoch INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "run_nodes",
+            "attempt_epoch",
+            "ALTER TABLE run_nodes ADD COLUMN attempt_epoch INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "worktree_leases",
+            "lease_epoch",
+            "ALTER TABLE worktree_leases ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 1",
+        ),
+    ];
+    for (table, col, alter_sql) in epoch_alters {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                params![table],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if exists {
+            let pragma_sql = format!("PRAGMA table_info({table})");
+            let mut stmt = conn.prepare(&pragma_sql)?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == col) {
+                conn.execute(alter_sql, [])?;
+            }
+        }
+    }
+
     Ok(())
 }
 

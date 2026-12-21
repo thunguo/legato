@@ -4,6 +4,9 @@ use rusqlite::{OptionalExtension, Row, params};
 use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
 use crate::error::{DbError, DbResult};
 use crate::pool::Store;
+use crate::types::CasOutcome;
+
+const THREAD_SELECT_COLS: &str = "id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, active_run_epoch, created_at, updated_at, title_source";
 
 impl Store {
     pub fn create_thread(
@@ -36,12 +39,13 @@ impl Store {
                 pinned: false,
                 archived: false,
                 active_run_id: None,
+                active_run_epoch: 0,
                 created_at: now,
                 updated_at: now,
             };
             conn.execute(
-                "INSERT INTO threads (id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, ?6, ?7, ?8)",
+                "INSERT INTO threads (id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, active_run_epoch, created_at, updated_at, title_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, 0, ?6, ?7, ?8)",
                 params![
                     thread.id,
                     thread.workspace_id,
@@ -75,7 +79,7 @@ impl Store {
                     "UPDATE threads SET title = ?1, title_source = ?2
                  WHERE id = ?3 AND (?2 = 'manual' OR title_source = 'placeholder')
                  RETURNING id, workspace_id, project_id, title, mode, pinned, archived,
-                           active_run_id, created_at, updated_at, title_source",
+                           active_run_id, active_run_epoch, created_at, updated_at, title_source",
                     params![title, enum_to_str(&source)?, thread_id],
                     map_thread,
                 )
@@ -85,14 +89,10 @@ impl Store {
 
     pub fn get_thread(&self, thread_id: &str) -> DbResult<Thread> {
         self.with_read(|conn| {
-            conn.query_row(
-                "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
-                 FROM threads WHERE id = ?1",
-                params![thread_id],
-                map_thread,
-            )
-            .optional()?
-            .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))
+            let sql = format!("SELECT {THREAD_SELECT_COLS} FROM threads WHERE id = ?1");
+            conn.query_row(&sql, params![thread_id], map_thread)
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))
         })
     }
 
@@ -105,37 +105,37 @@ impl Store {
             let mut out = Vec::new();
             match (workspace_id, include_archived) {
                 (Some(ws_id), true) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
-                         FROM threads WHERE workspace_id = ?1 ORDER BY pinned DESC, updated_at DESC",
-                    )?;
+                    let sql = format!(
+                        "SELECT {THREAD_SELECT_COLS} FROM threads WHERE workspace_id = ?1 ORDER BY pinned DESC, updated_at DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     for row in stmt.query_map(params![ws_id], map_thread)? {
                         out.push(row?);
                     }
                 }
                 (Some(ws_id), false) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
-                         FROM threads WHERE workspace_id = ?1 AND archived = 0 ORDER BY pinned DESC, updated_at DESC",
-                    )?;
+                    let sql = format!(
+                        "SELECT {THREAD_SELECT_COLS} FROM threads WHERE workspace_id = ?1 AND archived = 0 ORDER BY pinned DESC, updated_at DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     for row in stmt.query_map(params![ws_id], map_thread)? {
                         out.push(row?);
                     }
                 }
                 (None, true) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
-                         FROM threads ORDER BY pinned DESC, updated_at DESC",
-                    )?;
+                    let sql = format!(
+                        "SELECT {THREAD_SELECT_COLS} FROM threads ORDER BY pinned DESC, updated_at DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     for row in stmt.query_map([], map_thread)? {
                         out.push(row?);
                     }
                 }
                 (None, false) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, created_at, updated_at, title_source
-                         FROM threads WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC",
-                    )?;
+                    let sql = format!(
+                        "SELECT {THREAD_SELECT_COLS} FROM threads WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     for row in stmt.query_map([], map_thread)? {
                         out.push(row?);
                     }
@@ -149,7 +149,11 @@ impl Store {
         self.with_write(|conn| {
             let now = now_ms();
             let changed = conn.execute(
-                "UPDATE threads SET active_run_id = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE threads
+                 SET active_run_id = ?1,
+                     active_run_epoch = active_run_epoch + 1,
+                     updated_at = ?2
+                 WHERE id = ?3",
                 params![run_id, now, thread_id],
             )?;
             if changed == 0 {
@@ -158,6 +162,80 @@ impl Store {
             Ok(())
         })?;
         self.get_thread(thread_id)
+    }
+
+    /// Atomic CAS #1: claim exclusive active-run ownership on `thread_id` ONLY when no run
+    /// currently owns the thread (`active_run_id IS NULL`), incrementing `active_run_epoch`.
+    pub fn claim_thread_active_run(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> DbResult<CasOutcome<Thread>> {
+        self.with_write_tx(|conn| {
+            let now = now_ms();
+            let update_sql = format!(
+                "UPDATE threads
+                 SET active_run_id = ?1,
+                     active_run_epoch = active_run_epoch + 1,
+                     updated_at = ?2
+                 WHERE id = ?3 AND active_run_id IS NULL
+                 RETURNING {THREAD_SELECT_COLS}"
+            );
+            if let Some(updated) = conn
+                .query_row(&update_sql, params![run_id, now, thread_id], map_thread)
+                .optional()?
+            {
+                return Ok(CasOutcome::Applied(updated));
+            }
+            let cur_sql = format!("SELECT {THREAD_SELECT_COLS} FROM threads WHERE id = ?1");
+            let cur = conn
+                .query_row(&cur_sql, params![thread_id], map_thread)
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
+            Ok(CasOutcome::Stale {
+                current_epoch: cur.active_run_epoch,
+                current_status: cur.active_run_id.unwrap_or_else(|| "idle".to_owned()),
+            })
+        })
+    }
+
+    /// Atomic CAS #2: release `active_run_id` ONLY if it still equals `expected_run_id`,
+    /// guaranteeing a late-finishing old run can NEVER clobber a newer active run.
+    pub fn clear_thread_active_run_if(
+        &self,
+        thread_id: &str,
+        expected_run_id: &str,
+    ) -> DbResult<CasOutcome<Thread>> {
+        self.with_write_tx(|conn| {
+            let now = now_ms();
+            let update_sql = format!(
+                "UPDATE threads
+                 SET active_run_id = NULL,
+                     active_run_epoch = active_run_epoch + 1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND active_run_id = ?3
+                 RETURNING {THREAD_SELECT_COLS}"
+            );
+            if let Some(updated) = conn
+                .query_row(
+                    &update_sql,
+                    params![now, thread_id, expected_run_id],
+                    map_thread,
+                )
+                .optional()?
+            {
+                return Ok(CasOutcome::Applied(updated));
+            }
+            let cur_sql = format!("SELECT {THREAD_SELECT_COLS} FROM threads WHERE id = ?1");
+            let cur = conn
+                .query_row(&cur_sql, params![thread_id], map_thread)
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
+            Ok(CasOutcome::Stale {
+                current_epoch: cur.active_run_epoch,
+                current_status: cur.active_run_id.unwrap_or_else(|| "idle".to_owned()),
+            })
+        })
     }
 
     pub fn append_message(
@@ -435,9 +513,10 @@ fn map_thread(row: &Row<'_>) -> rusqlite::Result<Thread> {
         pinned: pinned != 0,
         archived: archived != 0,
         active_run_id: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
-        title_source: str_to_enum(&row.get::<_, String>(10)?)?,
+        active_run_epoch: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+        title_source: str_to_enum(&row.get::<_, String>(11)?)?,
     })
 }
 

@@ -50,11 +50,12 @@ impl RunEngine {
         {
             let rid_fail = run.id.clone();
             let detail = budget_err.detail.clone();
-            if let Ok(failed) = self
+            if let Ok(legato_db::CasOutcome::Applied(failed)) = self
                 .store
                 .run_write(move |s| {
-                    s.update_run_status(
+                    s.transition_run_status_cas(
                         &rid_fail,
+                        &[RunStatus::Queued, RunStatus::Running],
                         RunStatus::Failed,
                         None,
                         Some("CONFLICT"),
@@ -66,9 +67,10 @@ impl RunEngine {
                 self.emit(PushEvent::RunUpdated(failed));
             }
             let tid_clear = run.thread_id.clone();
-            if let Ok(thr) = self
+            let rid_clear = run.id.clone();
+            if let Ok(legato_db::CasOutcome::Applied(thr)) = self
                 .store
-                .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
+                .run_write(move |s| s.clear_thread_active_run_if(&tid_clear, &rid_clear))
                 .await
             {
                 self.emit(PushEvent::ThreadUpdated(thr));
@@ -79,14 +81,39 @@ impl RunEngine {
         }
 
         let rid_running = run.id.clone();
-        if let Ok(running) = self
+        match self
             .store
             .run_write(move |s| {
-                s.update_run_status(&rid_running, RunStatus::Running, None, None, None)
+                s.transition_run_status_cas(
+                    &rid_running,
+                    &[RunStatus::Queued],
+                    RunStatus::Running,
+                    None,
+                    None,
+                    None,
+                )
             })
             .await
         {
-            self.emit(PushEvent::RunUpdated(running));
+            Ok(legato_db::CasOutcome::Applied(running)) => {
+                self.emit(PushEvent::RunUpdated(running));
+            }
+            Ok(legato_db::CasOutcome::Stale { .. }) => {
+                // Run was already cancelled before starting; release ownership safely and exit.
+                let tid_clear = run.thread_id.clone();
+                let rid_clear = run.id.clone();
+                if let Ok(legato_db::CasOutcome::Applied(thr)) = self
+                    .store
+                    .run_write(move |s| s.clear_thread_active_run_if(&tid_clear, &rid_clear))
+                    .await
+                {
+                    self.emit(PushEvent::ThreadUpdated(thr));
+                }
+                self.active_cancels.lock().await.remove(&run.id);
+                self.run_permissions.lock().await.remove(&run.id);
+                return;
+            }
+            Err(_) => {}
         }
 
         let orig_cwd = ctx.cwd.clone();
@@ -243,14 +270,30 @@ impl RunEngine {
                         } else {
                             None
                         };
-                        let updated =
-                            s.update_run_status(&rid, status, Some(&summary), None, None)?;
+                        let cas = s.transition_run_status_cas(
+                            &rid,
+                            &[
+                                RunStatus::Queued,
+                                RunStatus::Running,
+                                RunStatus::WaitingApproval,
+                            ],
+                            status,
+                            Some(&summary),
+                            None,
+                            None,
+                        )?;
+                        let updated = match cas {
+                            legato_db::CasOutcome::Applied(u) => Some(u),
+                            legato_db::CasOutcome::Stale { .. } => None,
+                        };
                         Ok((msg_opt, updated))
                     })
                     .await
                     .map(|(m, u)| (m, Ok(u)))
                     .unwrap_or_else(|e| (None, Err(e)));
-                if let Some(msg) = msg_opt {
+                if let Some(msg) = msg_opt
+                    && matches!(updated_run, Ok(Some(_)))
+                {
                     self.emit(PushEvent::MessageCreated(msg));
                 }
                 // Advance Layer 1 ThreadLedger cleanly and synchronously via the instant
@@ -347,19 +390,25 @@ impl RunEngine {
                 let detail = err.detail.clone();
                 self.store
                     .run_write(move |s| {
-                        s.update_run_status(
+                        let cas = s.transition_run_status_cas(
                             &rid,
+                            &[
+                                RunStatus::Queued,
+                                RunStatus::Running,
+                                RunStatus::WaitingApproval,
+                            ],
                             RunStatus::Failed,
                             None,
                             Some(&code_clean),
                             Some(&detail),
-                        )
+                        )?;
+                        Ok(cas.into_applied())
                     })
                     .await
             }
         };
 
-        if let Ok(updated) = final_run {
+        if let Ok(Some(updated)) = final_run {
             let rid_head = updated.id.clone();
             let head_cwd = orig_cwd.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -396,21 +445,35 @@ impl RunEngine {
             }
         }
         let tid_clear = run.thread_id.clone();
-        if let Ok(thread) = self
+        let rid_clear = run.id.clone();
+        let released_owner = match self
             .store
-            .run_write(move |s| s.set_thread_active_run(&tid_clear, None))
+            .run_write(move |s| s.clear_thread_active_run_if(&tid_clear, &rid_clear))
             .await
         {
-            self.emit(PushEvent::ThreadUpdated(thread));
-        }
+            Ok(legato_db::CasOutcome::Applied(thread)) => {
+                self.emit(PushEvent::ThreadUpdated(thread));
+                true
+            }
+            _ => false,
+        };
         self.active_cancels.lock().await.remove(&run.id);
         self.active_steers.lock().await.remove(&run.id);
         self.run_permissions.lock().await.remove(&run.id);
 
-        // Drain any queued follow-up asks, supplementary notes, and silent-queued user messages (D7).
-        self.drain_queued_asks_for_thread(&run.thread_id).await;
-        self.drain_queued_notes_for_thread(&run.thread_id).await;
-        self.drain_queued_thread_messages(&run.thread_id).await;
+        // Drain queued work ONLY when this run released ownership (or thread is currently idle),
+        // upholding Quint `QueueDrainsOnlyOnOwnerRelease`.
+        if released_owner
+            || self
+                .store
+                .get_thread(&run.thread_id)
+                .ok()
+                .is_some_and(|t| t.active_run_id.is_none())
+        {
+            self.drain_queued_asks_for_thread(&run.thread_id).await;
+            self.drain_queued_notes_for_thread(&run.thread_id).await;
+            self.drain_queued_thread_messages(&run.thread_id).await;
+        }
     }
 
     pub(super) async fn prepare_execution_workspace(
@@ -620,9 +683,16 @@ impl RunEngine {
                 // D8 Auto-verify candidate slot (<= 30s) + generate 1-line strategy summary,
                 // then mark lease as awaiting_decision (keeps worktree alive for G2 / D12).
                 if let Some(ref lid) = lease_id_opt {
+                    let lid_chk = lid.clone();
+                    let captured_epoch = engine
+                        .store
+                        .run_read(move |s| s.get_worktree_lease(&lid_chk).map(|l| l.lease_epoch))
+                        .await
+                        .unwrap_or(1);
                     engine
                         .finalize_candidate_verification(
                             lid,
+                            captured_epoch,
                             saved_patch_id.as_deref(),
                             &exec_dir,
                             &lease_repo_root,
@@ -634,11 +704,13 @@ impl RunEngine {
                         )
                         .await;
                     let lid_u = lid.clone();
-                    if let Ok(updated_lease) = engine
+                    if let Ok(legato_db::CasOutcome::Applied(updated_lease)) = engine
                         .store
                         .run_write(move |s| {
-                            s.update_worktree_lease_status(
+                            s.transition_worktree_lease_cas(
                                 &lid_u,
+                                Some(captured_epoch),
+                                &[WorktreeLeaseStatus::Running],
                                 WorktreeLeaseStatus::AwaitingDecision,
                             )
                         })

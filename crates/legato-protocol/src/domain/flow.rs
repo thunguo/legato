@@ -320,6 +320,16 @@ pub enum WorktreeLeaseStatus {
     Cleaned,
 }
 
+impl WorktreeLeaseStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Adopted | Self::Discarded | Self::Cleaned)
+    }
+}
+
+fn default_lease_epoch_one() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorktreeLeaseRecord {
     pub id: String,
@@ -334,6 +344,8 @@ pub struct WorktreeLeaseRecord {
     #[serde(default)]
     pub base_snapshot_id: Option<String>,
     pub status: WorktreeLeaseStatus,
+    #[serde(default = "default_lease_epoch_one")]
+    pub lease_epoch: i64,
     pub verify_status: VerificationStatus,
     #[serde(default)]
     pub verify_command: Option<String>,
