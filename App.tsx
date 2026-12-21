@@ -29,7 +29,7 @@ function App(){
   const nav=navigation(c);
   return <View style={{flex:1,flexDirection:"row"}}>
     <If when={c.visibleSide()}><Sidebar c={c} nav={nav}/></If>
-    <View style={{flex:1,minWidth:0,backgroundColor:theme().paper}}>
+    <View style={{flex:1,minWidth:0,display:"flex",flexDirection:"column",alignItems:"stretch",backgroundColor:theme().paper}}>
      <View style={{flex:1,minHeight:0,flexDirection:c.dockLeft()?"row-reverse":"row"}}>
       <View style={{flex:1,minWidth:0,display:c.compactPanel()?"none":"flex",flexDirection:"column"}}>
 

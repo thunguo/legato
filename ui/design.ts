@@ -141,3 +141,15 @@ export function terminalPalette(){
       ]
   };
 }
+
+/**
+ * Reactive cursor style for NSH `<Terminal>` (`nsh-base` leaves the cursor overlay
+ * completely unstyled by default). Renders a crisp 2pt accent bar while focused
+ * (never obscuring characters underneath) and a 1-cell hollow outline when unfocused.
+ */
+export function terminalCursorStyle(focused:boolean){
+  const p=theme();
+  return focused
+    ?{width:2,marginVertical:1,backgroundColor:p.primary,borderWidth:0,borderRadius:1}
+    :{marginVertical:1,backgroundColor:"transparent",borderWidth:1,borderColor:p.muted,borderRadius:1};
+}

@@ -1,4 +1,4 @@
-import {radii, actionLayout} from "./design";
+import {radii, actionLayout, terminalPalette, terminalCursorStyle} from "./design";
 import {Badge, Button as ActionButton, Input} from "nsh-longbridge";
 import {Terminal, type TerminalRef} from "nsh/base";
 import {View, Text, Canvas, Clipboard, signal, computed, effect, cleanup, openUrl, windowSize} from "nsh";
@@ -225,7 +225,9 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
   const runningCmd=signal(p.command||"");
   const exited=signal<number|null>(null);
   const err=signal("");
+  const miniPtyFocused=signal(false);
   let termRef:TerminalRef|undefined;
+  let lastSize:{cols:number;rows:number}|null=null;
   let unsub:(()=>void)|undefined;
   let alive=true;
 
@@ -240,9 +242,14 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
     err.set("");
     termRef?.reset();
     try{
-      const started=await v2SetupPtyStart(p.agentId,p.command,88,18);
+      const initCols=lastSize?.cols??88;
+      const initRows=lastSize?.rows??18;
+      const started=await v2SetupPtyStart(p.agentId,p.command,initCols,initRows);
       if(!alive){void v2SetupPtyClose(started.session_id);return}
       sessionId.set(started.session_id);
+      if(lastSize&&(lastSize.cols!==initCols||lastSize.rows!==initRows)){
+        void v2SetupPtyResize(started.session_id,lastSize.cols,lastSize.rows);
+      }
       runningCmd.set(started.command);
       unsub=onSetupPtyOutput(started.session_id,ev=>{
         if(ev.chunk)termRef?.write(ev.chunk);
@@ -251,17 +258,21 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
           p.onDone();
         }
       });
-      setTimeout(()=>termRef?.focus(),40);
+      setTimeout(()=>{
+        if(alive){
+          if(lastSize)void v2SetupPtyResize(started.session_id,lastSize.cols,lastSize.rows);
+          termRef?.focus();
+        }
+      },40);
     }catch(e){
       err.set((e as Error).message);
     }
   }
 
   void launch();
-  let miniPtyFocused=false;
   const setMiniPtyFocused=(on:boolean)=>{
-    if(miniPtyFocused===on)return;
-    miniPtyFocused=on;
+    if(miniPtyFocused()===on)return;
+    miniPtyFocused.set(on);
     setCodeSurfaceFocused(on);
   };
   cleanup(()=>{
@@ -271,8 +282,8 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
     if(sessionId())void v2SetupPtyClose(sessionId()!);
   });
 
-  return <View testID={"mini-pty-"+p.agentId} style={{borderRadius:radii.field,borderWidth:1,borderColor:t().border,backgroundColor:t().fill,overflow:"hidden"}}>
-    <View style={{...row,gap:8,paddingHorizontal:10,height:32,borderBottomWidth:1,borderColor:t().line}}>
+  return <View testID={"mini-pty-"+p.agentId} style={{width:"100%",minWidth:0,borderRadius:radii.field,borderWidth:1,borderColor:t().border,backgroundColor:t().fill,overflow:"hidden"}}>
+    <View style={{...row,width:"100%",minWidth:0,gap:8,paddingHorizontal:10,height:32,borderBottomWidth:1,borderColor:t().line}}>
       <Icon name="terminal" size={13} color={t().primary}/>
       <Text style={{...text(12,520),fontFamily:"Menlo",flex:1,numberOfLines:1}}>$ {runningCmd()||p.agentId}</Text>
       <If when={exited()!==null}>
@@ -292,15 +303,17 @@ function SetupMiniPty(p:{agentId:string;command?:string;onDone:()=>void;onClose:
     </If>
     <Terminal
       ref={r=>{termRef=r}}
-      style={{height:220,padding:8,backgroundColor:t().paper}}
+      palette={terminalPalette()}
+      style={{width:"100%",minWidth:0,height:220,padding:8,backgroundColor:t().paper}}
       fontSize={12}
       lineHeight={17}
       cursorBlink
+      cursorStyle={terminalCursorStyle(miniPtyFocused())}
       accessibilityLabel={tr("应用内交互终端","In-App Interactive Terminal")}
       onFocusIn={()=>setMiniPtyFocused(true)}
       onFocusOut={()=>setMiniPtyFocused(false)}
       onData={({data})=>{const sid=sessionId();if(sid)void v2SetupPtyWrite(sid,data)}}
-      onResize={({cols,rows})=>{const sid=sessionId();if(sid)void v2SetupPtyResize(sid,cols,rows)}}
+      onResize={({cols,rows})=>{if(cols<2||rows<1)return;lastSize={cols,rows};const sid=sessionId();if(sid)void v2SetupPtyResize(sid,cols,rows)}}
     />
   </View>;
 }

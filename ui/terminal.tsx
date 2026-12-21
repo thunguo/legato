@@ -1,4 +1,4 @@
-import { radii, actionLayout, terminalPalette } from "./design";
+import { radii, actionLayout, terminalPalette, terminalCursorStyle } from "./design";
 import { Badge, Button as ActionButton } from "nsh-longbridge";
 import { View, Text, Clipboard, signal, effect, cleanup, PanResponder, windowSize } from "nsh";
 import { Terminal, type TerminalRef } from "nsh/base";
@@ -192,20 +192,27 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
       style={{
         display: p.visible ? "flex" : "none",
         flexDirection: "column",
+        alignSelf: "stretch",
+        alignItems: "stretch",
+        flexShrink: 0,
         width: "100%",
+        minWidth: 0,
         height: c.terminalWindow() ? "100%" : Math.min(height(), windowSize().height - 260),
         backgroundColor: t().paper,
       }}
     >
       <View
         {...pan.panHandlers}
-        style={{ height: 6, cursor: "row-resize", borderTopWidth: 1, borderColor: t().line }}
+        style={{ width: "100%", flexShrink: 0, height: 6, cursor: "row-resize", borderTopWidth: 1, borderColor: t().line }}
         hoverStyle={{ backgroundColor: t().faint }}
       />
       {/* Unified Single-Row PTY Chrome */}
       <View
         style={{
           ...row,
+          width: "100%",
+          minWidth: 0,
+          flexShrink: 0,
           gap: 6,
           paddingHorizontal: 12,
           height: 36,
@@ -315,6 +322,9 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
         <View
           testID="terminal-osc-blocks"
           style={{
+            width: "100%",
+            minWidth: 0,
+            flexShrink: 0,
             gap: 4,
             paddingHorizontal: 12,
             paddingVertical: 5,
@@ -413,7 +423,7 @@ function ProjectConsole(p: { c: Client; root: string; visible: boolean }) {
       </If>
 
       {/* Live Interactive GPU PTY Surface per Tab */}
-      <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
+      <View style={{ flex: 1, minHeight: 0, width: "100%", minWidth: 0, display: "flex", flexDirection: "column", alignItems: "stretch", position: "relative" }}>
         <Each of={tabs()} key={(tb) => `${tb.id}:${restartTick()[tb.id] ?? 0}`}>
           {(tb) => (
             <ShellPtyPane
@@ -460,11 +470,12 @@ function ShellPtyPane(p: {
   const sessionId = signal<string | null>(null);
   const exited = signal<number | null>(null);
   const err = signal("");
+  const termFocused = signal(false);
   let termRef: TerminalRef | undefined;
-  let termFocused = false;
+  let lastSize: { cols: number; rows: number } | null = null;
   const setTermFocused = (on: boolean) => {
-    if (termFocused === on) return;
-    termFocused = on;
+    if (termFocused() === on) return;
+    termFocused.set(on);
     setCodeSurfaceFocused(on);
   };
   cleanup(() => setTermFocused(false));
@@ -486,12 +497,17 @@ function ShellPtyPane(p: {
     err.set("");
     termRef?.reset();
     try {
-      const started = await v2SetupPtyStart("shell", "", 104, 22, p.root);
+      const initCols = lastSize?.cols ?? 104;
+      const initRows = lastSize?.rows ?? 22;
+      const started = await v2SetupPtyStart("shell", "", initCols, initRows, p.root);
       if (!alive) {
         void v2SetupPtyClose(started.session_id);
         return;
       }
       sessionId.set(started.session_id);
+      if (lastSize && (lastSize.cols !== initCols || lastSize.rows !== initRows)) {
+        void v2SetupPtyResize(started.session_id, lastSize.cols, lastSize.rows);
+      }
       p.onSessionReady?.(started.session_id);
       for (const existing of v2OscBlocksForSession(started.session_id)) {
         p.onBlock?.(existing);
@@ -511,7 +527,10 @@ function ShellPtyPane(p: {
         }
       });
       setTimeout(() => {
-        if (alive && p.visible) termRef?.focus();
+        if (alive && p.visible) {
+          if (lastSize) void v2SetupPtyResize(started.session_id, lastSize.cols, lastSize.rows);
+          termRef?.focus();
+        }
       }, 45);
     } catch (e) {
       err.set((e as Error).message);
@@ -523,7 +542,11 @@ function ShellPtyPane(p: {
     if (p.visible && alive && termRef) {
       const ref = termRef;
       setTimeout(() => {
-        if (alive && p.visible) ref.focus();
+        if (alive && p.visible) {
+          const sid = sessionId();
+          if (sid && lastSize) void v2SetupPtyResize(sid, lastSize.cols, lastSize.rows);
+          ref.focus();
+        }
       }, 30);
     }
   });
@@ -540,7 +563,11 @@ function ShellPtyPane(p: {
       style={{
         display: p.visible ? "flex" : "none",
         flexDirection: "column",
+        alignSelf: "stretch",
+        alignItems: "stretch",
         flex: 1,
+        width: "100%",
+        minWidth: 0,
         minHeight: 0,
         backgroundColor: t().paper,
       }}
@@ -576,10 +603,11 @@ function ShellPtyPane(p: {
           termRef = r;
         }}
         palette={terminalPalette()}
-        style={{ flex: 1, minHeight: 0, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: t().paper }}
+        style={{ flex: 1, width: "100%", minWidth: 0, minHeight: 0, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: t().paper }}
         fontSize={12.5}
         lineHeight={18}
         cursorBlink
+        cursorStyle={terminalCursorStyle(termFocused())}
         accessibilityLabel={tr("交互式工作区终端", "Interactive Workspace Terminal")}
         onFocusIn={() => setTermFocused(true)}
         onFocusOut={() => setTermFocused(false)}
@@ -588,6 +616,8 @@ function ShellPtyPane(p: {
           if (sid) void v2SetupPtyWrite(sid, data);
         }}
         onResize={({ cols, rows }) => {
+          if (cols < 2 || rows < 1) return;
+          lastSize = { cols, rows };
           const sid = sessionId();
           if (sid) void v2SetupPtyResize(sid, cols, rows);
         }}
