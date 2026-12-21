@@ -278,12 +278,13 @@
 
 ## [ui/graphCanvasV2.tsx](../../ui/graphCanvasV2.tsx)
 
-v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排、失败自愈虚线环路、YAML 双向同步与节点产物续跑
+v2 真交互式空间多代理编排画布：模板工作室启动页（自然语言拟图 / RPI 三段流 / 已保存模板库）、TB/LR 双方向拓扑布局、滚轮缩放与平移、端口拖拽实时贝塞尔连线与失败自愈虚线环路、交互式缩略导航图、撤销重做、Rust 实时校验、Wave 3 回滚返工 / 借用排查 / 行内评注与 YAML 双向同步
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [CanvasNodeCard](../../ui/graphCanvasV2.tsx#L140) | — | AgentMark、MiniLevels、Icon | 主界面 |
-| [GraphCanvasV2](../../ui/graphCanvasV2.tsx#L252) | Button、Input、Select | CanvasNodeCard、MetricPill、AgentMark、Icon、IconButton、Canvas、TextView、LivingPlanSourcePanel、WorkflowStepPanel | 主界面 |
+| [CanvasStudioLaunchpad](../../ui/graphCanvasV2.tsx#L168) | Badge、Button、Input | Icon、IconButton | 主界面 · 模板工作室启动页、自然语言生成、RPI 模板与模板库管理 |
+| [CanvasNodeCard](../../ui/graphCanvasV2.tsx#L417) | — | AgentMark、MiniLevels、Icon | 主界面 · 拖拽节点卡、输入/输出/自愈端口手柄、子代理计数与只读标记 |
+| [GraphCanvasV2](../../ui/graphCanvasV2.tsx#L636) | Badge、Button、Field、FieldLabel、Input、Select、Switch | CanvasStudioLaunchpad、CanvasNodeCard、MetricPill、AgentMark、Icon、IconButton、Canvas、TextView、LivingPlanSourcePanel、WorkflowStepPanel | 主界面 · 全功能空间编排画布、缩略图、跟随执行与 Wave 3 返工/借用/评注抽屉 |
 
 ## [ui/harnessCallout.tsx](../../ui/harnessCallout.tsx)
 

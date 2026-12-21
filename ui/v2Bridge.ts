@@ -206,11 +206,14 @@ import {
   type ThreadRollbackResult,
   type ThreadSummarizeContinueParams,
   type ThreadSummarizeContinueResult,
+  type WorkflowDeleteResult,
   type WorkflowPlanParams,
   type WorkflowRecord,
   type WorkflowResumeParams,
   type WorkflowRpiTemplateResult,
+  type WorkflowSaveParams,
   type WorkflowTemplate,
+  type WorkflowValidateResult,
   type Workspace,
   type WorktreeLeaseRecord,
   type WorktreeSpotlightEnableParams,
@@ -4650,6 +4653,41 @@ export async function v2WorkflowRpiTemplate(
 ): Promise<WorkflowRpiTemplateResult> {
   await ensureBootstrapped();
   return transport.call("workflow.rpi_template", { prompt: (task || "").trim() || "Research, plan, and implement" });
+}
+
+export async function v2WorkflowList(): Promise<WorkflowRecord[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("workflow.list", {});
+  return res.workflows;
+}
+
+export async function v2WorkflowTemplates(
+  workspaceId?: string | null,
+): Promise<WorkflowTemplate[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("workflow.templates", {
+    workspace_id: workspaceId ?? undefined,
+  });
+  return res.templates;
+}
+
+export async function v2WorkflowSave(params: WorkflowSaveParams): Promise<WorkflowRecord> {
+  await ensureBootstrapped();
+  const rec = await transport.call("workflow.save", params);
+  emitPush("structural");
+  return rec;
+}
+
+export async function v2WorkflowDelete(id: string): Promise<WorkflowDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("workflow.delete", { workflow_id: id });
+  emitPush("structural");
+  return res;
+}
+
+export async function v2WorkflowValidate(yamlSource: string): Promise<WorkflowValidateResult> {
+  await ensureBootstrapped();
+  return transport.call("workflow.validate", { yaml_source: yamlSource });
 }
 
 export async function v2BudgetSummary(): Promise<BudgetSummary> {

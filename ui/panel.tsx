@@ -421,21 +421,7 @@ function Contents(props: Props) {
         <DiscussionRoomPanel c={c} />
       </If>
       <If when={c.tab() === "flow"}>
-        <If
-          when={c.activeWorkflowRunId() || c.activeLivingPlan()}
-          else={
-            <Empty
-              icon="workflow"
-              title={tr("尚无进行中的协同任务", "No active collaboration")}
-              detail={tr(
-                "在对话中发起多模型讨论、并行方案对比或工作流活计划后，这里会实时呈现可视化画布与产物。",
-                "Start a discussion, parallel compare, or living workflow plan from chat to inspect the visual canvas here.",
-              )}
-            />
-          }
-        >
-          <GraphCanvasV2 c={c} />
-        </If>
+        <GraphCanvasV2 c={c} />
       </If>
       <If when={c.tab() === "context"}>
         <Inspector c={c} />

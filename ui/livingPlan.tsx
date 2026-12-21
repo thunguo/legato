@@ -318,7 +318,7 @@ export function LivingPlanCard(p: { c: Client }) {
                   <Text style={{ fontFamily: "Menlo", fontSize: 11.5, color: t().muted, width: 16 }}>
                     {idx() + 1}.
                   </Text>
-                  <Text style={{ ...muted(11.5, 520), width: 32 }}>
+                  <Text style={{ ...muted(11.5, 520), minWidth: 46, numberOfLines: 1 }}>
                     {kindText(step().kind)}
                   </Text>
                   <If
@@ -1516,6 +1516,7 @@ export function rebuildYamlFromSteps(draft: LivingPlanDraft, steps: LivingPlanSt
     if (s.deps.length > 0) {
       lines.push(`    deps: [${s.deps.join(", ")}]`);
     }
+    if (s.read_only) lines.push("    read_only: true");
     if (s.agent_id) lines.push(`    agent: ${s.agent_id}`);
     if (s.prompt) lines.push(`    prompt: ${JSON.stringify(s.prompt)}`);
     if (s.command) lines.push(`    command: ${JSON.stringify(s.command)}`);
