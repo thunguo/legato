@@ -35,10 +35,10 @@ use crate::capabilities::mcp::store::{
 };
 use crate::capabilities::mcp::transport::McpUpstreamClient;
 use crate::capabilities::skill::{ActiveRunSkill, SkillHub};
-use crate::infra::AttentionBus;
 pub use crate::infra::runtime_contracts::{
     DirectMcpSpec, McpRunInjection, RunMcpRegistration, ToolGrantSet,
 };
+use crate::infra::{AttentionBus, PolicyEvaluator};
 use crate::services::{MemoryService, PatchService, ThreadService};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,18 +65,46 @@ pub(super) struct RunMcpSession {
     pub(super) run_id: String,
     pub(super) node_id: String,
     pub(super) agent_id: String,
+    pub(super) mcp_list_changed: bool,
     pub(super) slot_key: Option<String>,
     pub(super) slot_label: Option<String>,
     pub(super) original_input: String,
     pub(super) gateway_target_id: Option<String>,
     pub(super) gateway_model: Option<String>,
     pub(super) active_hub_server_ids: Vec<String>,
+    pub(super) prioritized_mcps: Vec<String>,
+    pub(super) unlocked_tools: Arc<RwLock<HashSet<String>>>,
     pub(super) active_skills: Vec<ActiveRunSkill>,
     pub(super) allow_similar_tools: ToolGrantSet,
     pub(super) permission_mode: legato_protocol::PermissionMode,
     pub(super) risk_tier: legato_protocol::PermissionRiskTier,
     pub(super) action_surface: legato_protocol::ActionSurface,
     pub(super) subrun_depth: u8,
+}
+
+type ListChangedLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl McpServerRecord {
+    fn allows_run(&self, workspace: &str, agent: &str) -> bool {
+        (self.scope == McpCapabilityScope::Global
+            || self.workspace_ids.iter().any(|w| w == workspace))
+            && (self.harnesses.is_empty()
+                || self.harnesses.iter().any(|h| h.eq_ignore_ascii_case(agent)))
+    }
+
+    fn directly_requested(&self, session: Option<&RunMcpSession>) -> bool {
+        session.is_some_and(|s| s.prioritized_mcps.contains(&self.slug))
+            || self.tool_policies.values().any(|p| p.enabled && p.pinned)
+    }
+}
+
+fn progressive_discovery(cfg: &legato_protocol::McpDiscoveryConfig, enabled_tools: usize) -> bool {
+    use legato_protocol::McpToolDiscoveryMode;
+    match cfg.mode {
+        McpToolDiscoveryMode::Progressive => true,
+        McpToolDiscoveryMode::Eager => false,
+        McpToolDiscoveryMode::Auto => enabled_tools > cfg.progressive_threshold as usize,
+    }
 }
 
 /// Central Legato MCP Capability Hub inside `legatod`.
@@ -94,6 +122,7 @@ pub struct McpHub {
     pub(super) gateway: Arc<GatewayRuntime>,
     pub(super) secrets: Arc<SecretStore>,
     pub(super) attention: Arc<AttentionBus>,
+    pub(super) policy: Arc<PolicyEvaluator>,
     pub(super) skill_hub: Arc<SkillHub>,
     pub(super) threads: Arc<ThreadService>,
     pub(super) patches: Arc<PatchService>,
@@ -102,7 +131,9 @@ pub struct McpHub {
     pub(super) instances: Mutex<HashMap<InstanceKey, Arc<McpUpstreamClient>>>,
     pub(super) snapshots: RwLock<HashMap<String, McpServerRuntimeSnapshot>>,
     pub(super) run_sessions: RwLock<HashMap<String, RunMcpSession>>,
-    pub(super) delegate_bridge: std::sync::OnceLock<std::sync::Weak<dyn crate::infra::SubRunDelegateBridge>>,
+    list_changed_lookup: std::sync::OnceLock<ListChangedLookup>,
+    pub(super) delegate_bridge:
+        std::sync::OnceLock<std::sync::Weak<dyn crate::infra::SubRunDelegateBridge>>,
     pub(super) surface_policy: RwLock<legato_protocol::McpSurfacePolicy>,
 }
 
@@ -129,12 +160,14 @@ impl McpHub {
     pub fn open(home_dir: &Path, deps: McpHubDeps) -> Result<Arc<Self>, RpcError> {
         let config_store = McpConfigStore::open(home_dir)?;
         let secrets = Arc::clone(deps.gateway.vault.secrets());
+        let policy = Arc::new(PolicyEvaluator::new(deps.db.clone()));
         Ok(Arc::new(Self {
             config_store,
             db: deps.db,
             gateway: deps.gateway,
             secrets,
             attention: deps.attention,
+            policy,
             skill_hub: deps.skill_hub,
             threads: deps.threads,
             patches: deps.patches,
@@ -143,9 +176,30 @@ impl McpHub {
             instances: Mutex::new(HashMap::new()),
             snapshots: RwLock::new(HashMap::new()),
             run_sessions: RwLock::new(HashMap::new()),
+            list_changed_lookup: std::sync::OnceLock::new(),
             delegate_bridge: std::sync::OnceLock::new(),
             surface_policy: RwLock::new(legato_protocol::McpSurfacePolicy::default()),
         }))
+    }
+
+    /// Resolve the registered adapter's capabilities once when each run starts.
+    pub(crate) fn set_list_changed_lookup(&self, lookup: ListChangedLookup) {
+        let _ = self.list_changed_lookup.set(lookup);
+    }
+
+    #[must_use]
+    pub fn discovery_config(&self) -> legato_protocol::McpDiscoveryConfig {
+        self.config_store.discovery_config()
+    }
+
+    pub async fn set_discovery_config(
+        &self,
+        cfg: legato_protocol::McpDiscoveryConfig,
+    ) -> Result<legato_protocol::McpDiscoveryConfig, RpcError> {
+        let store = self.config_store.clone();
+        tokio::task::spawn_blocking(move || store.set_discovery_config(cfg))
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?
     }
 
     /// Attach the L1 `SubRunDelegateBridge` as a `Weak` reference from L4 composition root
@@ -242,12 +296,14 @@ impl McpHub {
                 }
             })
             .map(|rec| {
-                McpConfigStore::to_view(
+                let mut view = McpConfigStore::to_view(
                     rec,
                     snaps.get(&rec.id),
                     inst_counts.get(&rec.id).copied().unwrap_or(0),
                     &self.secrets,
-                )
+                );
+                self.hydrate_view_tools_from_cache(rec, &mut view);
+                view
             })
             .collect();
         McpListResult {
@@ -612,6 +668,11 @@ impl McpHub {
             .delete_record_async(rec.id.clone())
             .await?;
         self.snapshots.write().await.remove(&rec.id);
+        let del_sid = rec.id.clone();
+        let _ = self
+            .db
+            .run_write(move |s| s.delete_mcp_tool_schemas_for_server(&del_sid))
+            .await;
         {
             let mut sessions = self.run_sessions.write().await;
             for sess in sessions.values_mut() {
@@ -665,12 +726,48 @@ impl McpHub {
     pub(super) async fn view_for_record(&self, rec: &McpServerRecord) -> McpServerView {
         let snaps = self.snapshots.read().await;
         let inst_counts = self.instance_counts_by_server().await;
-        McpConfigStore::to_view(
+        let mut view = McpConfigStore::to_view(
             rec,
             snaps.get(&rec.id),
             inst_counts.get(&rec.id).copied().unwrap_or(0),
             &self.secrets,
-        )
+        );
+        self.hydrate_view_tools_from_cache(rec, &mut view);
+        view
+    }
+
+    fn hydrate_view_tools_from_cache(&self, rec: &McpServerRecord, view: &mut McpServerView) {
+        if view.tools.is_empty()
+            && let Ok(cached) = self.db.list_mcp_tool_schemas_for_server(&rec.id)
+        {
+            view.tools = cached
+                .into_iter()
+                .map(|row| {
+                    let pol = rec.tool_policies.get(&row.tool_name);
+                    McpToolInfo {
+                        namespaced_name: format!("{}__{}", rec.slug, row.tool_name),
+                        name: row.tool_name,
+                        description: row.description,
+                        input_schema_json: row.input_schema_json,
+                        enabled: pol.is_none_or(|p| p.enabled),
+                        approval: pol.map_or(rec.default_tool_approval, |p| p.approval),
+                        pinned: pol.is_some_and(|p| p.pinned),
+                        risk_class: row.risk_class,
+                        quarantined: row.quarantined,
+                        quarantine_reason: row.quarantine_reason,
+                        schema_hash: row.latest_hash,
+                    }
+                })
+                .collect();
+        } else {
+            for tool in &mut view.tools {
+                if let Some(pol) = rec.tool_policies.get(&tool.name) {
+                    tool.enabled = pol.enabled;
+                    tool.approval = pol.approval;
+                    tool.pinned = pol.pinned;
+                }
+            }
+        }
     }
 
     pub(super) fn resolve_env_with_secrets(
@@ -740,11 +837,45 @@ pub(crate) fn expand_env_indirection(raw: &str) -> String {
     out
 }
 
-pub(super) fn parse_tool_infos(
-    db: &Store,
-    rec: &McpServerRecord,
-    raw: &[Value],
-) -> Vec<McpToolInfo> {
+impl McpHub {
+    /// A persisted catalog is enough for discovery. Execution also requires a
+    /// matching fingerprint from this particular upstream connection.
+    async fn refresh_tool_catalog(
+        &self,
+        rec: &McpServerRecord,
+        client: &McpUpstreamClient,
+    ) -> Result<Vec<McpToolInfo>, RpcError> {
+        let mut hashes = client.tool_hashes.lock().await;
+        *hashes = None;
+        let raw = client.list_tools().await?;
+        let mut tools = parse_tool_infos(rec, &raw);
+        let server_id = rec.id.clone();
+        let tools = self
+            .db
+            .run_write(move |db| {
+                db.replace_mcp_tool_catalog(&server_id, &mut tools)?;
+                Ok(tools)
+            })
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::DatabaseError, e.to_string()))?;
+        *hashes = Some(
+            tools
+                .iter()
+                .map(|t| (t.name.clone(), t.schema_hash.clone()))
+                .collect(),
+        );
+        self.snapshots
+            .write()
+            .await
+            .entry(rec.id.clone())
+            .or_default()
+            .tools
+            .clone_from(&tools);
+        Ok(tools)
+    }
+}
+
+fn parse_tool_infos(rec: &McpServerRecord, raw: &[Value]) -> Vec<McpToolInfo> {
     raw.iter()
         .filter_map(|t| {
             let name = t.get("name").and_then(Value::as_str)?.to_owned();
@@ -764,10 +895,6 @@ pub(super) fn parse_tool_infos(
                 &description,
                 &input_schema_json,
             );
-            let (quarantined, quarantine_reason) = db
-                .record_mcp_tool_schema(&rec.id, &name, &schema_hash, risk_class)
-                .map(|r| (r.quarantined, r.quarantine_reason))
-                .unwrap_or((false, None));
             let policy = rec.tool_policies.get(&name);
             Some(McpToolInfo {
                 namespaced_name: format!("{}__{name}", rec.slug),
@@ -776,9 +903,10 @@ pub(super) fn parse_tool_infos(
                 input_schema_json,
                 enabled: policy.is_none_or(|p| p.enabled),
                 approval: policy.map_or(rec.default_tool_approval, |p| p.approval),
+                pinned: policy.is_some_and(|p| p.pinned),
                 risk_class,
-                quarantined,
-                quarantine_reason,
+                quarantined: false,
+                quarantine_reason: None,
                 schema_hash,
             })
         })

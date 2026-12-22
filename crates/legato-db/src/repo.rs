@@ -12,6 +12,7 @@ mod mcp_schema;
 mod memory;
 mod memory_revisions;
 mod patch;
+mod policy;
 mod queue;
 mod run;
 mod subrun;

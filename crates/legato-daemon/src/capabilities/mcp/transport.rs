@@ -110,6 +110,7 @@ pub struct McpUpstreamClient {
     timeout: Duration,
     next_id: AtomicI64,
     init_info: RwLock<Option<McpInitializeInfo>>,
+    pub(super) tool_hashes: Mutex<Option<HashMap<String, String>>>,
 }
 
 impl std::fmt::Debug for McpUpstreamClient {
@@ -141,6 +142,7 @@ impl McpUpstreamClient {
             timeout,
             next_id: AtomicI64::new(1),
             init_info: RwLock::new(None),
+            tool_hashes: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
@@ -167,6 +169,7 @@ impl McpUpstreamClient {
             timeout,
             next_id: AtomicI64::new(1),
             init_info: RwLock::new(None),
+            tool_hashes: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
@@ -180,14 +183,21 @@ impl McpUpstreamClient {
         timeout: Duration,
         callbacks: McpClientCallbacks,
     ) -> Result<Self, RpcError> {
-        let transport =
-            SseTransport::connect(url, headers, bearer_token, token_provider, timeout, callbacks)
-                .await?;
+        let transport = SseTransport::connect(
+            url,
+            headers,
+            bearer_token,
+            token_provider,
+            timeout,
+            callbacks,
+        )
+        .await?;
         let client = Self {
             inner: TransportInner::Sse(transport),
             timeout,
             next_id: AtomicI64::new(1),
             init_info: RwLock::new(None),
+            tool_hashes: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
@@ -276,12 +286,48 @@ impl McpUpstreamClient {
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Value>, RpcError> {
-        let res = self.request("tools/list", json!({})).await?;
-        Ok(res
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        let mut tools = Vec::new();
+        let mut cursors = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        let mut params = json!({});
+        loop {
+            let res = match self.request("tools/list", params).await {
+                // A resource-only or prompt-only server may omit tools/list.
+                Err(err) if err.code == ErrorCode::MethodNotFound && cursors.is_empty() => {
+                    return Ok(Vec::new());
+                }
+                result => result?,
+            };
+            let page = res.get("tools").and_then(Value::as_array).ok_or_else(|| {
+                RpcError::new(ErrorCode::InvalidParams, "missing MCP tools/list array")
+            })?;
+            for tool in page {
+                let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+                if name.is_empty() || !names.insert(name.to_owned()) {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "missing or duplicate MCP tool name",
+                    ));
+                }
+                tools.push(tool.clone());
+            }
+            match res.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(tools),
+                Some(Value::String(cursor))
+                    if !cursor.is_empty()
+                        && cursors.len() < 1024
+                        && cursors.insert(cursor.clone()) =>
+                {
+                    params = json!({"cursor": cursor});
+                }
+                _ => {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "invalid or repeated MCP tools/list pagination cursor",
+                    ));
+                }
+            }
+        }
     }
 
     pub async fn call_tool(
@@ -454,7 +500,11 @@ pub(super) fn extract_jsonrpc_result(val: &Value) -> Result<Value, RpcError> {
             .and_then(Value::as_str)
             .unwrap_or("MCP server error");
         return Err(RpcError::new(
-            ErrorCode::AgentExecutionFailed,
+            if code == -32601 {
+                ErrorCode::MethodNotFound
+            } else {
+                ErrorCode::AgentExecutionFailed
+            },
             format!("MCP error ({code}): {msg}"),
         ));
     }

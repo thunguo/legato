@@ -594,6 +594,12 @@ export interface WorkflowNode {
   read_only: boolean;
 }
 
+export type WorkflowIssueSeverity = "error" | "warning";
+
+export type WorkflowSuggestedFix =
+  | { kind: "insert_gate_before"; node_id: string }
+;
+
 export interface WorkflowValidation {
   valid: boolean;
   topological_order: string[];
@@ -602,8 +608,122 @@ export interface WorkflowValidation {
 
 export interface WorkflowIssue {
   code: ErrorCode;
+  severity: WorkflowIssueSeverity;
   node_id: string | null;
   detail: string;
+  suggested_fix?: WorkflowSuggestedFix;
+}
+
+export type PolicyEffect = "allow" | "ask" | "deny";
+
+export type PolicyScope =
+  | { kind: "global" }
+  | { kind: "workspace"; workspace_id: string }
+  | { kind: "session"; thread_id: string }
+  | { kind: "run"; run_id: string }
+;
+
+export type PolicyOrigin = "builtin_hardline" | "user_configured" | "session_allow_similar";
+
+export type ArgConditionOp =
+  | "equals"
+  | "starts_with"
+  | "contains"
+  | "not_contains"
+  | "regex"
+  | "host_in"
+;
+
+export interface ArgCondition {
+  json_path: string;
+  op: ArgConditionOp;
+  value: string;
+}
+
+export type PolicyTarget =
+  | { kind: "mcp_tool"; server_id: string; tool_pattern: string; arg_conditions: ArgCondition[] }
+  | { kind: "patch_path"; path_glob: string }
+  | { kind: "command_exec"; command_pattern: string; cwd_glob?: string | null; harness_id?: string | null }
+;
+
+export interface PolicyRule {
+  id: string;
+  name: string;
+  effect: PolicyEffect;
+  scope: PolicyScope;
+  origin: PolicyOrigin;
+  target: PolicyTarget;
+  enabled: boolean;
+  reason?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PolicyDecision {
+  effect: PolicyEffect;
+  matched_rule_id?: string | null;
+  matched_rule_name?: string | null;
+  origin?: PolicyOrigin | null;
+  reason: string;
+}
+
+export interface PolicyListParams {
+  workspace_id?: string | null;
+  thread_id?: string | null;
+  origin?: PolicyOrigin | null;
+}
+
+export interface PolicyListResult {
+  rules: PolicyRule[];
+  strict_workflow_safety: boolean;
+}
+
+export interface PolicyUpsertParams {
+  id?: string | null;
+  name: string;
+  effect: PolicyEffect;
+  scope: PolicyScope;
+  origin?: PolicyOrigin;
+  target: PolicyTarget;
+  enabled?: boolean;
+  reason?: string | null;
+}
+
+export interface PolicyDeleteParams {
+  rule_id: string;
+}
+
+export interface PolicyDeleteResult {
+  deleted: boolean;
+}
+
+export interface PolicyListSessionGrantsParams {
+  thread_id: string;
+}
+
+export interface PolicyRevokeParams {
+  rule_id: string;
+}
+
+export interface PolicyWorkflowStrictParams {
+  workspace_id: string;
+  strict_workflow_safety: boolean;
+}
+
+export interface PolicyWorkflowStrictResult {
+  workspace_id: string;
+  strict_workflow_safety: boolean;
+}
+
+export type McpToolDiscoveryMode = "auto" | "progressive" | "eager";
+
+export interface McpDiscoveryConfig {
+  mode: McpToolDiscoveryMode;
+  progressive_threshold: number;
+}
+
+export interface McpDiscoveryConfigSetParams {
+  config: McpDiscoveryConfig;
 }
 
 export type BindingScopeKind = "main" | "discuss" | "compare" | "workflow";
@@ -1568,6 +1688,7 @@ export interface McpOAuthConfig {
 export interface McpToolPolicy {
   enabled: boolean;
   approval: McpApprovalPolicy;
+  pinned: boolean;
 }
 
 export type ToolRiskClass = "read" | "write" | "destructive";
@@ -1588,6 +1709,7 @@ export interface McpToolInfo {
   input_schema_json: string;
   enabled: boolean;
   approval: McpApprovalPolicy;
+  pinned: boolean;
   risk_class: ToolRiskClass;
   quarantined: boolean;
   quarantine_reason?: string | null;
@@ -2295,6 +2417,7 @@ export interface RunReverifyCompareParams {
 
 export interface WorkflowValidateParams {
   yaml_source: string;
+  workspace_id?: string | null;
 }
 
 export interface WorkflowValidateResult {
@@ -3315,6 +3438,7 @@ export interface McpSetToolPolicyParams {
   tool_name: string;
   enabled?: boolean | null;
   approval?: McpApprovalPolicy | null;
+  pinned?: boolean | null;
 }
 
 export interface McpSetScopeParams {
@@ -3743,6 +3867,14 @@ export interface RpcMethodMap {
   "mcp.approve_quarantine": { params: McpApproveQuarantineParams; result: McpServerView };
   "mcp.surface_policy_get": { params: Record<string, never>; result: McpSurfacePolicy };
   "mcp.surface_policy_set": { params: McpSurfacePolicySetParams; result: McpSurfacePolicy };
+  "mcp.discovery_config_get": { params: Record<string, never>; result: McpDiscoveryConfig };
+  "mcp.discovery_config_set": { params: McpDiscoveryConfigSetParams; result: McpDiscoveryConfig };
+  "policy.list": { params: PolicyListParams; result: PolicyListResult };
+  "policy.upsert": { params: PolicyUpsertParams; result: PolicyRule };
+  "policy.delete": { params: PolicyDeleteParams; result: PolicyDeleteResult };
+  "policy.list_session_grants": { params: PolicyListSessionGrantsParams; result: PolicyListResult };
+  "policy.revoke": { params: PolicyRevokeParams; result: PolicyDeleteResult };
+  "policy.set_workflow_strict": { params: PolicyWorkflowStrictParams; result: PolicyWorkflowStrictResult };
   "skill.list": { params: SkillListParams; result: SkillListResult };
   "skill.preview": { params: SkillPreviewParams; result: SkillPreviewResult };
   "skill.install": { params: SkillInstallParams; result: SkillInstallResult };

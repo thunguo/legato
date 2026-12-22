@@ -14,7 +14,7 @@ use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, AttentionSummaryState, ErrorCode,
     IsolationMode, MessageRole, NodeArtifact, NodeKind, NodeStatus, NodeVerdict, NoteDeliveryMode,
     PermissionMode, PushEvent, RpcError, Run, RunNode, RunShape, RunStartResult, RunStatus,
-    WorkflowDef, WorkflowNode, WorkflowResumeParams,
+    WorkflowDef, WorkflowNode, WorkflowResumeParams, Workspace,
 };
 use tokio::sync::watch;
 
@@ -27,6 +27,15 @@ use crate::execution::ledger::advance_thread_ledger;
 
 const MAX_ARTIFACT_TAIL_CHARS: usize = 3_000;
 
+enum ResumeSource {
+    Checkpoint,
+    AfterChat,
+    Rework {
+        rollback_workspace: bool,
+        rework_count: u32,
+    },
+}
+
 impl RunEngine {
     /// Resume a workflow gate node that was reattached after daemon restart
     /// (when the original in-memory task & `oneshot` waiter are no longer present).
@@ -38,19 +47,39 @@ impl RunEngine {
         note: Option<&str>,
     ) -> Result<(), RpcError> {
         let rid = run_id.to_owned();
-        let nid = node_id.to_owned();
-        let (run, node) = self
+        let (run, workspace, mut all_nodes) = self
             .store
-            .run_read(move |s| Ok((s.get_run(&rid)?, s.get_run_node(&nid)?)))
+            .run_read(move |s| {
+                let run = s.get_run(&rid)?;
+                let thread = s.get_thread(&run.thread_id)?;
+                let workspace = s.get_workspace(&thread.workspace_id)?;
+                Ok((run, workspace, s.list_run_nodes_for_run(&rid)?))
+            })
             .await
             .map_err(RpcError::from)?;
-        if node.status != NodeStatus::WaitingApproval {
-            return Err(RpcError::new(
-                ErrorCode::Conflict,
-                format!("gate node {node_id} is no longer waiting_approval"),
-            ));
-        }
+        let gate_index = all_nodes
+            .iter()
+            .position(|n| {
+                n.id == node_id
+                    && n.kind == NodeKind::Gate
+                    && n.status == NodeStatus::WaitingApproval
+            })
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Conflict,
+                    format!("gate node {node_id} is no longer waiting_approval in run {run_id}"),
+                )
+            })?;
 
+        // A rejection only skips work and must remain possible after policy changes.
+        let dag_def = if approved {
+            Some(
+                self.validated_resume_def(&run, &workspace, &all_nodes, None)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let next_node_status = if approved {
             NodeStatus::Succeeded
         } else {
@@ -63,32 +92,24 @@ impl RunEngine {
             ),
             None => (if approved { "Approved" } else { "Rejected" }).to_owned(),
         };
-        let nid_upd = node.id.clone();
-        let rid_all = run.id.clone();
-        let tid_all = run.thread_id.clone();
-        let (updated_node, all_nodes, thread) = self
+        let nid_upd = node_id.to_owned();
+        let node = self
             .store
             .run_write(move |s| {
-                let updated = s
-                    .update_run_node(
-                        &nid_upd,
-                        next_node_status,
-                        Some(&gate_output),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .ok();
-                let all_nodes = s.list_run_nodes_for_run(&rid_all)?;
-                let thread = s.get_thread(&tid_all)?;
-                Ok((updated, all_nodes, thread))
+                s.update_run_node(
+                    &nid_upd,
+                    next_node_status,
+                    Some(&gate_output),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             })
             .await
             .map_err(RpcError::from)?;
-        if let Some(updated_node) = updated_node {
-            self.emit(PushEvent::RunNodeUpdated(updated_node));
-        }
+        all_nodes[gate_index] = node.clone();
+        self.emit(PushEvent::RunNodeUpdated(node.clone()));
 
         // Persist Gate artifact for downstream nodes.
         self.persist_node_artifact(
@@ -101,7 +122,11 @@ impl RunEngine {
             } else {
                 NodeVerdict::Fail
             },
-            if approved { "Gate approved" } else { "Gate rejected" },
+            if approved {
+                "Gate approved"
+            } else {
+                "Gate rejected"
+            },
             None,
             &[],
             "",
@@ -111,12 +136,7 @@ impl RunEngine {
         )
         .await;
 
-        let workspace = self
-            .store
-            .get_workspace(&thread.workspace_id)
-            .map_err(RpcError::from)?;
         let cwd = PathBuf::from(&workspace.root_path);
-        let dag_def = self.resolve_dag_def(&run).await;
 
         if let Ok(resumed_run) =
             self.store
@@ -143,7 +163,7 @@ impl RunEngine {
         let engine = Arc::clone(self);
         let run_clone = run.clone();
         let ws_label = workspace.name.clone();
-        let ws_id = thread.workspace_id.clone();
+        let ws_id = workspace.id.clone();
         tokio::spawn(async move {
             let mut completed_keys: HashSet<String> = all_nodes
                 .iter()
@@ -227,6 +247,14 @@ impl RunEngine {
         self: &Arc<Self>,
         params: WorkflowResumeParams,
     ) -> Result<RunStartResult, RpcError> {
+        self.resume_workflow(params, ResumeSource::Checkpoint).await
+    }
+
+    async fn resume_workflow(
+        self: &Arc<Self>,
+        params: WorkflowResumeParams,
+        source: ResumeSource,
+    ) -> Result<RunStartResult, RpcError> {
         let rid = params.run_id.clone();
         let (run, all_nodes, thread, workspace) = self
             .store
@@ -257,6 +285,47 @@ impl RunEngine {
             ));
         }
 
+        // Validate before resetting nodes, rolling back files, or changing chat/rework state.
+        let dag_def = self
+            .validated_resume_def(&run, &workspace, &all_nodes, Some(&params))
+            .await?;
+        if let ResumeSource::Rework {
+            rollback_workspace,
+            rework_count,
+        } = source
+        {
+            let max_reworks = dag_def
+                .nodes
+                .iter()
+                .find(|n| n.id == params.from_node_key)
+                .and_then(|n| n.max_reworks)
+                .unwrap_or(3);
+            if rework_count >= max_reworks {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "rework limit ({max_reworks}) reached for node '{}'",
+                        params.from_node_key
+                    ),
+                ));
+            }
+
+            // Automatically roll back workspace to pre-run snapshot so rework never builds on dirty remnants!
+            if rollback_workspace && let Some(snap_id) = run.base_snapshot_id.clone() {
+                let st = self.store.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::execution::isolation::restore_snapshot(&st, &snap_id)
+                })
+                .await;
+            }
+
+            let rid_inc = params.run_id.clone();
+            let _ = self
+                .store
+                .run_write(move |s| s.increment_workflow_rework(&rid_inc))
+                .await;
+        }
+
         // Compute transitive dependents of `from_node_key` so only the target and downstream steps re-run.
         let mut to_rerun: HashSet<String> = HashSet::new();
         to_rerun.insert(params.from_node_key.clone());
@@ -282,6 +351,9 @@ impl RunEngine {
         let (updated_run, updated_nodes) = self
             .store
             .run_write(move |s| {
+                if matches!(source, ResumeSource::AfterChat) {
+                    s.set_workflow_borrowed_for_chat(&rid_w, false, None)?;
+                }
                 let mut refreshed = Vec::with_capacity(all_nodes.len());
                 for node in &all_nodes {
                     if rerun_set.contains(&node.node_key) {
@@ -321,7 +393,6 @@ impl RunEngine {
             .find(|p| p.is_dir());
         let exec_cwd = existing_wt.unwrap_or_else(|| PathBuf::from(&workspace.root_path));
         let orig_cwd = PathBuf::from(&workspace.root_path);
-        let dag_def = self.resolve_dag_def(&updated_run).await;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active_cancels
@@ -351,7 +422,7 @@ impl RunEngine {
                 explicit_legacy_permission: false,
                 auto_verify: true,
                 verify_command: None,
-                dag_def,
+                dag_def: Some(dag_def),
                 cancel_rx,
                 seed_diff_bytes: None,
             };
@@ -508,30 +579,102 @@ impl RunEngine {
         }
     }
 
-    async fn resolve_dag_def(&self, run: &Run) -> Option<WorkflowDef> {
-        if let Some(def) = self.dag_defs.lock().await.get(&run.id).cloned() {
-            return Some(def);
-        }
-        // Prefer immutable frozen snapshot bound at run launch (survives restart & mid-flight edits).
-        let rid_frozen = run.id.clone();
-        if let Ok(Some(frozen)) = self
-            .store
-            .run_read(move |s| s.get_workflow_frozen_def(&rid_frozen))
-            .await
-            && let Ok(mut def) = WorkflowDef::from_yaml(&frozen.yaml_source)
-        {
-            def.frozen_fingerprint = Some(frozen.frozen_fingerprint);
-            return Some(def);
-        }
-        if let Some(wf_id) = run.workflow_def_id.clone() {
-            let rec = self
+    async fn validated_resume_def(
+        &self,
+        run: &Run,
+        workspace: &Workspace,
+        nodes: &[RunNode],
+        resume: Option<&WorkflowResumeParams>,
+    ) -> Result<WorkflowDef, RpcError> {
+        // An editable workflow record may no longer describe this run's graph.
+        let cached = self.dag_defs.lock().await.get(&run.id).cloned();
+        let def = if let Some(def) = cached {
+            def
+        } else {
+            let rid = run.id.clone();
+            let frozen = self
                 .store
-                .run_read(move |s| s.get_workflow(&wf_id))
+                .run_read(move |s| s.get_workflow_frozen_def(&rid))
                 .await
-                .ok()?;
-            return WorkflowDef::from_yaml(&rec.yaml_source).ok();
+                .map_err(RpcError::from)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::WorkflowInvalid,
+                        "Missing frozen workflow definition",
+                    )
+                })?;
+            let mut def = WorkflowDef::from_yaml(&frozen.yaml_source)?;
+            if def.compute_fingerprint() != frozen.frozen_fingerprint
+                || def
+                    .frozen_fingerprint
+                    .as_ref()
+                    .is_some_and(|fp| fp != &frozen.frozen_fingerprint)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::WorkflowInvalid,
+                    "Frozen workflow fingerprint mismatch",
+                ));
+            }
+            def.frozen_fingerprint = Some(frozen.frozen_fingerprint);
+            def
+        };
+        let evaluator = crate::infra::PolicyEvaluator::new(self.store.clone());
+        let validate = |workflow: &WorkflowDef| {
+            let validation = crate::infra::validate_workflow_with_policy(
+                workflow,
+                &evaluator,
+                Some(&workspace.id),
+                Some(Path::new(&workspace.root_path)),
+            );
+            if validation.valid {
+                return Ok(());
+            }
+            let errors = validation
+                .issues
+                .iter()
+                .filter(|i| i.severity == legato_protocol::WorkflowIssueSeverity::Error);
+            let code = errors
+                .clone()
+                .next()
+                .map_or(ErrorCode::WorkflowInvalid, |i| i.code);
+            let detail = errors
+                .map(|i| i.detail.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(RpcError::new(code, detail))
+        };
+        validate(&def)?;
+
+        // Command execution uses persisted input_text, including overrides from earlier resumes.
+        // Check the effective input too, without modifying the frozen launch definition.
+        let by_key: HashMap<_, _> = nodes.iter().map(|n| (n.node_key.as_str(), n)).collect();
+        let mut effective = std::borrow::Cow::Borrowed(&def);
+        for (index, step) in def.nodes.iter().enumerate() {
+            let node = by_key
+                .get(step.id.as_str())
+                .filter(|n| {
+                    n.kind == step.kind && n.deps == step.deps && nodes.len() == def.nodes.len()
+                })
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::WorkflowInvalid,
+                        "Run nodes do not match the frozen workflow",
+                    )
+                })?;
+            if step.kind == NodeKind::Command {
+                let command = resume
+                    .filter(|p| p.from_node_key == step.id)
+                    .and_then(|p| p.override_prompt.as_deref())
+                    .or(node.input_text.as_deref());
+                if command != step.command.as_deref() {
+                    effective.to_mut().nodes[index].command = command.map(str::to_owned);
+                }
+            }
         }
-        None
+        if matches!(effective, std::borrow::Cow::Owned(_)) {
+            validate(&effective)?;
+        }
+        Ok(def)
     }
 
     /// Rework an upstream DAG node with automatic workspace snapshot rollback and inline plan-comment injection.
@@ -540,72 +683,51 @@ impl RunEngine {
         params: legato_protocol::RunDagReworkParams,
     ) -> Result<RunStartResult, RpcError> {
         let rid = params.run_id.clone();
-        let (run, frozen, comments) = self
+        let (frozen, comments) = self
             .store
             .run_read(move |s| {
-                let run = s.get_run(&rid)?;
                 let frozen = s.get_workflow_frozen_def(&rid)?;
                 let comments = s.list_plan_comments(&rid, None)?;
-                Ok((run, frozen, comments))
+                Ok((frozen, comments))
             })
             .await
             .map_err(RpcError::from)?;
 
-        let dag_def = self.resolve_dag_def(&run).await;
-        let max_reworks = dag_def
-            .as_ref()
-            .and_then(|d| d.nodes.iter().find(|n| n.id == params.target_node_key))
-            .and_then(|n| n.max_reworks)
-            .unwrap_or(3);
-        let current_reworks = frozen.as_ref().map(|f| f.rework_count).unwrap_or(0);
-        if current_reworks >= max_reworks {
-            return Err(RpcError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "rework limit ({max_reworks}) reached for node '{}'",
-                    params.target_node_key
-                ),
-            ));
-        }
-
-        // Automatically roll back workspace to pre-run snapshot so rework never builds on dirty remnants!
-        if params.rollback_workspace
-            && let Some(snap_id) = run.base_snapshot_id.clone()
-        {
-            let st = self.store.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::execution::isolation::restore_snapshot(&st, &snap_id)
-            })
-            .await;
-        }
-
-        let rid_inc = params.run_id.clone();
-        let _ = self
-            .store
-            .run_write(move |s| s.increment_workflow_rework(&rid_inc))
-            .await;
-
         let mut feedback_parts: Vec<String> = Vec::new();
-        if let Some(fb) = params.feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(fb) = params
+            .feedback
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             feedback_parts.push(format!("Rework feedback:\n{fb}"));
         }
         if !comments.is_empty() {
             let mut cmt_md = String::from("Inline Plan Review Comments:\n");
             for c in comments.iter().filter(|c| !c.resolved) {
-                cmt_md.push_str(&format!("- Line {} (`{}`): {}\n", c.line, c.quote, c.comment));
+                cmt_md.push_str(&format!(
+                    "- Line {} (`{}`): {}\n",
+                    c.line, c.quote, c.comment
+                ));
             }
             feedback_parts.push(cmt_md);
         }
 
-        self.resume_workflow_from_node(WorkflowResumeParams {
-            run_id: params.run_id,
-            from_node_key: params.target_node_key,
-            override_prompt: if feedback_parts.is_empty() {
-                None
-            } else {
-                Some(feedback_parts.join("\n\n"))
+        self.resume_workflow(
+            WorkflowResumeParams {
+                run_id: params.run_id,
+                from_node_key: params.target_node_key,
+                override_prompt: if feedback_parts.is_empty() {
+                    None
+                } else {
+                    Some(feedback_parts.join("\n\n"))
+                },
             },
-        })
+            ResumeSource::Rework {
+                rollback_workspace: params.rollback_workspace,
+                rework_count: frozen.map_or(0, |f| f.rework_count),
+            },
+        )
         .await
     }
 
@@ -657,16 +779,14 @@ impl RunEngine {
         self: &Arc<Self>,
         params: legato_protocol::RunDagResumeAfterChatParams,
     ) -> Result<RunStartResult, RpcError> {
-        let rid_w = params.run_id.clone();
-        let _ = self
-            .store
-            .run_write(move |s| s.set_workflow_borrowed_for_chat(&rid_w, false, None))
-            .await;
-        self.resume_workflow_from_node(WorkflowResumeParams {
-            run_id: params.run_id,
-            from_node_key: params.from_node_key,
-            override_prompt: params.note,
-        })
+        self.resume_workflow(
+            WorkflowResumeParams {
+                run_id: params.run_id,
+                from_node_key: params.from_node_key,
+                override_prompt: params.note,
+            },
+            ResumeSource::AfterChat,
+        )
         .await
     }
 
@@ -903,8 +1023,9 @@ impl RunEngine {
                         .is_some_and(|n| n.kind == NodeKind::Agent)
                 })
                 .count();
-            let isolate_parallel_writes =
-                parallel_agent_count >= 2 && run.isolation_mode == IsolationMode::WorktreeCow && ctx.cwd.is_dir();
+            let isolate_parallel_writes = parallel_agent_count >= 2
+                && run.isolation_mode == IsolationMode::WorktreeCow
+                && ctx.cwd.is_dir();
 
             let mut handles = Vec::with_capacity(ready_keys.len());
             for key in ready_keys {
@@ -1088,7 +1209,7 @@ impl RunEngine {
                                 .execute_command_node_detailed(
                                     &run_c,
                                     &node,
-                                    &branch_ctx.cwd,
+                                    &branch_ctx,
                                     &ctx_c.cwd,
                                 )
                                 .await?;
@@ -1248,7 +1369,10 @@ impl RunEngine {
                                 })
                                 .collect();
                             let mut sub_run = run_c.clone();
-                            sub_run.prompt = node.input_text.clone().unwrap_or_else(|| run_c.prompt.clone());
+                            sub_run.prompt = node
+                                .input_text
+                                .clone()
+                                .unwrap_or_else(|| run_c.prompt.clone());
                             let summary = engine
                                 .execute_discussion_room(
                                     &sub_run,
@@ -1378,7 +1502,17 @@ impl RunEngine {
                 {
                     let base = ctx.cwd.clone();
                     let diff_owned = diff_text.clone();
+                    let store = self.store.clone();
+                    let thread_id = run.thread_id.clone();
+                    let run_id = run.id.clone();
                     let merge_res = tokio::task::spawn_blocking(move || {
+                        crate::execution::isolation::patch_apply::enforce_diff_policy(
+                            &store,
+                            &thread_id,
+                            &run_id,
+                            &base,
+                            diff_owned.as_bytes(),
+                        )?;
                         apply_raw_diff_elastic("dag_branch_merge", diff_owned.as_bytes(), &base)
                     })
                     .await
@@ -1869,20 +2003,23 @@ fn evaluate_unselected_route_targets(
     if routes.is_empty() {
         return Vec::new();
     }
-    let parsed_json = structured_json
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let parsed_json =
+        structured_json.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
     let mut matched_targets = HashSet::new();
     for cond in routes {
         let matched = if let Some(ptr) = cond.json_pointer.as_deref() {
-            parsed_json.as_ref().and_then(|v| v.pointer(ptr)).is_some_and(|val| {
-                let actual = match val {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                cond.equals
-                    .as_deref()
-                    .map_or(!actual.is_empty(), |exp| actual.eq_ignore_ascii_case(exp))
-            })
+            parsed_json
+                .as_ref()
+                .and_then(|v| v.pointer(ptr))
+                .is_some_and(|val| {
+                    let actual = match val {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    cond.equals
+                        .as_deref()
+                        .map_or(!actual.is_empty(), |exp| actual.eq_ignore_ascii_case(exp))
+                })
         } else if let Some(key) = cond.route_key.as_deref() {
             summary_md.to_lowercase().contains(&key.to_lowercase())
                 || parsed_json

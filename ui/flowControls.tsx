@@ -737,7 +737,7 @@ export function tryAcceptActiveIntentSuggestion(): boolean {
  * D1 Ultra-Light Inline Shape Suggestion Strip — sits flush inside `ComposerAttachedTray`
  * (no bordered box wall, no modal, zero extra visual elevation, Tab-acceptable!).
  */
-export function IntentShapeBar(p: { c: Client }) {
+export function IntentShapeBar(p: { c: Client; analyze?: typeof v2IntentAnalyze }) {
   const { c } = p;
   const suggestion = signal<IntentSuggestion | null>(null);
   const dismissedPrompt = signal("");
@@ -770,6 +770,9 @@ export function IntentShapeBar(p: { c: Client }) {
     const tid = v2ThreadUuidForSession(c.sid()) || "";
     const busy = c.busy();
     const alreadySpecialized = c.planning() || c.choice().plan;
+    // Even an empty or short replacement must invalidate an in-flight analysis.
+    const mySeq = ++reqSeq;
+    queueMicrotask(() => { if (mySeq === reqSeq) suggestion.set(null); });
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -781,16 +784,14 @@ export function IntentShapeBar(p: { c: Client }) {
       draft.startsWith("&") ||
       draft.startsWith("/")
     ) {
-      queueMicrotask(() => suggestion.set(null));
       return;
     }
     if (dismissedPrompt() === draft) return;
 
-    const mySeq = ++reqSeq;
     const lastTurn = c.current()?.turns.at(-1);
     const currentAgent = lastTurn?.harness || (c.target() !== "auto" ? c.target() : c.agents()[0]) || "claude";
     timer = setTimeout(() => {
-      void v2IntentAnalyze({
+      void (p.analyze ?? v2IntentAnalyze)({
         thread_id: tid,
         prompt: draft,
         current_agent_id: currentAgent,
@@ -809,12 +810,14 @@ export function IntentShapeBar(p: { c: Client }) {
     }, 350);
   });
   cleanup(() => {
+    ++reqSeq;
     if (timer) clearTimeout(timer);
   });
 
   async function acceptSuggestion(sug: IntentSuggestion) {
     const draft = c.draft().trim();
-    if (!draft || running()) return;
+    if (!draft || running() || sug !== suggestion()) return;
+    const acceptedSeq = reqSeq;
     running.set(true);
     try {
       let tid = v2ThreadUuidForSession(c.sid()) || "";
@@ -825,6 +828,7 @@ export function IntentShapeBar(p: { c: Client }) {
             thread_id: tid,
             prompt: draft,
           }));
+        if (acceptedSeq !== reqSeq || draft !== c.draft().trim()) return;
         c.activeLivingPlan.set(draftPlan);
         c.draft.set("");
         suggestion.set(null);

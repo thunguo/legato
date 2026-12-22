@@ -648,7 +648,7 @@ CREATE TABLE IF NOT EXISTS plan_comments (
 );
 CREATE INDEX IF NOT EXISTS idx_plan_comments_run ON plan_comments(run_id, created_at ASC);
 
--- 34. MCP Tool Schema Fingerprints (Rug-Pull / Schema-Drift Quarantine)
+-- 34. MCP Tool Schema Fingerprints & Cached Catalog (Rug-Pull Quarantine + Progressive Discovery)
 CREATE TABLE IF NOT EXISTS mcp_tool_schemas (
     server_id           TEXT NOT NULL,
     tool_name           TEXT NOT NULL,
@@ -657,6 +657,8 @@ CREATE TABLE IF NOT EXISTS mcp_tool_schemas (
     risk_class          TEXT NOT NULL DEFAULT 'read',
     quarantined         INTEGER NOT NULL DEFAULT 0,
     quarantine_reason   TEXT,
+    description         TEXT NOT NULL DEFAULT '',
+    input_schema_json   TEXT NOT NULL DEFAULT '',
     updated_at          INTEGER NOT NULL,
     PRIMARY KEY (server_id, tool_name)
 );
@@ -685,3 +687,26 @@ CREATE TABLE IF NOT EXISTS workspace_harness_permissions (
 );
 CREATE INDEX IF NOT EXISTS idx_ws_harness_perms_ws
     ON workspace_harness_permissions(workspace_id, context_kind);
+
+-- 37. Declarative Hard Guardrail Policy Rules (physically separated from soft memory_items)
+CREATE TABLE IF NOT EXISTS policy_rules (
+    id          TEXT PRIMARY KEY NOT NULL,
+    name        TEXT NOT NULL,
+    effect      TEXT NOT NULL,
+    scope_kind  TEXT NOT NULL,
+    scope_id    TEXT NOT NULL DEFAULT '',
+    origin      TEXT NOT NULL,
+    target_json TEXT NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    reason      TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_policy_rules_scope ON policy_rules(scope_kind, scope_id, enabled);
+
+-- 38. Per-Workspace Policy Settings (e.g. strict Workflow high-risk bypass blocking)
+CREATE TABLE IF NOT EXISTS workspace_policy_settings (
+    workspace_id           TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    strict_workflow_safety INTEGER NOT NULL DEFAULT 0,
+    updated_at             INTEGER NOT NULL
+);

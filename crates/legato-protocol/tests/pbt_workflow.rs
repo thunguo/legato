@@ -71,6 +71,7 @@ fn arb_valid_dag() -> impl Strategy<Value = WorkflowDef> {
                     defer_wt,
                 )| {
                     let mut nodes = Vec::with_capacity(n);
+                    let mut first_retry_target = 0;
                     for i in 0..n {
                         let id = format!("n{i}");
                         let mut deps = Vec::new();
@@ -91,9 +92,13 @@ fn arb_valid_dag() -> impl Strategy<Value = WorkflowDef> {
                             NodeKind::Command => {
                                 (None, None, Some(format!("echo step-{i}")), None, Vec::new())
                             }
-                            NodeKind::Gate => {
-                                (None, None, None, Some(format!("Approve step {i}?")), Vec::new())
-                            }
+                            NodeKind::Gate => (
+                                None,
+                                None,
+                                None,
+                                Some(format!("Approve step {i}?")),
+                                Vec::new(),
+                            ),
                             NodeKind::Discuss | NodeKind::Compare => (
                                 None,
                                 Some(format!("Multi-agent step {i}")),
@@ -102,10 +107,15 @@ fn arb_valid_dag() -> impl Strategy<Value = WorkflowDef> {
                                 vec!["claude".to_owned(), "codex".to_owned()],
                             ),
                         };
-                        let on_fail = if add_on_fail && i > 0 && kind == NodeKind::Command {
-                            let target = deps.first().cloned().unwrap_or_else(|| "n0".to_owned());
+                        // Disjoint retry intervals allow several independent loops in a DAG.
+                        let on_fail = if add_on_fail
+                            && kind == NodeKind::Command
+                            && let Some(target) =
+                                (first_retry_target..i).find(|&j| edge_bits[i * n + j])
+                        {
+                            first_retry_target = i + 1;
                             Some(WorkflowRetryPolicy {
-                                target_node_key: target,
+                                target_node_key: format!("n{target}"),
                                 max_retries: 2,
                                 inject: vec!["stderr".to_owned()],
                             })
@@ -136,10 +146,16 @@ fn arb_valid_dag() -> impl Strategy<Value = WorkflowDef> {
                             on_fail,
                             join_policy: joins[i],
                             routes,
-                            max_reworks: if kind == NodeKind::Gate { Some(2) } else { None },
+                            max_reworks: if kind == NodeKind::Gate {
+                                Some(2)
+                            } else {
+                                None
+                            },
                             read_only: read_onlys[i],
                         });
                     }
+                    // Force validation to order forward edges independently of declaration order.
+                    nodes.reverse();
                     WorkflowDef {
                         name: format!("pbt-dag-{n}"),
                         description: "Generated DAG".to_owned(),
@@ -176,6 +192,10 @@ proptest! {
         for node in &def.nodes {
             let n_pos = pos.get(node.id.as_str()).copied();
             prop_assert!(n_pos.is_some());
+            for route in &node.routes {
+                let target = pos.get(route.target_node_id.as_str()).copied();
+                prop_assert!(n_pos < target, "route {} must precede {}", node.id, route.target_node_id);
+            }
             for dep in &node.deps {
                 let d_pos = pos.get(dep.as_str()).copied();
                 prop_assert!(d_pos.is_some());

@@ -31,12 +31,14 @@ import { Quiet } from "./agentChecks";
 import { type Client } from "./client";
 import { tr } from "./i18n/index.ts";
 import type {
+  ArgConditionOp,
   CapabilityConflictAction,
   CapabilityScanResult,
   CapabilitySyncState,
   McpApprovalPolicy,
   McpAuditLogEntry,
   McpCapabilityScope,
+  McpDiscoveryConfig,
   McpHealthStatus,
   McpInstancePolicy,
   McpOAuthStatus,
@@ -44,7 +46,9 @@ import type {
   McpReferenceWarning,
   McpServerView,
   McpSurfacePolicy,
+  McpToolDiscoveryMode,
   McpTransportKind,
+  PolicyEffect,
   SkillFileEntry,
   SkillPreviewResult,
   SkillReferenceWarning,
@@ -64,6 +68,8 @@ import {
   v2McpAuditList,
   v2McpConfirmStdio,
   v2McpDelete,
+  v2McpDiscoveryConfigGet,
+  v2McpDiscoveryConfigSet,
   v2McpImportJson,
   v2McpList,
   v2McpOAuthRevoke,
@@ -76,6 +82,7 @@ import {
   v2McpSurfacePolicySet,
   v2McpTest,
   v2McpUpsert,
+  v2PolicyUpsert,
   v2SkillDelete,
   v2SkillHistory,
   v2SkillInstall,
@@ -1596,7 +1603,7 @@ function McpDetailView(p: {
 
   async function updateToolPolicy(
     toolName: string,
-    patch: { enabled?: boolean; approval?: McpApprovalPolicy },
+    patch: { enabled?: boolean; approval?: McpApprovalPolicy; pinned?: boolean },
   ) {
     try {
       await v2McpSetToolPolicy({
@@ -1604,10 +1611,57 @@ function McpDetailView(p: {
         tool_name: toolName,
         enabled: patch.enabled,
         approval: patch.approval,
+        pinned: patch.pinned,
       });
       p.onChanged();
     } catch (e) {
       notice.set((e as Error).message);
+    }
+  }
+
+  const argRuleTool = signal<string | null>(null);
+  const argRulePath = signal("");
+  const argRuleOp = signal<ArgConditionOp>("contains");
+  const argRuleValue = signal("");
+  const argRuleEffect = signal<PolicyEffect>("deny");
+
+  async function saveToolArgRule(toolName: string) {
+    const jp = argRulePath().trim();
+    const val = argRuleValue().trim();
+    if (!jp || !val) {
+      notice.set(tr("请填写参数路径与匹配值", "Enter argument path and match value"));
+      return;
+    }
+    busy.set(true);
+    try {
+      await v2PolicyUpsert({
+        name: `${srv().slug}/${toolName} · ${jp}`,
+        effect: argRuleEffect(),
+        scope: p.workspaceId
+          ? { kind: "workspace", workspace_id: p.workspaceId }
+          : { kind: "global" },
+        origin: "user_configured",
+        target: {
+          kind: "mcp_tool",
+          server_id: srv().id,
+          tool_pattern: toolName,
+          arg_conditions: [{ json_path: jp, op: argRuleOp(), value: val }],
+        },
+        enabled: true,
+      });
+      argRuleTool.set(null);
+      argRulePath.set("");
+      argRuleValue.set("");
+      notice.set(
+        tr(
+          `已为 ${toolName} 添加参数护栏规则（可在「安全护栏」统一管理）`,
+          `Added parameter guardrail for ${toolName} (manage in Guardrails)`,
+        ),
+      );
+    } catch (e) {
+      notice.set((e as Error).message);
+    } finally {
+      busy.set(false);
     }
   }
 
@@ -2016,6 +2070,60 @@ function McpDetailView(p: {
                         <Text style={{ ...muted(11), numberOfLines: 1 }}>{tool().description}</Text>
                       </If>
                     </View>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID={"mcp-tool-pin-" + tool().name}
+                      tooltip={tr(
+                        "固定直出：渐进发现模式下仍直接暴露给模型",
+                        "Pin tool: always expose directly even in progressive discovery mode",
+                      )}
+                      onPress={() => void updateToolPolicy(tool().name, { pinned: !tool().pinned })}
+                      style={[
+                        actionLayout.row,
+                        {
+                          height: 24,
+                          paddingHorizontal: 7,
+                          borderRadius: radii.tag,
+                          backgroundColor: tool().pinned ? t().primary + "16" : "transparent",
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={
+                          tool().pinned ? text(11, 580, t().primary) : muted(11, 500)
+                        }
+                      >
+                        {tool().pinned ? tr("已固定", "Pinned") : tr("固定", "Pin")}
+                      </Text>
+                    </ActionButton>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      testID={"mcp-tool-argrule-" + tool().name}
+                      tooltip={tr("按参数内容配置拦截/询问护栏", "Add parameter-level guardrail rule")}
+                      onPress={() => {
+                        if (argRuleTool() === tool().name) {
+                          argRuleTool.set(null);
+                        } else {
+                          argRuleTool.set(tool().name);
+                          argRulePath.set("");
+                          argRuleValue.set("");
+                        }
+                      }}
+                      style={[
+                        actionLayout.row,
+                        {
+                          height: 24,
+                          paddingHorizontal: 7,
+                          borderRadius: radii.tag,
+                          backgroundColor:
+                            argRuleTool() === tool().name ? t().hover : "transparent",
+                        },
+                      ]}
+                    >
+                      <Text style={muted(11, 500)}>{tr("参数规则", "Args")}</Text>
+                    </ActionButton>
                     <View style={{ width: 108 }}>
                       <Select
                         size="sm"
@@ -2036,6 +2144,109 @@ function McpDetailView(p: {
                       onChange={(e) => void updateToolPolicy(tool().name, { enabled: e.checked })}
                     />
                   </View>
+                  <If when={argRuleTool() === tool().name}>
+                    <View
+                      testID={"mcp-tool-argrule-form-" + tool().name}
+                      style={{
+                        gap: 8,
+                        padding: 10,
+                        borderRadius: radii.field,
+                        borderWidth: 1,
+                        borderColor: t().line,
+                        backgroundColor: t().fill,
+                      }}
+                    >
+                      <Text style={text(12, 560)}>
+                        {p.workspaceId
+                          ? tr(`为 ${tool().name} 添加工作区参数规则`, `Workspace rule for ${tool().name}`)
+                          : tr(`为 ${tool().name} 添加全局参数规则`, `Global rule for ${tool().name}`)}
+                      </Text>
+                      <View style={{ ...row, gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+                        <View style={{ flex: 1, minWidth: 110 }}>
+                          <Field>
+                            <FieldLabel>
+                              <Text>{tr("参数路径", "Arg Path")}</Text>
+                            </FieldLabel>
+                            <Input
+                              size="md"
+                              placeholder="url / sql / path"
+                              value={argRulePath()}
+                              onChange={({ value }) => argRulePath.set(value)}
+                            />
+                          </Field>
+                        </View>
+                        <View style={{ width: 148 }}>
+                          <Field>
+                            <FieldLabel>
+                              <Text>{tr("条件", "Op")}</Text>
+                            </FieldLabel>
+                            <Select
+                              size="md"
+                              style={{ width: "100%" }}
+                              value={argRuleOp()}
+                              items={[
+                                { value: "equals", title: tr("等于", "Equals") },
+                                { value: "starts_with", title: tr("前缀", "Starts With") },
+                                { value: "contains", title: tr("包含", "Contains") },
+                                { value: "not_contains", title: tr("不包含", "Not Contains") },
+                                { value: "regex", title: tr("正则", "Regex") },
+                                { value: "host_in", title: tr("URL 主机", "Host In") },
+                              ]}
+                              onChange={(e) => {
+                                if (e.value) argRuleOp.set(e.value as ArgConditionOp);
+                              }}
+                            />
+                          </Field>
+                        </View>
+                        <View style={{ flex: 1, minWidth: 120 }}>
+                          <Field>
+                            <FieldLabel>
+                              <Text>{tr("匹配值", "Value")}</Text>
+                            </FieldLabel>
+                            <Input
+                              size="md"
+                              placeholder="evil.com"
+                              value={argRuleValue()}
+                              onChange={({ value }) => argRuleValue.set(value)}
+                            />
+                          </Field>
+                        </View>
+                        <View style={{ width: 108 }}>
+                          <Field>
+                            <FieldLabel>
+                              <Text>{tr("效果", "Effect")}</Text>
+                            </FieldLabel>
+                            <Select
+                              size="md"
+                              style={{ width: "100%" }}
+                              value={argRuleEffect()}
+                              items={[
+                                { value: "deny", title: tr("拒绝", "Deny") },
+                                { value: "ask", title: tr("询问", "Ask") },
+                                { value: "allow", title: tr("放行", "Allow") },
+                              ]}
+                              onChange={(e) => {
+                                if (e.value) argRuleEffect.set(e.value as PolicyEffect);
+                              }}
+                            />
+                          </Field>
+                        </View>
+                      </View>
+                      <View style={{ ...row, justifyContent: "flex-end", gap: 6 }}>
+                        <ActionButton variant="ghost" size="xs" onPress={() => argRuleTool.set(null)}>
+                          {tr("取消", "Cancel")}
+                        </ActionButton>
+                        <ActionButton
+                          variant="default"
+                          size="xs"
+                          loading={busy()}
+                          onPress={() => void saveToolArgRule(tool().name)}
+                        >
+                          {tr("保存参数护栏", "Save Rule")}
+                        </ActionButton>
+                      </View>
+                    </View>
+                  </If>
                   <If when={tool().quarantined}>
                     <View
                       testID={"mcp-quarantine-banner-" + tool().name}
@@ -3008,6 +3219,10 @@ export function CapabilitiesPanel(p: Props) {
   const filterQuery = signal("");
   const showStrictControls = signal(false);
   const surfacePolicy = signal<McpSurfacePolicy | null>(null);
+  const discoveryConfig = signal<McpDiscoveryConfig>({
+    mode: "auto",
+    progressive_threshold: 20,
+  });
   const loading = signal(true);
   const notice = signal("");
 
@@ -3044,17 +3259,19 @@ export function CapabilitiesPanel(p: Props) {
     if (markBusy) loading.set(true);
     try {
       const wsRoot = currentWorkspaceRoot();
-      const [skRes, mcpRes, scanRes, surfPol] = await Promise.all([
+      const [skRes, mcpRes, scanRes, surfPol, discCfg] = await Promise.all([
         v2SkillList({ workspace_root: wsRoot }),
         v2McpList({}),
         v2CapabilityScan({ workspace_root: wsRoot }),
         v2McpSurfacePolicyGet().catch(() => null),
+        v2McpDiscoveryConfigGet().catch(() => null),
       ]);
       skills.set(skRes.skills);
       servers.set(mcpRes.servers);
       strictHarnesses.set(mcpRes.strict_harnesses);
       scan.set(scanRes);
       if (surfPol) surfacePolicy.set(surfPol);
+      if (discCfg) discoveryConfig.set(discCfg);
     } catch (e) {
       notice.set((e as Error).message);
     } finally {
@@ -3094,6 +3311,17 @@ export function CapabilitiesPanel(p: Props) {
         enabled: on,
       });
       await reload(false);
+    } catch (e) {
+      notice.set((e as Error).message);
+    }
+  }
+
+  async function updateDiscoveryConfig(patch: Partial<McpDiscoveryConfig>) {
+    const next: McpDiscoveryConfig = { ...discoveryConfig(), ...patch };
+    try {
+      const saved = await v2McpDiscoveryConfigSet({ config: next });
+      discoveryConfig.set(saved);
+      notice.set(tr("已更新 MCP 工具渐进发现策略", "Updated MCP progressive discovery settings"));
     } catch (e) {
       notice.set((e as Error).message);
     }
@@ -3569,6 +3797,75 @@ export function CapabilitiesPanel(p: Props) {
             </TabsContent>
           </Tabs>
 
+          {/* Phase 3: MCP Progressive Tool Discovery */}
+          <View
+            testID="mcp-progressive-discovery-section"
+            style={{ gap: 10, paddingTop: 14, borderTopWidth: 1, borderColor: t().line }}
+          >
+            <View style={{ gap: 2 }}>
+              <Text style={text(13.5, 580)}>
+                {tr("MCP 工具渐进发现（Progressive Discovery）", "MCP Progressive Tool Discovery")}
+              </Text>
+              <Text style={muted(12)}>
+                {tr(
+                  "渐进模式按需连接服务。已固定和 @mcp 点名的工具可直接调用，其他工具通过 mcp_search_tools 查找、mcp_call_tool 调用。",
+                  "Progressive mode connects on demand. Pinned tools and @mcp mentions stay available. Use mcp_search_tools and mcp_call_tool for other tools.",
+                )}
+              </Text>
+            </View>
+            <View style={{ ...row, gap: 12, alignItems: "flex-end" }}>
+              <View style={{ flex: 1 }}>
+                <Field>
+                  <FieldLabel>
+                    <Text>{tr("暴露策略", "Discovery Mode")}</Text>
+                  </FieldLabel>
+                  <Select
+                    size="md"
+                    style={{ width: "100%" }}
+                    triggerTestID="mcp-discovery-mode-select"
+                    value={discoveryConfig().mode}
+                    items={[
+                      { value: "auto", title: tr("自动阈值（推荐）", "Auto Threshold (Recommended)") },
+                      { value: "progressive", title: tr("始终渐进发现", "Always Progressive") },
+                      { value: "eager", title: tr("始终全量暴露", "Always Expose All Tools") },
+                    ]}
+                    onChange={(e) => {
+                      if (e.value) {
+                        void updateDiscoveryConfig({ mode: e.value as McpToolDiscoveryMode });
+                      }
+                    }}
+                  />
+                </Field>
+              </View>
+              <If when={discoveryConfig().mode === "auto"}>
+                <View style={{ width: 170 }}>
+                  <Field>
+                    <FieldLabel>
+                      <Text>{tr("自动切换阈值", "Auto Threshold")}</Text>
+                    </FieldLabel>
+                    <Select
+                      size="md"
+                      style={{ width: "100%" }}
+                      triggerTestID="mcp-discovery-threshold-select"
+                      value={String(discoveryConfig().progressive_threshold)}
+                      items={[
+                        { value: "10", title: tr("超过 10 个工具", "> 10 tools") },
+                        { value: "20", title: tr("超过 20 个工具", "> 20 tools") },
+                        { value: "40", title: tr("超过 40 个工具", "> 40 tools") },
+                        { value: "60", title: tr("超过 60 个工具", "> 60 tools") },
+                      ]}
+                      onChange={(e) => {
+                        if (e.value) {
+                          void updateDiscoveryConfig({ progressive_threshold: Number(e.value) });
+                        }
+                      }}
+                    />
+                  </Field>
+                </View>
+              </If>
+            </View>
+          </View>
+
           {/* Wave 3: Action Surface Security Boundaries (Desktop / Agent MCP / Cron) */}
           <If when={surfacePolicy()}>
             {(pol) => (
@@ -3582,8 +3879,8 @@ export function CapabilitiesPanel(p: Props) {
                   </Text>
                   <Text style={muted(12)}>
                     {tr(
-                      "按调用入口区分权限，默认阻断 Agent 与定时任务静默执行高危工具。",
-                      "Enforce different boundaries by caller surface; destructive tools are blocked by default for agents and cron.",
+                      "默认情况下，Agent 使用高危工具需要审批，定时任务禁止使用高危工具。",
+                      "By default, agents need approval to use destructive tools. Scheduled runs cannot use them.",
                     )}
                   </Text>
                 </View>

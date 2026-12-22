@@ -2,6 +2,7 @@ mod acp;
 mod claude;
 mod codex;
 mod mcp_injection;
+mod permission;
 mod pi;
 pub mod watchdog;
 
@@ -354,10 +355,11 @@ fn prepare_bridge_env_scoped(
     // policy while keeping the user's real XDG auth intact when we don't override XDG_DATA_HOME.
     // For `dsh`, set `DSH_PERMISSION_MODE` cleanly in both gateway and native modes (fixing the
     // historical bug where `Ask | Smart` erroneously fell back to `read-only` instead of `workspace-write`).
-    let native_sel = req
-        .native_permission
-        .as_ref()
-        .or_else(|| req.attention_ctx.as_ref().and_then(|c| c.native_permission.as_ref()));
+    let native_sel = req.native_permission.as_ref().or_else(|| {
+        req.attention_ctx
+            .as_ref()
+            .and_then(|c| c.native_permission.as_ref())
+    });
     if req.agent_id == "dsh" {
         let mode_str = crate::infra::harness_permissions::resolve_dsh_permission_env(
             native_sel,
@@ -458,8 +460,56 @@ pub async fn request_attention_decision(
     ),
     RpcError,
 > {
+    request_with_defaults(
+        ctx,
+        kind,
+        title,
+        question,
+        consequence,
+        evidence_json,
+        options,
+        supports_inline_note,
+        resolver_ref,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_with_defaults(
+    ctx: &BridgeAttentionContext,
+    kind: AttentionKind,
+    title: String,
+    question: String,
+    consequence: String,
+    mut evidence_json: String,
+    mut options: Vec<AttentionOption>,
+    supports_inline_note: bool,
+    resolver_ref: Option<String>,
+    defaults: Option<permission::Defaults<'_>>,
+) -> Result<
+    (
+        AttentionDecision,
+        oneshot::Sender<Result<NoteDeliveryMode, String>>,
+    ),
+    RpcError,
+> {
     let store = ctx.attention.store();
     let publisher = ctx.attention.publisher();
+
+    let permission = if kind == AttentionKind::Permission {
+        let request = permission::Request::new(ctx, &evidence_json, defaults)?;
+        if let Some(decision) = request.immediate_decision(ctx) {
+            return Ok((decision, oneshot::channel().0));
+        }
+        if !request.can_grant_similar() {
+            options.retain(|option| option.action.as_deref() != Some("allow_similar"));
+        }
+        request.normalize_evidence(ctx, &mut evidence_json);
+        Some(request)
+    } else {
+        None
+    };
 
     if let Ok(waiting_node) = store.update_run_node(
         &ctx.node_id,
@@ -547,7 +597,14 @@ pub async fn request_attention_decision(
         }
     }
 
-    outcome
+    let (mut decision, ack) = outcome?;
+    if let Some(request) = permission
+        && let Err(error) = request.authorize(ctx, &mut decision)
+    {
+        let _ = ack.send(Err(error.detail.clone()));
+        return Err(error);
+    }
+    Ok((decision, ack))
 }
 
 /// Emit a normalized structured live activity event (`PushEvent::RunActivity`) from any

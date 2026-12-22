@@ -1,5 +1,5 @@
 import { Button as ActionButton, Input, Spinner, Textarea } from "nsh-longbridge";
-import { View, Text, Scroll, signal, linkedSignal, computed, effect } from "nsh";
+import { View, Text, Scroll, signal, computed, effect } from "nsh";
 import { TextView } from "nsh/base";
 import type {
   LivingPlanDraft,
@@ -8,13 +8,14 @@ import type {
   PlanInlineComment,
   RunNode,
 } from "./generated/protocol.ts";
+import { createWorkflowEditor, type WorkflowEditor } from "./workflowEditor";
 import { actionLayout, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
 import { Empty, Icon, IconButton, muted, row, text, theme as t } from "./common";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
 import {
-  v2EnsureThread,
+  v2ActiveWorkspaceId,
   v2NodeArtifactsForRun,
   v2RunDagBorrow,
   v2RunDagResumeAfterChat,
@@ -22,10 +23,10 @@ import {
   v2RunNodesForRun,
   v2RunPlanCommentAdd,
   v2RunPlanCommentsList,
-  v2RunStart,
-  v2ThreadUuidForSession,
   v2WorkflowResumeFromNode,
   v2WorkflowRpiTemplate,
+  v2WorkflowValidate,
+  v2WorkspaceForPath,
 } from "./v2Bridge";
 
 function kindText(kind: LivingPlanStep["kind"]): string {
@@ -80,7 +81,6 @@ function verdictLabel(verdict: NodeArtifact["verdict"]): string {
  */
 export function LivingPlanCard(p: { c: Client }) {
   const { c } = p;
-  const starting = signal(false);
   const editingStepId = signal("");
   const editingText = signal("");
 
@@ -88,6 +88,9 @@ export function LivingPlanCard(p: { c: Client }) {
   const isOpenInCanvas = computed(
     () => c.visiblePanel() && c.tab() === "flow" && !c.activeWorkflowRunId(),
   );
+
+  const editor = createWorkflowEditor(c, () => isOpenInCanvas() ? null : plan());
+  const { starting, issues: validationIssues } = editor;
 
   function beginEditStep(step: LivingPlanStep) {
     editingStepId.set(step.id);
@@ -109,8 +112,7 @@ export function LivingPlanCard(p: { c: Client }) {
           }
         : s,
     );
-    const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
-    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
+    editor.updateSteps(nextSteps);
   }
 
   function addStep() {
@@ -134,8 +136,7 @@ export function LivingPlanCard(p: { c: Client }) {
       read_only: false,
     };
     const nextSteps = [...cur.steps, newStep];
-    const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
-    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
+    editor.updateSteps(nextSteps);
     editingStepId.set(newId);
     editingText.set(label);
   }
@@ -153,8 +154,7 @@ export function LivingPlanCard(p: { c: Client }) {
       const nextAgent = pool[(idx + 1) % pool.length]!;
       return { ...s, agent_id: nextAgent };
     });
-    const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
-    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
+    editor.updateSteps(nextSteps);
   }
 
   function removeStep(stepId: string) {
@@ -167,8 +167,7 @@ export function LivingPlanCard(p: { c: Client }) {
         deps: s.deps.filter((d) => d !== stepId),
         on_fail_target: s.on_fail_target === stepId ? null : s.on_fail_target,
       }));
-    const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
-    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
+    editor.updateSteps(nextSteps);
   }
 
   async function loadRpiTemplate() {
@@ -176,41 +175,11 @@ export function LivingPlanCard(p: { c: Client }) {
     if (!cur || starting()) return;
     try {
       const res = await v2WorkflowRpiTemplate(cur.title);
-      const parsed = parseYamlIntoPlan(res.yaml_source, cur);
-      if (parsed) {
-        c.activeLivingPlan.set(parsed);
-      }
+      const workspace = v2WorkspaceForPath(c.cwd())?.id ?? v2ActiveWorkspaceId();
+      const { parsed } = await v2WorkflowValidate(res.yaml_source, workspace);
+      if (parsed && cur === plan()) editor.commit(parsed, res.yaml_source);
     } catch (e) {
       c.error.set((e as Error).message);
-    }
-  }
-
-  async function confirmAndStart() {
-    const cur = plan();
-    if (!cur || starting()) return;
-    starting.set(true);
-    try {
-      let threadUuid = v2ThreadUuidForSession(c.sid());
-      if (!threadUuid) {
-        const created = await v2EnsureThread(c.cwd(), cur.title);
-        threadUuid = created.threadId;
-        c.switchTo(created.sessionNum);
-      }
-      const started = await v2RunStart({
-        thread_id: threadUuid,
-        prompt: cur.description || cur.title,
-        shape: "dag",
-        agents: [],
-        isolation_mode: "worktree_cow",
-        workflow_yaml: cur.yaml_source,
-      });
-      c.activeLivingPlan.set(null);
-      c.openWorkflowRun(started.run.id);
-      c.flowRevision.update((n) => n + 1);
-    } catch (e) {
-      c.error.set((e as Error).message);
-    } finally {
-      starting.set(false);
     }
   }
 
@@ -399,6 +368,63 @@ export function LivingPlanCard(p: { c: Client }) {
             </Each>
           </View>
 
+          <If when={editor.status()}>
+            <View style={{ ...row, gap: 8, paddingHorizontal: 14, paddingVertical: 6 }}>
+              <Text style={text(12, 500, editor.failed() ? t().danger : t().muted)}>{editor.status()}</Text>
+              <If when={editor.failed()}>
+                <ActionButton size="xs" variant="outline" testID="living-plan-validation-retry" onPress={editor.retry}>
+                  {tr("重试", "Retry")}
+                </ActionButton>
+              </If>
+            </View>
+          </If>
+          {/* Phase 3: Two-Layer Static Workflow Safety Issues + 1-Click InsertGateBefore */}
+          <If when={validationIssues().length > 0}>
+            <View
+              testID="living-plan-validation-issues"
+              style={{
+                borderTopWidth: 1,
+                borderColor: t().line,
+                backgroundColor: editor.errorCount() ? t().danger + "0C" : t().warning + "0E",
+                paddingHorizontal: 14,
+                paddingVertical: 9,
+                gap: 6,
+              }}
+            >
+              <Each of={validationIssues()} key={(iss, i) => `${iss.severity}-${iss.node_id ?? ""}-${i}`}>
+                {(iss) => (
+                  <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <Icon
+                      name="circle_alert"
+                      size={13}
+                      color={iss().severity === "error" ? t().danger : t().warning}
+                    />
+                    <Text
+                      style={{
+                        ...text(12, 500, iss().severity === "error" ? t().danger : t().ink),
+                        flex: 1,
+                        minWidth: 180,
+                      }}
+                    >
+                      {iss().severity === "error" ? tr("错误 · ", "Error · ") : tr("警告 · ", "Warning · ")}{iss().detail}
+                    </Text>
+                    <If when={iss().suggested_fix?.kind === "insert_gate_before"}>
+                      <ActionButton
+                        variant="outline"
+                        size="xs"
+                        testID={"living-plan-fix-gate-" + iss().suggested_fix!.node_id}
+                        disabled={starting()}
+                        onPress={() => editor.insertGate(iss())}
+                      >
+                        {tr("+ 插入人工确认 Gate", "+ Insert Gate")}
+                      </ActionButton>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+
           {/* Calm Footer */}
           <View
             style={{
@@ -413,6 +439,12 @@ export function LivingPlanCard(p: { c: Client }) {
               flexWrap: "wrap",
             }}
           >
+            <If when={editor.history().past.length > 0}>
+              <ActionButton variant="ghost" size="xs" testID="living-plan-undo" disabled={starting()}
+                onPress={() => editor.restore("undo")}>
+                {tr("撤销", "Undo")}
+              </ActionButton>
+            </If>
             <ActionButton
               variant="ghost"
               size="xs"
@@ -458,9 +490,9 @@ export function LivingPlanCard(p: { c: Client }) {
               variant="default"
               size="sm"
               testID="living-plan-confirm"
-              disabled={starting()}
+              disabled={starting() || !editor.canRun()}
               loading={starting()}
-              onPress={() => void confirmAndStart()}
+              onPress={() => void editor.run()}
             >
               {tr("确认并开始", "Confirm & Run")}
             </ActionButton>
@@ -1039,124 +1071,15 @@ export function WorkflowStepPanel(p: { c: Client; runId: string }) {
   );
 }
 
-function parseYamlIntoPlan(yaml: string, base: LivingPlanDraft): LivingPlanDraft | null {
-  const lines = yaml.split(/\r?\n/);
-  let title = base.title;
-  let description = base.description;
-  const steps: LivingPlanStep[] = [];
-  let cur: LivingPlanStep | null = null;
-  let inOnFail = false;
-
-  const unquote = (v: string) => {
-    const t = v.trim();
-    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
-      try {
-        return String(JSON.parse(t));
-      } catch {
-        return t.slice(1, -1);
-      }
-    }
-    return t;
-  };
-
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\s+$/, "");
-    if (!line.trim() || line.trim().startsWith("#")) continue;
-    if (/^name:\s*/.test(line)) {
-      title = unquote(line.replace(/^name:\s*/, "")) || title;
-      continue;
-    }
-    if (/^description:\s*/.test(line)) {
-      description = unquote(line.replace(/^description:\s*/, ""));
-      continue;
-    }
-    const itemStart = line.match(/^\s*-\s+id:\s*(.+)$/);
-    if (itemStart) {
-      if (cur) steps.push(cur);
-      inOnFail = false;
-      const id = unquote(itemStart[1]!);
-      cur = {
-        id,
-        kind: "agent",
-        label: id,
-        deps: [],
-        agent_id: null,
-        prompt: null,
-        command: null,
-        gate_prompt: null,
-        on_fail_target: null,
-        read_only: false,
-      };
-      continue;
-    }
-    if (!cur) continue;
-    if (/^\s+on_fail:\s*$/.test(line)) {
-      inOnFail = true;
-      continue;
-    }
-    if (inOnFail) {
-      const targetMatch = line.match(/^\s+target_node_key:\s*(.+)$/);
-      if (targetMatch) {
-        cur.on_fail_target = unquote(targetMatch[1]!);
-        continue;
-      }
-      if (/^\s{4}[a-z_]+:/.test(line)) inOnFail = false;
-      else continue;
-    }
-    const kv = line.match(/^\s+([a-z_]+):\s*(.*)$/);
-    if (!kv) continue;
-    const [, key, rawVal] = kv;
-    const val = unquote(rawVal || "");
-    if (key === "kind" && ["agent", "command", "gate", "discuss", "compare"].includes(val)) {
-      cur.kind = val as LivingPlanStep["kind"];
-    } else if (key === "label") {
-      cur.label = val;
-    } else if (key === "agent") {
-      cur.agent_id = val || null;
-    } else if (key === "prompt") {
-      cur.prompt = val || null;
-    } else if (key === "command") {
-      cur.command = val || null;
-    } else if (key === "gate_prompt") {
-      cur.gate_prompt = val || null;
-    } else if (key === "deps") {
-      const inner = rawVal.trim().replace(/^\[/, "").replace(/\]$/, "");
-      cur.deps = inner
-        .split(",")
-        .map((s) => unquote(s))
-        .filter(Boolean);
-    }
-  }
-  if (cur) steps.push(cur);
-  if (steps.length === 0) return null;
-  return { ...base, title, description, steps, yaml_source: yaml };
-}
-
 /**
  * Decision 4A: Live 2-way synced Living Plan Topology Preview & YAML Source Inspector.
  * Replaces the empty v1 FlowPanel trap when clicking "结构与源码" from `LivingPlanCard`.
  */
-export function LivingPlanSourcePanel(p: { c: Client }) {
-  const { c } = p;
-  const plan = computed<LivingPlanDraft | null>(() => c.activeLivingPlan());
-  const yamlDraft = linkedSignal<string>(() => plan()?.yaml_source ?? "");
-  const yamlDirty = linkedSignal<boolean>(() => {
-    plan()?.yaml_source;
-    return false;
-  });
-  const parseErr = signal("");
-  const starting = signal(false);
+export function LivingPlanSourcePanel(p: { c: Client; editor: WorkflowEditor }) {
+  const { c, editor } = p;
+  const plan = computed(() => c.activeLivingPlan());
+  const { source: yamlDraft, dirty: yamlDirty, starting, updateSteps } = editor;
   const viewTab = signal<"split" | "yaml">("split");
-
-  function updateSteps(nextSteps: LivingPlanStep[]) {
-    const cur = plan();
-    if (!cur) return;
-    const nextYaml = rebuildYamlFromSteps(cur, nextSteps);
-    yamlDirty.set(false);
-    parseErr.set("");
-    yamlDraft.set(nextYaml);
-    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: nextYaml });
-  }
 
   function moveStep(idx: number, delta: -1 | 1) {
     const cur = plan();
@@ -1223,59 +1146,6 @@ export function LivingPlanSourcePanel(p: { c: Client }) {
     );
   }
 
-  function applyYaml() {
-    const cur = plan();
-    if (!cur) return;
-    const parsed = parseYamlIntoPlan(yamlDraft(), cur);
-    if (!parsed) {
-      parseErr.set(
-        tr("未解析到有效的 nodes 列表（每步需包含 `- id: ...`）。", "Could not parse any valid `nodes:` entries (each needs `- id: ...`)."),
-      );
-      return;
-    }
-    parseErr.set("");
-    yamlDirty.set(false);
-    c.activeLivingPlan.set(parsed);
-  }
-
-  async function confirmAndRun() {
-    const cur = plan();
-    if (!cur || starting()) return;
-    if (yamlDirty()) {
-      const parsed = parseYamlIntoPlan(yamlDraft(), cur);
-      if (parsed) {
-        c.activeLivingPlan.set(parsed);
-        yamlDirty.set(false);
-      }
-    }
-    const latest = c.activeLivingPlan();
-    if (!latest) return;
-    starting.set(true);
-    try {
-      let threadUuid = v2ThreadUuidForSession(c.sid());
-      if (!threadUuid) {
-        const created = await v2EnsureThread(c.cwd(), latest.title);
-        threadUuid = created.threadId;
-        c.switchTo(created.sessionNum);
-      }
-      const started = await v2RunStart({
-        thread_id: threadUuid,
-        prompt: latest.description || latest.title,
-        shape: "dag",
-        agents: [],
-        isolation_mode: "worktree_cow",
-        workflow_yaml: latest.yaml_source,
-      });
-      c.activeLivingPlan.set(null);
-      c.openWorkflowRun(started.run.id);
-      c.flowRevision.update((n) => n + 1);
-    } catch (e) {
-      c.error.set((e as Error).message);
-    } finally {
-      starting.set(false);
-    }
-  }
-
   return (
     <If when={plan()}>
       {(draft) => (
@@ -1319,7 +1189,7 @@ export function LivingPlanSourcePanel(p: { c: Client }) {
           </View>
 
           <Scroll style={{ flex: 1 }} contentStyle={{ padding: 14, gap: 16 }}>
-            <If when={viewTab() === "split"}>
+            <If when={viewTab() === "split" && !yamlDirty()}>
               <View style={{ gap: 8 }}>
                 <View style={{ ...row, gap: 8, alignItems: "center" }}>
                   <Text style={{ ...muted(11.5, 600), flex: 1 }}>
@@ -1438,29 +1308,35 @@ export function LivingPlanSourcePanel(p: { c: Client }) {
                 <Text style={{ ...muted(11.5, 600), flex: 1 }}>
                   {tr("工作流 YAML 源码（双向同步）", "WORKFLOW YAML SOURCE (2-WAY SYNC)")}
                 </Text>
-                <If when={yamlDirty()}>
+                <If when={yamlDirty()} else={
+                  <If when={editor.history().past.length > 0}>
+                    <ActionButton variant="ghost" size="xs" testID="living-plan-source-undo"
+                      disabled={starting()} onPress={() => editor.restore("undo")}>
+                      {tr("撤销", "Undo")}
+                    </ActionButton>
+                  </If>
+                }>
+                  <ActionButton variant="ghost" size="xs" testID="living-plan-discard-yaml"
+                    onPress={() => yamlDraft.set(draft().yaml_source)}>
+                    {tr("还原", "Revert")}
+                  </ActionButton>
                   <ActionButton
                     variant="outline"
                     size="xs"
                     testID="living-plan-apply-yaml"
-                    onPress={applyYaml}
+                    disabled={starting() || !editor.validation()?.parsed}
+                    onPress={editor.applySource}
                   >
                     {tr("应用源码变更", "Apply YAML")}
                   </ActionButton>
                 </If>
               </View>
-              <If when={parseErr()}>
-                <Text style={text(12, 500, t().warning)}>{parseErr()}</Text>
-              </If>
               <Textarea
                 testID="living-plan-yaml-editor"
                 accessibilityLabel={tr("工作流 YAML 源码", "Workflow YAML source")}
                 value={yamlDraft()}
-                onChange={({ value }) => {
-                  yamlDraft.set(value);
-                  yamlDirty.set(true);
-                  parseErr.set("");
-                }}
+                disabled={starting()}
+                onChange={({ value }) => yamlDraft.set(value)}
                 style={{
                   minHeight: viewTab() === "yaml" ? 360 : 210,
                 }}
@@ -1489,9 +1365,9 @@ export function LivingPlanSourcePanel(p: { c: Client }) {
               variant="default"
               size="sm"
               testID="living-plan-source-confirm"
-              disabled={starting()}
+              disabled={starting() || !editor.canRun()}
               loading={starting()}
-              onPress={() => void confirmAndRun()}
+              onPress={() => void editor.run()}
             >
               {tr("确认并开始", "Confirm & Run")}
             </ActionButton>
@@ -1500,33 +1376,4 @@ export function LivingPlanSourcePanel(p: { c: Client }) {
       )}
     </If>
   );
-}
-
-export function rebuildYamlFromSteps(draft: LivingPlanDraft, steps: LivingPlanStep[]): string {
-  const lines: string[] = [
-    `name: ${JSON.stringify(draft.title)}`,
-    `description: ${JSON.stringify(draft.description)}`,
-    `isolation: worktree_cow`,
-    `nodes:`,
-  ];
-  for (const s of steps) {
-    lines.push(`  - id: ${s.id}`);
-    lines.push(`    kind: ${s.kind}`);
-    lines.push(`    label: ${JSON.stringify(s.label)}`);
-    if (s.deps.length > 0) {
-      lines.push(`    deps: [${s.deps.join(", ")}]`);
-    }
-    if (s.read_only) lines.push("    read_only: true");
-    if (s.agent_id) lines.push(`    agent: ${s.agent_id}`);
-    if (s.prompt) lines.push(`    prompt: ${JSON.stringify(s.prompt)}`);
-    if (s.command) lines.push(`    command: ${JSON.stringify(s.command)}`);
-    if (s.gate_prompt) lines.push(`    gate_prompt: ${JSON.stringify(s.gate_prompt)}`);
-    if (s.on_fail_target) {
-      lines.push(`    on_fail:`);
-      lines.push(`      target_node_key: ${s.on_fail_target}`);
-      lines.push(`      max_retries: 2`);
-      lines.push(`      inject: [stderr, failing_tests]`);
-    }
-  }
-  return lines.join("\n") + "\n";
 }

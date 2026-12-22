@@ -579,15 +579,24 @@ impl RunEngine {
                 )
             })?;
             let def = WorkflowDef::from_yaml(yaml)?;
-            let validation = def.validate();
+            let evaluator = crate::infra::PolicyEvaluator::new(self.store.clone());
+            let validation = crate::infra::validate_workflow_with_policy(
+                &def,
+                &evaluator,
+                Some(&workspace.id),
+                Some(&cwd),
+            );
             if !validation.valid {
                 let first_code = validation
                     .issues
-                    .first()
+                    .iter()
+                    .find(|i| i.severity == legato_protocol::WorkflowIssueSeverity::Error)
+                    .or_else(|| validation.issues.first())
                     .map_or(ErrorCode::WorkflowInvalid, |i| i.code);
                 let detail = validation
                     .issues
                     .iter()
+                    .filter(|i| i.severity == legato_protocol::WorkflowIssueSeverity::Error)
                     .map(|i| i.detail.as_str())
                     .collect::<Vec<_>>()
                     .join("; ");
@@ -714,10 +723,8 @@ impl RunEngine {
 
         if let Some(ref def) = dag_def {
             let mut frozen = def.clone();
-            let fp = frozen
-                .frozen_fingerprint
-                .clone()
-                .unwrap_or_else(|| frozen.compute_fingerprint());
+            // The planning draft may have been edited after its fingerprint was issued.
+            let fp = frozen.compute_fingerprint();
             frozen.frozen_fingerprint = Some(fp.clone());
             if let Ok(yaml_src) = frozen.to_yaml() {
                 let rid_f = run.id.clone();

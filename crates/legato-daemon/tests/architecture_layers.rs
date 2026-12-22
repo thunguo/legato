@@ -445,5 +445,26 @@ fn mcp_builtin_tools_match_context_spine_prompts() -> Result<(), String> {
             missing_in_builtins.join(", ")
         ));
     }
+
+    // Also verify progressive discovery meta-tools (`mcp_*`) advertised in bridge.rs have dispatch arms.
+    let bridge = fs::read_to_string(
+        root.join("crates/legato-daemon/src/capabilities/mcp/bridge.rs"),
+    )
+    .map_err(|e| format!("read bridge.rs: {e}"))?;
+    for meta in ["mcp_search_tools", "mcp_call_tool"] {
+        let advertised = format!("\"name\": \"{meta}\"");
+        let dispatch_if = format!("namespaced == \"{meta}\"");
+        let dispatch_arm = format!("\"{meta}\" =>");
+        if !spine.contains(&format!("`{meta}`")) {
+            return Err(format!("progressive tool `{meta}` missing from context_spine.rs"));
+        }
+        if !bridge.contains(&advertised)
+            || (!bridge.contains(&dispatch_if) && !bridge.contains(&dispatch_arm))
+        {
+            return Err(format!(
+                "progressive discovery meta-tool `{meta}` missing advertisement or dispatch arm in bridge.rs"
+            ));
+        }
+    }
     Ok(())
 }

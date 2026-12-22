@@ -135,6 +135,8 @@ pub struct RunCancelResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct WorkflowValidateParams {
     pub yaml_source: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

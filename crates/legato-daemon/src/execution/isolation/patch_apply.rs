@@ -12,8 +12,91 @@ use uuid::Uuid;
 use super::worktree::{
     cleanup_worktree, git_head_sha, prepare_isolated_slot, shared_worktree_env_for_slot,
 };
-use crate::execution::diff_hunks::{filter_unified_diff_by_hunks, parse_unified_diff};
+use crate::execution::diff_hunks::filter_unified_diff_by_hunks;
 use crate::execution::harness::process_group::run_std_command_with_timeout;
+
+/// Evaluate the bytes Git will actually consume. Stored file summaries may be stale,
+/// incomplete, or cover more files than a selected set of hunks.
+pub(crate) fn enforce_diff_policy(
+    store: &Store,
+    thread_id: &str,
+    run_id: &str,
+    root: &Path,
+    diff: &[u8],
+) -> Result<(), RpcError> {
+    if diff.is_empty() {
+        return Ok(());
+    }
+    let thread = store.get_thread(thread_id).map_err(RpcError::from)?;
+    let decision = crate::infra::PolicyEvaluator::new(store.clone()).evaluate_patch_paths(
+        &git_patch_paths(root, diff)?,
+        &crate::infra::PolicyEvalContext {
+            workspace_id: Some(&thread.workspace_id),
+            workspace_root: Some(root),
+            thread_id: Some(thread_id),
+            run_id: Some(run_id),
+            ..Default::default()
+        },
+    );
+    // Non-interactive merge paths cannot implicitly satisfy a confirmation rule.
+    if decision.effect != legato_protocol::PolicyEffect::Allow {
+        return Err(RpcError::new(ErrorCode::Unauthorized, decision.reason));
+    }
+    Ok(())
+}
+
+fn git_patch_paths(root: &Path, diff: &[u8]) -> Result<Vec<String>, RpcError> {
+    let mut paths = std::collections::BTreeSet::new();
+    let mut file = tempfile::NamedTempFile::new()
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+    std::io::Write::write_all(&mut file, diff)
+        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+    // Forward numstat names the destination. Reverse numstat also covers rename sources.
+    for reverse in [false, true] {
+        if reverse
+            && !diff
+                .split(|b| *b == b'\n')
+                .any(|line| line.starts_with(b"rename ") || line.starts_with(b"copy "))
+        {
+            break;
+        }
+        let mut git = Command::new("git");
+        git.current_dir(root).args(["apply", "--numstat", "-z"]);
+        if reverse {
+            git.arg("--reverse");
+        }
+        let output = git
+            .arg(file.path())
+            .output()
+            .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::PatchApplyConflict,
+                format!(
+                    "Cannot determine patch paths: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            ));
+        }
+        let stats = std::str::from_utf8(&output.stdout)
+            .map_err(|_| RpcError::new(ErrorCode::Unauthorized, "non-UTF-8 patch path"))?;
+        for record in stats.split_terminator('\0') {
+            let path = record
+                .splitn(3, '\t')
+                .nth(2)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "missing patch path"))?;
+            paths.insert(
+                Path::new(path)
+                    .components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
 
 pub fn apply_patch_hunks_to_workspace(
     store: &Store,
@@ -34,6 +117,13 @@ pub fn apply_patch_hunks_to_workspace(
         ));
     }
 
+    enforce_diff_policy(
+        store,
+        &patch.thread_id,
+        &patch.run_id,
+        workspace_root,
+        filtered.as_bytes(),
+    )?;
     let _mode = apply_raw_diff_elastic(patch_id, filtered.as_bytes(), workspace_root)?;
     store
         .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
@@ -101,11 +191,10 @@ pub fn apply_raw_diff_elastic(
 
     // Tier 2: Atomic 3-way merge fallback (`git apply --3way`) with full pre-apply rollback guard.
     if git_head_sha(workspace_root).is_some() {
-        let diff_str = String::from_utf8_lossy(diff_bytes);
-        let touched_paths: Vec<String> = parse_unified_diff(&diff_str)
-            .into_iter()
-            .map(|f| f.path)
-            .collect();
+        // Rollback and unstaging must use precisely the paths checked by policy.
+        let touched_paths = git_patch_paths(workspace_root, diff_bytes).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_patch);
+        })?;
         let backups = capture_file_backups(workspace_root, &touched_paths);
 
         let three_way = Command::new("git")
@@ -157,10 +246,7 @@ pub fn apply_raw_diff_elastic(
     }
 
     let _ = std::fs::remove_file(&tmp_patch);
-    Err(RpcError::new(
-        ErrorCode::PatchApplyConflict,
-        tier1_stderr,
-    ))
+    Err(RpcError::new(ErrorCode::PatchApplyConflict, tier1_stderr))
 }
 
 /// Apply a stored `Patch` into the workspace via the 3-tier elastic pipeline.
@@ -173,6 +259,13 @@ pub fn apply_patch_elastic(
     let diff_bytes = store
         .get_blob(&patch.diff_blob_hash)
         .map_err(RpcError::from)?;
+    enforce_diff_policy(
+        store,
+        &patch.thread_id,
+        &patch.run_id,
+        workspace_root,
+        &diff_bytes,
+    )?;
     if diff_bytes.is_empty() {
         let updated = store
             .update_patch_apply_status(patch_id, PatchApplyStatus::Applied)
@@ -230,8 +323,10 @@ pub fn two_stage_clean_merge_worktree(
     if let Some(wt) = candidate_worktree
         && wt.is_dir()
         && git_head_sha(workspace_root).is_some()
-        && let Some(main_ref) =
-            super::turn_ref::capture_private_turn_ref(workspace_root, &format!("merge/{patch_id}/main"))
+        && let Some(main_ref) = super::turn_ref::capture_private_turn_ref(
+            workspace_root,
+            &format!("merge/{patch_id}/main"),
+        )
         && let Some(cand_ref) =
             super::turn_ref::capture_private_turn_ref(wt, &format!("merge/{patch_id}/cand"))
         && let Ok(check) = crate::execution::git_ops::coordinator::git_merge_tree_check(
@@ -337,6 +432,13 @@ pub fn revert_patch_in_workspace(
     let diff_bytes = store
         .get_blob(&patch.diff_blob_hash)
         .map_err(RpcError::from)?;
+    enforce_diff_policy(
+        store,
+        &patch.thread_id,
+        &patch.run_id,
+        workspace_root,
+        &diff_bytes,
+    )?;
 
     let tmp_patch = std::env::temp_dir().join(format!(
         "legato_rev_{}_{}.patch",
@@ -375,7 +477,7 @@ fn unstage_touched_paths(workspace_root: &Path, touched_paths: &[String]) {
         return;
     }
     let mut cmd = Command::new("git");
-    cmd.args(["reset", "HEAD", "--quiet", "--"]);
+    cmd.args(["--literal-pathspecs", "reset", "HEAD", "--quiet", "--"]);
     for rel in touched_paths {
         cmd.arg(rel);
     }

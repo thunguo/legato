@@ -4,8 +4,8 @@ use crate::events::{PushEvent, RunDeltaEvent};
 use crate::rpc::*;
 use crate::wire::{RpcRequest, RpcResponse, WireFrame};
 use crate::workflow::{
-    WorkflowDef, WorkflowIssue, WorkflowJoinPolicy, WorkflowNode, WorkflowRetryPolicy,
-    WorkflowRouteCondition, WorkflowValidation,
+    WorkflowDef, WorkflowIssue, WorkflowIssueSeverity, WorkflowJoinPolicy, WorkflowNode,
+    WorkflowRetryPolicy, WorkflowRouteCondition, WorkflowSuggestedFix, WorkflowValidation,
 };
 
 use super::{EmptyParams, TsExport, TsType};
@@ -93,8 +93,31 @@ pub(super) fn emit_protocol_manifest(out: &mut String) {
             WorkflowRouteCondition,
             WorkflowRetryPolicy,
             WorkflowNode,
+            WorkflowIssueSeverity,
+            WorkflowSuggestedFix,
             WorkflowValidation,
             WorkflowIssue,
+            // Phase 3 Declarative Hard Guardrails & MCP Progressive Discovery
+            PolicyEffect,
+            PolicyScope,
+            PolicyOrigin,
+            ArgConditionOp,
+            ArgCondition,
+            PolicyTarget,
+            PolicyRule,
+            PolicyDecision,
+            PolicyListParams,
+            PolicyListResult,
+            PolicyUpsertParams,
+            PolicyDeleteParams,
+            PolicyDeleteResult,
+            PolicyListSessionGrantsParams,
+            PolicyRevokeParams,
+            PolicyWorkflowStrictParams,
+            PolicyWorkflowStrictResult,
+            McpToolDiscoveryMode,
+            McpDiscoveryConfig,
+            McpDiscoveryConfigSetParams,
             // Unified Flow, Thread Ledger, Discuss Room, Compare Lease, Workflow Artifact & Intent
             BindingScopeKind,
             LedgerDecision,
@@ -722,6 +745,14 @@ pub(super) fn emit_protocol_manifest(out: &mut String) {
             "mcp.approve_quarantine" => (McpApproveQuarantineParams, McpServerView),
             "mcp.surface_policy_get" => (EmptyParams, McpSurfacePolicy),
             "mcp.surface_policy_set" => (McpSurfacePolicySetParams, McpSurfacePolicy),
+            "mcp.discovery_config_get" => (EmptyParams, McpDiscoveryConfig),
+            "mcp.discovery_config_set" => (McpDiscoveryConfigSetParams, McpDiscoveryConfig),
+            "policy.list" => (PolicyListParams, PolicyListResult),
+            "policy.upsert" => (PolicyUpsertParams, PolicyRule),
+            "policy.delete" => (PolicyDeleteParams, PolicyDeleteResult),
+            "policy.list_session_grants" => (PolicyListSessionGrantsParams, PolicyListResult),
+            "policy.revoke" => (PolicyRevokeParams, PolicyDeleteResult),
+            "policy.set_workflow_strict" => (PolicyWorkflowStrictParams, PolicyWorkflowStrictResult),
             "skill.list" => (SkillListParams, SkillListResult),
             "skill.preview" => (SkillPreviewParams, SkillPreviewResult),
             "skill.install" => (SkillInstallParams, SkillInstallResult),

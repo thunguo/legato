@@ -4,12 +4,12 @@ use legato_protocol::{
     CapabilityImportParams, CapabilityKind, CapabilityScanParams, CapabilityScopeSetParams,
     CapabilityScopeSetResult, ErrorCode, McpApproveQuarantineParams, McpAuditListParams,
     McpBridgeRpcParams, McpBridgeRpcResult, McpConfirmStdioParams, McpDeleteParams,
-    McpImportJsonParams, McpListParams, McpOAuthRevokeParams, McpOAuthStartParams,
-    McpParseJsonParams, McpScanNativeParams, McpSetScopeParams, McpSetStrictModeParams,
-    McpSetToolPolicyParams, McpSurfacePolicySetParams, McpTestParams, McpToolsParams,
-    McpUpsertParams, RpcError, SkillDeleteParams, SkillHistoryParams, SkillInstallParams,
-    SkillListParams, SkillPreviewParams, SkillReadParams, SkillRollbackParams, SkillSaveParams,
-    SkillSetScopeParams, SkillUpdateParams,
+    McpDiscoveryConfigSetParams, McpImportJsonParams, McpListParams, McpOAuthRevokeParams,
+    McpOAuthStartParams, McpParseJsonParams, McpScanNativeParams, McpSetScopeParams,
+    McpSetStrictModeParams, McpSetToolPolicyParams, McpSurfacePolicySetParams, McpTestParams,
+    McpToolsParams, McpUpsertParams, RpcError, SkillDeleteParams, SkillHistoryParams,
+    SkillInstallParams, SkillListParams, SkillPreviewParams, SkillReadParams, SkillRollbackParams,
+    SkillSaveParams, SkillSetScopeParams, SkillUpdateParams,
 };
 use serde_json::Value;
 
@@ -109,6 +109,11 @@ pub(super) async fn handle(
         "mcp.surface_policy_set" => {
             let p: McpSurfacePolicySetParams = decode_params(params)?;
             encode_result(state.mcp_hub.set_surface_policy(p.policy).await)
+        }
+        "mcp.discovery_config_get" => encode_result(state.mcp_hub.discovery_config()),
+        "mcp.discovery_config_set" => {
+            let p: McpDiscoveryConfigSetParams = decode_params(params)?;
+            encode_result(state.mcp_hub.set_discovery_config(p.config).await?)
         }
         "skill.list" => {
             let p: SkillListParams = decode_params_or_default(params)?;

@@ -77,6 +77,8 @@ import {
   type McpConfirmStdioParams,
   type McpDeleteParams,
   type McpDeleteResult,
+  type McpDiscoveryConfig,
+  type McpDiscoveryConfigSetParams,
   type McpImportJsonParams,
   type McpImportJsonResult,
   type McpListParams,
@@ -132,6 +134,16 @@ import {
   type PermissionMode,
   type PermissionRiskTier,
   type PlanInlineComment,
+  type PolicyDeleteParams,
+  type PolicyDeleteResult,
+  type PolicyListParams,
+  type PolicyListResult,
+  type PolicyListSessionGrantsParams,
+  type PolicyRevokeParams,
+  type PolicyRule,
+  type PolicyUpsertParams,
+  type PolicyWorkflowStrictParams,
+  type PolicyWorkflowStrictResult,
   PROTOCOL_VERSION,
   type ProviderConfigView,
   type ProviderListResult,
@@ -4796,9 +4808,15 @@ export async function v2WorkflowDelete(id: string): Promise<WorkflowDeleteResult
   return res;
 }
 
-export async function v2WorkflowValidate(yamlSource: string): Promise<WorkflowValidateResult> {
+export async function v2WorkflowValidate(
+  yamlSource: string,
+  workspaceId?: string | null,
+): Promise<WorkflowValidateResult> {
   await ensureBootstrapped();
-  return transport.call("workflow.validate", { yaml_source: yamlSource });
+  return transport.call("workflow.validate", {
+    yaml_source: yamlSource,
+    workspace_id: workspaceId ?? activeWorkspaceId ?? undefined,
+  });
 }
 
 export async function v2BudgetSummary(): Promise<BudgetSummary> {
@@ -4873,6 +4891,63 @@ export async function v2McpSurfacePolicySet(
   const pol = await transport.call("mcp.surface_policy_set", params);
   emitPush("structural");
   return pol;
+}
+
+export async function v2McpDiscoveryConfigGet(): Promise<McpDiscoveryConfig> {
+  await ensureBootstrapped();
+  return transport.call("mcp.discovery_config_get", {});
+}
+
+export async function v2McpDiscoveryConfigSet(
+  params: McpDiscoveryConfigSetParams,
+): Promise<McpDiscoveryConfig> {
+  await ensureBootstrapped();
+  const cfg = await transport.call("mcp.discovery_config_set", params);
+  emitPush("structural");
+  return cfg;
+}
+
+export async function v2PolicyList(params: PolicyListParams = {}): Promise<PolicyListResult> {
+  await ensureBootstrapped();
+  return transport.call("policy.list", params);
+}
+
+export async function v2PolicyUpsert(params: PolicyUpsertParams): Promise<PolicyRule> {
+  await ensureBootstrapped();
+  const rule = await transport.call("policy.upsert", params);
+  emitPush("structural");
+  return rule;
+}
+
+export async function v2PolicyDelete(params: PolicyDeleteParams): Promise<PolicyDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("policy.delete", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2PolicyListSessionGrants(
+  params: PolicyListSessionGrantsParams,
+): Promise<PolicyRule[]> {
+  await ensureBootstrapped();
+  const res = await transport.call("policy.list_session_grants", params);
+  return res.rules;
+}
+
+export async function v2PolicyRevoke(params: PolicyRevokeParams): Promise<PolicyDeleteResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("policy.revoke", params);
+  emitPush("structural");
+  return res;
+}
+
+export async function v2PolicySetWorkflowStrict(
+  params: PolicyWorkflowStrictParams,
+): Promise<PolicyWorkflowStrictResult> {
+  await ensureBootstrapped();
+  const res = await transport.call("policy.set_workflow_strict", params);
+  emitPush("structural");
+  return res;
 }
 
 export type { ClaudeNativeMemoryMode, ExitPlanAction };

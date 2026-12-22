@@ -543,7 +543,7 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
                     isolation: IsolationMode::ReadOnly,
                     clean_session_per_step: false,
                     defer_worktree_until_write: false,
-                    frozen_fingerprint: None,
+                    frozen_fingerprint: Some("stale-plan".into()),
                     nodes: vec![
                         WorkflowNode {
                             id: "check_a".to_owned(),
@@ -655,6 +655,11 @@ async fn m3_repo_workflows_parallel_dag_osc133_terminal_redaction_and_minimal_gi
         )
         .await?;
     let dag_events = wait_run_succeeded(&mut events, &dag_run.run.id).await;
+    let frozen = handle.state.store.get_workflow_frozen_def(&dag_run.run.id)?
+        .ok_or("missing frozen workflow")?;
+    let executed = WorkflowDef::from_yaml(&frozen.yaml_source)?;
+    assert_eq!(frozen.frozen_fingerprint, executed.compute_fingerprint());
+    assert_eq!(executed.frozen_fingerprint, Some(frozen.frozen_fingerprint));
     assert!(dag_events.iter().any(|e| matches!(
         e,
         PushEvent::RunUpdated(r) if r.id == dag_run.run.id && r.status == RunStatus::Succeeded

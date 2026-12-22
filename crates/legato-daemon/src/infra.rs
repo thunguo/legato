@@ -6,6 +6,7 @@ pub mod harness_permissions;
 pub mod harness_specs;
 pub mod memory_support;
 pub mod orchestration_store;
+pub mod policy;
 pub mod risk;
 pub mod runtime_contracts;
 pub mod sandbox;
@@ -16,6 +17,7 @@ pub use attention_bus::AttentionBus;
 pub use budget::BudgetGuard;
 pub use event_bus::EventPublisher;
 pub use orchestration_store::{OrchestrationError, OrchestrationStore};
+pub use policy::{PolicyEvalContext, PolicyEvaluator, validate_workflow_with_policy};
 pub use risk::{
     DefaultRiskAnalyzer, canonical_mcp_tool_schema_hash, classify_mcp_tool_risk,
 };

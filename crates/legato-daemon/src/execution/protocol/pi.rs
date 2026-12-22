@@ -19,7 +19,7 @@ use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 use super::watchdog::OrphanWatchdog;
 use super::{
     BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
-    request_attention_decision, wait_for_cancel,
+    wait_for_cancel,
 };
 
 /// Bidirectional Pi (`pi --mode rpc`) JSONL protocol bridge.
@@ -53,26 +53,25 @@ pub async fn run(
 
     cmd.args(["--mode", "rpc"]);
 
-    let effective_session_id = if let Some(sid) =
-        req.resume_session_id.as_deref().filter(|s| !s.is_empty())
-    {
-        cmd.args(["--session", sid]);
-        Some(sid.to_owned())
-    } else if perm_mode != PermissionMode::ReadOnly && !ctx.thread_id.is_empty() {
-        let sess_dir = super::thread_bridge_session_dir(&ctx.thread_id, "pi", &req.cwd);
-        if std::fs::create_dir_all(&sess_dir).is_ok() {
-            let sess_file = sess_dir.join("session.jsonl");
-            let sid = sess_file.display().to_string();
-            cmd.args(["--session", &sid]);
-            Some(sid)
+    let effective_session_id =
+        if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
+            cmd.args(["--session", sid]);
+            Some(sid.to_owned())
+        } else if perm_mode != PermissionMode::ReadOnly && !ctx.thread_id.is_empty() {
+            let sess_dir = super::thread_bridge_session_dir(&ctx.thread_id, "pi", &req.cwd);
+            if std::fs::create_dir_all(&sess_dir).is_ok() {
+                let sess_file = sess_dir.join("session.jsonl");
+                let sid = sess_file.display().to_string();
+                cmd.args(["--session", &sid]);
+                Some(sid)
+            } else {
+                cmd.arg("--no-session");
+                None
+            }
         } else {
             cmd.arg("--no-session");
             None
-        }
-    } else {
-        cmd.arg("--no-session");
-        None
-    };
+        };
 
     if prepared.using_gateway {
         let model = prepared
@@ -119,8 +118,7 @@ pub async fn run(
                 }
             }
             legato_protocol::NativePermissionSelection::Mode { mode_id } => {
-                if mode_id.eq_ignore_ascii_case("plan")
-                    || mode_id.eq_ignore_ascii_case("read-only")
+                if mode_id.eq_ignore_ascii_case("plan") || mode_id.eq_ignore_ascii_case("read-only")
                 {
                     cmd.args(["--tools", "read,grep,find,ls"]);
                 } else if mode_id.eq_ignore_ascii_case("chat_only")
@@ -344,7 +342,9 @@ pub async fn run(
                     emit_activity(
                         ctx,
                         RunActivityKind::ToolOutputDelta,
-                        val.get("toolName").and_then(Value::as_str).unwrap_or("tool"),
+                        val.get("toolName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool"),
                         Some(partial.chars().take(240).collect()),
                         None,
                         None,
@@ -360,10 +360,7 @@ pub async fn run(
                     .get("toolName")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                let is_err = val
-                    .get("isError")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
                 emit_activity(
                     ctx,
                     RunActivityKind::ToolFinished,
@@ -378,7 +375,7 @@ pub async fn run(
                 );
             }
             Some("extension_ui_request") => {
-                handle_pi_extension_ui(&val, ctx, &mut stdin).await?;
+                handle_pi_extension_ui(&val, &req.cwd, ctx, &mut stdin).await?;
             }
             Some("agent_settled") => {
                 saw_settled = true;
@@ -430,6 +427,7 @@ pub async fn run(
 
 async fn handle_pi_extension_ui(
     val: &Value,
+    cwd: &Path,
     ctx: &BridgeAttentionContext,
     stdin: &mut tokio::process::ChildStdin,
 ) -> Result<(), RpcError> {
@@ -507,7 +505,7 @@ async fn handle_pi_extension_ui(
     })
     .to_string();
 
-    let (decision, ack_tx) = request_attention_decision(
+    let (decision, ack_tx) = super::request_with_defaults(
         ctx,
         kind,
         title,
@@ -517,6 +515,11 @@ async fn handle_pi_extension_ui(
         options,
         supports_inline,
         Some(req_id.to_owned()),
+        Some(super::permission::Defaults {
+            root: cwd,
+            auto_allow: false,
+            read_only: false,
+        }),
     )
     .await?;
 

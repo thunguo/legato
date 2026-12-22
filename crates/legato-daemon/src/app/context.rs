@@ -15,8 +15,7 @@ use crate::execution::engine::RunEngine;
 use crate::execution::terminal::TerminalManager;
 use crate::execution::{AgentRegistry, AuthFlowManager, SetupPtyManager};
 use crate::infra::{
-    AttentionBus, BudgetGuard, EventPublisher, OrchestrationStore, SmallModel,
-    SubRunDelegateBridge,
+    AttentionBus, BudgetGuard, EventPublisher, OrchestrationStore, SmallModel, SubRunDelegateBridge,
 };
 use crate::services::{
     AttentionService, IntentService, MemoryService, OrchestrationService, PatchService, RunService,
@@ -160,6 +159,13 @@ impl DaemonState {
             },
         )?;
 
+        let registry = Arc::clone(&agents);
+        mcp_hub.set_list_changed_lookup(Arc::new(move |id: &str| {
+            registry
+                .info_for(id)
+                .is_some_and(|info| info.capabilities.mcp_list_changed)
+        }));
+
         let run_engine = Arc::new(RunEngine::new(
             store.clone(),
             Arc::clone(&agents),
@@ -174,7 +180,7 @@ impl DaemonState {
         // L0 dependency inversion: attach RunEngine to L3 McpHub strictly via Weak pointer
         // so `legato_delegate` works with ZERO L3->L1 compile dependency and ZERO Arc cycles!
         mcp_hub.attach_delegate_bridge(
-            Arc::downgrade(&run_engine) as std::sync::Weak<dyn SubRunDelegateBridge>,
+            Arc::downgrade(&run_engine) as std::sync::Weak<dyn SubRunDelegateBridge>
         );
         let auth_flow = Arc::new(AuthFlowManager::new(publisher.clone()));
         let setup_pty = Arc::new(SetupPtyManager::with_attention(

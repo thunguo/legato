@@ -57,7 +57,17 @@ export type Capabilities={
 export type Agent={id:string;title:string;path?:string;app?:string;args:string[];protocol:string;limited?:boolean;usable:boolean;state:string;custom?:boolean;cap?:Capabilities;authMethods?:AuthMethodInfo[];activeBinding?:AgentBinding|null;agentCapabilities?:AgentCapabilities;permissionSchema?:HarnessPermissionSchema};
 export type Route={id:string;reason:string;by?:string;eligible:string[];classifier?:string;fallback?:string;rev:unknown};
 const labels:Record<string,string>={codex:"Codex",claude:"Claude Code",kimi:"Kimi Code",dsh:"DSH",pi:"Pi",opencode:"OpenCode",antigravity:"Antigravity",auto:"自动"};
-export const stateNames:Record<string,string>={ready:"已连接",missing:"未安装",found:"未检查",client:"已发现客户端",login:"需要登录",blocked:"连接受限"};
+function agentStateName(state?: string) {
+  switch (state) {
+    case "ready": return tr("已连接", "Connected");
+    case "missing": return tr("未安装", "Not installed");
+    case "found": return tr("未检查", "Not checked");
+    case "client": return tr("已发现客户端", "Client detected");
+    case "login": return tr("需要登录", "Sign-in required");
+    case "blocked": return tr("连接受限", "Connection restricted");
+    default: return tr("执行者不可用", "Agent unavailable");
+  }
+}
 export type Access="read"|"ask"|"smart"|"auto"|"full";
 export type Model={window?:number;modalities?:string[];id:string;title:string;levels:string[];isDefault?:boolean;defaultEffort?:string;releaseDate?:string|null};
 export type Tab="overview"|"room"|"context"|"flow"|"diff"|"files"|"log"|"git";
@@ -373,11 +383,11 @@ export function client() {
   const unavailable = (h: Harness) =>
     h === "auto"
       ? (agents().some((id) => id !== "legato-demo" && !!tools()[id]) || tools().auto ? "" : tr("暂无可用执行者", "No ready agent available"))
-      : !tools()[h] ? stateNames[data().hub.find(a=>a.id===h)?.state||""]||tr("执行者不可用","Agent unavailable") :
+      : !tools()[h] ? agentStateName(data().hub.find(a=>a.id===h)?.state) :
         h === "claude" && !tools().node ? tr("缺少 Node.js","Missing Node.js") :
         h === "claude" && !tools().sdk ? tr("缺少 Agent SDK","Missing Agent SDK") : "";
   const missing = computed(() => !ready() ? "" : team().map((x,i)=>{const reason=unavailable(x.harness);return reason?letter(i)+" · "+nameOf(x.harness)+" · "+reason:""}).find(Boolean)||unavailable(target()) ||
-    (!data().worker && !tools().runtime ? "未找到 Runtime" : ""));
+    (!data().worker && !tools().runtime ? tr("未找到 Runtime", "Runtime not found") : ""));
   const cwd=computed(()=>sid()?(selected()?.cwd??null):project());
   const editorPositions=new Map<string,{line:number;column:number}>();
   const editors=signal<Record<string,SourceFile>>({});
@@ -1438,8 +1448,11 @@ export function client() {
     pending.set(true);
     error.set("");
     const tid=v2ThreadUuidForSession(sid())||"";
+    const source=inputKey(), previousPlan=activeLivingPlan();
+    const currentRequest=()=>!stopped && source===inputKey() && activeLivingPlan()===previousPlan;
     void v2WorkflowPlanFromPrompt({thread_id:tid,prompt:clean})
       .then(draftPlan=>{
+        if(!currentRequest())return;
         activeLivingPlan.set(draftPlan);
         draft.set("");
         materials.set([]);
@@ -1447,7 +1460,7 @@ export function client() {
         flowRevision.update(n=>n+1);
       })
       .catch((e:unknown)=>{
-        error.set((e as Error).message||tr("工作流规划失败","Failed to draft workflow plan"));
+        if(currentRequest())error.set((e as Error).message||tr("工作流规划失败","Failed to draft workflow plan"));
       })
       .finally(()=>{
         pending.set(false);

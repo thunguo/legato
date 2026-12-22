@@ -15,15 +15,16 @@ legato/
 │   ├── legato-gateway/                # Independent loopback AI gateway (`config.rs`, `secrets.rs`, `codecs/`, `resilience.rs`, `server/`)
 │   ├── legato-daemon/                 # Resident async Tokio daemon (`legatod`) with strict 6-layer DAG:
 │   │   ├── src/lib.rs                 # Minimal public lifecycle API + composition root binding `app` & `rpc`
-│   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, harness_permissions, risk, budget, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
+│   │   ├── src/infra/                 # L0: error, event_bus, harness_specs, harness_permissions, policy, risk, budget, attention_bus, orchestration_store, runtime_contracts, memory_support, sandbox, small_model, workflows
 │   │   ├── src/execution/             # L1: types, harness, protocol (claude/codex/acp/pi), engine (dispatch/agent_node/discussion/fusion/dag_gate/planner/followup/summary), ledger, context_spine, routing, catalog, isolation, git_ops, diff_hunks, auth_flow, pty, terminal
 │   │   ├── src/services/              # L2: 8 domain facades (thread, workspace, patch, run, attention, memory/{extraction,dreaming,import_export}, intent, orchestration)
 │   │   ├── src/capabilities/          # L3: unified Capability Hub — McpHub (`mcp/`) + SkillHub (`skill/`)
 │   │   ├── src/app/                   # L4: DaemonState (`context.rs`), TaskTracker + cooperative memory worker + teardown (`lifecycle.rs`), unified UDS/WS `run_session_loop` (`transport.rs`)
-│   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory+intent, orchestration, capabilities)
+│   │   ├── src/rpc/                   # L5: thin JSON-RPC 2.0 handlers split by domain (system, thread, run, patch_git, attention, memory+intent, orchestration, capabilities, policy)
 │   │   ├── tests/architecture_layers.rs # Static guard: zero mod.rs, strict 6-layer DAG, CLI isolation, strict lints
 │   │   ├── tests/concurrency_invariants.rs # Deterministic Rust concurrency invariants matching the 3 Quint specs
 │   │   ├── tests/pbt_*.rs             # Property-based tests (`proptest`): Diff/AGENTS.md, AttentionBus/Risk, Gateway SSE, Workflow DAG, SQLite CAS
+│   │   ├── tests/phase3_policy_workflow_mcp.rs # Phase 3 proptest + integration: L0 PolicyEvaluator, 2-layer workflow static safety, MCP progressive discovery
 │   │   └── tests/integration/         # End-to-end integration & eval suites (core_runs, attention_inbox, memory_rules, patch_workflow, routing_gateway, lifecycle_perf, flow_foundation, four_shapes, memory_eval)
 │   └── legato-cli/                    # Lightweight `legato` CLI (`daemon`, `status`, `ping`, `agents`, `threads`, `mcp`, `upgrade-stop`, `export-types`) — depends only on `legato-client` + `legato-protocol`
 ├── ext/legato-native/                 # Thin NSH desktop bridge (zero SQLite, zero polling, `init_lock`-serialized cold start & auto hot-upgrade)
@@ -89,6 +90,14 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 20. `node_artifacts` — typed upstream → downstream Workflow DAG artifacts & resume checkpoints
 21. `thread_message_queue` — silent `Enter` message queue while Single runs are active
 22. `memory_auto_settings` — global settings for background `SmallModel` extraction, Dreaming, and native memory coexistence
+23. `policy_rules` / `workspace_policy_settings` — declarative L0 hard guardrails (`Deny > Ask > Allow`, MCP arg conditions, PatchPath, CommandExec, structured `SessionAllowSimilar` grants) physically isolated from `memory_items`, plus workspace `strict_workflow_safety` elevation
+24. `mcp_tool_schemas` — cached MCP tool definitions (descriptions + input schemas + SHA-256 drift hashes + quarantine flags) powering lazy upstream connection and progressive tool discovery (`mcp_search_tools` / `mcp_call_tool`)
+
+## Guardrails and tool discovery
+
+The protocol validator checks DAG dependencies, routing, retry ancestry, artifact references and approval paths. The daemon adds workspace rules and deterministic risk analysis on validation, save, launch and resume. Launch recomputes the frozen fingerprint from the executable definition after edits. After a restart, resume checks the saved YAML against the stored fingerprint, the node topology and any effective command overrides before changing run or workspace state. A missing or inconsistent snapshot blocks execution. Gate rejection remains available. Literal command operands matching protected patch paths trigger a Gate warning, elevated to an error in strict workspaces. This static check does not execute shell substitutions. The actual command and patch exits enforce their respective rules independently, including after approval.
+
+Inbox grants are revocable session rules. Updates preserve rule origin. User deletion and session revocation use separate predicates. A command grant requires an exact harness, verb and working directory. Shell chains and interpreter wrappers stay interactive. An MCP grant matches the server ID and raw tool name. Matching guardrail rules use `Deny > Ask > Allow`, including argument conditions. A session grant can satisfy a tool’s default `Ask` but cannot override an explicit guardrail `Ask`, a tool-level `Deny`, a surface restriction or schema quarantine. Dispatch checks policy again after connecting to the server and after inbox approval. Legacy hash-only records retain their approval history and quarantine state but stay out of the catalog until the server supplies an input schema. An empty string marks missing metadata, while `{}` is a valid schema. The cached progressive catalog exposes pinned tools and all tools from mentioned servers directly, unlocks up to eight hits per search for the run, and sends tool-list notifications only when the harness advertises support. Direct and nested calls share the same policy, approval and audit path.
 
 ## SmallModel
 

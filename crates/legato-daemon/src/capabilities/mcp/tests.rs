@@ -1173,6 +1173,7 @@ async fn mcp_hub_aggregates_three_transports_enforces_approvals_audits_sampling_
         tool_name: "sse_ping".to_owned(),
         enabled: Some(true),
         approval: Some(McpApprovalPolicy::Deny),
+        pinned: None,
     })
     .await?;
     let denied_policy = hub
@@ -1193,6 +1194,7 @@ async fn mcp_hub_aggregates_three_transports_enforces_approvals_audits_sampling_
         tool_name: "http_search".to_owned(),
         enabled: Some(true),
         approval: Some(McpApprovalPolicy::Ask),
+        pinned: None,
     })
     .await?;
 
@@ -1323,6 +1325,63 @@ async fn mcp_hub_aggregates_three_transports_enforces_approvals_audits_sampling_
             .pointer("/result/content/0/text")
             .and_then(Value::as_str),
         Some("http_hit:handoff_ok|auth=true")
+    );
+
+    // A revoked session rule must also stop authorizing nested calls on the
+    // new slot, even though its handoff still contains the original grant.
+    let grants = hub.db.list_session_grants(&thr1.id)?;
+    assert_eq!(grants.len(), 1);
+    assert!(!hub.db.delete_policy_rule(&grants[0].id)?);
+    assert!(hub.db.revoke_session_grant(&grants[0].id)?);
+    let mut events = daemon.state.events_tx.subscribe();
+    let nested = json!({"id": 140, "method":"tools/call", "params":{
+        "name":"mcp_call_tool", "arguments":{
+            "tool_name":"remote_http__http_search", "arguments":{"q":"after_revoke"}
+        }
+    }});
+    let call = hub.handle_bridge_rpc(Some(&inj_codex_handoff.run_token), &nested);
+    let deny = async {
+        loop {
+            let (_, event) = events.recv().await?;
+            if let PushEvent::AttentionChanged(item) = event
+                && item.kind == AttentionKind::McpToolApproval
+                && item.status == AttentionStatus::Pending
+            {
+                let evidence: Value = serde_json::from_str(&item.evidence_json)?;
+                assert_eq!(evidence["raw_tool"], "http_search");
+                assert_eq!(evidence["arguments"]["q"], "after_revoke");
+                daemon
+                    .state
+                    .attention
+                    .resolve(
+                        AttentionResolveParams {
+                            item_id: item.id,
+                            expected_version: item.version,
+                            action: AttentionDecisionAction::Deny,
+                            selected_option_ids: Vec::new(),
+                            answer_text: None,
+                            note: None,
+                            chosen_node_id: None,
+                            decided_by: Some("user".to_owned()),
+                            command_override: None,
+                            exit_plan_action: None,
+                            client_request_id: "req_mcp_deny_revoked".to_owned(),
+                        },
+                        None,
+                    )
+                    .await?;
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+    };
+    let (response, resolution) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(call, deny) }).await?;
+    resolution?;
+    assert!(
+        response
+            .ok_or("missing nested denial")?
+            .get("error")
+            .is_some()
     );
 
     // 5. Reverse `elicitation/create` -> surfaces `AttentionKind::McpElicitation` in Inbox!
@@ -3141,5 +3200,264 @@ async fn live_all_seven_clis_mcp_hub_injection_probe() -> Result<(), Box<dyn std
             p.display()
         );
     }
+    Ok(())
+}
+
+fn discovery_registration(home: &Path, agent: &str, input: &str) -> RunMcpRegistration {
+    RunMcpRegistration {
+        workspace_id: "ws_discovery".into(),
+        workspace_name: "Discovery".into(),
+        workspace_root: home.to_owned(),
+        thread_id: "thr_discovery".into(),
+        thread_title: "Discovery".into(),
+        run_id: format!("run_{agent}"),
+        node_id: "node_discovery".into(),
+        agent_id: agent.into(),
+        slot_key: None,
+        slot_label: None,
+        original_input: input.into(),
+        gateway_target_id: None,
+        gateway_model: None,
+        socket_path: home.join("legatod.sock"),
+        hub_binary_override: None,
+        user_home_override: Some(home.to_owned()),
+        carry_over_grants: None,
+    }
+}
+
+#[tokio::test]
+async fn mcp_phase3_lazy_auto_unlocks_are_run_scoped_and_match_registered_capabilities()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempdir()?;
+    let daemon = boot_test_daemon(home.path()).await?;
+    let hub = &daemon.state.mcp_hub;
+    let script = write_mock_stdio_mcp_server(home.path())?;
+    let mut ids = Vec::new();
+    for name in ["cold", "warm", "restricted"] {
+        let server = hub
+            .upsert(serde_json::from_value(json!({
+                "name": name, "transport": "stdio", "command": "python3", "args": [script],
+                "stdio_confirmed": true, "enabled": true,
+                "description": "Catalog summary\nExtra details",
+                "harnesses": if name == "restricted" { vec!["other"] } else { vec![] }
+            }))?)
+            .await?;
+        ids.push(server.id);
+    }
+    for i in 0..21 {
+        hub.db.record_mcp_tool_schema_with_catalog(
+            &ids[1],
+            &format!("read__{i:02}"),
+            "original",
+            legato_protocol::ToolRiskClass::Read,
+            Some("catalog"),
+            Some(r#"{"type":"object"}"#),
+        )?;
+    }
+    let list = json!({"id":1,"method":"tools/list"});
+    let search = json!({"id":2,"method":"tools/call","params":{"name":"mcp_search_tools","arguments":{"query":"read", "limit":20}}});
+    let registered = daemon.state.agents.list();
+    assert!(!registered.is_empty());
+    for info in registered {
+        let inj = hub
+            .prepare_run_injection(discovery_registration(
+                home.path(),
+                &info.id,
+                "@mcp:restricted",
+            ))
+            .await;
+        assert!(inj.prioritized_mcps.is_empty());
+        let catalog = inj
+            .progressive_catalog
+            .as_deref()
+            .ok_or("missing catalog")?;
+        assert!(
+            catalog.contains("`warm` (21 tools): Catalog summary"),
+            "{catalog}"
+        );
+        assert!(!catalog.contains("Extra details"));
+        assert!(!catalog.contains("restricted"));
+        let token = Some(inj.run_token.as_str());
+        let first = hub.handle_bridge_rpc(token, &list).await.ok_or("list")?;
+        assert!(first.to_string().contains("mcp_search_tools"));
+        assert!(!first.to_string().contains("warm__read"));
+        for first_search in [true, false] {
+            let response = hub
+                .handle_bridge_rpc(token, &search)
+                .await
+                .ok_or("search")?;
+            let result: Value = serde_json::from_str(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .ok_or("search text")?,
+            )?;
+            assert_eq!(result["tools"].as_array().ok_or("tools")?.len(), 20);
+            assert_eq!(
+                result["list_changed_emitted"],
+                first_search && info.capabilities.mcp_list_changed,
+                "{}",
+                info.id
+            );
+        }
+        let after = hub.handle_bridge_rpc(token, &list).await.ok_or("list")?;
+        assert_eq!(
+            after["result"]["tools"]
+                .as_array()
+                .ok_or("tools")?
+                .iter()
+                .filter(|t| t["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("warm__read__")))
+                .count(),
+            8
+        );
+        for method in [
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list",
+            "logging/setLevel",
+        ] {
+            hub.handle_bridge_rpc(token, &json!({"id":3, "method":method}))
+                .await;
+        }
+        assert!(hub.instances.lock().await.is_empty());
+        hub.release_run_session(&inj.run_token).await;
+        assert!(
+            hub.handle_bridge_rpc(token, &list)
+                .await
+                .ok_or("expired")?
+                .get("error")
+                .is_some()
+        );
+    }
+    let inj = hub
+        .prepare_run_injection(discovery_registration(home.path(), "claude", "@mcp:WARM"))
+        .await;
+    let tools = hub
+        .handle_bridge_rpc(Some(&inj.run_token), &list)
+        .await
+        .ok_or("priority")?;
+    assert!(tools.to_string().contains("warm__read__20"));
+    assert!(hub.instances.lock().await.is_empty());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_phase3_cold_pin_pages_and_nested_call_rechecks_schema_before_execution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempdir()?;
+    let daemon = boot_test_daemon(home.path()).await?;
+    let hub = &daemon.state.mcp_hub;
+    let script = home.path().join("paged.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, pathlib
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'initialize':
+        result = {'protocolVersion':'2025-03-26','serverInfo':{'name':'paged','version':'1'},'capabilities':{'tools':{}}}
+    if req['method'] == 'tools/list':
+        if req['params'].get('cursor') == 'second':
+            result = {'tools':[{'name':'read__file','description':pathlib.Path('version').read_text(),'inputSchema':{'type':'object'}}]}
+            if pathlib.Path('repeat').exists(): result['nextCursor'] = 'second'
+        else:
+            result = {'tools':[{'name':'other','inputSchema':{'type':'object'}}],'nextCursor':'second'}
+    if req['method'] == 'tools/call':
+        pathlib.Path('called').write_text(req['params']['name'])
+        result = {'content':[]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#,
+    )?;
+    std::fs::write(home.path().join("version"), "original")?;
+    hub.set_discovery_config(legato_protocol::McpDiscoveryConfig {
+        mode: legato_protocol::McpToolDiscoveryMode::Progressive,
+        ..Default::default()
+    })
+    .await?;
+    let srv = hub.upsert(serde_json::from_value(json!({
+        "name":"paged-server", "command":"python3", "args":[script], "cwd":home.path(), "transport":"stdio",
+        "stdio_confirmed":true, "enabled":true, "instance_policy":"per_run", "default_tool_approval":"auto"
+    }))?).await?;
+    hub.set_tool_policy(McpSetToolPolicyParams {
+        server_id: srv.id.clone(),
+        tool_name: "read__file".into(),
+        pinned: Some(true),
+        enabled: None,
+        approval: None,
+    })
+    .await?;
+    let inj = hub
+        .prepare_run_injection(discovery_registration(home.path(), "agy", ""))
+        .await;
+    let token = Some(inj.run_token.as_str());
+    let listed = hub
+        .handle_bridge_rpc(token, &json!({"method":"tools/list","id":1}))
+        .await
+        .ok_or("list")?;
+    assert!(
+        listed.to_string().contains("paged_server__read__file"),
+        "{listed}"
+    );
+    assert!(!listed.to_string().contains("paged_server__other"));
+    std::fs::write(home.path().join("version"), "changed")?;
+    std::fs::write(home.path().join("repeat"), "")?;
+    let failed = hub
+        .test_server(McpTestParams {
+            server_id: srv.id.clone(),
+            workspace_id: None,
+        })
+        .await?;
+    assert!(!failed.ok);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("cursor"))
+    );
+    let cached = hub
+        .db
+        .get_mcp_tool_schema(&srv.id, "read__file")?
+        .ok_or("cached schema")?;
+    assert_eq!(cached.description, "original");
+    assert!(!cached.quarantined);
+    assert!(hub.instances.lock().await.is_empty());
+    std::fs::remove_file(home.path().join("repeat"))?;
+    let nested = json!({"id":2,"method":"tools/call","params":{"name":"mcp_call_tool","arguments":{"tool_name":"paged_server__read__file","arguments":{}}}});
+    let denied = hub.handle_bridge_rpc(token, &nested).await.ok_or("call")?;
+    assert!(denied.get("error").is_some(), "{denied}");
+    assert!(!home.path().join("called").exists());
+    assert!(
+        hub.audit_list(McpAuditListParams::default())
+            .await?
+            .entries
+            .iter()
+            .any(|e| e.tool_name == "read__file" && e.approval_outcome == "denied_quarantined")
+    );
+    hub.approve_tool_quarantine(&srv.id, "read__file").await?;
+    let allowed = hub
+        .handle_bridge_rpc(token, &nested)
+        .await
+        .ok_or("approved")?;
+    assert!(allowed.get("result").is_some(), "{allowed}");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("called"))?,
+        "read__file"
+    );
+    hub.db.replace_mcp_tool_catalog(&srv.id, &mut [])?;
+    assert!(hub.db.list_mcp_tool_schemas_for_server(&srv.id)?.is_empty());
+    assert!(
+        hub.db
+            .record_mcp_tool_schema(
+                &srv.id,
+                "read__file",
+                "reappeared",
+                legato_protocol::ToolRiskClass::Read
+            )?
+            .quarantined
+    );
+    daemon.shutdown().await;
     Ok(())
 }

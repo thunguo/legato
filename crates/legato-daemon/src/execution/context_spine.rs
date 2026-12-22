@@ -46,6 +46,26 @@ pub struct PreparedContext {
     pub external_drift_summary: Option<String>,
 }
 
+/// Attach the current run's capabilities even when native session reuse omitted the base prompt.
+pub(crate) fn with_run_capabilities(
+    base: Option<String>,
+    injection: &crate::infra::runtime_contracts::McpRunInjection,
+) -> Option<String> {
+    let mut sections = Vec::new();
+    if let Some(context) = base.filter(|s| !s.trim().is_empty()) {
+        sections.push(context);
+    }
+    if let Some(skills) = &injection.skill_prompt_section {
+        sections.push(skills.clone());
+    }
+    if let Some(catalog) = &injection.progressive_catalog {
+        sections.push(format!(
+            "## Progressive MCP Tool Discovery\nUse `mcp_search_tools` (query, server?, limit?) to find available tools, then `mcp_call_tool` (tool_name, arguments) to invoke a result.\nActive MCP servers:\n{catalog}"
+        ));
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 /// Harnesses that automatically read `<workspace>/AGENTS.md` from disk on startup.
 /// For these harnesses, `SharedAgentsMd` rules are already read from the file so we do not
 /// duplicate them inside the injected system prompt when `AGENTS.md` exists on disk.

@@ -41,6 +41,8 @@ pub struct McpRunInjection {
     pub deduped_native_names: Vec<String>,
     /// Compact progressive-disclosure Skills system prompt + explicitly activated `$skill` / `@mcp:` sections.
     pub skill_prompt_section: Option<String>,
+    /// Visible server summaries only when progressive tool discovery is active.
+    pub progressive_catalog: Option<String>,
     /// Skill slugs explicitly activated by `$skill` directives in the user's prompt.
     pub activated_skills: Vec<String>,
     /// MCP server slugs/names explicitly prioritized by `@mcp:` directives in the user's prompt.

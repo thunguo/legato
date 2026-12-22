@@ -143,9 +143,8 @@ impl AttentionService {
         }
         let sys = "You are a careful Unix shell engineer rewriting a pending command per the user's safety instruction.\n\
                    Return strict JSON: {\"rewritten_command\":\"...\",\"rationale\":\"...\"}. Output ONLY a single safe shell command.";
-        let user_prompt = format!(
-            "Original command:\n{orig}\n\nUser modification request:\n{instr}\n"
-        );
+        let user_prompt =
+            format!("Original command:\n{orig}\n\nUser modification request:\n{instr}\n");
         if let Ok(raw) = self
             .run_engine
             .small_model()
@@ -165,10 +164,12 @@ impl AttentionService {
 
         // Clean deterministic safety fallback when SmallModel is offline (e.g. dry-run / read-only tightening).
         let lower_instr = instr.to_ascii_lowercase();
-        let (rewritten, rationale) = if lower_instr.contains("dry") || lower_instr.contains("预览") {
+        let (rewritten, rationale) = if lower_instr.contains("dry") || lower_instr.contains("预览")
+        {
             if orig.contains("rm ") {
                 (
-                    orig.replace("rm -rf ", "ls -la ").replace("rm -r ", "ls -la "),
+                    orig.replace("rm -rf ", "ls -la ")
+                        .replace("rm -r ", "ls -la "),
                     "Converted destructive remove to dry-run listing (`ls -la`).".to_owned(),
                 )
             } else if !orig.contains("--dry-run") {
@@ -177,12 +178,16 @@ impl AttentionService {
                     "Appended `--dry-run` flag per user instruction.".to_owned(),
                 )
             } else {
-                (orig.to_owned(), "Command already includes `--dry-run`.".to_owned())
+                (
+                    orig.to_owned(),
+                    "Command already includes `--dry-run`.".to_owned(),
+                )
             }
         } else {
             (
                 orig.to_owned(),
-                "SmallModel unavailable offline — edit the command directly above before allowing.".to_owned(),
+                "SmallModel unavailable offline — edit the command directly above before allowing."
+                    .to_owned(),
             )
         };
         Ok(AttentionRewriteCommandResult {
@@ -201,8 +206,19 @@ impl AttentionService {
 
     pub async fn resolve(
         self: &Arc<Self>,
-        params: AttentionResolveParams,
+        mut params: AttentionResolveParams,
     ) -> Result<AttentionResolveResult, RpcError> {
+        // An edited approval is specific to this request. Never apply it to pending
+        // siblings of the original command or persist it as a session grant.
+        if params.action == AttentionDecisionAction::AllowSimilar
+            && params
+                .command_override
+                .as_deref()
+                .is_some_and(|command| !command.trim().is_empty())
+        {
+            params.action = AttentionDecisionAction::Allow;
+            params.selected_option_ids.clear();
+        }
         let svc = Arc::clone(self);
         let external: ExternalDeliveryFn = Box::new(move |item, decision| {
             let s = Arc::clone(&svc);
@@ -247,10 +263,17 @@ impl AttentionService {
                 continue;
             }
             let iid = entry.item_id.clone();
-            let Ok(item) = self.store.run_read(move |s| s.get_attention_item(&iid)).await else {
+            let Ok(item) = self
+                .store
+                .run_read(move |s| s.get_attention_item(&iid))
+                .await
+            else {
                 continue;
             };
-            if matches!(item.status, AttentionStatus::Resolved | AttentionStatus::Expired) {
+            if matches!(
+                item.status,
+                AttentionStatus::Resolved | AttentionStatus::Expired
+            ) {
                 let oid = entry.id.clone();
                 let item_id = item.id.clone();
                 let _ = self
@@ -259,7 +282,8 @@ impl AttentionService {
                     .await;
                 continue;
             }
-            let Ok(decision) = serde_json::from_str::<AttentionDecision>(&entry.payload_json) else {
+            let Ok(decision) = serde_json::from_str::<AttentionDecision>(&entry.payload_json)
+            else {
                 continue;
             };
             let svc = Arc::clone(self);

@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 37, "tables: {tables:?}");
+    assert_eq!(tables.len(), 39, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -37,6 +37,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "node_artifacts",
             "patches",
             "plan_comments",
+            "policy_rules",
             "projects",
             "review_comments",
             "room_messages",
@@ -51,6 +52,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "workflow_defs",
             "workflow_frozen_defs",
             "workspace_harness_permissions",
+            "workspace_policy_settings",
             "workspaces",
             "worktree_leases",
         ]
@@ -1433,5 +1435,82 @@ fn wave3_budget_subruns_goals_schema_quarantine_and_rolling_backups()
     assert!(s2.quarantined, "schema mutation must auto-quarantine tool");
     let approved = store.approve_mcp_tool_quarantine("srv_gh", "create_issue")?;
     assert!(approved.is_some_and(|a| !a.quarantined && a.approved_hash == "hash_v2_999999999999"));
+    Ok(())
+}
+
+#[test]
+fn legacy_mcp_fingerprints_are_not_catalog_entries_on_reopen() -> DbResult<()> {
+    use legato_protocol::ToolRiskClass;
+    let dir = tempfile::tempdir().map_err(|e| DbError::Invalid(e.to_string()))?;
+    let path = dir.path().join("legacy-mcp.sqlite3");
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TABLE mcp_tool_schemas (
+            server_id TEXT NOT NULL, tool_name TEXT NOT NULL, approved_hash TEXT NOT NULL,
+            latest_hash TEXT NOT NULL, risk_class TEXT NOT NULL, quarantined INTEGER NOT NULL,
+            quarantine_reason TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(server_id, tool_name));
+         INSERT INTO mcp_tool_schemas VALUES ('srv','send','abc','def','write',1,'drift',1);",
+    )?;
+    for _ in 0..2 {
+        let store = Store::open(&path)?;
+        let record = store
+            .get_mcp_tool_schema("srv", "send")?
+            .ok_or_else(|| DbError::NotFound("send".into()))?;
+        assert_eq!(record.approved_hash, "abc");
+        assert_eq!(record.latest_hash, "def");
+        assert!(record.quarantined);
+        assert_eq!(record.quarantine_reason.as_deref(), Some("drift"));
+        store.record_mcp_tool_schema("srv", "list", "ghi", ToolRiskClass::Read)?;
+        assert!(store.list_mcp_tool_schemas_for_server("srv")?.is_empty());
+    }
+    Store::open(&path)?.record_mcp_tool_schema_with_catalog(
+        "srv",
+        "send",
+        "def",
+        ToolRiskClass::Write,
+        Some("Send"),
+        Some("{}"),
+    )?;
+    let catalog = Store::open(&path)?.list_mcp_tool_schemas_for_server("srv")?;
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].input_schema_json, "{}");
+    assert_eq!(catalog[0].approved_hash, "abc");
+    assert!(catalog[0].quarantined);
+    Ok(())
+}
+
+#[test]
+fn policy_rule_origin_cannot_be_reassigned_or_deleted_via_another_interface() -> DbResult<()> {
+    use legato_protocol::{
+        PolicyEffect, PolicyOrigin, PolicyScope, PolicyTarget, PolicyUpsertParams,
+    };
+    let store = Store::open_in_memory()?;
+    let mut rule = PolicyUpsertParams {
+        id: Some("grant".into()),
+        name: "cargo test".into(),
+        effect: PolicyEffect::Allow,
+        scope: PolicyScope::Session {
+            thread_id: "thread".into(),
+        },
+        origin: PolicyOrigin::SessionAllowSimilar,
+        target: PolicyTarget::CommandExec {
+            command_pattern: "cargo test".into(),
+            cwd_glob: Some("/repo".into()),
+            harness_id: Some("claude".into()),
+        },
+        enabled: true,
+        reason: None,
+    };
+    let grant = store.upsert_policy_rule(&rule)?;
+    rule.origin = PolicyOrigin::UserConfigured;
+    assert!(matches!(
+        store.upsert_policy_rule(&rule),
+        Err(DbError::Conflict(_))
+    ));
+    assert!(!store.delete_policy_rule(&grant.id)?);
+    assert_eq!(store.list_session_grants("thread")?, vec![grant]);
+    assert!(store.revoke_session_grant("grant")?);
+    store.upsert_policy_rule(&rule)?;
+    assert!(!store.revoke_session_grant("grant")?);
+    assert!(store.delete_policy_rule("grant")?);
     Ok(())
 }

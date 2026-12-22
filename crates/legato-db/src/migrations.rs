@@ -372,6 +372,32 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
+    // 10. Phase 3 additive catalog columns on `mcp_tool_schemas` for 0ms restart progressive discovery.
+    let has_mcp_schemas: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_tool_schemas')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_mcp_schemas {
+        let mut stmt = conn.prepare("PRAGMA table_info(mcp_tool_schemas)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "description") {
+            conn.execute(
+                "ALTER TABLE mcp_tool_schemas ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "input_schema_json") {
+            conn.execute(
+                "ALTER TABLE mcp_tool_schemas ADD COLUMN input_schema_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+    }
+
     Ok(())
 }
 

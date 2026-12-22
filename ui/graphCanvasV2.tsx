@@ -31,7 +31,6 @@ import type {
   SubRunDelegateRecord,
   WorkflowRecord,
   WorkflowTemplate,
-  WorkflowValidateResult,
 } from "./generated/protocol.ts";
 import { actionLayout, design, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
@@ -49,19 +48,14 @@ import {
   computeMinimapProjection,
   computeSpatialLayout,
   createBlankCanvasDraft,
-  createCanvasHistory,
   hitTestNodeAtPoint,
-  parseWorkflowYamlToDraft,
   portAnchors,
-  pushCanvasHistory,
-  redoCanvasHistory,
-  serializeDraftToYaml,
-  undoCanvasHistory,
-  type CanvasHistoryState,
+  workflowDraft,
   type CanvasOrientation,
   type Point,
   type PortLinkKind,
 } from "./canvasLogic";
+import { createWorkflowEditor } from "./workflowEditor";
 import {
   LivingPlanSourcePanel,
   WorkflowStepPanel,
@@ -76,7 +70,6 @@ import {
   v2RunNodesForRun,
   v2RunPlanCommentAdd,
   v2RunPlanCommentsList,
-  v2RunStart,
   v2SubrunsForThread,
   v2ThreadUuidForSession,
   v2WorkflowDelete,
@@ -224,16 +217,7 @@ function CanvasStudioLaunchpad(p: {
     try {
       const taskText = promptInput().trim() || c.current()?.title || tr("调研、规划与实现", "Research, plan, and implement");
       const res = await v2WorkflowRpiTemplate(taskText);
-      const parsed = parseWorkflowYamlToDraft(res.yaml_source, {
-        threadId: v2ThreadUuidForSession(c.sid()) || "",
-        title: tr("RPI 三段工作流", "RPI Three-Stage Flow"),
-        description: taskText,
-      });
-      if (parsed) {
-        p.onOpenDraft(parsed);
-      } else {
-        statusMsg.set(tr("无法解析 RPI 模板 YAML。", "Could not parse RPI template YAML."));
-      }
+      await openYamlOnCanvas(tr("RPI 三段工作流", "RPI Three-Stage Flow"), res.yaml_source);
     } catch (e) {
       statusMsg.set((e as Error).message);
     } finally {
@@ -278,16 +262,24 @@ function CanvasStudioLaunchpad(p: {
     }
   }
 
-  function openYamlOnCanvas(name: string, description: string, yamlSource: string) {
-    const parsed = parseWorkflowYamlToDraft(yamlSource, {
-      threadId: v2ThreadUuidForSession(c.sid()) || "",
-      title: name,
-      description,
-    });
-    if (parsed) {
-      p.onOpenDraft(parsed);
-    } else {
-      statusMsg.set(tr(`无法解析工作流「${name}」的 YAML 结构。`, `Could not parse YAML for "${name}".`));
+  async function openYamlOnCanvas(name: string, yaml: string) {
+    const workspace = currentWsId();
+    const session = c.sid();
+    const initial = c.activeLivingPlan();
+    try {
+      const { parsed } = await v2WorkflowValidate(yaml, workspace);
+      if (session !== c.sid() || workspace !== currentWsId() || initial !== c.activeLivingPlan()) return;
+      if (parsed) {
+        p.onOpenDraft(workflowDraft({
+          id: `canvas_${Date.now()}`,
+          thread_id: v2ThreadUuidForSession(session) ?? "",
+          created_at: Date.now(),
+        }, parsed, yaml));
+      } else {
+        statusMsg.set(tr(`无法解析工作流「${name}」的 YAML 结构。`, `Could not parse YAML for "${name}".`));
+      }
+    } catch (e) {
+      statusMsg.set((e as Error).message);
     }
   }
 
@@ -438,7 +430,7 @@ function CanvasStudioLaunchpad(p: {
                     variant="outline"
                     size="xs"
                     testID={"canvas-open-saved-" + wf().id}
-                    onPress={() => openYamlOnCanvas(wf().name, wf().description, wf().yaml_source)}
+                    onPress={() => void openYamlOnCanvas(wf().name, wf().yaml_source)}
                   >
                     {tr("画布打开", "Open")}
                   </ActionButton>
@@ -491,7 +483,7 @@ function CanvasStudioLaunchpad(p: {
                     variant="ghost"
                     size="xs"
                     testID={"canvas-open-tpl-" + tpl().id}
-                    onPress={() => openYamlOnCanvas(tpl().name, tpl().description, tpl().yaml_source)}
+                    onPress={() => void openYamlOnCanvas(tpl().name, tpl().yaml_source)}
                   >
                     {tr("加载到画布", "Load")}
                   </ActionButton>
@@ -777,10 +769,7 @@ export function GraphCanvasV2(p: { c: Client }) {
 
   const linkingMode = signal<{ fromId: string; kind: PortLinkKind } | null>(null);
   const linkHint = signal("");
-  const history = signal<CanvasHistoryState<LivingPlanStep[]>>(createCanvasHistory());
-  const validation = signal<WorkflowValidateResult | null>(null);
   const savingWf = signal(false);
-  const starting = signal(false);
 
   // Wave 3 Run-Mode controls
   const resuming = signal(false);
@@ -893,23 +882,9 @@ export function GraphCanvasV2(p: { c: Client }) {
     return map;
   });
 
-  // Live Rust DAG validation whenever draft YAML changes (async microtask, never writes signal synchronously)
-  effect(() => {
-    const yaml = draft()?.yaml_source;
-    if (!yaml) return;
-    let alive = true;
-    const timer = setTimeout(() => {
-      void v2WorkflowValidate(yaml)
-        .then((res) => {
-          if (alive) validation.set(res);
-        })
-        .catch(() => {});
-    }, 180);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  });
+  const editor = createWorkflowEditor(c, draft);
+  const { history, starting, validation, issues: validationIssues, errorCount: validationErrorCount } = editor;
+  const validationWarningCount = computed(() => validationIssues().filter((i) => i.severity === "warning").length);
 
   // Hydrate Wave 3 inline plan comments for selected live RunNode
   const selectedRunNode = computed<RunNode | null>(() => {
@@ -1027,34 +1002,14 @@ export function GraphCanvasV2(p: { c: Client }) {
     }
   }
 
-  function commitDraftSteps(nextSteps: LivingPlanStep[], recordHistory = true) {
-    const cur = draft();
-    if (!cur) return;
-    if (recordHistory) {
-      history.set(pushCanvasHistory(history(), cur.steps));
-    }
-    const yaml = serializeDraftToYaml(cur, nextSteps);
-    c.activeLivingPlan.set({ ...cur, steps: nextSteps, yaml_source: yaml });
-  }
+  const commitDraftSteps = editor.updateSteps;
 
   function handleUndo() {
-    const cur = draft();
-    if (!cur) return;
-    const res = undoCanvasHistory(history(), cur.steps);
-    if (!res.value) return;
-    history.set(res.history);
-    commitDraftSteps(res.value, false);
-    linkHint.set(tr("已撤销上一步画布修改", "Undid last canvas edit"));
+    if (editor.restore("undo")) linkHint.set(tr("已撤销上一步画布修改", "Undid last canvas edit"));
   }
 
   function handleRedo() {
-    const cur = draft();
-    if (!cur) return;
-    const res = redoCanvasHistory(history(), cur.steps);
-    if (!res.value) return;
-    history.set(res.history);
-    commitDraftSteps(res.value, false);
-    linkHint.set(tr("已重做画布修改", "Redid canvas edit"));
+    if (editor.restore("redo")) linkHint.set(tr("已重做画布修改", "Redid canvas edit"));
   }
 
   function addDraftNode(kind: NodeKind = "agent") {
@@ -1226,7 +1181,7 @@ export function GraphCanvasV2(p: { c: Client }) {
 
   async function saveDraftToLibrary() {
     const cur = draft();
-    if (!cur || savingWf()) return;
+    if (!cur || savingWf() || !editor.canRun()) return;
     savingWf.set(true);
     try {
       const wsId = v2WorkspaceForPath(c.cwd())?.id ?? v2ActiveWorkspaceId() ?? null;
@@ -1239,35 +1194,6 @@ export function GraphCanvasV2(p: { c: Client }) {
       c.error.set((e as Error).message);
     } finally {
       savingWf.set(false);
-    }
-  }
-
-  async function confirmAndRunDraft() {
-    const cur = draft();
-    if (!cur || starting()) return;
-    starting.set(true);
-    try {
-      let threadUuid = v2ThreadUuidForSession(c.sid());
-      if (!threadUuid) {
-        const created = await v2EnsureThread(c.cwd(), cur.title);
-        threadUuid = created.threadId;
-        c.switchTo(created.sessionNum);
-      }
-      const started = await v2RunStart({
-        thread_id: threadUuid,
-        prompt: cur.description || cur.title,
-        shape: "dag",
-        agents: [],
-        isolation_mode: "worktree_cow",
-        workflow_yaml: cur.yaml_source,
-      });
-      c.activeLivingPlan.set(null);
-      c.openWorkflowRun(started.run.id);
-      c.flowRevision.update((n) => n + 1);
-    } catch (e) {
-      c.error.set((e as Error).message);
-    } finally {
-      starting.set(false);
     }
   }
 
@@ -1387,12 +1313,6 @@ export function GraphCanvasV2(p: { c: Client }) {
     return tr(`多步工作流 · ${done}/${rn.length}`, `Workflow · ${done}/${rn.length}`);
   });
 
-  const validationErrorCount = computed(() => {
-    const v = validation();
-    if (!v) return 0;
-    return v.validation.valid ? 0 : Math.max(1, v.validation.issues.length);
-  });
-
   function jumpToMinimapPoint(localX: number, localY: number) {
     const b = bounds();
     const proj = computeMinimapProjection(
@@ -1441,7 +1361,6 @@ export function GraphCanvasV2(p: { c: Client }) {
         <CanvasStudioLaunchpad
           c={c}
           onOpenDraft={(nextDraft) => {
-            history.set(createCanvasHistory());
             customPositions.set(new Map());
             c.activeWorkflowRunId.set("");
             c.activeLivingPlan.set(nextDraft);
@@ -1481,9 +1400,9 @@ export function GraphCanvasV2(p: { c: Client }) {
             <View
               testID="canvas-validation-pill"
               tooltip={
-                validationErrorCount() === 0
-                  ? tr("Rust DAG 静态校验通过（无环、依赖完整）", "DAG validated by Rust engine (acyclic & complete)")
-                  : validation()!.validation.issues.map((i) => i.detail).join("\n")
+                validationIssues().length === 0 && !validationErrorCount()
+                  ? tr("Rust DAG 静态校验通过（无环、安全策略合规）", "DAG validated by Rust engine (acyclic & policy compliant)")
+                  : validationIssues().map((i) => i.detail).join("\n")
               }
               style={{
                 ...row,
@@ -1491,7 +1410,12 @@ export function GraphCanvasV2(p: { c: Client }) {
                 paddingHorizontal: 7,
                 height: 22,
                 borderRadius: radii.tag,
-                backgroundColor: validationErrorCount() === 0 ? t().success + "16" : t().warning + "1C",
+                backgroundColor:
+                  validationErrorCount() > 0
+                    ? t().danger + "18"
+                    : validationWarningCount() > 0
+                      ? t().warning + "1C"
+                      : t().success + "16",
                 alignItems: "center",
               }}
             >
@@ -1500,19 +1424,30 @@ export function GraphCanvasV2(p: { c: Client }) {
                   width: 6,
                   height: 6,
                   borderRadius: radii.round,
-                  backgroundColor: validationErrorCount() === 0 ? t().success : t().warning,
+                  backgroundColor:
+                    validationErrorCount() > 0
+                      ? t().danger
+                      : validationWarningCount() > 0
+                        ? t().warning
+                        : t().success,
                 }}
               />
               <Text
                 style={text(
                   11,
                   560,
-                  validationErrorCount() === 0 ? t().success : t().warning,
+                  validationErrorCount() > 0
+                    ? t().danger
+                    : validationWarningCount() > 0
+                      ? t().warning
+                      : t().success,
                 )}
               >
-                {validationErrorCount() === 0
-                  ? tr("DAG 合法", "Valid DAG")
-                  : tr(`${validationErrorCount()} 项校验问题`, `${validationErrorCount()} issue(s)`)}
+                {validationErrorCount() > 0
+                  ? tr(`${validationErrorCount()} 项错误`, `${validationErrorCount()} ${validationErrorCount() === 1 ? "error" : "errors"}`)
+                  : validationWarningCount() > 0
+                    ? tr(`${validationWarningCount()} 项安全告警`, `${validationWarningCount()} ${validationWarningCount() === 1 ? "warning" : "warnings"}`)
+                    : tr("DAG 合法", "Valid DAG")}
               </Text>
             </View>
           </If>
@@ -1532,6 +1467,7 @@ export function GraphCanvasV2(p: { c: Client }) {
               variant="ghost"
               size="xs"
               testID="canvas-mode-visual"
+              disabled={editor.dirty()}
               selected={viewMode() === "canvas"}
               onPress={() => viewMode.set("canvas")}
               style={[
@@ -1575,7 +1511,7 @@ export function GraphCanvasV2(p: { c: Client }) {
               variant="outline"
               size="xs"
               testID="v2-canvas-save-wf"
-              disabled={savingWf()}
+              disabled={savingWf() || !editor.canRun()}
               loading={savingWf()}
               onPress={() => void saveDraftToLibrary()}
             >
@@ -1585,20 +1521,83 @@ export function GraphCanvasV2(p: { c: Client }) {
               variant="default"
               size="xs"
               testID="canvas-confirm-run"
-              disabled={starting() || validationErrorCount() > 0}
+              disabled={starting() || !editor.canRun()}
               loading={starting()}
-              onPress={() => void confirmAndRunDraft()}
+              onPress={() => void editor.run()}
             >
               {tr("运行", "Run")}
             </ActionButton>
           </If>
         </View>
 
+        <If when={editor.status()}>
+          <View style={{ ...row, gap: 8, paddingHorizontal: 12, paddingVertical: 6 }}>
+            <Text style={text(12, 500, editor.failed() ? t().danger : t().muted)}>{editor.status()}</Text>
+            <If when={editor.failed()}>
+              <ActionButton size="xs" variant="outline" testID="canvas-validation-retry" onPress={editor.retry}>
+                {tr("重试", "Retry")}
+              </ActionButton>
+            </If>
+          </View>
+        </If>
+        {/* Phase 3: Static Safety Validation Strip with 1-Click InsertGateBefore Quick Fix */}
+        <If when={isDraftMode() && validationIssues().length > 0}>
+          <View
+            testID="canvas-validation-strip"
+            style={{
+              gap: 6,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderBottomWidth: 1,
+              borderColor: t().line,
+              backgroundColor: validationErrorCount() > 0 ? t().danger + "0E" : t().warning + "10",
+            }}
+          >
+            <Each of={validationIssues()} key={(iss, i) => `${iss.severity}-${iss.node_id ?? ""}-${i}`}>
+              {(iss) => (
+                <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <Icon
+                    name="circle_alert"
+                    size={13}
+                    color={iss().severity === "error" ? t().danger : t().warning}
+                  />
+                  <Text
+                    style={{
+                      ...text(11.5, 500, iss().severity === "error" ? t().danger : t().ink),
+                      flex: 1,
+                      minWidth: 160,
+                    }}
+                  >
+                    {iss().severity === "error" ? tr("错误 · ", "Error · ") : tr("警告 · ", "Warning · ")}{iss().detail}
+                  </Text>
+                  <If when={iss().suggested_fix?.kind === "insert_gate_before"}>
+                    <ActionButton
+                      variant="outline"
+                      size="xs"
+                      testID={"canvas-fix-gate-" + iss().suggested_fix!.node_id}
+                      disabled={editor.dirty() || starting()}
+                      onPress={() => {
+                        const id = editor.insertGate(iss());
+                        if (id) {
+                          selectedId.set(id);
+                          fitView();
+                        }
+                      }}
+                    >
+                      {tr("+ 插入人工确认 Gate", "+ Insert Gate")}
+                    </ActionButton>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+
         {/* Switch between Spatial Canvas and YAML / Steps Inspector */}
         <If
           when={viewMode() === "canvas"}
           else={
-            <If when={runId()} else={<LivingPlanSourcePanel c={c} />}>
+            <If when={runId()} else={<LivingPlanSourcePanel c={c} editor={editor} />}>
               {(rid) => <WorkflowStepPanel c={c} runId={rid()} />}
             </If>
           }

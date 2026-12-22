@@ -113,7 +113,7 @@ function makePresets(): ProviderPresetInfo[] {
   ];
 }
 
-function createCapabilityMockDaemon() {
+function createCapabilityMockDaemon(granted = false) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const workspaces = [makeWorkspace()];
   let strictHarnesses: string[] = [];
@@ -196,6 +196,7 @@ function createCapabilityMockDaemon() {
     ],
   ]);
 
+  let discovery = { mode: "auto", progressive_threshold: 20 };
   const servers: McpServerView[] = [
     {
       id: "mcp_github",
@@ -244,6 +245,7 @@ function createCapabilityMockDaemon() {
           description: "Search repositories across GitHub",
           enabled: true,
           approval: "auto",
+          pinned: false,
           input_schema_json: "{}",
           risk_class: "read",
           quarantined: false,
@@ -255,6 +257,7 @@ function createCapabilityMockDaemon() {
           description: "Open a pull request in a repository",
           enabled: true,
           approval: "ask",
+          pinned: false,
           input_schema_json: "{}",
           risk_class: "write",
           quarantined: false,
@@ -628,6 +631,8 @@ function createCapabilityMockDaemon() {
               routing_groups_count: 0,
               health: [],
             });
+          case "auto_routing.preview":
+            return ok({ slot: { agent_id: "codex", label: "Codex" }, reason: "匹配本机测试规则" });
           case "auto_routing.get":
             return ok({
               config: {
@@ -846,11 +851,32 @@ function createCapabilityMockDaemon() {
             srv.health = "ready";
             return ok(srv);
           }
+          case "policy.list":
+            return ok({ rules: [], strict_workflow_safety: false });
+          case "policy.list_session_grants":
+            return ok({ rules: granted && params.thread_id === "thr_1" ? [{
+              id: "session-1", name: "Allow cargo test", enabled: true, effect: "allow",
+              scope: { kind: "session", thread_id: "thr_1" }, origin: "session_allow_similar",
+              target: { kind: "command_exec", harness_id: "claude", command_pattern: "cargo test*", cwd_glob: "/Users/demo/Legato" },
+              created_at: 1, updated_at: 1,
+            }] : [], strict_workflow_safety: false });
+          case "policy.revoke":
+            if (params.rule_id !== "session-1") return err("NOT_FOUND", "unknown grant");
+            granted = false;
+            return ok({ deleted: true });
+          case "policy.upsert":
+            return ok({ ...params, id: "rule-1", created_at: 1, updated_at: 1 });
+          case "mcp.discovery_config_get":
+            return ok(discovery);
+          case "mcp.discovery_config_set":
+            discovery = params.config as typeof discovery;
+            return ok(discovery);
           case "mcp.set_tool_policy": {
             const srv = servers.find((s) => s.id === params.server_id);
             if (!srv) return err("NOT_FOUND", "missing server");
             const tool = srv.tools.find((t) => t.name === params.tool_name);
             if (tool && params.approval) tool.approval = params.approval as "auto" | "ask" | "deny";
+            if (tool && typeof params.pinned === "boolean") tool.pinned = params.pinned;
             if (tool && typeof params.enabled === "boolean") tool.enabled = params.enabled;
             return ok(srv);
           }
@@ -972,6 +998,11 @@ test("Capabilities Hub, 3-Group Providers, Auto-Routing Cooldowns, and Handoff R
   await app.waitFor("id:mcp-open-github");
   await app.press("id:mcp-open-github");
   await app.waitFor("id:mcp-detail-view");
+  await app.press("id:mcp-tool-pin-search_repositories");
+  await app.waitUntil(() => mock.calls.some(({method, params}) =>
+    method === "mcp.set_tool_policy" && params.pinned === true && params.tool_name === "search_repositories"));
+  await app.press("id:mcp-tool-argrule-create_pull_request");
+  await app.waitFor("id:mcp-tool-argrule-form-create_pull_request");
   await app.press("id:mcp-audit-toggle");
   await app.waitUntil(() => mock.calls.some((c) => c.method === "mcp.audit_list"));
   await app.press("id:mcp-detail-back");
@@ -999,3 +1030,74 @@ test("Capabilities Hub, 3-Group Providers, Auto-Routing Cooldowns, and Handoff R
   await app.waitFor("id:failover-slot-row-0");
   expect(app.shows("id:reset-all-cooldowns-btn")).toBe(true);
 }, 30000);
+
+
+test("Guardrails require complete argument conditions and preserve workspace scope", async () => {
+  const mock = createCapabilityMockDaemon();
+  const app = await open("../App.tsx", {
+    width: 1320, height: 960, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "zh-CN" },
+  });
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.press("id:settings");
+  await app.waitFor("id:settings-guardrails");
+  await app.press("id:settings-guardrails");
+  await app.waitFor("id:guardrails-add-toggle");
+  await app.press("id:guardrails-add-toggle");
+  await app.press("id:guardrails-select-target");
+  await app.press("MCP 工具与参数条件");
+  await app.waitFor("id:guardrails-input-arg-path");
+  await app.type("id:guardrails-input-name", "URL filter");
+  await app.type("id:guardrails-input-arg-path", "url");
+  await app.press("id:guardrails-submit");
+  await app.waitFor("id:guardrails-error");
+  expect(mock.calls.some((c) => c.method === "policy.upsert")).toBe(false);
+  await app.type("id:guardrails-input-arg-value", "private.example");
+  await app.press("id:guardrails-submit");
+  await app.waitUntil(() => mock.calls.some((c) => c.method === "policy.upsert"));
+  const saved = mock.calls.find((c) => c.method === "policy.upsert")!.params;
+  expect(saved.scope).toEqual({ kind: "workspace", workspace_id: "ws_1" });
+  expect(saved.target).toEqual({ kind: "mcp_tool", server_id: "*", tool_pattern: "*",
+    arg_conditions: [{json_path:"url", op:"contains", value:"private.example"}] });
+}, 20000);
+
+
+test("Auto routing stays available when a real harness is ready", async () => {
+  const mock = createCapabilityMockDaemon();
+  const app = await open("../App.tsx", {
+    width: 1320, height: 960, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "zh-CN" },
+  });
+  await app.waitFor("id:launchpad-agent-codex");
+  await app.press("id:launchpad-agent-codex");
+  await app.press("id:launchpad-agent-auto");
+  expect(app.shows("重新检测")).toBe(false);
+  await app.type("id:composer", "检查项目中的测试");
+  await app.waitUntil(() => app.enabled("id:send"));
+  expect(app.shows("执行者设置")).toBe(false);
+  await app.waitFor("自动路由 → Codex CLI");
+  expect(app.shows("Codex CLI · 匹配本机测试规则 · Codex")).toBe(true);
+  expect(app.shows("固定本次选择")).toBe(true);
+  expect(app.enabled("id:send")).toBe(true);
+  expect(mock.calls.find((c) => c.method === "auto_routing.preview")?.params.prompt).toBe("检查项目中的测试");
+}, 20000);
+
+test("Session grants show the command, harness and cwd and can be revoked", async () => {
+  const mock = createCapabilityMockDaemon(true);
+  const app = await open("../App.tsx", {
+    width: 1320, height: 960, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "zh-CN" },
+  });
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.waitFor("id:session-grants-count-badge");
+  await app.press("id:access");
+  await app.waitFor("id:session-grant-revoke-session-1");
+  expect(app.shows("cargo test")).toBe(true);
+  expect(app.shows("claude · /Users/demo/Legato")).toBe(true);
+  await app.press("id:session-grant-revoke-session-1");
+  await app.waitUntil(() => !app.shows("id:session-grants-count-badge"));
+  expect(mock.calls.find((c) => c.method === "policy.revoke")?.params).toEqual({ rule_id: "session-1" });
+  expect(app.shows("id:session-grants-section")).toBe(false);
+}, 20000);

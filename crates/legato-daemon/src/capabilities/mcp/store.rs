@@ -13,9 +13,10 @@ use std::sync::{Arc, RwLock};
 use chrono::Utc;
 use legato_gateway::SecretStore;
 use legato_protocol::{
-    ErrorCode, McpApprovalPolicy, McpCapabilityScope, McpHealthStatus, McpInstancePolicy,
-    McpOAuthConfig, McpOAuthStatus, McpParsedDraft, McpPromptInfo, McpResourceInfo, McpServerView,
-    McpSourceKind, McpToolInfo, McpToolPolicy, McpTransportKind, RpcError,
+    ErrorCode, McpApprovalPolicy, McpCapabilityScope, McpDiscoveryConfig, McpHealthStatus,
+    McpInstancePolicy, McpOAuthConfig, McpOAuthStatus, McpParsedDraft, McpPromptInfo,
+    McpResourceInfo, McpServerView, McpSourceKind, McpToolInfo, McpToolPolicy, McpTransportKind,
+    RpcError,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -154,6 +155,8 @@ struct McpRegistryFile {
     servers: Vec<McpServerRecord>,
     #[serde(default)]
     strict_harnesses: Vec<String>,
+    #[serde(default)]
+    discovery_config: McpDiscoveryConfig,
 }
 
 const fn default_schema_version() -> u32 {
@@ -166,6 +169,7 @@ impl Default for McpRegistryFile {
             version: 1,
             servers: Vec::new(),
             strict_harnesses: Vec::new(),
+            discovery_config: McpDiscoveryConfig::default(),
         }
     }
 }
@@ -253,6 +257,30 @@ impl McpConfigStore {
             .read()
             .map(|s| s.strict_harnesses.iter().any(|h| h == harness_id))
             .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn discovery_config(&self) -> McpDiscoveryConfig {
+        self.state
+            .read()
+            .map(|s| s.discovery_config.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_discovery_config(
+        &self,
+        mut cfg: McpDiscoveryConfig,
+    ) -> Result<McpDiscoveryConfig, RpcError> {
+        if cfg.progressive_threshold == 0 {
+            cfg.progressive_threshold = 20;
+        }
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RpcError::new(ErrorCode::InternalError, "mcp store lock poisoned"))?;
+        guard.discovery_config = cfg.clone();
+        save_atomic(&self.file_path, &guard)?;
+        Ok(cfg)
     }
 
     pub fn set_strict_harness(
@@ -407,6 +435,7 @@ impl McpConfigStore {
                             input_schema_json: t.input_schema_json.clone(),
                             enabled: policy.is_none_or(|p| p.enabled),
                             approval: policy.map_or(record.default_tool_approval, |p| p.approval),
+                            pinned: policy.is_some_and(|p| p.pinned),
                             risk_class: t.risk_class,
                             quarantined: t.quarantined,
                             quarantine_reason: t.quarantine_reason.clone(),

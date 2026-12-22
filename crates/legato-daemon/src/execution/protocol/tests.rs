@@ -1543,3 +1543,308 @@ async fn live_all_seven_clis_permission_and_isolation_probe()
     eprintln!("\nALL 7 REAL CLIS VERIFIED WITH ZERO GLOBAL CONFIG MUTATION!");
     Ok(())
 }
+
+#[tokio::test]
+async fn phase3_policy_inbox_grant_is_scoped_and_revocable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let h = TestBridgeHarness::new("claude")?;
+    let home = h._dir.path();
+    let daemon = crate::start_server(crate::DaemonConfig {
+        home_dir: home.to_owned(),
+        socket_path: home.join("test.sock"),
+        db_path: home.join("test.sqlite3"),
+        ws_port: None,
+        allow_mock_fallback: true,
+        live_cli_execution: false,
+        mock_chunk_delay: std::time::Duration::ZERO,
+    })
+    .await?;
+    let client = legato_client::DaemonClient::connect(&daemon.socket_path).await?;
+    let (mut ctx, _cancel) = h.ctx("claude", PermissionMode::Ask);
+    ctx.attention = Arc::clone(&daemon.state.attention);
+    let cwd = h.cwd.join("nested");
+    std::fs::create_dir(&cwd)?;
+    let evidence =
+        json!({"tool_name":"Bash", "input":{"command":"cargo test -p first", "cwd":cwd}});
+    let ask = |ctx: BridgeAttentionContext, evidence: serde_json::Value| async move {
+        let (decision, ack) = request_attention_decision(
+            &ctx,
+            AttentionKind::Permission,
+            "command".into(),
+            "approve?".into(),
+            String::new(),
+            evidence.to_string(),
+            vec![],
+            false,
+            None,
+        )
+        .await?;
+        let _ = ack.send(Ok(NoteDeliveryMode::None));
+        Ok::<_, RpcError>(decision.action)
+    };
+    let mut events = daemon.state.events_tx.subscribe();
+    let mut resolve = async |action: AttentionDecisionAction| {
+        loop {
+            if let (_, PushEvent::AttentionChanged(item)) = events.recv().await?
+                && item.status == AttentionStatus::Pending
+                && item.kind == AttentionKind::Permission
+            {
+                let result = client
+                    .raw_call(
+                        "attention.resolve",
+                        json!({
+                            "item_id": item.id, "expected_version": item.version,
+                            "client_request_id": Uuid::new_v4().to_string(), "action": action
+                        }),
+                    )
+                    .await?;
+                assert_eq!(result["item"]["status"], "resolved");
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+    };
+    let deadline = std::time::Duration::from_secs(5);
+    let pending = tokio::spawn(ask(ctx.clone(), evidence));
+    tokio::time::timeout(deadline, resolve(AttentionDecisionAction::AllowSimilar)).await??;
+    assert_eq!(pending.await??, AttentionDecisionAction::Allow);
+    let grants = client
+        .raw_call(
+            "policy.list_session_grants",
+            json!({"thread_id":h.thread_id}),
+        )
+        .await?;
+    assert_eq!(grants["rules"].as_array().map(Vec::len), Some(1));
+    let grant = &grants["rules"][0];
+    assert_eq!(grant["target"]["cwd_glob"], json!(cwd.canonicalize()?));
+    assert_eq!(grant["target"]["harness_id"], "claude");
+    assert_eq!(grant["origin"], "session_allow_similar");
+    let next = json!({"tool_name":"Bash", "input":{"command":"cargo test -p second", "cwd":cwd}});
+    assert_eq!(
+        tokio::time::timeout(deadline, ask(ctx.clone(), next.clone())).await??,
+        AttentionDecisionAction::Allow
+    );
+    let mut different = ctx.clone();
+    different.agent_id = "codex".into();
+    for (context, request) in [
+        (different, next.clone()),
+        (ctx.clone(), json!({"command":"cargo test", "cwd":h.cwd})),
+    ] {
+        let pending = tokio::spawn(ask(context, request));
+        tokio::time::timeout(deadline, resolve(AttentionDecisionAction::Deny)).await??;
+        assert_eq!(pending.await??, AttentionDecisionAction::Deny);
+    }
+    assert_eq!(
+        client
+            .raw_call("policy.revoke", json!({"rule_id":grant["id"]}))
+            .await?["deleted"],
+        true
+    );
+    let pending = tokio::spawn(ask(ctx, next));
+    tokio::time::timeout(deadline, resolve(AttentionDecisionAction::Deny)).await??;
+    assert_eq!(pending.await??, AttentionDecisionAction::Deny);
+    assert!(h.store.list_session_grants(&h.thread_id)?.is_empty());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_patch_grants_must_cover_the_whole_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let h = TestBridgeHarness::new("codex")?;
+    let (ctx, _cancel) = h.ctx("codex", PermissionMode::Ask);
+    let grant = |pattern: &str| -> Result<(), Box<dyn std::error::Error>> {
+        h.store.upsert_policy_rule(&serde_json::from_value(json!({
+            "name": "allow", "effect": "allow", "scope": {"kind":"run", "run_id":h.run_id},
+            "target": {"kind":"patch_path", "path_glob":pattern}
+        }))?)?;
+        Ok(())
+    };
+    grant("docs/**")?;
+    let request = permission::Request::new(
+        &ctx,
+        r#"{"fileChanges":{"docs/readme":{"movePath":"src/readme"}}}"#,
+        None,
+    )?;
+    assert!(request.immediate_decision(&ctx).is_none());
+    grant("src/**")?;
+    assert_eq!(
+        request.immediate_decision(&ctx).map(|d| d.action),
+        Some(AttentionDecisionAction::Allow)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase3_policy_blocks_auto_approval_and_edited_commands()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let h = TestBridgeHarness::new("codex")?;
+    let (ctx, _cancel) = h.ctx("codex", PermissionMode::Smart);
+    for target in [
+        json!({"kind":"command_exec", "command_pattern":"git status*"}),
+        json!({"kind":"patch_path", "path_glob":"protected/*"}),
+    ] {
+        let rule = h.store.upsert_policy_rule(&serde_json::from_value(json!({
+            "name": "deny", "effect": "deny", "scope": {"kind":"run", "run_id":h.run_id},
+            "target": target
+        }))?)?;
+        assert!(!h.store.revoke_session_grant(&rule.id)?);
+    }
+    for evidence in [
+        json!({"params":{"command":["git", "status"]}}),
+        json!({"toolCall":{"rawInput":{"command":"git status"}}}),
+        json!({"input":{"file_path":h.cwd.join("protected/token")}}),
+        json!({"params":{"fileChanges":{"protected/data":{}}}}),
+        json!({"params":{"cwd":"protected", "fileChanges":{"data":{}}}}),
+    ] {
+        let (decision, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            request_with_defaults(
+                &ctx,
+                AttentionKind::Permission,
+                String::new(),
+                String::new(),
+                String::new(),
+                evidence.to_string(),
+                vec![],
+                false,
+                None,
+                Some(permission::Defaults {
+                    root: &h.cwd,
+                    auto_allow: true,
+                    read_only: false,
+                }),
+            ),
+        )
+        .await??;
+        assert_eq!(decision.action, AttentionDecisionAction::Deny);
+    }
+    let request = permission::Request::new(&ctx, r#"{"command":"echo ok"}"#, None)?;
+    let mut edited =
+        serde_json::from_value(json!({"action":"allow_similar", "command_override":"git status"}))?;
+    request.authorize(&ctx, &mut edited)?;
+    assert_eq!(edited.action, AttentionDecisionAction::Deny);
+    assert!(edited.command_override.is_none());
+    assert!(h.store.list_session_grants(&h.thread_id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase3_policy_strict_launch_and_command_recheck() -> Result<(), Box<dyn std::error::Error>>
+{
+    use legato_protocol::{RunStartParams, RunStartResult};
+    use serde_json::json;
+    let dir = tempdir()?;
+    let home = dir.path();
+    let daemon = crate::start_server(crate::DaemonConfig {
+        home_dir: home.to_owned(),
+        socket_path: home.join("test.sock"),
+        db_path: home.join("test.sqlite3"),
+        ws_port: None,
+        allow_mock_fallback: true,
+        live_cli_execution: false,
+        mock_chunk_delay: std::time::Duration::ZERO,
+    })
+    .await?;
+    let client = legato_client::DaemonClient::connect(&daemon.socket_path).await?;
+    let store = &daemon.state.store;
+    let root = home.join("workspace");
+    std::fs::create_dir(&root)?;
+    let ws = store.create_workspace(
+        "Workflow",
+        &root.to_string_lossy(),
+        WorkspaceMode::Engineering,
+        IsolationMode::DirectSnapshot,
+    )?;
+    let thread = store.create_thread(&ws.id, None, "Workflow", WorkspaceMode::Engineering)?;
+    let yaml = r#"
+name: Policy check
+isolation: direct_snapshot
+nodes:
+  - id: verify
+    kind: command
+    command: touch executed
+"#;
+    let start = RunStartParams {
+        thread_id: thread.id.clone(),
+        prompt: "Run the verification command".into(),
+        shape: RunShape::Dag,
+        isolation_mode: IsolationMode::DirectSnapshot,
+        workflow_yaml: Some(yaml.into()),
+        ..Default::default()
+    };
+    let target = json!({"kind":"command_exec", "command_pattern":"touch executed"});
+    client
+        .raw_call(
+            "policy.upsert",
+            json!({
+                "name": "require approval", "scope": {"kind":"workspace", "workspace_id":ws.id},
+                "effect": "ask", "target": target
+            }),
+        )
+        .await?;
+    store.set_workspace_strict_workflow_safety(&ws.id, true)?;
+    let refused = daemon
+        .state
+        .run_engine
+        .start_with_first_message(start.clone())
+        .await
+        .err()
+        .ok_or("strict launch accepted")?;
+    assert_eq!(refused.code, legato_protocol::ErrorCode::WorkflowInvalid);
+    assert!(store.list_runs(&thread.id)?.is_empty());
+    store.set_workspace_strict_workflow_safety(&ws.id, false)?;
+    // A new denial while waiting overrides the user's approval. On the next
+    // run that run-scoped denial has expired and approval must really execute.
+    for deny in [true, false] {
+        let mut events = daemon.state.events_tx.subscribe();
+        let run: RunStartResult = client.call("run.start", &start).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut prompted = false;
+            loop {
+                match events.recv().await?.1 {
+                    PushEvent::AttentionChanged(item)
+                        if item.kind == AttentionKind::Permission
+                            && item.status == AttentionStatus::Pending =>
+                    {
+                        assert_eq!(item.run_id.as_deref(), Some(run.run.id.as_str()));
+                        assert!(!root.join("executed").exists());
+                        prompted = true;
+                        if deny {
+                            client.raw_call("policy.upsert", json!({
+                                "name": "new denial", "scope": {"kind":"run", "run_id":run.run.id},
+                                "effect": "deny", "target": target
+                            })).await?;
+                        }
+                        client.raw_call("attention.resolve", json!({
+                            "item_id": item.id, "expected_version": item.version,
+                            "client_request_id": Uuid::new_v4().to_string(), "action": "allow"
+                        })).await?;
+                    }
+                    PushEvent::RunUpdated(done)
+                        if done.id == run.run.id && done.status.is_terminal() =>
+                    {
+                        assert!(prompted);
+                        assert_eq!(
+                            done.status,
+                            if deny {
+                                RunStatus::Failed
+                            } else {
+                                RunStatus::Succeeded
+                            }
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await??;
+        assert_eq!(root.join("executed").exists(), !deny);
+    }
+    daemon.shutdown().await;
+    Ok(())
+}

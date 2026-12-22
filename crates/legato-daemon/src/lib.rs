@@ -42,6 +42,10 @@ pub mod test_support {
         DiscoveredAcpMode, downgrade_selection_for_tier, permission_schema_for_harness,
         risk_tier_of_selection,
     };
+    pub use crate::infra::policy::{
+        PolicyEvalContext, PolicyEvaluator, evaluate_command_pure, evaluate_mcp_rules_pure,
+        evaluate_patch_paths_pure, validate_workflow_with_policy,
+    };
     pub use crate::infra::runtime_contracts::RunMcpRegistration;
     pub use crate::infra::sandbox::list_safe_workspace_files;
     pub use crate::services::memory::import_export::export_memory_to_cli;

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use legato_protocol::{
-    ErrorCode, McpBridgeNotificationEvent, McpCapabilityScope, McpHealthStatus, McpInstancePolicy,
-    McpTransportKind, PushEvent, RpcError,
+    ErrorCode, McpBridgeNotificationEvent, McpHealthStatus, McpInstancePolicy, McpTransportKind,
+    PushEvent, RpcError,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -15,11 +15,11 @@ use uuid::Uuid;
 
 use super::oauth::get_valid_oauth_access_token;
 use super::scanner::native_fingerprints_for_harness;
-use super::store::{McpServerRecord, McpServerRuntimeSnapshot};
+use super::store::McpServerRecord;
 use super::transport::{McpClientCallbacks, McpUpstreamClient};
 use super::{
     DirectMcpSpec, InstanceKey, InstanceScopeKey, McpHub, McpRunInjection, RunMcpRegistration,
-    RunMcpSession, ToolGrantSet, parse_prompt_infos, parse_resource_infos, parse_tool_infos,
+    RunMcpSession, ToolGrantSet, parse_prompt_infos, parse_resource_infos, progressive_discovery,
 };
 use crate::capabilities::skill::SkillHub;
 use crate::infra::error::McpRpcError;
@@ -107,7 +107,7 @@ impl McpHub {
         let mut deduped_native_names = Vec::new();
 
         for rec in &records {
-            if !rec.enabled {
+            if !rec.enabled || !rec.allows_run(&reg.workspace_id, &reg.agent_id) {
                 continue;
             }
             if rec.transport == McpTransportKind::Stdio && !rec.stdio_confirmed {
@@ -121,32 +121,16 @@ impl McpHub {
             if explicitly_requested && !prioritized_mcps.iter().any(|s| s == &rec.slug) {
                 prioritized_mcps.push(rec.slug.clone());
             }
-            if !explicitly_requested {
-                if rec.scope == McpCapabilityScope::Workspace
-                    && !rec.workspace_ids.iter().any(|w| w == &reg.workspace_id)
-                {
-                    continue;
-                }
-                if !rec.harnesses.is_empty()
-                    && !rec
-                        .harnesses
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(&reg.agent_id))
-                {
-                    continue;
-                }
-
-                // Dedup rule (when strict_mode == false): skip if native Harness already has the
-                // exact same server name AND canonical content hash.
-                if !strict_mode
-                    && native_fps.iter().any(|(n, h)| {
-                        (n.eq_ignore_ascii_case(&rec.name) || n.eq_ignore_ascii_case(&rec.slug))
-                            && h == &rec.content_hash
-                    })
-                {
-                    deduped_native_names.push(rec.name.clone());
-                    continue;
-                }
+            // An explicit request can override native deduplication only after scope checks.
+            if !explicitly_requested
+                && !strict_mode
+                && native_fps.iter().any(|(n, h)| {
+                    (n.eq_ignore_ascii_case(&rec.name) || n.eq_ignore_ascii_case(&rec.slug))
+                        && h == &rec.content_hash
+                })
+            {
+                deduped_native_names.push(rec.name.clone());
+                continue;
             }
 
             if rec.direct_mode {
@@ -200,11 +184,7 @@ impl McpHub {
                     {
                         let bounded: String = body.chars().take(8_000).collect();
                         activated.push(sk.slug.clone());
-                        blocks.push((
-                            sk.slug.clone(),
-                            sk.root_path.display().to_string(),
-                            bounded,
-                        ));
+                        blocks.push((sk.slug.clone(), sk.root_path.display().to_string(), bounded));
                     }
                 }
                 (active, activated, blocks)
@@ -238,6 +218,55 @@ impl McpHub {
             }
             skill_sections.push(mcp_md);
         }
+        // Inject concise MCP server catalog summary when progressive tool discovery is active.
+        let discovery_cfg = self.config_store.discovery_config();
+        let mut cached_total_tools = 0usize;
+        let mut server_summaries: Vec<(String, String, usize)> = Vec::new();
+        for sid in &active_hub_server_ids {
+            if let Some(rec) = records.iter().find(|r| &r.id == sid) {
+                let count = self
+                    .db
+                    .list_mcp_tool_schemas_for_server(&rec.id)
+                    .map(|v| {
+                        v.iter()
+                            .filter(|s| {
+                                rec.tool_policies
+                                    .get(&s.tool_name)
+                                    .is_none_or(|p| p.enabled)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                cached_total_tools += count;
+                server_summaries.push((
+                    rec.slug.clone(),
+                    if rec.description.trim().is_empty() {
+                        rec.name.clone()
+                    } else {
+                        rec.description.clone()
+                    },
+                    count,
+                ));
+            }
+        }
+        let progressive_catalog = if !server_summaries.is_empty()
+            && progressive_discovery(&discovery_cfg, cached_total_tools)
+        {
+            let mut prog_md = String::new();
+            for (slug, desc, count) in &server_summaries {
+                let summary: String = desc
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(160)
+                    .collect();
+                prog_md.push_str(&format!("- `{slug}` ({count} tools): {summary}\n"));
+            }
+            Some(prog_md)
+        } else {
+            None
+        };
         let skill_prompt_section = if skill_sections.is_empty() {
             None
         } else {
@@ -257,6 +286,10 @@ impl McpHub {
             thread_title: reg.thread_title,
             run_id: reg.run_id,
             node_id: reg.node_id,
+            mcp_list_changed: self
+                .list_changed_lookup
+                .get()
+                .is_some_and(|lookup| lookup(&reg.agent_id)),
             agent_id: reg.agent_id,
             slot_key: reg.slot_key,
             slot_label: reg.slot_label,
@@ -264,6 +297,8 @@ impl McpHub {
             gateway_target_id: reg.gateway_target_id,
             gateway_model: reg.gateway_model,
             active_hub_server_ids,
+            prioritized_mcps: prioritized_mcps.clone(),
+            unlocked_tools: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             active_skills,
             allow_similar_tools: grants,
             permission_mode: legato_protocol::PermissionMode::Ask,
@@ -294,6 +329,7 @@ impl McpHub {
             strict_mode,
             deduped_native_names,
             skill_prompt_section,
+            progressive_catalog,
             activated_skills,
             prioritized_mcps,
         }
@@ -384,7 +420,8 @@ impl McpHub {
             scope: scope_key,
         };
 
-        if let Some(existing) = self.instances.lock().await.get(&key).cloned() {
+        let existing = self.instances.lock().await.get(&key).cloned();
+        if let Some(existing) = existing {
             if existing.is_alive().await {
                 return Ok(existing);
             }
@@ -397,7 +434,7 @@ impl McpHub {
         let rec_for_cb = rec.clone();
         let sess_for_cb = sess.cloned();
         let hub_weak_notif = Arc::downgrade(self);
-        let server_id_notif = rec.id.clone();
+        let notification_key = key.clone();
 
         let callbacks = McpClientCallbacks {
             on_server_request: Arc::new(move |method, params| {
@@ -435,86 +472,85 @@ impl McpHub {
                 let Some(hub) = hub_weak_notif.upgrade() else {
                     return;
                 };
-                let srv_id = server_id_notif.clone();
+                let key = notification_key.clone();
                 tokio::spawn(async move {
-                    hub.handle_upstream_notification(&srv_id, &method, params)
+                    hub.handle_upstream_notification(&key, &method, params)
                         .await;
                 });
             }),
         };
 
         let timeout = Duration::from_millis(rec.timeout_ms.max(2_000));
-        let client = match rec.transport {
-            McpTransportKind::Stdio => {
-                let cmd = rec.command.as_deref().ok_or_else(|| {
-                    RpcError::new(ErrorCode::InvalidParams, "missing stdio command")
-                })?;
-                let env = self.resolve_env_with_secrets(rec);
-                let cwd = rec.cwd.as_deref().map(Path::new).or(workspace_root);
-                McpUpstreamClient::connect_stdio(cmd, &rec.args, cwd, &env, timeout, callbacks)
+        let client =
+            match rec.transport {
+                McpTransportKind::Stdio => {
+                    let cmd = rec.command.as_deref().ok_or_else(|| {
+                        RpcError::new(ErrorCode::InvalidParams, "missing stdio command")
+                    })?;
+                    let env = self.resolve_env_with_secrets(rec);
+                    let cwd = rec.cwd.as_deref().map(Path::new).or(workspace_root);
+                    McpUpstreamClient::connect_stdio(cmd, &rec.args, cwd, &env, timeout, callbacks)
+                        .await?
+                }
+                McpTransportKind::StreamableHttp => {
+                    let url = rec.url.as_deref().ok_or_else(|| {
+                        RpcError::new(ErrorCode::InvalidParams, "missing server url")
+                    })?;
+                    let headers = self.resolve_headers_with_secrets(rec);
+                    let bearer = get_valid_oauth_access_token(&rec.id, &self.secrets).await?;
+                    let srv_id = rec.id.clone();
+                    let secrets = Arc::clone(&self.secrets);
+                    let token_provider: crate::capabilities::mcp::transport::BearerTokenProvider =
+                        Arc::new(move || {
+                            let sid = srv_id.clone();
+                            let sec = Arc::clone(&secrets);
+                            Box::pin(async move {
+                                get_valid_oauth_access_token(&sid, &sec)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            })
+                        });
+                    McpUpstreamClient::connect_streamable_http(
+                        url,
+                        &headers,
+                        bearer,
+                        Some(token_provider),
+                        timeout,
+                        callbacks,
+                    )
                     .await?
-            }
-            McpTransportKind::StreamableHttp => {
-                let url = rec
-                    .url
-                    .as_deref()
-                    .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing server url"))?;
-                let headers = self.resolve_headers_with_secrets(rec);
-                let bearer = get_valid_oauth_access_token(&rec.id, &self.secrets).await?;
-                let srv_id = rec.id.clone();
-                let secrets = Arc::clone(&self.secrets);
-                let token_provider: crate::capabilities::mcp::transport::BearerTokenProvider =
-                    Arc::new(move || {
-                        let sid = srv_id.clone();
-                        let sec = Arc::clone(&secrets);
-                        Box::pin(async move {
-                            get_valid_oauth_access_token(&sid, &sec)
-                                .await
-                                .ok()
-                                .flatten()
-                        })
-                    });
-                McpUpstreamClient::connect_streamable_http(
-                    url,
-                    &headers,
-                    bearer,
-                    Some(token_provider),
-                    timeout,
-                    callbacks,
-                )
-                .await?
-            }
-            McpTransportKind::Sse => {
-                let url = rec
-                    .url
-                    .as_deref()
-                    .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing SSE url"))?;
-                let headers = self.resolve_headers_with_secrets(rec);
-                let bearer = get_valid_oauth_access_token(&rec.id, &self.secrets).await?;
-                let srv_id = rec.id.clone();
-                let secrets = Arc::clone(&self.secrets);
-                let token_provider: crate::capabilities::mcp::transport::BearerTokenProvider =
-                    Arc::new(move || {
-                        let sid = srv_id.clone();
-                        let sec = Arc::clone(&secrets);
-                        Box::pin(async move {
-                            get_valid_oauth_access_token(&sid, &sec)
-                                .await
-                                .ok()
-                                .flatten()
-                        })
-                    });
-                McpUpstreamClient::connect_sse(
-                    url,
-                    &headers,
-                    bearer,
-                    Some(token_provider),
-                    timeout,
-                    callbacks,
-                )
-                .await?
-            }
-        };
+                }
+                McpTransportKind::Sse => {
+                    let url = rec.url.as_deref().ok_or_else(|| {
+                        RpcError::new(ErrorCode::InvalidParams, "missing SSE url")
+                    })?;
+                    let headers = self.resolve_headers_with_secrets(rec);
+                    let bearer = get_valid_oauth_access_token(&rec.id, &self.secrets).await?;
+                    let srv_id = rec.id.clone();
+                    let secrets = Arc::clone(&self.secrets);
+                    let token_provider: crate::capabilities::mcp::transport::BearerTokenProvider =
+                        Arc::new(move || {
+                            let sid = srv_id.clone();
+                            let sec = Arc::clone(&secrets);
+                            Box::pin(async move {
+                                get_valid_oauth_access_token(&sid, &sec)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            })
+                        });
+                    McpUpstreamClient::connect_sse(
+                        url,
+                        &headers,
+                        bearer,
+                        Some(token_provider),
+                        timeout,
+                        callbacks,
+                    )
+                    .await?
+                }
+            };
 
         let client_arc = Arc::new(client);
         self.instances
@@ -526,16 +562,80 @@ impl McpHub {
 
     async fn handle_upstream_notification(
         self: &Arc<Self>,
-        server_id: &str,
+        key: &InstanceKey,
         method: &str,
         params: Value,
     ) {
+        let server_id = &key.server_id;
+        // Refresh cached tool/resource/prompt lists when upstream notifies `list_changed`.
+        if matches!(
+            method,
+            "notifications/tools/list_changed"
+                | "notifications/resources/list_changed"
+                | "notifications/prompts/list_changed"
+        ) && let Some(rec) = self.config_store.get_record(server_id)
+        {
+            let client_opt = self.instances.lock().await.get(key).cloned();
+            if let Some(client) = client_opt {
+                // Refresh only the changed list. Unrelated probes can delay a tool
+                // notification and overwrite a newer snapshot from another list.
+                match method {
+                    "notifications/tools/list_changed" => {
+                        if self.refresh_tool_catalog(&rec, &client).await.is_err() {
+                            return;
+                        }
+                    }
+                    "notifications/resources/list_changed" => {
+                        let Ok(raw) = client.list_resources().await else {
+                            return;
+                        };
+                        self.snapshots
+                            .write()
+                            .await
+                            .entry(rec.id.clone())
+                            .or_default()
+                            .resources = parse_resource_infos(&rec, &raw);
+                    }
+                    _ => {
+                        let Ok(raw) = client.list_prompts().await else {
+                            return;
+                        };
+                        self.snapshots
+                            .write()
+                            .await
+                            .entry(rec.id.clone())
+                            .or_default()
+                            .prompts = parse_prompt_infos(&rec, &raw);
+                    }
+                }
+                let init = client.initialize_info().await;
+                {
+                    let mut snapshots = self.snapshots.write().await;
+                    let snapshot = snapshots.entry(rec.id.clone()).or_default();
+                    snapshot.health = McpHealthStatus::Ready;
+                    snapshot.health_error = None;
+                    snapshot.protocol_version = init.as_ref().map(|i| i.protocol_version.clone());
+                    snapshot.server_version = init.and_then(|i| i.server_version);
+                }
+                let view = self.view_for_record(&rec).await;
+                self.attention
+                    .publisher()
+                    .emit(PushEvent::McpStateChanged(view));
+            }
+        }
+
         // Forward to every active downstream stdio relay subscribed to this server!
         let target_tokens: Vec<String> = {
             let guard = self.run_sessions.read().await;
             guard
                 .values()
                 .filter(|s| s.active_hub_server_ids.iter().any(|id| id == server_id))
+                .filter(|s| match &key.scope {
+                    InstanceScopeKey::Global => true,
+                    InstanceScopeKey::Workspace(id) => id == &s.workspace_id,
+                    InstanceScopeKey::PerRun(token) => token == &s.run_token,
+                })
+                .filter(|s| method != "notifications/tools/list_changed" || s.mcp_list_changed)
                 .map(|s| s.run_token.clone())
                 .collect()
         };
@@ -553,46 +653,6 @@ impl McpHub {
                         notification: notif_msg.clone(),
                     },
                 ));
-        }
-
-        // Refresh cached tool/resource/prompt lists when upstream notifies `list_changed`.
-        if matches!(
-            method,
-            "notifications/tools/list_changed"
-                | "notifications/resources/list_changed"
-                | "notifications/prompts/list_changed"
-        ) && let Some(rec) = self.config_store.get_record(server_id)
-        {
-            let client_opt = {
-                let guard = self.instances.lock().await;
-                guard
-                    .iter()
-                    .find(|(k, _)| k.server_id == server_id)
-                    .map(|(_, c)| Arc::clone(c))
-            };
-            if let Some(client) = client_opt {
-                let raw_tools = client.list_tools().await.unwrap_or_default();
-                let raw_resources = client.list_resources().await.unwrap_or_default();
-                let raw_prompts = client.list_prompts().await.unwrap_or_default();
-                let init = client.initialize_info().await;
-                self.snapshots.write().await.insert(
-                    rec.id.clone(),
-                    McpServerRuntimeSnapshot {
-                        health: McpHealthStatus::Ready,
-                        health_error: None,
-                        protocol_version: init.as_ref().map(|i| i.protocol_version.clone()),
-                        server_version: init.as_ref().and_then(|i| i.server_version.clone()),
-                        tools: parse_tool_infos(&self.db, &rec, &raw_tools),
-                        resources: parse_resource_infos(&rec, &raw_resources),
-                        prompts: parse_prompt_infos(&rec, &raw_prompts),
-                        oauth_status: None,
-                    },
-                );
-                let view = self.view_for_record(&rec).await;
-                self.attention
-                    .publisher()
-                    .emit(PushEvent::McpStateChanged(view));
-            }
         }
     }
 }
@@ -669,7 +729,9 @@ pub(crate) fn extract_explicit_skill_directives(prompt: &str) -> Vec<String> {
                         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
                 if first_alpha
                     && !is_upper_env
-                    && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&tok))
+                    && !out
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&tok))
                 {
                     out.push(tok);
                 }
@@ -692,12 +754,14 @@ pub(crate) fn extract_explicit_mcp_directives(prompt: &str) -> Vec<String> {
         let pos = search_from + rel;
         let preceded_ok = pos == 0
             || bytes[pos - 1].is_ascii_whitespace()
-            || matches!(bytes[pos - 1], b'(' | b'[' | b'{' | b'"' | b'\'' | b',' | b':');
+            || matches!(
+                bytes[pos - 1],
+                b'(' | b'[' | b'{' | b'"' | b'\'' | b',' | b':'
+            );
         let start = pos + 5;
         let mut end = start;
         while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric()
-                || matches!(bytes[end], b'-' | b'_' | b'.'))
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
         {
             end += 1;
         }

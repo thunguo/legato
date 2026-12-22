@@ -6,11 +6,11 @@ use serde_json::Value;
 
 use crate::domain::{
     CapabilityConflictAction, CapabilityKind, McpApprovalPolicy, McpAuditLogEntry,
-    McpCapabilityScope, McpDetectedNativeEntry, McpInstancePolicy, McpOAuthConfig, McpParsedDraft,
-    McpPromptInfo, McpReferenceWarning, McpResourceInfo, McpServerView, McpSourceKind,
-    McpSurfacePolicy, McpToolInfo, McpTransportKind, SkillDetectedNativeEntry, SkillFileEntry,
-    SkillReferenceWarning, SkillRevisionView, SkillScriptInfo, SkillSourceKind,
-    SkillValidationIssue, SkillView,
+    McpCapabilityScope, McpDetectedNativeEntry, McpDiscoveryConfig, McpInstancePolicy,
+    McpOAuthConfig, McpParsedDraft, McpPromptInfo, McpReferenceWarning, McpResourceInfo,
+    McpServerView, McpSourceKind, McpSurfacePolicy, McpToolInfo, McpTransportKind,
+    SkillDetectedNativeEntry, SkillFileEntry, SkillReferenceWarning, SkillRevisionView,
+    SkillScriptInfo, SkillSourceKind, SkillValidationIssue, SkillView,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
@@ -182,6 +182,13 @@ pub struct McpSetToolPolicyParams {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub approval: Option<McpApprovalPolicy>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct McpDiscoveryConfigSetParams {
+    pub config: McpDiscoveryConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]

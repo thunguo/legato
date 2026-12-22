@@ -1,3 +1,4 @@
+import { tr } from "./i18n/index.ts";
 import {radii} from "./design";
 import { Card, Button as ActionButton } from "nsh-longbridge";
 import { actionLayout, markdownOptions, markdownStyles } from "./design";
@@ -49,7 +50,7 @@ export function FlowCards(p:Props&{after:number}){
        <ActionButton variant="ghost" size="sm" onPress={open}
       style={[actionLayout.row, {...row,gap:8}]}>
          <Icon name="git_branch" color={t().primary}/><Text style={{...text(14,600),flex:1,numberOfLines:1}}>{f().title}</Text>
-         <Text style={muted(12)}>{f().planning?"正在拟图":f().error?"待调整":r()?phases[r()!.state]:"已保存"}</Text>
+         <Text style={muted(12)}>{f().planning?tr("正在拟图","Planning"):f().error?tr("待调整","Needs changes"):r()?tr(phases[r()!.state],r()!.state):tr("已保存","Saved")}</Text>
          <Icon name="chevron_right" size={13}/>
        </ActionButton>
        <View style={{...row,gap:5,flexWrap:"wrap"}}>
@@ -67,9 +68,9 @@ export function FlowCards(p:Props&{after:number}){
        <If when={f().error}><FailureDetail error={f().error||""}/></If>
        <If when={latest()?.output&&r()?.state==="done"}><Body value={latest()?.output||""} lines={5}/></If>
        <View style={{...row,gap:6}}>
-         <Text style={{...muted(11),flex:1}}>{r()?"第 "+r()?.version+" 版 · 第 "+r()?.id+" 次运行":f().planning?"正在拟图":"回执 · 可以说要调整哪里"}</Text>
-         <If when={latest()?.output}><Pin c={c} label="引用结果" source={{kind:"node",session:c.sid(),id:f().id,run:r()?.id,node:Object.keys(r()?.steps||{}).find(k=>r()?.steps[k]===latest())}}/></If>
-         <Tool compact label="查看画布" on action={open}/>
+         <Text style={{...muted(11),flex:1}}>{r()?tr(`第 ${r()?.version} 版 · 第 ${r()?.id} 次运行`, `Version ${r()?.version} · Run ${r()?.id}`):f().planning?tr("正在拟图","Planning"):tr("回执 · 可以说要调整哪里","Describe any changes you want.")}</Text>
+         <If when={latest()?.output}><Pin c={c} label={tr("引用结果", "Reference result")} source={{kind:"node",session:c.sid(),id:f().id,run:r()?.id,node:Object.keys(r()?.steps||{}).find(k=>r()?.steps[k]===latest())}}/></If>
+         <Tool compact label={tr("查看画布", "Open Canvas")} on action={open}/>
        </View>
      </Card>
    </View>;
@@ -81,7 +82,7 @@ export function Human(p:Props&{q:Decision}){
  const respond=(action:string,pass?:boolean)=>c.workflow(action,{flow:p.q.flow,run:p.q.run,session:p.q.session,rev:p.q.rev,node:p.q.node,pass,text:note(),harness:c.target()},()=>{note.set("");c.humanDrafts.delete(key);c.inboxResult.set(p.q.step.title+" · "+(action==="consult"?"已发送追问":pass?"已通过":"已拒绝"))});
  return <Card style={{gap:12,padding:16}} testID={"human-"+p.q.node}>
    <View style={{...row,gap:7}}><Icon name="inbox" color={t().primary}/><Text style={{...text(14,600),flex:1}}>{p.q.title} · {p.q.step.title}</Text>
-     <Tool compact label="查看画布" action={()=>{c.switchTo(p.q.session);c.openFlow(p.q.flow,p.q.run,p.q.version)}}/>
+     <Tool compact label={tr("查看画布", "Open Canvas")} action={()=>{c.switchTo(p.q.session);c.openFlow(p.q.flow,p.q.run,p.q.version)}}/>
    </View>
    <Body value={p.q.step.question||""}/>
    <Body value={p.q.step.input||""} lines={expanded()?undefined:5}/>
@@ -217,7 +218,7 @@ function Evidence(p:Props&{st:Step}){
      <If when={p.st.project}><Text style={muted(11)}>{p.st.project}</Text></If>
      <If when={p.st.checkpointError}><Text style={text(12,500,t().warning)}>检查点未保存 · {p.st.checkpointError}</Text></If>
      <If when={p.st.input}><Tool compact label={full()?"收起输入":"查看输入"} action={()=>full.set(!full())}/></If>
-     <If when={p.st.output}><Pin c={c} label="引用结果" source={{kind:"node",session:c.sid(),id:w.fid(),run:w.run()?.id,node:w.selection()}}/></If>
+     <If when={p.st.output}><Pin c={c} label={tr("引用结果", "Reference result")} source={{kind:"node",session:c.sid(),id:w.fid(),run:w.run()?.id,node:w.selection()}}/></If>
      <If when={p.st.state==="failed"||p.st.pass===false}><Button label="重试这一步" action={()=>c.workflow("retry")}/></If>
      <If when={!live(w.run())}><Button label="从这里新开运行" action={()=>c.workflow("restart")}/></If>
      <If when={p.st.state==="human"||["choice","waiting"].includes(p.st.phase||"")}><Button id="flow-inbox" label="去收件箱" action={()=>c.openInbox({key:p.st.phase==="choice"&&p.st.group?"team-"+p.st.group.anchor:"workflow-"+w.fid()+"-"+w.run()?.id})}/></If>

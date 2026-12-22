@@ -106,7 +106,9 @@ impl RunService {
     }
 
     pub async fn steer(&self, params: RunSteerParams) -> Result<RunSteerResult, RpcError> {
-        self.run_engine.steer_run(&params.run_id, &params.text).await
+        self.run_engine
+            .steer_run(&params.run_id, &params.text)
+            .await
     }
 
     pub async fn discussion_get(&self, room_id: &str) -> Result<DiscussionDetailResult, RpcError> {
@@ -283,6 +285,23 @@ impl RunService {
             .await
     }
 
+    // A candidate must belong to the requested run. Otherwise its stored policy
+    // scope could differ from the workspace where its bytes will be applied.
+    fn checked_candidate(
+        store: &Store,
+        patch_id: &str,
+        run_id: &str,
+        thread_id: &str,
+    ) -> Result<legato_protocol::Patch, legato_db::DbError> {
+        let patch = store.get_patch(patch_id)?;
+        if patch.run_id != run_id || patch.thread_id != thread_id {
+            return Err(legato_db::DbError::Invalid(
+                "candidate patch does not belong to source run".into(),
+            ));
+        }
+        Ok(patch)
+    }
+
     pub async fn fuse(&self, params: RunFuseParams) -> Result<RunFuseResult, RpcError> {
         let run_id = params.source_run_id.clone();
         let (source_run, ws_root) = self
@@ -299,7 +318,9 @@ impl RunService {
         match params.strategy {
             FuseStrategy::AdoptCandidate => {
                 // Resolve exact target patch by `adopt_patch_id` OR `adopt_node_id` (NEVER default to patches[0]).
-                let patch_id = if let Some(pid) = params.adopt_patch_id.filter(|s| !s.trim().is_empty()) {
+                let patch_id = if let Some(pid) =
+                    params.adopt_patch_id.filter(|s| !s.trim().is_empty())
+                {
                     pid
                 } else if let Some(nid) = params.adopt_node_id.filter(|s| !s.trim().is_empty()) {
                     let rid_p = source_run.id.clone();
@@ -325,9 +346,16 @@ impl RunService {
                     ));
                 };
 
+                let rid = source_run.id.clone();
+                let tid = source_run.thread_id.clone();
+                let candidate = self
+                    .store
+                    .run_read(move |s| Self::checked_candidate(s, &patch_id, &rid, &tid))
+                    .await
+                    .map_err(RpcError::from)?;
                 let (patch, apply_mode) = if params.apply_immediately {
                     let store = self.store.clone();
-                    let pid = patch_id.clone();
+                    let pid = candidate.id.clone();
                     let ws_c = ws_root.clone();
                     let (applied, mode) = tokio::task::spawn_blocking(move || {
                         apply_patch_elastic(&store, &pid, &ws_c)
@@ -338,19 +366,17 @@ impl RunService {
                         .emit(PushEvent::PatchUpdated(applied.clone()));
                     (applied, Some(mode))
                 } else {
-                    let p = self
-                        .store
-                        .run_read(move |s| s.get_patch(&patch_id))
-                        .await
-                        .map_err(RpcError::from)?;
-                    (p, None)
+                    (candidate, None)
                 };
 
                 // Fast-forward ThreadLedger with winner, append clean adopted summary message, and GC all candidate worktrees.
                 if params.apply_immediately {
                     let files_list: Vec<String> =
                         patch.files_changed.iter().map(|f| f.path.clone()).collect();
-                    let decision = format!("Adopted candidate patch '{}' ({})", patch.title, patch.summary);
+                    let decision = format!(
+                        "Adopted candidate patch '{}' ({})",
+                        patch.title, patch.summary
+                    );
                     if let Some(ledger) = commit_compare_outcome_to_ledger(
                         &self.store,
                         &source_run.thread_id,
@@ -365,7 +391,8 @@ impl RunService {
                     }
                     let tid_m = source_run.thread_id.clone();
                     let rid_m = source_run.id.clone();
-                    let summary_msg = format!("已采纳方案 **{}**（{}）。", patch.title, patch.summary);
+                    let summary_msg =
+                        format!("已采纳方案 **{}**（{}）。", patch.title, patch.summary);
                     if let Ok(msg) = self
                         .store
                         .run_write(move |s| {
@@ -409,7 +436,12 @@ impl RunService {
                     let mut combined_diff = String::new();
                     let mut summaries = Vec::new();
                     for pick in &picks {
-                        let candidate = store.get_patch(&pick.patch_id).map_err(RpcError::from)?;
+                        let candidate = Self::checked_candidate(
+                            &store,
+                            &pick.patch_id,
+                            &source_run_id,
+                            &source_thread_id,
+                        )?;
                         let bytes = store
                             .get_blob(&candidate.diff_blob_hash)
                             .map_err(RpcError::from)?;
@@ -466,7 +498,16 @@ impl RunService {
                     let ws_c = ws_root.clone();
                     let slot_id = format!("mix_verify_{}", fused.id);
                     let diff_bytes = combined_diff.into_bytes();
+                    let store = self.store.clone();
+                    let patch = fused.clone();
                     let log = tokio::task::spawn_blocking(move || {
+                        crate::execution::isolation::patch_apply::enforce_diff_policy(
+                            &store,
+                            &patch.thread_id,
+                            &patch.run_id,
+                            &ws_c,
+                            &diff_bytes,
+                        )?;
                         verify_diff_in_staging_worktree(
                             &home,
                             &ws_c,
@@ -491,8 +532,11 @@ impl RunService {
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
                     self.publisher
                         .emit(PushEvent::PatchUpdated(applied.clone()));
-                    let files_list: Vec<String> =
-                        applied.files_changed.iter().map(|f| f.path.clone()).collect();
+                    let files_list: Vec<String> = applied
+                        .files_changed
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect();
                     if let Some(ledger) = commit_compare_outcome_to_ledger(
                         &self.store,
                         &source_run.thread_id,
@@ -533,7 +577,12 @@ impl RunService {
                 let (fused, combined_diff) = tokio::task::spawn_blocking(move || {
                     let mut combined_diff = String::new();
                     for pick in &picks {
-                        let candidate = store.get_patch(&pick.patch_id).map_err(RpcError::from)?;
+                        let candidate = Self::checked_candidate(
+                            &store,
+                            &pick.patch_id,
+                            &source_run_id,
+                            &source_thread_id,
+                        )?;
                         let bytes = store
                             .get_blob(&candidate.diff_blob_hash)
                             .map_err(RpcError::from)?;
@@ -603,7 +652,16 @@ impl RunService {
                     let ws_c = ws_root.clone();
                     let slot_id = format!("hunk_verify_{}", fused.id);
                     let diff_bytes = combined_diff.into_bytes();
+                    let store = self.store.clone();
+                    let patch = fused.clone();
                     let log = tokio::task::spawn_blocking(move || {
+                        crate::execution::isolation::patch_apply::enforce_diff_policy(
+                            &store,
+                            &patch.thread_id,
+                            &patch.run_id,
+                            &ws_c,
+                            &diff_bytes,
+                        )?;
                         verify_diff_in_staging_worktree(
                             &home,
                             &ws_c,
@@ -628,8 +686,11 @@ impl RunService {
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
                     self.publisher
                         .emit(PushEvent::PatchUpdated(applied.clone()));
-                    let files_list: Vec<String> =
-                        applied.files_changed.iter().map(|f| f.path.clone()).collect();
+                    let files_list: Vec<String> = applied
+                        .files_changed
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect();
                     if let Some(ledger) = commit_compare_outcome_to_ledger(
                         &self.store,
                         &source_run.thread_id,
@@ -702,7 +763,12 @@ impl RunService {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|r| format!("Discarded compare candidates for '{}': {r}", source_run.prompt.chars().take(80).collect::<String>()))
+            .map(|r| {
+                format!(
+                    "Discarded compare candidates for '{}': {r}",
+                    source_run.prompt.chars().take(80).collect::<String>()
+                )
+            })
             .unwrap_or_else(|| {
                 format!(
                     "Discarded all parallel compare candidates for '{}' — try a cleaner approach.",
@@ -728,11 +794,7 @@ impl RunService {
         })
     }
 
-    async fn cleanup_compare_leases(
-        &self,
-        run_id: &str,
-        adopted_node_id: Option<&str>,
-    ) -> usize {
+    async fn cleanup_compare_leases(&self, run_id: &str, adopted_node_id: Option<&str>) -> usize {
         let rid = run_id.to_owned();
         let leases = self
             .store
@@ -749,13 +811,12 @@ impl RunService {
             ) {
                 continue;
             }
-            let next_status = if adopted_node_id.is_some()
-                && lease.node_id.as_deref() == adopted_node_id
-            {
-                WorktreeLeaseStatus::Adopted
-            } else {
-                WorktreeLeaseStatus::Discarded
-            };
+            let next_status =
+                if adopted_node_id.is_some() && lease.node_id.as_deref() == adopted_node_id {
+                    WorktreeLeaseStatus::Adopted
+                } else {
+                    WorktreeLeaseStatus::Discarded
+                };
             let lid = lease.id.clone();
             let expected_epoch = lease.lease_epoch;
             let cas = self
@@ -789,7 +850,8 @@ impl RunService {
                 })
                 .await;
             }
-            self.publisher.emit(PushEvent::WorktreeLeaseUpdated(updated));
+            self.publisher
+                .emit(PushEvent::WorktreeLeaseUpdated(updated));
             cleaned += 1;
         }
         cleaned
@@ -823,10 +885,7 @@ impl RunService {
                     .and_then(|t| s.get_workspace(&t.workspace_id).ok())
                     .map(|w| PathBuf::from(w.root_path));
                 let memories = s.list_orchestration_preferences().unwrap_or_default();
-                let habits: Vec<String> = memories
-                    .into_iter()
-                    .map(|m| m.content_md)
-                    .collect();
+                let habits: Vec<String> = memories.into_iter().map(|m| m.content_md).collect();
                 Ok((ws_root, habits))
             })
             .await
@@ -850,45 +909,82 @@ impl RunService {
         self.run_engine.resume_workflow_from_node(params).await
     }
 
+    fn workflow_root(&self, workspace_id: Option<&str>) -> Result<Option<PathBuf>, RpcError> {
+        workspace_id
+            .map(|id| {
+                self.store
+                    .get_workspace(id)
+                    .map(|ws| PathBuf::from(ws.root_path))
+            })
+            .transpose()
+            .map_err(RpcError::from)
+    }
+
     pub fn workflow_validate(&self, params: WorkflowValidateParams) -> WorkflowValidateResult {
-        match WorkflowDef::from_yaml(&params.yaml_source) {
-            Ok(def) => {
-                let validation = def.validate();
-                WorkflowValidateResult {
-                    parsed: Some(def),
-                    validation,
-                }
+        let invalid = |err: RpcError| WorkflowValidation {
+            valid: false,
+            topological_order: Vec::new(),
+            issues: vec![WorkflowIssue::error(err.code, None, err.detail)],
+        };
+        let def = match WorkflowDef::from_yaml(&params.yaml_source) {
+            Ok(def) => def,
+            Err(err) => {
+                return WorkflowValidateResult {
+                    parsed: None,
+                    validation: invalid(err),
+                };
             }
-            Err(err) => WorkflowValidateResult {
-                parsed: None,
-                validation: WorkflowValidation {
-                    valid: false,
-                    topological_order: Vec::new(),
-                    issues: vec![WorkflowIssue {
-                        code: err.code,
-                        node_id: None,
-                        detail: err.detail,
-                    }],
-                },
-            },
+        };
+        let workspace_id = params.workspace_id.as_deref();
+        let validation = match self.workflow_root(workspace_id) {
+            Ok(root) => crate::infra::validate_workflow_with_policy(
+                &def,
+                &crate::infra::PolicyEvaluator::new(self.store.clone()),
+                workspace_id,
+                root.as_deref(),
+            ),
+            Err(err) => invalid(err),
+        };
+        WorkflowValidateResult {
+            parsed: Some(def),
+            validation,
         }
+    }
+
+    fn validate_workflow_for_save(
+        &self,
+        yaml: &str,
+        workspace_id: Option<&str>,
+        root: Option<&std::path::Path>,
+    ) -> Result<WorkflowDef, RpcError> {
+        let def = WorkflowDef::from_yaml(yaml)?;
+        let validation = crate::infra::validate_workflow_with_policy(
+            &def,
+            &crate::infra::PolicyEvaluator::new(self.store.clone()),
+            workspace_id,
+            root,
+        );
+        if !validation.valid {
+            let detail = validation
+                .issues
+                .iter()
+                .filter(|i| i.severity == legato_protocol::WorkflowIssueSeverity::Error)
+                .map(|i| i.detail.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(RpcError::new(ErrorCode::WorkflowInvalid, detail));
+        }
+        Ok(def)
     }
 
     pub async fn workflow_save(
         &self,
         params: WorkflowSaveParams,
     ) -> Result<WorkflowRecord, RpcError> {
-        let def = WorkflowDef::from_yaml(&params.yaml_source)?;
-        let validation = def.validate();
-        if !validation.valid {
-            let detail = validation
-                .issues
-                .iter()
-                .map(|i| i.detail.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(RpcError::new(ErrorCode::WorkflowInvalid, detail));
-        }
+        let workspace_id = params.workspace_id.as_deref();
+        let root = self.workflow_root(workspace_id)?;
+        let def =
+            self.validate_workflow_for_save(&params.yaml_source, workspace_id, root.as_deref())?;
         if let Some(cron) = &params.schedule_cron
             && !cron.trim().is_empty()
         {
@@ -953,6 +1049,7 @@ impl RunService {
             .await
             .map_err(RpcError::from)?;
         let root = PathBuf::from(ws.root_path);
+        self.validate_workflow_for_save(&params.yaml_source, Some(&ws.id), Some(&root))?;
         let slug = params.slug;
         let yaml = params.yaml_source;
         let (rel_path, workflow) =
@@ -995,8 +1092,12 @@ impl RunService {
         let mut finish_items: Vec<FinishItem> = Vec::new();
 
         for node in &nodes {
-            let lease = leases.iter().find(|l| l.node_id.as_deref() == Some(node.id.as_str()));
-            let patch = patches.iter().find(|p| p.node_id.as_deref() == Some(node.id.as_str()));
+            let lease = leases
+                .iter()
+                .find(|l| l.node_id.as_deref() == Some(node.id.as_str()));
+            let patch = patches
+                .iter()
+                .find(|p| p.node_id.as_deref() == Some(node.id.as_str()));
             let v_status = lease
                 .map(|l| l.verify_status)
                 .or_else(|| patch.map(|p| p.verification_status))
@@ -1048,7 +1149,10 @@ impl RunService {
                     strengths.push("Automated verification passed cleanly".to_owned());
                 }
                 VerificationStatus::Failed => {
-                    risks.push("Automated verification failed — inspect verify log before adopting".to_owned());
+                    risks.push(
+                        "Automated verification failed — inspect verify log before adopting"
+                            .to_owned(),
+                    );
                 }
                 _ => {
                     risks.push("Automated verification has not passed yet".to_owned());
@@ -1063,7 +1167,10 @@ impl RunService {
             fallback_candidates.push(CompareJudgeCandidate {
                 node_id: node.id.clone(),
                 label: node.label.clone(),
-                agent_id: node.agent_id.clone().unwrap_or_else(|| "unknown".to_owned()),
+                agent_id: node
+                    .agent_id
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_owned()),
                 confidence_score: clamped,
                 verdict: match v_status {
                     VerificationStatus::Passed => "recommended".to_owned(),
@@ -1081,7 +1188,9 @@ impl RunService {
         {
             finish_items.push(FinishItem {
                 id: "cmp_verify".to_owned(),
-                label: "Run verification on your preferred candidate before applying to main workspace".to_owned(),
+                label:
+                    "Run verification on your preferred candidate before applying to main workspace"
+                        .to_owned(),
                 file_path: None,
                 severity: "warn".to_owned(),
                 done: false,
@@ -1305,14 +1414,18 @@ impl RunService {
             .until
             .as_deref()
             .is_some_and(|u| u.eq_ignore_ascii_case("blocked"));
-        let timeout = std::time::Duration::from_millis(params.timeout_ms.unwrap_or(120_000).min(600_000));
+        let timeout =
+            std::time::Duration::from_millis(params.timeout_ms.unwrap_or(120_000).min(600_000));
         let mut rx = self.publisher.subscribe_durable();
 
         let check_now = || {
             let rid = params.run_id.clone();
             let st = self.store.clone();
             async move {
-                let run = st.run_read(move |s| s.get_run(&rid)).await.map_err(RpcError::from)?;
+                let run = st
+                    .run_read(move |s| s.get_run(&rid))
+                    .await
+                    .map_err(RpcError::from)?;
                 let terminal = matches!(
                     run.status,
                     legato_protocol::RunStatus::Succeeded
@@ -1446,7 +1559,12 @@ impl RunService {
         let thread = self
             .store
             .run_write(move |s| {
-                s.create_thread(&ws_id, None, &title, legato_protocol::WorkspaceMode::Engineering)
+                s.create_thread(
+                    &ws_id,
+                    None,
+                    &title,
+                    legato_protocol::WorkspaceMode::Engineering,
+                )
             })
             .await
             .map_err(RpcError::from)?;

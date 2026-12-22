@@ -118,11 +118,7 @@ impl RunEngine {
 
         let orig_cwd = ctx.cwd.clone();
         // Prepare isolation workspace (WorktreeCoW or DirectSnapshot) + pre-run atomic snapshot.
-        let (exec_cwd, worktree_lease, pre_snapshot): (
-            PathBuf,
-            Option<WorktreeLease>,
-            Option<SnapshotManifest>,
-        ) = self
+        let (exec_cwd, worktree_lease, pre_snapshot, seed_result) = self
             .prepare_execution_workspace(&run, &orig_cwd, ctx.seed_diff_bytes.as_deref())
             .await;
         let exec_ctx = super::RunExecutionContext {
@@ -130,35 +126,39 @@ impl RunEngine {
             ..ctx
         };
 
-        let outcome: Result<String, RpcError> = match run.shape {
-            RunShape::Single => {
-                if let Some(node) = nodes.first() {
-                    self.execute_agent_node(
-                        &run,
-                        node,
-                        &exec_ctx,
-                        pre_snapshot.as_ref(),
-                        "Primary Answer",
-                    )
-                    .await
-                } else {
-                    Err(RpcError::new(
-                        ErrorCode::InternalError,
-                        "single run missing node",
-                    ))
+        let outcome: Result<String, RpcError> = if let Err(error) = seed_result {
+            Err(error)
+        } else {
+            match run.shape {
+                RunShape::Single => {
+                    if let Some(node) = nodes.first() {
+                        self.execute_agent_node(
+                            &run,
+                            node,
+                            &exec_ctx,
+                            pre_snapshot.as_ref(),
+                            "Primary Answer",
+                        )
+                        .await
+                    } else {
+                        Err(RpcError::new(
+                            ErrorCode::InternalError,
+                            "single run missing node",
+                        ))
+                    }
                 }
-            }
-            RunShape::Compare => {
-                self.execute_parallel_nodes(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
-                    .await
-            }
-            RunShape::Discuss => {
-                self.execute_discussion_room(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
-                    .await
-            }
-            RunShape::Dag => {
-                self.execute_dag_nodes(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
-                    .await
+                RunShape::Compare => {
+                    self.execute_parallel_nodes(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                        .await
+                }
+                RunShape::Discuss => {
+                    self.execute_discussion_room(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                        .await
+                }
+                RunShape::Dag => {
+                    self.execute_dag_nodes(&run, &nodes, &exec_ctx, pre_snapshot.as_ref())
+                        .await
+                }
             }
         };
 
@@ -481,9 +481,14 @@ impl RunEngine {
         run: &Run,
         cwd: &Path,
         seed_diff_bytes: Option<&[u8]>,
-    ) -> (PathBuf, Option<WorktreeLease>, Option<SnapshotManifest>) {
+    ) -> (
+        PathBuf,
+        Option<WorktreeLease>,
+        Option<SnapshotManifest>,
+        Result<(), RpcError>,
+    ) {
         if !cwd.is_dir() || run.isolation_mode == IsolationMode::ReadOnly {
-            return (cwd.to_path_buf(), None, None);
+            return (cwd.to_path_buf(), None, None, Ok(()));
         }
 
         let store = self.store.clone();
@@ -524,15 +529,26 @@ impl RunEngine {
                 };
             // Carry forward interrupted `WorktreeCow` edits onto the fresh continuation worktree
             // AFTER `pre_run` snapshot so the resulting continuation patch captures the combined diff.
-            if let Some(seed_bytes) = seed_owned
-                && !seed_bytes.is_empty()
-            {
-                let _ = apply_raw_diff_elastic("handoff_seed", &seed_bytes, &exec_dir);
-            }
-            (exec_dir, lease, manifest)
+            let seed_result =
+                seed_owned
+                    .filter(|bytes| !bytes.is_empty())
+                    .map_or(Ok(()), |bytes| {
+                        crate::execution::isolation::patch_apply::enforce_diff_policy(
+                            &store, &thread_id, &run_id, &exec_dir, &bytes,
+                        )?;
+                        apply_raw_diff_elastic("handoff_seed", &bytes, &exec_dir).map(|_| ())
+                    });
+            (exec_dir, lease, manifest, seed_result)
         })
         .await
-        .unwrap_or_else(|_| (cwd.to_path_buf(), None, None))
+        .unwrap_or_else(|err| {
+            (
+                cwd.to_path_buf(),
+                None,
+                None,
+                Err(RpcError::new(ErrorCode::InternalError, err.to_string())),
+            )
+        })
     }
 
     async fn execute_parallel_nodes(

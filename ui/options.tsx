@@ -8,7 +8,7 @@ import {
   Select,
   Switch,
 } from "nsh-longbridge";
-import { View, Text, signal } from "nsh";
+import { View, Text, signal, computed, effect, cleanup } from "nsh";
 import { type Client, nameOf } from "./client";
 import type {
   HarnessPermissionSchema,
@@ -16,9 +16,17 @@ import type {
   NativePermissionPreset,
   NativePermissionSelection,
   PermissionRiskTier,
+  PolicyRule,
+  PolicyTarget,
 } from "./generated/protocol.ts";
 import { locale, tr } from "./i18n/index.ts";
-import { v2CachedAutoRouting } from "./v2Bridge";
+import {
+  onV2Push,
+  v2CachedAutoRouting,
+  v2PolicyListSessionGrants,
+  v2PolicyRevoke,
+  v2ThreadUuidForSession,
+} from "./v2Bridge";
 import { AgentMark } from "./agentMark";
 import { fadeOut, Icon, Button, text, muted, theme as t, row } from "./common";
 
@@ -164,6 +172,73 @@ export function Permission(props: Props) {
   const advancedOpen = signal(false);
   const activeMemberIdx = signal(0);
   const savedNotice = signal("");
+  const grantState = signal<{ thread: string; rules: PolicyRule[]; error: string } | null>(null);
+  const currentThread = () => v2ThreadUuidForSession(c.sid());
+  const currentGrants = computed(() => {
+    const state = grantState();
+    return state?.thread === currentThread() ? state : null;
+  });
+  const sessionGrants = computed(() => currentGrants()?.rules ?? []);
+  const revokingId = signal("");
+  let grantsRequest = 0;
+
+  async function refreshSessionGrants() {
+    const request = ++grantsRequest;
+    const thread = currentThread();
+    if (!thread) {
+      grantState.set(null);
+      return;
+    }
+    const current = () => grantsRequest === request && currentThread() === thread;
+    try {
+      const rules = await v2PolicyListSessionGrants({ thread_id: thread });
+      if (current()) grantState.set({ thread, rules, error: "" });
+    } catch {
+      if (current()) grantState.set({ thread, rules: sessionGrants(), error: tr(
+        "未能刷新临时授权，请重新打开权限面板。", "Couldn’t refresh grants. Reopen permissions to retry.",
+      ) });
+    }
+  }
+
+  effect(() => {
+    void c.sid();
+    queueMicrotask(() => void refreshSessionGrants());
+  });
+
+  cleanup(
+    onV2Push((kind) => {
+      if (kind === "structural") void refreshSessionGrants();
+    }),
+  );
+
+  function grantTargetText(tgt: PolicyTarget): string {
+    if (tgt.kind === "command_exec") return [tgt.harness_id, tgt.cwd_glob].filter(Boolean).join(" · ");
+    if (tgt.kind === "mcp_tool") return `MCP · ${tgt.server_id}`;
+    return tgt.path_glob;
+  }
+
+  function grantTitle(grant: PolicyRule): string {
+    const target = grant.target;
+    if (target.kind === "command_exec" && target.harness_id) return target.command_pattern.replace(/\*$/, "");
+    if (target.kind === "mcp_tool") return target.tool_pattern;
+    return grant.name;
+  }
+
+  async function revokeGrant(ruleId: string) {
+    const thread = currentThread();
+    if (!thread || revokingId() || !sessionGrants().some((r) => r.id === ruleId)) return;
+    revokingId.set(ruleId);
+    try {
+      await v2PolicyRevoke({ rule_id: ruleId });
+      if (currentThread() === thread) await refreshSessionGrants();
+    } catch {
+      if (currentThread() === thread) grantState.set({ thread, rules: sessionGrants(), error: tr(
+        "未能撤回临时授权，请重试。", "Couldn’t revoke this grant. Try again.",
+      ) });
+    } finally {
+      revokingId.set("");
+    }
+  }
 
   function close() {
     fadeOut();
@@ -341,6 +416,7 @@ export function Permission(props: Props) {
           pendingConfirm.set(null);
           savedNotice.set("");
           open.set(true);
+          void refreshSessionGrants();
         } else {
           close();
         }
@@ -396,6 +472,19 @@ export function Permission(props: Props) {
           >
             {triggerText()}
           </Text>
+          <If when={sessionGrants().length > 0}>
+            <View
+              testID="session-grants-count-badge"
+              style={{
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: radii.tag,
+                backgroundColor: t().primary + "1A",
+              }}
+            >
+              <Text style={text(10.5, 600, t().primary)}>+{sessionGrants().length}</Text>
+            </View>
+          </If>
           <If when={props.compact}>
             <Icon
               name="chevron_down"
@@ -1076,6 +1165,71 @@ export function Permission(props: Props) {
                     )
                   }
                 />
+              </View>
+            </If>
+
+            {/* Phase 3: Active Session Temporary Grants (AllowSimilar) — inspect & 1-click revoke */}
+            <If when={currentGrants()?.error}>
+              <Text style={text(12, 500, t().danger)}>{currentGrants()?.error}</Text>
+            </If>
+            <If when={sessionGrants().length > 0}>
+              <View
+                testID="session-grants-section"
+                style={{
+                  width: "100%",
+                  gap: 6,
+                  paddingTop: 8,
+                  paddingHorizontal: 4,
+                  borderTopWidth: 1,
+                  borderTopColor: t().line,
+                }}
+              >
+                <View style={{ ...row, justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={text(11.5, 600, t().ink)}>
+                    {tr(
+                      `本会话临时授权 (${sessionGrants().length})`,
+                      `Session Grants (${sessionGrants().length})`,
+                    )}
+                  </Text>
+                  <Text style={muted(10.5)}>
+                    {tr("仅本会话生效", "Current thread only")}
+                  </Text>
+                </View>
+                <View style={{ gap: 4 }}>
+                  <Each of={sessionGrants()} key={(g) => g.id}>
+                    {(grant) => (
+                      <View
+                        testID={"session-grant-row-" + grant().id}
+                        style={{
+                          ...row,
+                          gap: 8,
+                          paddingHorizontal: 8,
+                          paddingVertical: 5,
+                          borderRadius: radii.inner,
+                          backgroundColor: t().fill,
+                          alignItems: "center",
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                          <Text style={text(11.5, 520, t().ink)}>{grantTitle(grant())}</Text>
+                          <Text style={{ ...muted(10.5), fontFamily: "Menlo" }}>
+                            {grantTargetText(grant().target)}
+                          </Text>
+                        </View>
+                        <ActionButton
+                          variant="ghost"
+                          size="xs"
+                          testID={"session-grant-revoke-" + grant().id}
+                          loading={revokingId() === grant().id}
+                          onPress={() => void revokeGrant(grant().id)}
+                          style={{ height: 22, paddingHorizontal: 6 }}
+                        >
+                          <Text style={text(11, 560, t().danger)}>{tr("撤回", "Revoke")}</Text>
+                        </ActionButton>
+                      </View>
+                    )}
+                  </Each>
+                </View>
               </View>
             </If>
 

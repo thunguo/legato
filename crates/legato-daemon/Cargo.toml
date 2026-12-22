@@ -31,10 +31,12 @@ legato-protocol.workspace = true
 portable-pty.workspace = true
 process-wrap.workspace = true
 rand.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shell-words = "1"
 socket2.workspace = true
 sysinfo.workspace = true
 tempfile.workspace = true

@@ -3,6 +3,7 @@ mod capabilities;
 mod memory;
 mod orchestration;
 mod patch_git;
+mod policy;
 mod run;
 mod system;
 mod thread;
@@ -56,6 +57,7 @@ async fn dispatch_inner(
         | "setup_pty"
         | "orchestration" => orchestration::handle(state, method, params).await,
         "mcp" | "skill" | "capability" => capabilities::handle(state, method, params).await,
+        "policy" => policy::handle(state, method, params).await,
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("unknown RPC method '{method}'"),

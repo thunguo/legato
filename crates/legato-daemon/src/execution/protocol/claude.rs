@@ -21,7 +21,7 @@ use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
 use super::watchdog::OrphanWatchdog;
 use super::{
     BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
-    request_attention_decision, wait_for_cancel,
+    wait_for_cancel,
 };
 
 /// Bidirectional Claude Code `stream-json` host protocol bridge.
@@ -84,7 +84,12 @@ pub async fn run(
                         cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
                     }
                     "dontAsk" => {
-                        cmd.args(["--permission-mode", "dontAsk", "--permission-prompts", "none"]);
+                        cmd.args([
+                            "--permission-mode",
+                            "dontAsk",
+                            "--permission-prompts",
+                            "none",
+                        ]);
                     }
                     "bypassPermissions" => {
                         cmd.args([
@@ -95,12 +100,7 @@ pub async fn run(
                     }
                     other => {
                         let id = if other.is_empty() { "manual" } else { other };
-                        cmd.args([
-                            "--permission-mode",
-                            id,
-                            "--permission-prompt-tool",
-                            "stdio",
-                        ]);
+                        cmd.args(["--permission-mode", id, "--permission-prompt-tool", "stdio"]);
                     }
                 }
             }
@@ -306,7 +306,7 @@ pub async fn run(
                 }
             }
             Some("control_request") => {
-                handle_claude_control_request(&val, ctx, perm_mode, &mut stdin).await?;
+                handle_claude_control_request(&val, &req.cwd, ctx, perm_mode, &mut stdin).await?;
                 watchdog.mark_activity();
             }
             Some("stream_event") => {
@@ -337,7 +337,9 @@ pub async fn run(
                     );
                 } else if val.pointer("/event/type").and_then(Value::as_str)
                     == Some("content_block_start")
-                    && val.pointer("/event/content_block/type").and_then(Value::as_str)
+                    && val
+                        .pointer("/event/content_block/type")
+                        .and_then(Value::as_str)
                         == Some("tool_use")
                 {
                     let name = val
@@ -389,10 +391,8 @@ pub async fn run(
                                 }
                             }
                             Some("tool_use") => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool");
+                                let name =
+                                    block.get("name").and_then(Value::as_str).unwrap_or("tool");
                                 let input = block.get("input").unwrap_or(&Value::Null);
                                 let path = input
                                     .get("file_path")
@@ -542,6 +542,7 @@ pub async fn run(
 
 async fn handle_claude_control_request(
     val: &Value,
+    cwd: &Path,
     ctx: &BridgeAttentionContext,
     perm_mode: PermissionMode,
     stdin: &mut tokio::process::ChildStdin,
@@ -580,7 +581,6 @@ async fn handle_claude_control_request(
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let suggestions = req_obj.get("permission_suggestions").cloned();
     let tool_use_id = req_obj
         .get("tool_use_id")
         .and_then(Value::as_str)
@@ -588,10 +588,7 @@ async fn handle_claude_control_request(
 
     let is_plan_exit = tool_name.eq_ignore_ascii_case("ExitPlanMode")
         || tool_name.eq_ignore_ascii_case("exit_plan_mode");
-    let raw_cmd_hint = input
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let raw_cmd_hint = input.get("command").and_then(Value::as_str).unwrap_or("");
     let raw_path_hint = input
         .get("file_path")
         .or_else(|| input.get("path"))
@@ -615,42 +612,12 @@ async fn handle_claude_control_request(
     } else {
         ctx.permission_risk_tier
     };
-    if tool_name != "AskUserQuestion"
-        && crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
-            eff_tier,
-            ctx.smart_risk_assist,
-            &risk_eval,
-            is_plan_exit,
-        )
-    {
-        let resp = json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "request_id": request_id,
-                "response": {
-                    "behavior": "allow",
-                    "updatedInput": input
-                }
-            }
-        });
-        return write_jsonl(stdin, &resp).await;
-    }
-    if perm_mode == PermissionMode::ReadOnly && tool_name != "AskUserQuestion" {
-        let resp = json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "request_id": request_id,
-                "response": {
-                    "behavior": "deny",
-                    "message": "Read-only mode disallows mutating tools."
-                }
-            }
-        });
-        return write_jsonl(stdin, &resp).await;
-    }
-
+    let auto_allow = crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+        eff_tier,
+        ctx.smart_risk_assist,
+        &risk_eval,
+        is_plan_exit,
+    );
     let is_question = tool_name == "AskUserQuestion";
     let (kind, title, question, consequence, options, supports_inline) = if is_question {
         let (q_title, q_body, q_opts) = extract_claude_ask_question(&input);
@@ -729,7 +696,7 @@ async fn handle_claude_control_request(
     })
     .to_string();
 
-    let (decision, ack_tx) = request_attention_decision(
+    let (decision, ack_tx) = super::request_with_defaults(
         ctx,
         kind,
         title,
@@ -739,6 +706,11 @@ async fn handle_claude_control_request(
         options,
         supports_inline,
         Some(request_id.clone()),
+        Some(super::permission::Defaults {
+            root: cwd,
+            auto_allow,
+            read_only: perm_mode == PermissionMode::ReadOnly,
+        }),
     )
     .await?;
 
@@ -788,32 +760,6 @@ async fn handle_claude_control_request(
                 }
                 (
                     json!({ "behavior": "allow", "updatedInput": effective_input }),
-                    if has_note {
-                        NoteDeliveryMode::QueuedAsNextMessage
-                    } else {
-                        NoteDeliveryMode::None
-                    },
-                )
-            }
-            AttentionDecisionAction::AllowSimilar => {
-                let mut effective_input = input.clone();
-                if let Some(cmd_override) = decision
-                    .command_override
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && let Some(map) = effective_input.as_object_mut()
-                {
-                    map.insert("command".to_owned(), Value::String(cmd_override.to_owned()));
-                }
-                let mut body = json!({ "behavior": "allow", "updatedInput": effective_input });
-                if let Some(sug) = suggestions.filter(|v| v.is_array())
-                    && let Some(map) = body.as_object_mut()
-                {
-                    map.insert("updatedPermissions".to_owned(), sug);
-                }
-                (
-                    body,
                     if has_note {
                         NoteDeliveryMode::QueuedAsNextMessage
                     } else {

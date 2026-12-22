@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -227,7 +227,11 @@ impl RunEngine {
                     let saved_ws_perm = self
                         .store
                         .run_read(move |s| {
-                            s.get_workspace_harness_permission(&ws_id_perm, perm_ctx_kind, &aid_perm)
+                            s.get_workspace_harness_permission(
+                                &ws_id_perm,
+                                perm_ctx_kind,
+                                &aid_perm,
+                            )
                         })
                         .await
                         .ok()
@@ -358,16 +362,11 @@ impl RunEngine {
 
                     // Append progressive Skill disclosure summary (names + 1-line descriptions ONLY)
                     // plus any explicitly activated `$skill` / `@mcp:` directives onto system context.
-                    let effective_system_context = match (
-                        prepared.system_context,
-                        mcp_inj.skill_prompt_section.as_deref(),
-                    ) {
-                        (Some(base), Some(skill_sec)) if !base.trim().is_empty() => {
-                            Some(format!("{base}\n\n{skill_sec}"))
-                        }
-                        (_, Some(skill_sec)) => Some(skill_sec.to_owned()),
-                        (base, None) => base,
-                    };
+                    let effective_system_context =
+                        crate::execution::context_spine::with_run_capabilities(
+                            prepared.system_context,
+                            &mcp_inj,
+                        );
 
                     // Persist full auditable Context Receipt for this run/node so users can inspect
                     // exact injected markdown, counts, activated `$skill`, and `@mcp:` servers.
@@ -467,8 +466,11 @@ impl RunEngine {
                     if let Ok(ref out) = run_res
                         && let Some((ref modes, ref cur)) = out.discovered_acp_modes
                     {
-                        self.agents
-                            .record_discovered_acp_modes(&agent_id, modes.clone(), cur.clone());
+                        self.agents.record_discovered_acp_modes(
+                            &agent_id,
+                            modes.clone(),
+                            cur.clone(),
+                        );
                     }
                     if run.shape == RunShape::Single {
                         self.active_steers.lock().await.remove(&run.id);
@@ -616,7 +618,8 @@ impl RunEngine {
                                         None,
                                     )
                                 });
-                            let perm_ctx_kind = if run.isolation_mode == IsolationMode::WorktreeCow {
+                            let perm_ctx_kind = if run.isolation_mode == IsolationMode::WorktreeCow
+                            {
                                 PermissionContextKind::Worktree
                             } else {
                                 PermissionContextKind::Workspace
@@ -860,7 +863,7 @@ impl RunEngine {
         &self,
         run: &Run,
         node: &RunNode,
-        cwd: &Path,
+        ctx: &super::RunExecutionContext,
         repo_root: &Path,
     ) -> Result<CommandNodeOutcome, RpcError> {
         let cmd_str = node.input_text.as_deref().unwrap_or("").trim();
@@ -869,6 +872,106 @@ impl RunEngine {
                 ErrorCode::WorkflowInvalid,
                 "command node missing command",
             ));
+        }
+
+        let cwd = &ctx.cwd;
+        let evaluator = crate::infra::PolicyEvaluator::new(self.store.clone());
+        let scope = crate::infra::PolicyEvalContext {
+            workspace_id: Some(&ctx.workspace_id),
+            workspace_root: Some(repo_root),
+            thread_id: Some(&run.thread_id),
+            run_id: Some(&run.id),
+            ..Default::default()
+        };
+        let mut p_dec =
+            evaluator.evaluate_command_for_harness(cmd_str, Some(cwd), &scope, "workflow");
+        // Unmatched Ask defers to the workflow. Explicit Ask and risk hardlines
+        // require confirmation even if a rule changed after launch validation.
+        if p_dec.effect == legato_protocol::PolicyEffect::Ask && p_dec.origin.is_some() {
+            let (_, _, thread_title) = self.thread_context_meta(&run.thread_id);
+            let bridge = BridgeAttentionContext {
+                attention: self.attention.clone(),
+                workspace_id: ctx.workspace_id.clone(),
+                workspace_name: ctx.workspace_label.clone(),
+                thread_id: run.thread_id.clone(),
+                thread_title,
+                run_id: run.id.clone(),
+                node_id: node.id.clone(),
+                agent_id: "workflow".to_owned(),
+                slot_key: None,
+                slot_label: None,
+                original_input: run.prompt.clone(),
+                permission_mode: PermissionMode::Ask,
+                native_permission: None,
+                permission_risk_tier: PermissionMode::Ask.to_risk_tier(),
+                smart_risk_assist: false,
+                cancel_rx: ctx.cancel_rx.clone(),
+                steer_rx: None,
+                compacting: None,
+                custom_acp_spec: None,
+            };
+            let options = [("allow", "允许本次"), ("deny", "拒绝")]
+                .into_iter()
+                .map(|(action, label)| AttentionOption {
+                    id: action.to_owned(),
+                    label: label.to_owned(),
+                    action: Some(action.to_owned()),
+                    description: None,
+                    high_impact: action == "allow",
+                })
+                .collect();
+            let evidence = serde_json::json!({
+                "harness": "workflow", "method": "command", "command": cmd_str, "cwd": cwd
+            });
+            let (decision, ack) = crate::execution::protocol::request_attention_decision(
+                &bridge,
+                AttentionKind::Permission,
+                node.label.clone(),
+                cmd_str.to_owned(),
+                p_dec.reason.clone(),
+                evidence.to_string(),
+                options,
+                false,
+                Some(node.id.clone()),
+            )
+            .await?;
+            let _ = ack.send(Ok(legato_protocol::NoteDeliveryMode::None));
+            if decision.action != legato_protocol::AttentionDecisionAction::Allow
+                || decision
+                    .command_override
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                p_dec.effect = legato_protocol::PolicyEffect::Deny;
+                p_dec.reason = decision
+                    .note
+                    .unwrap_or_else(|| "Workflow command was not approved".to_owned());
+            } else {
+                p_dec =
+                    evaluator.evaluate_command_for_harness(cmd_str, Some(cwd), &scope, "workflow");
+            }
+        }
+        if p_dec.effect == legato_protocol::PolicyEffect::Deny {
+            let nid_deny = node.id.clone();
+            let reason_db = p_dec.reason.clone();
+            if let Ok(failed_node) = self
+                .store
+                .run_write(move |s| {
+                    s.update_run_node(
+                        &nid_deny,
+                        NodeStatus::Failed,
+                        Some(&reason_db),
+                        Some(126),
+                        None,
+                        None,
+                        Some("PERMISSION_DENIED"),
+                    )
+                })
+                .await
+            {
+                self.emit(PushEvent::RunNodeUpdated(failed_node));
+            }
+            return Err(RpcError::new(ErrorCode::Unauthorized, p_dec.reason));
         }
 
         let nid_cmd_run = node.id.clone();
@@ -891,11 +994,7 @@ impl RunEngine {
         }
 
         let cmd_owned = cmd_str.to_owned();
-        let run_dir = if cwd.is_dir() {
-            cwd.to_path_buf()
-        } else {
-            PathBuf::from(".")
-        };
+        let run_dir = cwd.clone();
         let env_pairs =
             crate::execution::isolation::shared_worktree_env_for_slot(repo_root, &node.id);
         let output = tokio::time::timeout(

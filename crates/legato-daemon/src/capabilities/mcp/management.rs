@@ -15,7 +15,7 @@ use legato_protocol::{
 use super::oauth::revoke_and_purge_oauth;
 use super::scanner::{read_native_mcp_spec_for_import, scan_native_mcp_servers};
 use super::store::{McpServerRuntimeSnapshot, parse_mcp_json_text};
-use super::{McpHub, parse_prompt_infos, parse_resource_infos, parse_tool_infos};
+use super::{McpHub, parse_prompt_infos, parse_resource_infos};
 
 impl McpHub {
     pub fn parse_json(&self, params: McpParseJsonParams) -> Result<McpParseJsonResult, RpcError> {
@@ -137,14 +137,18 @@ impl McpHub {
             )
             .await;
 
-        match connect_res {
-            Ok(client) => {
+        let probe = async {
+            let client = connect_res?;
+            let tools = self.refresh_tool_catalog(&rec, &client).await?;
+            Ok::<_, RpcError>((client, tools))
+        }
+        .await;
+        match probe {
+            Ok((client, tools)) => {
                 let init = client.initialize_info().await;
-                let raw_tools = client.list_tools().await.unwrap_or_default();
                 let raw_resources = client.list_resources().await.unwrap_or_default();
                 let raw_prompts = client.list_prompts().await.unwrap_or_default();
 
-                let tools = parse_tool_infos(&self.db, &rec, &raw_tools);
                 let resources = parse_resource_infos(&rec, &raw_resources);
                 let prompts = parse_prompt_infos(&rec, &raw_prompts);
 
@@ -182,6 +186,9 @@ impl McpHub {
                 })
             }
             Err(err) => {
+                if rec.instance_policy == McpInstancePolicy::PerRun {
+                    self.stop_server_instances(&rec.id).await;
+                }
                 let oauth_status = if err.code == ErrorCode::Unauthorized {
                     Some(McpOAuthStatus::Unauthorized)
                 } else {
@@ -253,12 +260,16 @@ impl McpHub {
             .or_insert_with(|| McpToolPolicy {
                 enabled: true,
                 approval: rec.default_tool_approval,
+                pinned: false,
             });
         if let Some(en) = params.enabled {
             entry.enabled = en;
         }
         if let Some(app) = params.approval {
             entry.approval = app;
+        }
+        if let Some(pin) = params.pinned {
+            entry.pinned = pin;
         }
         let saved = self.config_store.upsert_record_async(rec).await?;
         let view = self.view_for_record(&saved).await;

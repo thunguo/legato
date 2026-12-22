@@ -187,12 +187,11 @@ pub async fn run(
         .native_permission
         .as_ref()
         .or(ctx.native_permission.as_ref());
-    let launch_perm_fingerprint =
-        crate::infra::harness_permissions::acp_launch_perm_fingerprint(
-            &req.agent_id,
-            effective_native,
-            perm_mode,
-        );
+    let launch_perm_fingerprint = crate::infra::harness_permissions::acp_launch_perm_fingerprint(
+        &req.agent_id,
+        effective_native,
+        perm_mode,
+    );
     let warm_key = WarmAcpKey {
         thread_id: ctx.thread_id.clone(),
         agent_id: req.agent_id.clone(),
@@ -601,10 +600,7 @@ pub async fn run(
                     );
                 }
                 "tool_call_update" => {
-                    let status = update
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let status = update.get("status").and_then(Value::as_str).unwrap_or("");
                     let title = update
                         .get("title")
                         .or_else(|| update.get("toolCallId"))
@@ -668,10 +664,8 @@ pub async fn run(
                             .take(6)
                             .filter_map(|e| {
                                 let content = e.get("content").and_then(Value::as_str)?;
-                                let st = e
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("pending");
+                                let st =
+                                    e.get("status").and_then(Value::as_str).unwrap_or("pending");
                                 Some(format!("[{st}] {}", truncate_chars(content, 72)))
                             })
                             .collect();
@@ -732,7 +726,8 @@ pub async fn run(
 
     let (parsed_modes, parsed_cur_mode) =
         crate::execution::catalog::parse_acp_session_modes(&session_meta);
-    let discovered_acp_modes = (!parsed_modes.is_empty()).then_some((parsed_modes, parsed_cur_mode));
+    let discovered_acp_modes =
+        (!parsed_modes.is_empty()).then_some((parsed_modes, parsed_cur_mode));
 
     // If the turn completed cleanly and warm pooling is allowed, park the live ACP server
     // in `AcpWarmPool` so Turn 2 executes with zero process spawn latency!
@@ -935,7 +930,17 @@ async fn spawn_cold_acp(
     .await?;
 
     let lines = BufReader::new(stdout).lines();
-    Ok((child, stdin, lines, Some(stderr_task), None, 10, None, 0, false))
+    Ok((
+        child,
+        stdin,
+        lines,
+        Some(stderr_task),
+        None,
+        10,
+        None,
+        0,
+        false,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,13 +977,13 @@ async fn configure_session_and_prompt(
         } else if let Some(sel) = native_permission {
             match sel {
                 legato_protocol::NativePermissionSelection::FollowCliDefault => None,
-                legato_protocol::NativePermissionSelection::Mode { mode_id } => avail
-                    .iter()
-                    .find_map(|m| {
+                legato_protocol::NativePermissionSelection::Mode { mode_id } => {
+                    avail.iter().find_map(|m| {
                         m.get("id")
                             .and_then(Value::as_str)
                             .filter(|id| *id == mode_id.as_str())
-                    }),
+                    })
+                }
                 _ => None,
             }
         } else {
@@ -988,11 +993,9 @@ async fn configure_session_and_prompt(
                 PermissionMode::Ask | PermissionMode::Smart => &["default"],
             };
             desired_candidates.iter().find_map(|cand| {
-                avail.iter().find_map(|m| {
-                    m.get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| id == cand)
-                })
+                avail
+                    .iter()
+                    .find_map(|m| m.get("id").and_then(Value::as_str).filter(|id| id == cand))
             })
         };
         if let Some(target_mode) = target_mode
@@ -1085,7 +1088,7 @@ async fn handle_acp_server_request(
 
     match method {
         "session/request_permission" => {
-            handle_acp_permission(req_id, params, agent_id, ctx, perm_mode, stdin).await
+            handle_acp_permission(req_id, params, agent_id, cwd, ctx, perm_mode, stdin).await
         }
         "fs/read_text_file" => handle_acp_fs_read(req_id, params, cwd, stdin).await,
         "fs/write_text_file" => {
@@ -1204,17 +1207,15 @@ async fn handle_acp_fs_read(
             )
             .await
         }
-        Err(err) => {
-            send_rpc(
-                stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32603, "message": format!("failed reading {raw_path}: {err}") }
-                }),
-            )
-            .await
-        }
+        Err(err) => send_rpc(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32603, "message": format!("failed reading {raw_path}: {err}") }
+            }),
+        )
+        .await,
     }
 }
 
@@ -1262,7 +1263,7 @@ async fn handle_acp_fs_write(
         .await;
     };
 
-    if perm_mode == PermissionMode::Ask {
+    {
         let evidence = json!({
             "harness": agent_id,
             "protocol": "acp",
@@ -1271,7 +1272,7 @@ async fn handle_acp_fs_write(
             "bytes": content.len(),
         })
         .to_string();
-        let (decision, ack_tx) = request_attention_decision(
+        let (decision, ack_tx) = super::request_with_defaults(
             ctx,
             AttentionKind::Permission,
             format!("{agent_id} 写入文件 · {}", truncate_chars(raw_path, 60)),
@@ -1281,6 +1282,11 @@ async fn handle_acp_fs_write(
             default_permission_options(),
             false,
             Some(req_id.to_string()),
+            Some(super::permission::Defaults {
+                root: cwd,
+                auto_allow: perm_mode != PermissionMode::Ask,
+                read_only: perm_mode == PermissionMode::ReadOnly,
+            }),
         )
         .await?;
         if !matches!(
@@ -1328,19 +1334,21 @@ async fn handle_acp_fs_write(
                 None,
                 None,
             );
-            send_rpc(stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).await
-        }
-        Err(err) => {
             send_rpc(
                 stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32603, "message": format!("failed writing {raw_path}: {err}") }
-                }),
+                &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
             )
             .await
         }
+        Err(err) => send_rpc(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32603, "message": format!("failed writing {raw_path}: {err}") }
+            }),
+        )
+        .await,
     }
 }
 
@@ -1403,8 +1411,8 @@ async fn handle_acp_terminal_create(
         .and_then(|p| resolve_jailed_path(cwd, p))
         .unwrap_or_else(|| cwd.to_path_buf());
 
-    let mut effective_shell_override: Option<String> = None;
-    if perm_mode == PermissionMode::Ask {
+    let effective_shell_override;
+    {
         let evidence = json!({
             "harness": agent_id,
             "protocol": "acp",
@@ -1413,7 +1421,7 @@ async fn handle_acp_terminal_create(
             "cwd": term_cwd.display().to_string(),
         })
         .to_string();
-        let (decision, ack_tx) = request_attention_decision(
+        let (decision, ack_tx) = super::request_with_defaults(
             ctx,
             AttentionKind::Permission,
             format!("{agent_id} 执行命令 · {}", truncate_chars(&display_cmd, 60)),
@@ -1423,6 +1431,11 @@ async fn handle_acp_terminal_create(
             default_permission_options(),
             true,
             Some(req_id.to_string()),
+            Some(super::permission::Defaults {
+                root: cwd,
+                auto_allow: perm_mode != PermissionMode::Ask,
+                read_only: perm_mode == PermissionMode::ReadOnly,
+            }),
         )
         .await?;
         if !matches!(
@@ -1599,11 +1612,16 @@ async fn handle_acp_terminal_output(
     }
     let text = String::from_utf8_lossy(&slot.output.lock().await).into_owned();
     let code = *slot.exit_code.lock().await;
-    let mut result = json!({ "output": text, "truncated": text.len() >= MAX_HOST_TERMINAL_OUTPUT_BYTES });
+    let mut result =
+        json!({ "output": text, "truncated": text.len() >= MAX_HOST_TERMINAL_OUTPUT_BYTES });
     if let Some(c) = code {
         result["exitStatus"] = json!({ "exitCode": c });
     }
-    send_rpc(stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": result })).await
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+    )
+    .await
 }
 
 async fn handle_acp_terminal_wait(
@@ -1659,7 +1677,11 @@ async fn handle_acp_terminal_kill(
     if let Some(slot) = host_terminals.get_mut(tid) {
         graceful_terminate_tokio(&mut slot.child, Duration::from_millis(400)).await;
     }
-    send_rpc(stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).await
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+    )
+    .await
 }
 
 async fn handle_acp_terminal_release(
@@ -1675,7 +1697,11 @@ async fn handle_acp_terminal_release(
     if let Some(mut slot) = host_terminals.remove(tid) {
         slot.cleanup().await;
     }
-    send_rpc(stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).await
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+    )
+    .await
 }
 
 async fn handle_acp_elicitation(
@@ -1745,6 +1771,7 @@ async fn handle_acp_permission(
     req_id: Value,
     params: &Value,
     agent_id: &str,
+    cwd: &Path,
     ctx: &BridgeAttentionContext,
     perm_mode: PermissionMode,
     stdin: &mut ChildStdin,
@@ -1797,34 +1824,12 @@ async fn handle_acp_permission(
         ctx.permission_risk_tier
     };
 
-    if crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+    let auto_allow = crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
         eff_tier,
         ctx.smart_risk_assist,
         &risk_eval,
         is_plan_exit,
-    ) {
-        let outcome = match pick_option(&["allow_once", "allow_always"]) {
-            Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
-            None => json!({ "outcome": "cancelled" }),
-        };
-        return send_rpc(
-            stdin,
-            &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "outcome": outcome } }),
-        )
-        .await;
-    }
-    if perm_mode == PermissionMode::ReadOnly {
-        let outcome = match pick_option(&["reject_once", "reject_always"]) {
-            Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
-            None => json!({ "outcome": "cancelled" }),
-        };
-        return send_rpc(
-            stdin,
-            &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "outcome": outcome } }),
-        )
-        .await;
-    }
-
+    );
     let mut ui_options = Vec::new();
     for o in &raw_opts {
         let Some(oid) = o.get("optionId").and_then(Value::as_str) else {
@@ -1865,7 +1870,7 @@ async fn handle_acp_permission(
     })
     .to_string();
 
-    let (decision, ack_tx) = request_attention_decision(
+    let (decision, ack_tx) = super::request_with_defaults(
         ctx,
         AttentionKind::Permission,
         format!("{agent_id} 请求权限 · {}", truncate_chars(tc_title, 64)),
@@ -1875,25 +1880,24 @@ async fn handle_acp_permission(
         ui_options,
         false,
         Some(req_id.to_string()),
+        Some(super::permission::Defaults {
+            root: cwd,
+            auto_allow,
+            read_only: perm_mode == PermissionMode::ReadOnly,
+        }),
     )
     .await?;
 
     let outcome = match decision.action {
         AttentionDecisionAction::Allow => {
             if let Some(exact) = decision.selected_option_ids.first().filter(|id| {
-                raw_opts
-                    .iter()
-                    .any(|o| o.get("optionId").and_then(Value::as_str) == Some(id.as_str()))
+                raw_opts.iter().any(|o| {
+                    o.get("optionId").and_then(Value::as_str) == Some(id.as_str())
+                        && o["kind"] != "allow_always"
+                })
             }) {
                 json!({ "outcome": "selected", "optionId": exact })
-            } else if let Some(oid) = pick_option(&["allow_once", "allow_always"]) {
-                json!({ "outcome": "selected", "optionId": oid })
-            } else {
-                json!({ "outcome": "cancelled" })
-            }
-        }
-        AttentionDecisionAction::AllowSimilar => {
-            if let Some(oid) = pick_option(&["allow_always", "allow_once"]) {
+            } else if let Some(oid) = pick_option(&["allow_once"]) {
                 json!({ "outcome": "selected", "optionId": oid })
             } else {
                 json!({ "outcome": "cancelled" })
@@ -1919,7 +1923,11 @@ async fn handle_acp_permission(
     };
 
     let mut result_obj = json!({ "outcome": outcome });
-    if let Some(note) = decision.note.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if let Some(note) = decision
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         && decision.action == AttentionDecisionAction::Deny
         && let Some(map) = result_obj.as_object_mut()
     {

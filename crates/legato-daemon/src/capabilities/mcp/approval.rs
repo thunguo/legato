@@ -60,6 +60,7 @@ impl McpHub {
                         "server_id": rec.id,
                         "server_name": rec.name,
                         "raw_tool": raw_tool_name,
+                        "action_surface": sess.map(|s| s.action_surface),
                         "arguments": serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}))
                     })
                     .to_string(),
@@ -74,7 +75,7 @@ impl McpHub {
                         AttentionOption {
                             id: "allow_similar".to_owned(),
                             label: "本会话同类放行".to_owned(),
-                            description: Some(format!("本次运行内不再询问 {namespaced}")),
+                            description: Some(format!("本会话允许 {namespaced}，仍须遵守安全护栏")),
                             action: Some("allow_similar".to_owned()),
                             high_impact: false,
                         },

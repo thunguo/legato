@@ -415,21 +415,24 @@ impl AttentionBus {
                 // (never `HumanGate`, and for `Permission`/`McpToolApproval` matched by server/tool/command verb+cwd).
                 let mut auto_resolved_ids = Vec::new();
                 if params.action == AttentionDecisionAction::AllowSimilar
+                    && params.command_override.is_none()
                     && final_item.status == AttentionStatus::Resolved
                     && final_item.kind != AttentionKind::HumanGate
                 {
                     let tid = final_item.thread_id.clone();
                     let kind = final_item.kind;
                     let fid = final_item.id.clone();
+                    let anchor = final_item.clone();
                     let peers = self
                         .store
-                        .run_read(move |s| s.list_pending_similar_attention(&tid, kind, &fid))
+                        .run_read(move |s| {
+                            let mut peers = s.list_pending_similar_attention(&tid, kind, &fid)?;
+                            peers.retain(|peer| same_allow_similar_scope(s, &anchor, peer));
+                            Ok(peers)
+                        })
                         .await
                         .unwrap_or_default();
-                    for peer in peers
-                        .into_iter()
-                        .filter(|p| same_allow_similar_scope(&final_item, p))
-                    {
+                    for peer in peers {
                         let peer_params = AttentionResolveParams {
                             item_id: peer.id.clone(),
                             expected_version: peer.version,
@@ -517,7 +520,10 @@ impl AttentionBus {
         decision: AttentionDecision,
         external_delivery: Option<&ExternalDeliveryFn>,
     ) -> Result<bool, RpcError> {
-        match self.deliver_to_target(item, decision, external_delivery).await {
+        match self
+            .deliver_to_target(item, decision, external_delivery)
+            .await
+        {
             Ok(_) => {
                 let oid = outbox_id.to_owned();
                 let aid = item.id.clone();
@@ -526,8 +532,7 @@ impl AttentionBus {
                     .run_write(move |s| s.mark_outbox_delivered(&oid, &aid))
                     .await
                     .map_err(RpcError::from)?;
-                self.publisher
-                    .emit(PushEvent::AttentionChanged(resolved));
+                self.publisher.emit(PushEvent::AttentionChanged(resolved));
                 Ok(true)
             }
             Err(err_msg) => {
@@ -685,76 +690,120 @@ impl AttentionBus {
     }
 }
 
-/// Strict similarity predicate for `AllowSimilar`:
-/// - `HumanGate` is NEVER auto-approved as similar (each gate requires explicit approval).
-/// - `McpToolApproval` requires exact matching `(server_id, tool_name)`.
-/// - `Permission` requires exact matching `(harness, tool_name, normalized_command_verb, cwd)`
-///   so approving a read-only command (e.g. `git status`) NEVER auto-approves a destructive one (`rm -rf`).
-fn same_allow_similar_scope(anchor: &AttentionItem, candidate: &AttentionItem) -> bool {
-    if anchor.kind != candidate.kind || anchor.kind == AttentionKind::HumanGate {
+/// Each sibling has its own arguments and active run rules. The initial approval
+/// only replaces the ordinary interaction prompt, never a policy-mandated Ask.
+fn same_allow_similar_scope(
+    store: &Store,
+    anchor: &AttentionItem,
+    candidate: &AttentionItem,
+) -> bool {
+    use crate::infra::policy::{PolicyEvalContext, PolicyEvaluator};
+    use legato_protocol::{ActionSurface, PolicyEffect};
+    use std::path::Path;
+    if anchor.kind != candidate.kind
+        || anchor.workspace_id != candidate.workspace_id
+        || anchor.thread_id != candidate.thread_id
+    {
         return false;
     }
-    let Ok(a) = serde_json::from_str::<serde_json::Value>(&anchor.evidence_json) else {
+    let (Ok(a), Ok(b)) = (
+        serde_json::from_str::<serde_json::Value>(&anchor.evidence_json),
+        serde_json::from_str::<serde_json::Value>(&candidate.evidence_json),
+    ) else {
         return false;
     };
-    let Ok(b) = serde_json::from_str::<serde_json::Value>(&candidate.evidence_json) else {
-        return false;
+    let evaluator = PolicyEvaluator::new(store.clone());
+    let mut ctx = PolicyEvalContext {
+        workspace_id: Some(&candidate.workspace_id),
+        thread_id: Some(&candidate.thread_id),
+        run_id: candidate.run_id.as_deref(),
+        ..Default::default()
     };
-    match anchor.kind {
-        AttentionKind::McpToolApproval => {
-            let a_srv = a.get("server_id").and_then(|v| v.as_str());
-            let b_srv = b.get("server_id").and_then(|v| v.as_str());
-            let a_tool = a
-                .get("raw_tool")
-                .or_else(|| a.get("tool_name"))
-                .and_then(|v| v.as_str());
-            let b_tool = b
-                .get("raw_tool")
-                .or_else(|| b.get("tool_name"))
-                .and_then(|v| v.as_str());
-            a_srv.is_some() && a_srv == b_srv && a_tool.is_some() && a_tool == b_tool
-        }
+    match candidate.kind {
         AttentionKind::Permission => {
-            let a_sig = permission_similarity_signature(&a);
-            let b_sig = permission_similarity_signature(&b);
-            a_sig.is_some() && a_sig == b_sig
+            let Some(signature) = permission_similarity_signature(&b) else {
+                return false;
+            };
+            if permission_similarity_signature(&a).as_ref() != Some(&signature)
+                || anchor.agent_id != candidate.agent_id
+                || candidate.agent_id.as_deref() != Some(signature.0)
+            {
+                return false;
+            }
+            let cwd = Path::new(signature.3);
+            ctx.workspace_root = Some(cwd);
+            let Some(command) = b["command"].as_str() else {
+                return false;
+            };
+            let decision =
+                evaluator.evaluate_command_for_harness(command, Some(cwd), &ctx, signature.0);
+            decision.effect == PolicyEffect::Allow
+                || (decision.effect == PolicyEffect::Ask && decision.origin.is_none())
+        }
+        AttentionKind::McpToolApproval => {
+            let (Some(server), Some(tool), Some(name), Some(args)) = (
+                b["server_id"].as_str(),
+                b["raw_tool"].as_str(),
+                b["tool_name"].as_str(),
+                b.get("arguments"),
+            ) else {
+                return false;
+            };
+            if server.is_empty()
+                || tool.is_empty()
+                || !args.is_object()
+                || a["server_id"] != server
+                || a["raw_tool"] != tool
+            {
+                return false;
+            }
+            let Some((slug, raw)) = name.split_once("__") else {
+                return false;
+            };
+            if raw != tool {
+                return false;
+            }
+            let Ok(Some(schema)) = store.get_mcp_tool_schema(server, tool) else {
+                return false;
+            };
+            if schema.input_schema_json.is_empty() || a["action_surface"] != b["action_surface"] {
+                return false;
+            }
+            // Only ordinary agent calls may share an Inbox decision. Cron and
+            // direct desktop calls have independent surface policies.
+            if !matches!(
+                serde_json::from_value::<ActionSurface>(b["action_surface"].clone()),
+                Ok(ActionSurface::AgentMcp)
+            ) {
+                return false;
+            }
+            ctx.tool_risk_class = schema.risk_class;
+            ctx.schema_quarantined = schema.quarantined;
+            ctx.action_surface = ActionSurface::AgentMcp;
+            evaluator
+                .evaluate_mcp_tool(server, slug, tool, args, &ctx)
+                .effect
+                == PolicyEffect::Allow
         }
         _ => false,
     }
 }
 
-fn permission_similarity_signature(
-    ev: &serde_json::Value,
-) -> Option<(String, String, Option<String>, Option<String>)> {
-    let harness = ev.get("harness").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+fn permission_similarity_signature(ev: &serde_json::Value) -> Option<(&str, &str, String, &str)> {
+    if ev["has_patch_paths"] == true {
+        return None;
+    }
+    let harness = ev["harness"].as_str().filter(|h| !h.is_empty())?;
     let tool = ev
         .get("tool_name")
         .or_else(|| ev.get("method"))
         .or_else(|| ev.pointer("/toolCall/name"))
         .or_else(|| ev.pointer("/toolCall/kind"))
-        .and_then(|v| v.as_str())?
-        .to_owned();
-    let cmd = ev
-        .get("command")
-        .or_else(|| ev.pointer("/input/command"))
-        .or_else(|| ev.pointer("/toolCall/rawInput/command"))
-        .and_then(|v| v.as_str());
-    let cmd_verb = cmd.and_then(|c| {
-        let mut tokens = c.split_whitespace();
-        let first = tokens.next()?;
-        if matches!(first, "git" | "cargo" | "npm" | "pnpm" | "yarn" | "docker" | "kubectl") {
-            let second = tokens.next().unwrap_or("");
-            Some(format!("{first} {second}").trim().to_owned())
-        } else {
-            Some(first.to_owned())
-        }
-    });
-    let cwd = ev
-        .get("cwd")
-        .or_else(|| ev.pointer("/params/cwd"))
         .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    Some((harness, tool, cmd_verb, cwd))
+        .filter(|s| !s.is_empty())?;
+    let verb = crate::infra::policy::session_command_verb(ev["command"].as_str()?)?;
+    let cwd = ev["cwd"].as_str().filter(|s| !s.is_empty())?;
+    Some((harness, tool, verb, cwd))
 }
 
 #[cfg(test)]
@@ -764,6 +813,24 @@ mod hardening_tests {
         AttentionDecisionAction, AttentionOption, AttentionSummaryState, IsolationMode,
         WorkspaceMode,
     };
+
+    #[test]
+    fn similar_commands_require_a_complete_and_simple_signature() {
+        let evidence = serde_json::json!({"harness":"claude","tool_name":"Bash","command":"cargo test -p cli","cwd":"/project"});
+        let signature = permission_similarity_signature(&evidence);
+        assert!(signature.is_some());
+        for (key, value) in [
+            ("command", "cargo test; echo x"),
+            ("cwd", "/project/sub"),
+            ("harness", "codex"),
+            ("command", ""),
+            ("cwd", ""),
+        ] {
+            let mut other = evidence.clone();
+            other[key] = value.into();
+            assert_ne!(permission_similarity_signature(&other), signature);
+        }
+    }
 
     #[tokio::test]
     async fn blocked_guard_and_delivery_lock_enforce_invariants()

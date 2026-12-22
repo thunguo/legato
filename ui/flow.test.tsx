@@ -1,11 +1,13 @@
 import { open, test, expect } from "nsh/test";
+import { serializeWorkflowYaml, workflowDraft } from "./canvasLogic";
 import type {
   DiscussionRoom,
-  LivingPlanDraft,
   NodeArtifact,
   Patch,
   QueuedThreadMessage,
   RoomMessage,
+  WorkflowDef,
+  WorkflowValidateResult,
   Workspace,
   WorktreeLeaseRecord,
 } from "./generated/protocol.ts";
@@ -208,6 +210,7 @@ function createFourShapeMockDaemon() {
   ];
 
   const artifacts: NodeArtifact[] = [];
+  const plans = new Map<string, WorkflowDef>();
 
   const ok = (data: unknown) => JSON.stringify({ ok: true, data });
   let pushedSeq = 0;
@@ -652,54 +655,72 @@ function createFourShapeMockDaemon() {
           case "thread.queue_update":
             return ok({ ...queuedMessages[0], status: "promoted_to_steer" });
           case "workflow.plan_from_prompt": {
-            const draft: LivingPlanDraft = {
-              id: "plan_1",
-              thread_id: "thr_flow",
-              title: "重构 auth 锁边界并加验证",
+            const defaults = { join_policy: "all_success", max_reworks: 2 } as const;
+            const workflow: WorkflowDef = {
+              name: "重构 auth 锁边界并加验证",
               description: String(params.prompt ?? ""),
-              steps: [
+              isolation: "worktree_cow",
+              clean_session_per_step: false,
+              defer_worktree_until_write: true,
+              nodes: [
                 {
+                  ...defaults,
                   id: "implement",
                   label: "实现改动",
                   kind: "agent",
-                  agent_id: "claude",
+                  agent: "claude",
                   deps: [],
                   prompt: "实现锁边界改动",
-                  command: null,
-                  gate_prompt: null,
                   read_only: false,
-                  on_fail_target: null,
                 },
                 {
+                  ...defaults,
                   id: "verify",
                   label: "自动验证与测试",
                   kind: "command",
-                  agent_id: null,
                   deps: ["implement"],
-                  prompt: null,
                   command: "cargo check --quiet",
-                  gate_prompt: null,
                   read_only: false,
-                  on_fail_target: "implement",
+                  on_fail: {
+                    target_node_key: "implement",
+                    max_retries: 2,
+                    inject: ["stderr", "failing_tests"],
+                  },
                 },
                 {
+                  ...defaults,
                   id: "review",
                   label: "交叉代码审查",
                   kind: "agent",
-                  agent_id: "codex",
+                  agent: "codex",
                   deps: ["verify"],
                   prompt: "Review diff",
-                  command: null,
-                  gate_prompt: null,
                   read_only: true,
-                  on_fail_target: null,
                 },
               ],
-              yaml_source: "name: plan\nnodes: []\n",
+            };
+            const draft = workflowDraft({
+              id: "plan_1",
+              thread_id: "thr_flow",
               based_on_habit: "默认 Claude 实现 + Codex 审查",
               created_at: Date.now(),
+            }, workflow);
+            const edited = {
+              ...workflow,
+              nodes: workflow.nodes.map((node) => node.id === "implement" ? { ...node, agent: "codex" } : node),
             };
+            plans.set(draft.yaml_source, workflow);
+            plans.set(serializeWorkflowYaml(edited), edited);
             return ok(draft);
+          }
+          case "workflow.validate": {
+            const parsed = plans.get(String(params.yaml_source));
+            if (!parsed) throw new Error("Unexpected Living Plan YAML");
+            const result: WorkflowValidateResult = {
+              parsed,
+              validation: { valid: true, topological_order: ["implement", "verify", "review"], issues: [] },
+            };
+            return ok(result);
           }
           case "run.start":
             return ok({
@@ -831,11 +852,28 @@ test("M3 Four-Shape Natural-Flow UI: Discuss 2A Room, Compare Matrix/Fusion, Liv
   // 3. Escalate Single -> Workflow Living Plan Card (D10), swap agent inline & confirm!
   await app.press("id:escalate-workflow-1");
   await app.waitFor("id:living-plan-card");
+  await app.waitUntil(() => app.enabled("id:living-plan-confirm"));
+  const lastValidation = () => mock.calls.findLast((c) => c.method === "workflow.validate")!.params;
+  const initial = lastValidation();
+  expect(initial.workspace_id).toBe("ws_flow");
+  expect(initial.yaml_source).toContain('agent: "claude"');
   await app.press("id:living-plan-agent-implement");
+  // A fast daemon can finish the edit while press() drains the event queue.
+  // Wait for this revision, never the enabled state left over from the first draft.
+  await app.waitUntil(() => lastValidation().yaml_source !== initial.yaml_source &&
+    app.enabled("id:living-plan-confirm"));
+  const edited = lastValidation();
+  expect(edited.workspace_id).toBe("ws_flow");
+  expect(edited.yaml_source).toBe(String(initial.yaml_source).replace('agent: "claude"', 'agent: "codex"'));
+  expect(mock.calls.some((c) => c.method === "run.start" && c.params.shape === "dag")).toBe(false);
   await app.press("id:living-plan-confirm");
   await app.waitUntil(() =>
     mock.calls.some((c) => c.method === "run.start" && c.params.shape === "dag"),
   );
+
+  const dag = mock.calls.find((c) => c.method === "run.start" && c.params.shape === "dag")!.params;
+  expect(dag.workflow_yaml).toBe(edited.yaml_source);
+  expect(dag.isolation_mode).toBe("worktree_cow");
 
   // 4. Discuss Compact Card -> Open Right Panel 2A Room -> Interject & 1-Click Tradeoff!
   await app.waitFor("id:discuss-card-room_1");

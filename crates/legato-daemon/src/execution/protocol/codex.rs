@@ -110,55 +110,50 @@ pub async fn run(
         .native_permission
         .as_ref()
         .or(ctx.native_permission.as_ref());
-    let (approval_policy, sandbox_mode): (Option<String>, Option<String>) =
-        if perm_mode == PermissionMode::ReadOnly {
-            (Some("untrusted".to_owned()), Some("read-only".to_owned()))
-        } else if let Some(sel) = effective_native {
-            match sel {
-                legato_protocol::NativePermissionSelection::FollowCliDefault => (None, None),
-                legato_protocol::NativePermissionSelection::Dimensions { values } => (
-                    values.get("approval_policy").cloned(),
-                    values.get("sandbox").cloned(),
-                ),
-                legato_protocol::NativePermissionSelection::Mode { mode_id } => {
-                    match mode_id.as_str() {
-                        "read-only" | "plan" => {
-                            (Some("untrusted".to_owned()), Some("read-only".to_owned()))
-                        }
-                        "danger-full-access" | "bypass" | "yolo" => (
-                            Some("never".to_owned()),
-                            Some("danger-full-access".to_owned()),
-                        ),
-                        "auto" | "accept-edits" => (
-                            Some("never".to_owned()),
-                            Some("workspace-write".to_owned()),
-                        ),
-                        _ => (
-                            Some("on-request".to_owned()),
-                            Some("workspace-write".to_owned()),
-                        ),
+    let (approval_policy, sandbox_mode): (Option<String>, Option<String>) = if perm_mode
+        == PermissionMode::ReadOnly
+    {
+        (Some("untrusted".to_owned()), Some("read-only".to_owned()))
+    } else if let Some(sel) = effective_native {
+        match sel {
+            legato_protocol::NativePermissionSelection::FollowCliDefault => (None, None),
+            legato_protocol::NativePermissionSelection::Dimensions { values } => (
+                values.get("approval_policy").cloned(),
+                values.get("sandbox").cloned(),
+            ),
+            legato_protocol::NativePermissionSelection::Mode { mode_id } => {
+                match mode_id.as_str() {
+                    "read-only" | "plan" => {
+                        (Some("untrusted".to_owned()), Some("read-only".to_owned()))
                     }
-                }
-                _ => (
-                    Some("on-request".to_owned()),
-                    Some("workspace-write".to_owned()),
-                ),
-            }
-        } else {
-            match perm_mode {
-                PermissionMode::Ask | PermissionMode::Smart => (
-                    Some("untrusted".to_owned()),
-                    Some("workspace-write".to_owned()),
-                ),
-                PermissionMode::Auto => (
-                    Some("never".to_owned()),
-                    Some("workspace-write".to_owned()),
-                ),
-                PermissionMode::ReadOnly => {
-                    (Some("never".to_owned()), Some("read-only".to_owned()))
+                    "danger-full-access" | "bypass" | "yolo" => (
+                        Some("never".to_owned()),
+                        Some("danger-full-access".to_owned()),
+                    ),
+                    "auto" | "accept-edits" => {
+                        (Some("never".to_owned()), Some("workspace-write".to_owned()))
+                    }
+                    _ => (
+                        Some("on-request".to_owned()),
+                        Some("workspace-write".to_owned()),
+                    ),
                 }
             }
-        };
+            _ => (
+                Some("on-request".to_owned()),
+                Some("workspace-write".to_owned()),
+            ),
+        }
+    } else {
+        match perm_mode {
+            PermissionMode::Ask | PermissionMode::Smart => (
+                Some("untrusted".to_owned()),
+                Some("workspace-write".to_owned()),
+            ),
+            PermissionMode::Auto => (Some("never".to_owned()), Some("workspace-write".to_owned())),
+            PermissionMode::ReadOnly => (Some("never".to_owned()), Some("read-only".to_owned())),
+        }
+    };
     let cwd_str = req.cwd.display().to_string();
 
     let mut lines = BufReader::new(stdout).lines();
@@ -286,7 +281,7 @@ pub async fn run(
 
         // Case A: Server-initiated JSON-RPC Request (has both `id` and `method`).
         if msg.get("method").is_some() && msg.get("id").is_some() {
-            handle_codex_server_request(&msg, ctx, perm_mode, &mut stdin).await?;
+            handle_codex_server_request(&msg, &req.cwd, ctx, perm_mode, &mut stdin).await?;
             continue;
         }
 
@@ -536,7 +531,9 @@ pub async fn run(
                         item.pointer("/changes/0/path")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        item.get("command").and_then(Value::as_str).map(str::to_owned),
+                        item.get("command")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         Some(status),
                         duration_ms,
                         None,
@@ -738,6 +735,7 @@ async fn send_turn_start(
 
 async fn handle_codex_server_request(
     msg: &Value,
+    cwd: &Path,
     ctx: &BridgeAttentionContext,
     perm_mode: PermissionMode,
     stdin: &mut tokio::process::ChildStdin,
@@ -748,10 +746,8 @@ async fn handle_codex_server_request(
 
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            let command = params
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("(command)");
+            let command_text = super::permission::command_text(&params["command"]);
+            let command = command_text.as_deref().unwrap_or("(command)");
             let risk_eval =
                 crate::infra::DefaultRiskAnalyzer::evaluate_deterministic(None, command, None);
             let eff_tier = if perm_mode == PermissionMode::ReadOnly {
@@ -759,30 +755,16 @@ async fn handle_codex_server_request(
             } else {
                 ctx.permission_risk_tier
             };
-            if crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+            let auto_allow = crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
                 eff_tier,
                 ctx.smart_risk_assist,
                 &risk_eval,
                 false,
-            ) {
-                return send_rpc(
-                    stdin,
-                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
-                )
-                .await;
-            }
-            if perm_mode == PermissionMode::ReadOnly {
-                return send_rpc(
-                    stdin,
-                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "decline" } }),
-                )
-                .await;
-            }
+            );
             let reason = params
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("Codex CLI 请求执行命令");
-            let amendment = params.get("proposedExecpolicyAmendment").cloned();
             let options = vec![
                 AttentionOption {
                     id: "allow".to_owned(),
@@ -810,14 +792,14 @@ async fn handle_codex_server_request(
                 "harness": "codex",
                 "protocol": "app_server",
                 "method": method,
-                "command": command,
+                "command": command_text,
                 "cwd": params.get("cwd"),
                 "reason": reason,
                 "params": params,
             })
             .to_string();
 
-            let (decision, ack_tx) = request_attention_decision(
+            let (decision, ack_tx) = super::request_with_defaults(
                 ctx,
                 AttentionKind::Permission,
                 format!("Codex 执行命令 · {}", truncate_chars(command, 64)),
@@ -827,6 +809,11 @@ async fn handle_codex_server_request(
                 options,
                 false,
                 Some(req_id.to_string()),
+                Some(super::permission::Defaults {
+                    root: cwd,
+                    auto_allow,
+                    read_only: perm_mode == PermissionMode::ReadOnly,
+                }),
             )
             .await?;
 
@@ -839,23 +826,11 @@ async fn handle_codex_server_request(
                 && matches!(
                     decision.action,
                     AttentionDecisionAction::Allow | AttentionDecisionAction::AllowSimilar
-                )
-            {
+                ) {
                 json!("decline")
             } else {
                 match decision.action {
                     AttentionDecisionAction::Allow => json!("accept"),
-                    AttentionDecisionAction::AllowSimilar => {
-                        if let Some(am) = amendment.filter(|v| v.is_array()) {
-                            json!({
-                                "acceptWithExecpolicyAmendment": {
-                                    "execpolicy_amendment": am
-                                }
-                            })
-                        } else {
-                            json!("acceptForSession")
-                        }
-                    }
                     _ => json!("decline"),
                 }
             };
@@ -875,10 +850,16 @@ async fn handle_codex_server_request(
             {
                 obj.insert(
                     "reason".to_owned(),
-                    Value::String(format!("User edited command — please run this instead: {edited}")),
+                    Value::String(format!(
+                        "User edited command — please run this instead: {edited}"
+                    )),
                 );
             } else if decision.action == AttentionDecisionAction::Deny
-                && let Some(note) = decision.note.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(note) = decision
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 && let Some(obj) = result_body.as_object_mut()
             {
                 obj.insert("reason".to_owned(), Value::String(note.to_owned()));
@@ -918,25 +899,12 @@ async fn handle_codex_server_request(
             } else {
                 ctx.permission_risk_tier
             };
-            if crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+            let auto_allow = crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
                 eff_tier,
                 ctx.smart_risk_assist,
                 &risk_eval,
                 false,
-            ) {
-                return send_rpc(
-                    stdin,
-                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "accept" } }),
-                )
-                .await;
-            }
-            if perm_mode == PermissionMode::ReadOnly {
-                return send_rpc(
-                    stdin,
-                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": "decline" } }),
-                )
-                .await;
-            }
+            );
             let reason = params
                 .get("reason")
                 .and_then(Value::as_str)
@@ -979,7 +947,7 @@ async fn handle_codex_server_request(
             })
             .to_string();
 
-            let (decision, ack_tx) = request_attention_decision(
+            let (decision, ack_tx) = super::request_with_defaults(
                 ctx,
                 AttentionKind::Permission,
                 title,
@@ -989,12 +957,16 @@ async fn handle_codex_server_request(
                 options,
                 false,
                 Some(req_id.to_string()),
+                Some(super::permission::Defaults {
+                    root: cwd,
+                    auto_allow,
+                    read_only: perm_mode == PermissionMode::ReadOnly,
+                }),
             )
             .await?;
 
             let dec_str = match decision.action {
                 AttentionDecisionAction::Allow => "accept",
-                AttentionDecisionAction::AllowSimilar => "acceptForSession",
                 _ => "decline",
             };
             let has_note = decision

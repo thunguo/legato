@@ -1,8 +1,8 @@
 # Legato 组件核对清单
 
-按源码中的渲染函数归类，共 219 项。每行列出直接使用的 Longbridge 组件和下一级组合。基础文字、布局、滚动和条件渲染省略。文件标题旁列出需核验的场景。源码核对与运行验收分开记录，表中的控件名称不代表已经在真机操作。
+按源码中的渲染函数归类。每行列出直接使用的 Longbridge 组件和下一级组合。基础文字、布局、滚动和条件渲染省略。文件标题旁列出需核验的场景。源码核对与运行验收分开记录，表中的控件名称不代表已经在真机操作。
 
-在独立测试副本的组件入口记录挂载，219 项有运行记录。挂载只说明测试进入过该组件，不能证明每个交互或平台均已验收。「独立」对应 [54 项独立渲染测试](../../playground/components.mjs)。每行末尾的场景是回归重点，部分需要额外人工检查。
+早期独立测试副本记录了 219 项组件挂载。挂载只说明测试进入过该组件，不能证明每个交互或平台均已验收。「独立」对应 [54 项独立渲染测试](../../playground/components.mjs)。每行末尾的场景是回归重点，部分需要额外人工检查。
 
 ## [App.tsx](../../App.tsx)
 
@@ -442,6 +442,14 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 | [NodeFace](../../ui/patterns.tsx#L28) | — | Icon | 路径 |
 | [SwitchRow](../../ui/patterns.tsx#L42) | Switch | 主题排版与布局 | 路径 |
 | [Transcript](../../ui/patterns.tsx#L46) | — | 主题排版与布局 | 路径 |
+
+## [ui/policyGuardrails.tsx](../../ui/policyGuardrails.tsx)
+
+声明式硬护栏设置页（与规则记忆物理隔离）、工作流严苛安全门禁开关、补丁路径/命令/MCP 参数条件规则管理与内置底线说明
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [PolicyGuardrailsPanel](../../ui/policyGuardrails.tsx#L109) | Button、Field、FieldLabel、Input、Select、Switch | InsetGroup、PageHeading、SectionEyebrow、Icon、IconButton | 设置页 · 独立安全护栏分区、统一 md 表单、拒绝优先于询问与放行、工作区严苛工作流门禁 |
 
 ## [ui/proposal.tsx](../../ui/proposal.tsx)
 

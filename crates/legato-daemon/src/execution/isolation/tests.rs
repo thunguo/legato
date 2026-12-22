@@ -174,9 +174,15 @@ fn dependency_ready_worktree_hydrates_deps_and_g1_snapshot_lift_hides_post_singl
     let repo = tmp.path().join("repo");
     let home = tmp.path().join("home");
     std::fs::create_dir_all(repo.join("node_modules/pkg"))?;
-    std::fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n")?;
+    std::fs::write(
+        repo.join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )?;
     std::fs::write(repo.join(".env"), "LOCAL_PORT=8787\n")?;
-    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")?;
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )?;
     std::fs::write(repo.join("app.rs"), "pub const V: u32 = 1;\n")?;
 
     for args in [
@@ -186,7 +192,10 @@ fn dependency_ready_worktree_hydrates_deps_and_g1_snapshot_lift_hides_post_singl
         vec!["add", "Cargo.toml", "app.rs"],
         vec!["commit", "-q", "-m", "initial"],
     ] {
-        let st = Command::new("git").args(&args).current_dir(&repo).status()?;
+        let st = Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .status()?;
         assert!(st.success(), "git {:?} failed", args);
     }
 
@@ -213,13 +222,22 @@ fn dependency_ready_worktree_hydrates_deps_and_g1_snapshot_lift_hides_post_singl
 
     // Dependency-ready worktree from live repo hydrates node_modules symlink, .env, CARGO_TARGET_DIR.
     let wt_live = prepare_worktree(&home, &repo, "live_slot")?;
-    assert!(wt_live.worktree_path.join("node_modules/pkg/index.js").is_file());
+    assert!(
+        wt_live
+            .worktree_path
+            .join("node_modules/pkg/index.js")
+            .is_file()
+    );
     assert_eq!(
         std::fs::read_to_string(wt_live.worktree_path.join(".env"))?,
         "LOCAL_PORT=8787\n"
     );
     let shared_env = shared_worktree_env(&repo);
-    assert!(shared_env.iter().any(|(k, v)| k == "CARGO_TARGET_DIR" && v.ends_with("/target")));
+    assert!(
+        shared_env
+            .iter()
+            .any(|(k, v)| k == "CARGO_TARGET_DIR" && v.ends_with("/target"))
+    );
     cleanup_worktree(&wt_live);
 
     // G1 Baseline Lift: candidate B built from `pre_snap_id` MUST see V = 1 and MUST NOT see extra_a.rs!
@@ -229,7 +247,11 @@ fn dependency_ready_worktree_hydrates_deps_and_g1_snapshot_lift_hides_post_singl
         "pub const V: u32 = 1;\n"
     );
     assert!(!wt_b.worktree_path.join("extra_a.rs").exists());
-    assert!(wt_b.worktree_path.join("node_modules/pkg/index.js").is_file());
+    assert!(
+        wt_b.worktree_path
+            .join("node_modules/pkg/index.js")
+            .is_file()
+    );
     cleanup_worktree(&wt_b);
 
     // G8 External workspace drift detection completes fast and catches disk edits.
@@ -262,14 +284,23 @@ fn cleanup_worktree_path_refuses_to_delete_main_repo_and_large_files_survive_res
         vec!["add", "keep.rs"],
         vec!["commit", "-q", "-m", "init"],
     ] {
-        let st = Command::new("git").args(&args).current_dir(&repo).status()?;
+        let st = Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .status()?;
         assert!(st.success(), "git {:?} failed", args);
     }
 
     // P0 Guard: cleanup_worktree_path(&repo, &repo) MUST NEVER delete the main repository!
     cleanup_worktree_path(&repo, &repo);
-    assert!(repo.join(".git").is_dir(), "main repo .git dir must survive");
-    assert!(repo.join("keep.rs").is_file(), "main repo files must survive");
+    assert!(
+        repo.join(".git").is_dir(),
+        "main repo .git dir must survive"
+    );
+    assert!(
+        repo.join("keep.rs").is_file(),
+        "main repo files must survive"
+    );
 
     // P0 Guard: >1 MiB file MUST NEVER be deleted by restore_snapshot or misreported by diff!
     let big_file = repo.join("large_asset.bin");
@@ -298,14 +329,20 @@ fn cleanup_worktree_path_refuses_to_delete_main_repo_and_large_files_survive_res
 
     let diff = diff_workspace_against_manifest(&store, &repo, &manifest)?;
     assert!(
-        !diff.files_changed.iter().any(|f| f.path == "large_asset.bin"),
+        !diff
+            .files_changed
+            .iter()
+            .any(|f| f.path == "large_asset.bin"),
         "large asset must not be misreported as added"
     );
 
     let restored = restore_snapshot(&store, &snap_id)?;
     assert_eq!(restored.removed_files, 1);
     assert!(!repo.join("temp_small.rs").exists());
-    assert!(big_file.is_file(), "large >1 MiB file MUST survive restore_snapshot");
+    assert!(
+        big_file.is_file(),
+        "large >1 MiB file MUST survive restore_snapshot"
+    );
     assert_eq!(std::fs::metadata(&big_file)?.len(), 1_200_000);
 
     // P0 Guard: revert_patch_in_workspace MUST NOT silently overwrite later manual edits!
@@ -357,7 +394,10 @@ fn cleanup_worktree_path_refuses_to_delete_main_repo_and_large_files_survive_res
     mod_lines.insert(2, "line_2_extra_a".to_owned());
     mod_lines.insert(3, "line_2_extra_b".to_owned());
     mod_lines[35] = "line_34_changed".to_owned();
-    std::fs::write(repo.join("multi.txt"), format!("{}\n", mod_lines.join("\n")))?;
+    std::fs::write(
+        repo.join("multi.txt"),
+        format!("{}\n", mod_lines.join("\n")),
+    )?;
 
     let multi_diff = diff_workspace_against_manifest(&store, &repo, &before_multi)?;
     let parsed_files = crate::execution::diff_hunks::parse_unified_diff(&multi_diff.diff_text);
@@ -379,8 +419,14 @@ fn cleanup_worktree_path_refuses_to_delete_main_repo_and_large_files_survive_res
     );
     apply_raw_diff_elastic("hunk1_only", only_hunk1.as_bytes(), &repo)?;
     let after_hunk1 = std::fs::read_to_string(repo.join("multi.txt"))?;
-    assert!(after_hunk1.contains("line_2\n"), "hunk #0 must stay unapplied");
-    assert!(after_hunk1.contains("line_34_changed"), "hunk #1 must apply cleanly");
+    assert!(
+        after_hunk1.contains("line_2\n"),
+        "hunk #0 must stay unapplied"
+    );
+    assert!(
+        after_hunk1.contains("line_34_changed"),
+        "hunk #1 must apply cleanly"
+    );
 
     // Verify user_keep_staged.txt is STILL staged!
     let st = crate::execution::git_ops::git_status(&repo)?;
@@ -406,7 +452,10 @@ fn worktreeinclude_intersection_lockfile_skip_and_port_base()
     std::fs::write(repo.join("node_modules/pkg/index.js"), "ok\n")?;
     std::fs::write(repo.join(".local-cache/model.bin"), "cached\n")?;
     std::fs::write(repo.join("secret.ignored"), "DO_NOT_COPY\n")?;
-    std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\":3,\"v\":1}\n")?;
+    std::fs::write(
+        repo.join("package-lock.json"),
+        "{\"lockfileVersion\":3,\"v\":1}\n",
+    )?;
     std::fs::write(
         repo.join(".gitignore"),
         "node_modules/\n.local-cache/\nsecret.ignored\nsetup_runs.log\n",
@@ -429,10 +478,20 @@ fn worktreeinclude_intersection_lockfile_skip_and_port_base()
         vec!["init", "-q"],
         vec!["config", "user.email", "test@legato.local"],
         vec!["config", "user.name", "Legato Test"],
-        vec!["add", ".gitignore", ".worktreeinclude", ".legato/worktree.json", "package-lock.json", "app.ts"],
+        vec![
+            "add",
+            ".gitignore",
+            ".worktreeinclude",
+            ".legato/worktree.json",
+            "package-lock.json",
+            "app.ts",
+        ],
         vec!["commit", "-q", "-m", "init"],
     ] {
-        let st = Command::new("git").args(&args).current_dir(&repo).status()?;
+        let st = Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .status()?;
         assert!(st.success(), "git {:?} failed", args);
     }
 
@@ -459,7 +518,10 @@ fn worktreeinclude_intersection_lockfile_skip_and_port_base()
     cleanup_worktree(&wt2);
 
     // Mutate lockfile -> setup_command MUST re-run!
-    std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\":3,\"v\":2}\n")?;
+    std::fs::write(
+        repo.join("package-lock.json"),
+        "{\"lockfileVersion\":3,\"v\":2}\n",
+    )?;
     let wt3 = prepare_worktree(&home, &repo, "slot_gamma")?;
     let log3 = std::fs::read_to_string(&log_file)?;
     assert_eq!(
@@ -497,6 +559,83 @@ fn safe_workspace_file_write_enforces_optimistic_mtime_conflict_guard()
         err,
         Err(ref e) if e.code == legato_protocol::ErrorCode::Conflict
     ));
-    assert_eq!(std::fs::read_to_string(tmp.path().join("notes.txt"))?, "v2\n");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("notes.txt"))?,
+        "v2\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn phase3_policy_checks_actual_patch_paths_before_full_hunk_or_reverse_apply()
+-> Result<(), Box<dyn std::error::Error>> {
+    use legato_protocol::{ErrorCode, IsolationMode, RunShape, WorkspaceMode};
+    let tmp = tempdir()?;
+    let store = Store::open_in_memory()?;
+    let root = tmp.path();
+    let ws = store.create_workspace(
+        "repo",
+        &root.display().to_string(),
+        WorkspaceMode::Engineering,
+        IsolationMode::DirectSnapshot,
+    )?;
+    let thread = store.create_thread(&ws.id, None, "guarded", WorkspaceMode::Engineering)?;
+    let run = store.create_run(
+        &thread.id,
+        RunShape::Single,
+        IsolationMode::DirectSnapshot,
+        "patch",
+        None,
+        None,
+    )?;
+    let diff = "diff --git a/secret.txt b/secret.txt\n--- a/secret.txt\n+++ b/secret.txt\n@@ -1 +1 @@\n-before\n+after\n";
+    let patch = store.create_patch(
+        &run.id,
+        None,
+        &thread.id,
+        "guarded",
+        "",
+        None,
+        None,
+        None,
+        diff,
+        &[],
+    )?;
+    std::fs::write(root.join("secret.txt"), "before\n")?;
+    store.upsert_policy_rule(&serde_json::from_value(serde_json::json!({"name":"protected", "effect":"deny", "scope":{"kind":"workspace", "workspace_id":ws.id}, "target":{"kind":"patch_path","path_glob":"secret.txt"}}))?)?;
+    assert_eq!(
+        apply_patch_elastic(&store, &patch.id, root)
+            .err()
+            .ok_or("protected patch allowed")?
+            .code,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        apply_patch_hunks_to_workspace(&store, &patch.id, &["secret.txt#0".into()], root)
+            .err()
+            .ok_or("protected patch allowed")?
+            .code,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        revert_patch_in_workspace(&store, &patch.id, root)
+            .err()
+            .ok_or("protected patch allowed")?
+            .code,
+        ErrorCode::Unauthorized
+    );
+    let rename = b"diff --git a/secret.txt b/public.txt\nsimilarity index 100%\nrename from secret.txt\nrename to public.txt\n";
+    assert_eq!(
+        patch_apply::enforce_diff_policy(&store, &thread.id, &run.id, root, rename)
+            .err()
+            .ok_or("protected patch allowed")?
+            .code,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("secret.txt"))?,
+        "before\n"
+    );
+    assert_eq!(store.get_patch(&patch.id)?.apply_status, patch.apply_status);
     Ok(())
 }

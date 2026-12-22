@@ -1,4 +1,4 @@
-import type { LivingPlanDraft, LivingPlanStep, NodeKind } from "./generated/protocol.ts";
+import type { LivingPlanDraft, LivingPlanStep, NodeKind, WorkflowDef, WorkflowNode } from "./generated/protocol.ts";
 
 export type CanvasOrientation = "TB" | "LR";
 export type PortLinkKind = "dep" | "on_fail";
@@ -477,44 +477,127 @@ export function parseWorkflowYamlToDraft(
   };
 }
 
-/** Serialize a `LivingPlanDraft` + steps back into clean Legato Workflow YAML (preserving `read_only` & `on_fail`). */
-export function serializeDraftToYaml(draft: LivingPlanDraft, steps: readonly LivingPlanStep[]): string {
-  const esc = (s: string) => JSON.stringify(s);
-  const lines: string[] = [
-    `name: ${esc(draft.title || "Workflow")}`,
-    `description: ${esc(draft.description || "")}`,
-    "isolation: worktree_cow",
-    "nodes:",
-  ];
-  for (const s of steps) {
-    lines.push(`  - id: ${s.id}`);
-    lines.push(`    kind: ${s.kind}`);
-    lines.push(`    label: ${esc(s.label)}`);
-    if (s.deps.length > 0) {
-      lines.push(`    deps: [${s.deps.join(", ")}]`);
-    }
-    if (s.read_only) {
-      lines.push("    read_only: true");
-    }
-    if (s.agent_id) {
-      lines.push(`    agent: ${s.agent_id}`);
-    }
-    if (s.prompt) {
-      lines.push(`    prompt: ${esc(s.prompt)}`);
-    }
-    if (s.command) {
-      lines.push(`    command: ${esc(s.command)}`);
-    }
-    if (s.gate_prompt) {
-      lines.push(`    gate_prompt: ${esc(s.gate_prompt)}`);
-    }
-    if (s.on_fail_target) {
-      lines.push("    on_fail:");
-      lines.push(`      target_node_key: ${s.on_fail_target}`);
-      lines.push("      max_retries: 2");
+/** Keep the full daemon definition separate from the editable step projection. */
+export function workflowDraft(
+  base: Pick<LivingPlanDraft, "id" | "thread_id" | "created_at" | "based_on_habit">,
+  workflow: WorkflowDef,
+  yaml = serializeWorkflowYaml(workflow),
+): LivingPlanDraft {
+  return {
+    ...base,
+    title: workflow.name,
+    description: workflow.description ?? "",
+    yaml_source: yaml,
+    steps: workflow.nodes.map((node) => ({
+      id: node.id,
+      kind: node.kind,
+      label: node.label ?? node.id,
+      deps: [...(node.deps ?? [])],
+      agent_id: node.agent ?? null,
+      prompt: node.prompt ?? null,
+      command: node.command ?? null,
+      gate_prompt: node.gate_prompt ?? null,
+      on_fail_target: node.on_fail?.target_node_key ?? null,
+      read_only: node.read_only,
+    })),
+  };
+}
+
+/** The original join belongs at the approval boundary. No conditional edge may bypass it. */
+export function insertGateBefore(
+  workflow: WorkflowDef,
+  targetId: string,
+  label: string,
+  prompt: string,
+): { workflow: WorkflowDef; gateId: string } | null {
+  const ids = new Set(workflow.nodes.map((node) => node.id));
+  const target = workflow.nodes.find((node) => node.id === targetId);
+  if (!target || target.kind === "gate" || ids.size !== workflow.nodes.length) return null;
+  const stem = `gate_before_${targetId}`;
+  let gateId = stem;
+  for (let n = 2; ids.has(gateId); n++) gateId = `${stem}_${n}`;
+  const gate: WorkflowNode = {
+    id: gateId,
+    kind: "gate",
+    label,
+    gate_prompt: prompt,
+    deps: [...(target.deps ?? [])],
+    join_policy: target.join_policy,
+    read_only: true,
+  };
+  const nodes = workflow.nodes.flatMap<WorkflowNode>((node) => {
+    if (node === target) return [gate, { ...node, deps: [gateId], join_policy: "all_success" }];
+    if (!node.routes?.some((route) => route.target_node_id === targetId)) return [node];
+    const routes = node.routes.map((route) =>
+      route.target_node_id === targetId ? { ...route, target_node_id: gateId } : route,
+    );
+    return [{ ...node, routes }];
+  });
+  return { workflow: { ...workflow, nodes, frozen_fingerprint: undefined }, gateId };
+}
+
+/** Merge only editable properties, retaining route predicates, retry budgets, models and joins. */
+export function workflowWithSteps(
+  workflow: WorkflowDef,
+  steps: readonly LivingPlanStep[],
+): WorkflowDef {
+  const originals = new Map(workflow.nodes.map((node) => [node.id, node]));
+  const nodes = steps.map((step): WorkflowNode => {
+    const original = originals.get(step.id);
+    const retry = original?.on_fail ?? { max_retries: 2, inject: [] };
+    return {
+      join_policy: "all_success",
+      ...original,
+      id: step.id,
+      kind: step.kind,
+      label: original && !original.label && step.label === step.id ? original.label : step.label,
+      deps: step.deps,
+      read_only: step.read_only,
+      agent: step.agent_id ?? undefined,
+      prompt: step.prompt ?? undefined,
+      command: step.command ?? undefined,
+      gate_prompt: step.gate_prompt ?? undefined,
+      on_fail: step.on_fail_target ? { ...retry, target_node_key: step.on_fail_target } : undefined,
+    };
+  });
+  return { ...workflow, nodes, frozen_fingerprint: undefined };
+}
+
+// YAML 1.2 accepts JSON flow values. Quote user strings, including IDs and multiline prompts.
+export function serializeWorkflowYaml(workflow: WorkflowDef): string {
+  const { nodes, ...header } = workflow;
+  const lines: string[] = [];
+  function fields(record: object, indent: string) {
+    for (const [key, value] of Object.entries(record)) {
+      if (value === undefined) continue;
+      if (key === "on_fail") {
+        lines.push(`${indent}on_fail:`);
+        fields(value, indent + "  ");
+      } else {
+        lines.push(`${indent}${key}: ${JSON.stringify(value)}`);
+      }
     }
   }
+  fields(header, "");
+  lines.push(nodes.length ? "nodes:" : "nodes: []");
+  for (const { id, ...properties } of nodes) {
+    lines.push(`  - id: ${JSON.stringify(id)}`);
+    fields(properties, "    ");
+  }
   return lines.join("\n") + "\n";
+}
+
+/** Only for creating a new draft. Existing YAML is edited via the parsed WorkflowDef. */
+export function serializeDraftToYaml(draft: LivingPlanDraft, steps: readonly LivingPlanStep[]): string {
+  const base: WorkflowDef = {
+    name: draft.title || "Workflow",
+    description: draft.description,
+    isolation: "worktree_cow",
+    clean_session_per_step: false,
+    defer_worktree_until_write: false,
+    nodes: [],
+  };
+  return serializeWorkflowYaml(workflowWithSteps(base, steps));
 }
 
 /** Create a clean blank starter canvas draft. */

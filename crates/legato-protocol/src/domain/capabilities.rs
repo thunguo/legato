@@ -104,12 +104,47 @@ pub struct McpOAuthConfig {
     pub has_client_secret: bool,
 }
 
+/// Progressive MCP tool discovery mode controlling how `McpHub` advertises upstream tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolDiscoveryMode {
+    #[default]
+    Auto,
+    Progressive,
+    Eager,
+}
+
+/// Persisted global MCP progressive discovery configuration (`Auto` threshold defaults to 20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct McpDiscoveryConfig {
+    #[serde(default)]
+    pub mode: McpToolDiscoveryMode,
+    #[serde(default = "default_progressive_threshold")]
+    pub progressive_threshold: u32,
+}
+
+const fn default_progressive_threshold() -> u32 {
+    20
+}
+
+impl Default for McpDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            mode: McpToolDiscoveryMode::Auto,
+            progressive_threshold: default_progressive_threshold(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct McpToolPolicy {
     #[serde(default = "default_mcp_tool_enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub approval: McpApprovalPolicy,
+    /// When `true`, this tool is always eagerly exposed in `tools/list` even in Progressive mode.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 const fn default_mcp_tool_enabled() -> bool {
@@ -121,6 +156,7 @@ impl Default for McpToolPolicy {
         Self {
             enabled: true,
             approval: McpApprovalPolicy::Auto,
+            pinned: false,
         }
     }
 }
@@ -175,6 +211,8 @@ pub struct McpToolInfo {
     pub enabled: bool,
     #[serde(default)]
     pub approval: McpApprovalPolicy,
+    #[serde(default)]
+    pub pinned: bool,
     #[serde(default)]
     pub risk_class: ToolRiskClass,
     #[serde(default)]

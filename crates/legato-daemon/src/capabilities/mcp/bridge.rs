@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use legato_protocol::{McpApprovalPolicy, McpCapabilityScope, McpTransportKind};
+use legato_protocol::{
+    McpBridgeNotificationEvent, McpCapabilityScope, McpTransportKind, PolicyEffect, PolicyOrigin,
+    PushEvent,
+};
 use serde_json::{Value, json};
 
 use super::builtins::builtin_legato_context_tools;
@@ -9,9 +12,56 @@ use super::store::McpServerRecord;
 use super::transport::McpUpstreamClient;
 use super::{
     InstanceScopeKey, McpHub, RunMcpSession, decode_namespaced_uri, encode_namespaced_uri,
+    progressive_discovery,
 };
 use crate::capabilities::skill::SkillHub;
+use crate::infra::PolicyEvalContext;
 use crate::infra::error::McpRpcError;
+
+/// Built-in progressive discovery meta-tools (`mcp_*` prefix preserves `architecture_layers.rs` contract).
+pub(crate) fn progressive_mcp_meta_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "mcp_search_tools",
+            "description": "Search available MCP tools across connected and lazy servers by keyword or server slug. Returns matching namespaced tool names, descriptions, and input schemas, and unlocks them for this run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords matching tool name, description, or server slug (empty lists top tools)"
+                    },
+                    "server": {
+                        "type": "string",
+                        "description": "Optional MCP server slug filter"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum tools to return (1..=20, default 8)"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "mcp_call_tool",
+            "description": "Invoke any discovered MCP tool by its namespaced name (`<server_slug>__<tool_name>`). Enforces full Legato PolicyEvaluator guardrails, schema quarantine, Inbox approval, and audit logging.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["tool_name"],
+                "properties": {
+                    "tool_name": {
+                        "type": "string",
+                        "description": "Namespaced MCP tool name (`<server_slug>__<tool_name>`)"
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON arguments object forwarded to the upstream MCP tool"
+                    }
+                }
+            }
+        }),
+    ]
+}
 
 impl McpHub {
     /// Handle one MCP JSON-RPC 2.0 request/notification arriving from a `legatod mcp --run <token>`
@@ -23,6 +73,16 @@ impl McpHub {
     ) -> Option<Value> {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Expired run tokens must never fall back to standalone DesktopUi access.
+        if let Some(token) = run_token
+            && !self.run_sessions.read().await.contains_key(token)
+        {
+            return req.get("id").map(|id| json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": McpRpcError::PolicyDenied("inactive MCP run".to_owned()).to_json_error()
+            }));
+        }
 
         // Notifications (no `id`):
         let Some(id) = req.get("id").cloned() else {
@@ -92,15 +152,19 @@ impl McpHub {
         &self,
         run_token: Option<&str>,
     ) -> (Option<RunMcpSession>, Vec<McpServerRecord>) {
-        if let Some(tok) = run_token
-            && let Some(sess) = self.run_sessions.read().await.get(tok).cloned()
-        {
+        if let Some(tok) = run_token {
+            let Some(sess) = self.run_sessions.read().await.get(tok).cloned() else {
+                return (None, Vec::new());
+            };
             let records = sess
                 .active_hub_server_ids
                 .iter()
                 .filter_map(|id| self.config_store.get_record(id))
                 .filter(|r| {
-                    r.enabled && (r.transport != McpTransportKind::Stdio || r.stdio_confirmed)
+                    r.enabled
+                        && !r.direct_mode
+                        && r.allows_run(&sess.workspace_id, &sess.agent_id)
+                        && (r.transport != McpTransportKind::Stdio || r.stdio_confirmed)
                 })
                 .collect();
             return (Some(sess), records);
@@ -120,6 +184,23 @@ impl McpHub {
         (None, records)
     }
 
+    async fn probe_catalog(
+        self: &Arc<Self>,
+        rec: &McpServerRecord,
+        sess: Option<&RunMcpSession>,
+    ) -> Result<Vec<legato_db::McpToolSchemaRecord>, McpRpcError> {
+        let client = self
+            .get_or_connect_instance(
+                rec,
+                sess.map(|s| s.workspace_id.as_str()),
+                sess.map(|s| s.workspace_root.as_path()),
+                sess,
+            )
+            .await?;
+        self.refresh_tool_catalog(rec, &client).await?;
+        Ok(self.db.list_mcp_tool_schemas_for_server(&rec.id)?)
+    }
+
     async fn bridge_list_tools(
         self: &Arc<Self>,
         run_token: Option<&str>,
@@ -127,39 +208,268 @@ impl McpHub {
         let mut aggregated = builtin_legato_context_tools();
         aggregated.extend(SkillHub::built_in_skill_tool_defs());
         let (sess, records) = self.resolve_active_records(run_token).await;
+        let cfg = self.config_store.discovery_config();
+        let mut catalogs = Vec::new();
+        let mut total = 0;
+        // Count ALL warm catalogs before deciding to connect any cold server.
+        for rec in &records {
+            let rows = self.db.list_mcp_tool_schemas_for_server(&rec.id)?;
+            total += rows
+                .iter()
+                .filter(|row| {
+                    rec.tool_policies
+                        .get(&row.tool_name)
+                        .is_none_or(|p| p.enabled)
+                })
+                .count();
+            catalogs.push((rec, rows));
+        }
+        for (rec, rows) in &mut catalogs {
+            if rows.is_empty()
+                && (rec.directly_requested(sess.as_ref()) || !progressive_discovery(&cfg, total))
+                && let Ok(fresh) = self.probe_catalog(rec, sess.as_ref()).await
+            {
+                total += fresh
+                    .iter()
+                    .filter(|row| {
+                        rec.tool_policies
+                            .get(&row.tool_name)
+                            .is_none_or(|p| p.enabled)
+                    })
+                    .count();
+                *rows = fresh;
+            }
+        }
+        let progressive = !records.is_empty() && progressive_discovery(&cfg, total);
+        if progressive {
+            aggregated.extend(progressive_mcp_meta_tools());
+        }
+        let unlocked = if let Some(s) = &sess {
+            s.unlocked_tools.read().await.clone()
+        } else {
+            Default::default()
+        };
+        for (rec, rows) in catalogs {
+            let prioritized = sess
+                .as_ref()
+                .is_some_and(|s| s.prioritized_mcps.contains(&rec.slug));
+            for row in rows {
+                let policy = rec.tool_policies.get(&row.tool_name);
+                let name = format!("{}__{}", rec.slug, row.tool_name);
+                if policy.is_some_and(|p| !p.enabled)
+                    || (progressive
+                        && !prioritized
+                        && !policy.is_some_and(|p| p.pinned)
+                        && !unlocked.contains(&name))
+                {
+                    continue;
+                }
+                let schema = serde_json::from_str::<Value>(&row.input_schema_json)
+                    .unwrap_or_else(|_| json!({"type":"object"}));
+                aggregated.push(
+                    json!({"name": name, "description": row.description, "inputSchema": schema}),
+                );
+            }
+        }
+        Ok(json!({ "tools": aggregated }))
+    }
 
-        for rec in records {
-            let Ok(client) = self
-                .get_or_connect_instance(
-                    &rec,
-                    sess.as_ref().map(|s| s.workspace_id.as_str()),
-                    sess.as_ref().map(|s| s.workspace_root.as_path()),
-                    sess.as_ref(),
-                )
-                .await
-            else {
+    // Harness initialization often lists prompts/resources and sets logging
+    // immediately after tools/list. Keep hidden progressive servers asleep.
+    async fn discovery_records(
+        &self,
+        run_token: Option<&str>,
+    ) -> Result<(Option<RunMcpSession>, Vec<McpServerRecord>), McpRpcError> {
+        let (sess, mut records) = self.resolve_active_records(run_token).await;
+        let cfg = self.config_store.discovery_config();
+        let mut total = 0;
+        if cfg.mode == legato_protocol::McpToolDiscoveryMode::Auto {
+            for rec in &records {
+                total += self
+                    .db
+                    .list_mcp_tool_schemas_for_server(&rec.id)?
+                    .iter()
+                    .filter(|row| {
+                        rec.tool_policies
+                            .get(&row.tool_name)
+                            .is_none_or(|p| p.enabled)
+                    })
+                    .count();
+            }
+        }
+        if progressive_discovery(&cfg, total) {
+            let instances = self.instances.lock().await;
+            records.retain(|rec| {
+                rec.directly_requested(sess.as_ref())
+                    || instances.keys().any(|key| {
+                        key.server_id == rec.id
+                            && match &key.scope {
+                                InstanceScopeKey::Global => true,
+                                InstanceScopeKey::Workspace(id) => {
+                                    id == sess.as_ref().map_or("__default__", |s| &s.workspace_id)
+                                }
+                                InstanceScopeKey::PerRun(token) => {
+                                    sess.as_ref().is_some_and(|s| &s.run_token == token)
+                                }
+                            }
+                    })
+            });
+        }
+        Ok((sess, records))
+    }
+
+    async fn dispatch_mcp_search_tools(
+        self: &Arc<Self>,
+        run_token: Option<&str>,
+        arguments: &Value,
+    ) -> Result<Value, McpRpcError> {
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let server_filter = arguments
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(8))
+            .unwrap_or(8)
+            .clamp(1, 20);
+
+        let (sess, records) = self.resolve_active_records(run_token).await;
+        let query_tokens: Vec<&str> = query.split_whitespace().collect();
+
+        struct ScoredTool {
+            score: i32,
+            namespaced: String,
+            server_slug: String,
+            raw_name: String,
+            description: String,
+            input_schema: Value,
+            quarantined: bool,
+        }
+
+        let mut scored: Vec<ScoredTool> = Vec::new();
+        for rec in &records {
+            if let Some(ref sf) = server_filter
+                && !rec.slug.eq_ignore_ascii_case(sf)
+                && !rec.name.eq_ignore_ascii_case(sf)
+                && !rec.id.eq_ignore_ascii_case(sf)
+            {
                 continue;
-            };
-            let Ok(raw_tools) = client.list_tools().await else {
-                continue;
-            };
-            for mut tool in raw_tools {
-                let Some(raw_name) = tool.get("name").and_then(Value::as_str).map(str::to_owned)
-                else {
+            }
+            let mut rows = self.db.list_mcp_tool_schemas_for_server(&rec.id)?;
+            if rows.is_empty() && server_filter.is_some() {
+                rows = self.probe_catalog(rec, sess.as_ref()).await?;
+            }
+
+            for row in rows {
+                if rec
+                    .tool_policies
+                    .get(&row.tool_name)
+                    .is_some_and(|p| !p.enabled)
+                {
                     continue;
+                }
+                let ns = format!("{}__{}", rec.slug, row.tool_name);
+                let hay_name = ns.to_lowercase();
+                let hay_desc = row.description.to_lowercase();
+                let score = if query_tokens.is_empty() {
+                    1
+                } else {
+                    let mut s = 0i32;
+                    for tok in &query_tokens {
+                        if row.tool_name.eq_ignore_ascii_case(tok) || hay_name == *tok {
+                            s += 100;
+                        } else if hay_name.contains(tok) {
+                            s += 30;
+                        } else if hay_desc.contains(tok) || rec.slug.to_lowercase().contains(tok) {
+                            s += 10;
+                        }
+                    }
+                    s
                 };
-                if rec.tool_policies.get(&raw_name).is_some_and(|p| !p.enabled) {
-                    continue;
+                if score > 0 {
+                    let input_schema = serde_json::from_str::<Value>(&row.input_schema_json)
+                        .unwrap_or_else(|_| json!({ "type": "object" }));
+                    scored.push(ScoredTool {
+                        score,
+                        namespaced: ns,
+                        server_slug: rec.slug.clone(),
+                        raw_name: row.tool_name,
+                        description: row.description,
+                        input_schema,
+                        quarantined: row.quarantined,
+                    });
                 }
-                let namespaced = format!("{}__{raw_name}", rec.slug);
-                if let Some(obj) = tool.as_object_mut() {
-                    obj.insert("name".to_owned(), Value::String(namespaced));
-                }
-                aggregated.push(tool);
             }
         }
 
-        Ok(json!({ "tools": aggregated }))
+        scored.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.namespaced.cmp(&b.namespaced))
+        });
+        scored.truncate(limit);
+
+        // Unlock top K (<= 8) matched tools in RunMcpSession and notify Harness if `mcp_list_changed` is supported!
+        let mut list_changed_emitted = false;
+        if let Some(ref s) = sess {
+            let mut guard = s.unlocked_tools.write().await;
+            let mut newly_unlocked = false;
+            for item in scored.iter().take(8) {
+                if guard.insert(item.namespaced.clone()) {
+                    newly_unlocked = true;
+                }
+            }
+            drop(guard);
+            if newly_unlocked && s.mcp_list_changed {
+                list_changed_emitted = true;
+                self.attention
+                    .publisher()
+                    .emit(PushEvent::McpBridgeNotification(
+                        McpBridgeNotificationEvent {
+                            run_token: s.run_token.clone(),
+                            notification: json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/tools/list_changed",
+                                "params": {}
+                            }),
+                        },
+                    ));
+            }
+        }
+
+        let results: Vec<Value> = scored
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "tool_name": t.namespaced,
+                    "server": t.server_slug,
+                    "raw_name": t.raw_name,
+                    "description": t.description,
+                    "inputSchema": t.input_schema,
+                    "quarantined": t.quarantined,
+                })
+            })
+            .collect();
+        let text = serde_json::to_string_pretty(&json!({
+            "tools": results,
+            "list_changed_emitted": list_changed_emitted,
+            "hint": "Call any discovered tool directly (if list_changed supported) or via mcp_call_tool(tool_name, arguments)."
+        }))
+        .unwrap_or_else(|_| "{}".to_owned());
+
+        Ok(json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": false
+        }))
     }
 
     async fn bridge_call_tool(
@@ -176,6 +486,28 @@ impl McpHub {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let progress_token = params.pointer("/_meta/progressToken").cloned();
+
+        // Progressive MCP Discovery meta-tools (`mcp_search_tools` & `mcp_call_tool`).
+        if namespaced == "mcp_search_tools" {
+            return self.dispatch_mcp_search_tools(run_token, &arguments).await;
+        }
+        if namespaced == "mcp_call_tool" {
+            let target_tool = arguments
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    McpRpcError::InvalidParams(
+                        "mcp_call_tool requires string `tool_name`".to_owned(),
+                    )
+                })?;
+            let target_args = arguments
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            return self
+                .bridge_call_upstream_tool(run_token, target_tool, target_args, progress_token)
+                .await;
+        }
 
         // Built-in `legato_*` context tools (with active run session context for memory tools).
         let run_session = match run_token {
@@ -209,6 +541,17 @@ impl McpHub {
             .unwrap_or_else(|e| Err(McpRpcError::Internal(e.to_string())));
         }
 
+        self.bridge_call_upstream_tool(run_token, namespaced, arguments, progress_token)
+            .await
+    }
+
+    async fn bridge_call_upstream_tool(
+        self: &Arc<Self>,
+        run_token: Option<&str>,
+        namespaced: &str,
+        arguments: Value,
+        progress_token: Option<Value>,
+    ) -> Result<Value, McpRpcError> {
         let (server_slug, raw_tool_name) = namespaced.split_once("__").ok_or_else(|| {
             McpRpcError::MethodNotFound(format!("unknown MCP tool '{namespaced}'"))
         })?;
@@ -226,133 +569,111 @@ impl McpHub {
         let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
         let policy_entry = rec.tool_policies.get(raw_tool_name);
         let enabled = policy_entry.is_none_or(|p| p.enabled);
-        let mut approval_policy = policy_entry.map_or(rec.default_tool_approval, |p| p.approval);
+        let approval_policy = policy_entry.map_or(rec.default_tool_approval, |p| p.approval);
 
-        // Layer 3 Governance: Check SQLite tool schema quarantine (blocks silent upstream schema drift).
-        let schema_rec = self.db.get_mcp_tool_schema(&rec.id, raw_tool_name).ok().flatten();
-        if let Some(ref sr) = schema_rec
-            && sr.quarantined
-        {
-            let reason = sr
-                .quarantine_reason
-                .as_deref()
-                .unwrap_or("tool schema drifted and is quarantined awaiting explicit approval");
-            let _ = self
-                .record_audit(super::approval::McpAuditRecordInput {
-                    rec: &rec,
+        let started = Instant::now();
+        let mut approval_outcome = "validation_failed";
+        let mut attention_item_id = None;
+        // Keep one audit exit for direct and nested calls, including failures
+        // during catalog verification, connection and Inbox delivery.
+        let result: Result<Value, McpRpcError> = async {
+            if !enabled {
+                approval_outcome = "denied_disabled";
+                return Err(McpRpcError::PolicyDenied(format!(
+                    "MCP tool '{namespaced}' is disabled in Legato Capability Hub"
+                )));
+            }
+            if !arguments.is_object() || raw_tool_name.is_empty() {
+                return Err(McpRpcError::InvalidParams(
+                    "expected a tool name and object arguments".to_owned(),
+                ));
+            }
+            let mut client: Option<Arc<McpUpstreamClient>> = None;
+            let mut grant_similar = false;
+            // Reject known denials before starting a lazy server. Repeat policy
+            // evaluation after the handshake and after any Inbox wait.
+            loop {
+                let schema = self.db.get_mcp_tool_schema(&rec.id, raw_tool_name)?;
+                let ctx = PolicyEvalContext {
+                    workspace_id: sess.as_ref().map(|s| s.workspace_id.as_str()),
+                    workspace_root: sess.as_ref().map(|s| s.workspace_root.as_path()),
+                    thread_id: sess.as_ref().map(|s| s.thread_id.as_str()),
+                    run_id: sess.as_ref().map(|s| s.run_id.as_str()),
+                    action_surface: sess
+                        .as_ref()
+                        .map_or(legato_protocol::ActionSurface::DesktopUi, |s| {
+                            s.action_surface
+                        }),
+                    surface_policy: self.surface_policy.read().await.clone(),
+                    tool_risk_class: schema.as_ref().map_or_else(
+                        || crate::infra::classify_mcp_tool_risk(raw_tool_name, "", "{}"),
+                        |r| r.risk_class,
+                    ),
+                    schema_quarantined: schema.as_ref().is_some_and(|r| r.quarantined),
+                    schema_quarantine_reason: schema
+                        .as_ref()
+                        .and_then(|r| r.quarantine_reason.as_deref()),
+                    base_approval: approval_policy,
+                };
+                let decision = self.policy.evaluate_mcp_tool(
+                    &rec.id,
+                    &rec.slug,
                     raw_tool_name,
-                    namespaced,
-                    sess: sess.as_ref(),
-                    approval_policy,
-                    approval_outcome: "denied_quarantined",
-                    attention_item_id: None,
-                    arguments_json: &args_json,
-                    is_error: true,
-                    error_message: Some(reason),
-                    duration_ms: 0,
-                })
-                .await;
-            return Err(McpRpcError::PolicyDenied(format!(
-                "MCP tool '{namespaced}' is quarantined due to schema drift: {reason}"
-            )));
-        }
-
-        // Layer 4 Governance: Enforce ActionSurface policy (DesktopUi vs AgentMcp vs Cron)
-        // combined with tool risk classification (`Read | Write | Destructive`).
-        let risk_class = schema_rec.as_ref().map(|r| r.risk_class).unwrap_or_else(|| {
-            crate::infra::classify_mcp_tool_risk(raw_tool_name, "", &args_json)
-        });
-        let surface = sess
-            .as_ref()
-            .map(|s| s.action_surface)
-            .unwrap_or(legato_protocol::ActionSurface::DesktopUi);
-        let surface_policy = self.surface_policy.read().await.clone();
-        match (surface, risk_class) {
-            (legato_protocol::ActionSurface::Cron, legato_protocol::ToolRiskClass::Destructive)
-                if !surface_policy.cron_allow_destructive =>
-            {
-                return Err(McpRpcError::PolicyDenied(format!(
-                    "Cron automations are blocked from invoking destructive MCP tool '{namespaced}'"
-                )));
-            }
-            (legato_protocol::ActionSurface::Cron, legato_protocol::ToolRiskClass::Write)
-                if !surface_policy.cron_allow_write =>
-            {
-                return Err(McpRpcError::PolicyDenied(format!(
-                    "Cron automations are blocked from invoking write MCP tool '{namespaced}'"
-                )));
-            }
-            (legato_protocol::ActionSurface::AgentMcp, legato_protocol::ToolRiskClass::Destructive)
-                if !surface_policy.agent_mcp_allow_destructive
-                    && approval_policy == McpApprovalPolicy::Auto =>
-            {
-                // Escalate destructive MCP calls from AgentMcp surface to explicit human Ask.
-                approval_policy = McpApprovalPolicy::Ask;
-            }
-            _ => {}
-        }
-
-        if !enabled {
-            let _ = self
-                .record_audit(super::approval::McpAuditRecordInput {
-                    rec: &rec,
-                    raw_tool_name,
-                    namespaced,
-                    sess: sess.as_ref(),
-                    approval_policy,
-                    approval_outcome: "denied_disabled",
-                    attention_item_id: None,
-                    arguments_json: &args_json,
-                    is_error: true,
-                    error_message: Some("tool disabled by policy"),
-                    duration_ms: 0,
-                })
-                .await;
-            return Err(McpRpcError::PolicyDenied(format!(
-                "MCP tool '{namespaced}' is disabled in Legato Capability Hub"
-            )));
-        }
-
-        // Enforce tool approval policy (`Auto` / `Ask` / `Deny`).
-        let mut approval_outcome = "auto_allowed".to_owned();
-        let mut attention_item_id: Option<String> = None;
-
-        match approval_policy {
-            McpApprovalPolicy::Auto => {}
-            McpApprovalPolicy::Deny => {
-                let _ = self
-                    .record_audit(super::approval::McpAuditRecordInput {
-                        rec: &rec,
-                        raw_tool_name,
-                        namespaced,
-                        sess: sess.as_ref(),
-                        approval_policy,
-                        approval_outcome: "denied_by_policy",
-                        attention_item_id: None,
-                        arguments_json: &args_json,
-                        is_error: true,
-                        error_message: Some("tool denied by policy"),
-                        duration_ms: 0,
-                    })
-                    .await;
-                return Err(McpRpcError::PolicyDenied(format!(
-                    "MCP tool '{namespaced}' is denied by Legato approval policy"
-                )));
-            }
-            McpApprovalPolicy::Ask => {
-                let already_granted = if let Some(s) = sess.as_ref() {
-                    s.allow_similar_tools
-                        .lock()
-                        .await
-                        .contains(&(rec.id.clone(), raw_tool_name.to_owned()))
+                    &arguments,
+                    &ctx,
+                );
+                if decision.effect == PolicyEffect::Deny {
+                    approval_outcome = if ctx.schema_quarantined {
+                        "denied_quarantined"
+                    } else {
+                        "denied_by_policy"
+                    };
+                    return Err(McpRpcError::PolicyDenied(decision.reason));
+                }
+                let Some(upstream) = client.as_ref() else {
+                    approval_outcome = "connection_failed";
+                    let upstream = self
+                        .get_or_connect_instance(
+                            &rec,
+                            ctx.workspace_id,
+                            ctx.workspace_root,
+                            sess.as_ref(),
+                        )
+                        .await?;
+                    approval_outcome = "schema_verification_failed";
+                    if upstream.tool_hashes.lock().await.is_none() {
+                        self.refresh_tool_catalog(&rec, &upstream).await?;
+                    }
+                    client = Some(upstream);
+                    continue;
+                };
+                let hashes = upstream.tool_hashes.lock().await;
+                let live_hash = hashes.as_ref().and_then(|h| h.get(raw_tool_name));
+                if !schema.as_ref().is_some_and(|r| {
+                    !r.input_schema_json.is_empty() && live_hash == Some(&r.approved_hash)
+                }) {
+                    approval_outcome = "schema_verification_failed";
+                    return Err(McpRpcError::PolicyDenied(format!(
+                        "MCP tool '{namespaced}' missing or schema unverified"
+                    )));
+                }
+                drop(hashes);
+                let expired = if let Some(token) = run_token {
+                    !self.run_sessions.read().await.contains_key(token)
                 } else {
                     false
                 };
-
-                if already_granted {
-                    approval_outcome = "approved_similar_cached".to_owned();
-                } else {
-                    let (approved, granted_similar, item_id) = self
+                if expired || self.config_store.get_record(&rec.id).as_ref() != Some(&rec) {
+                    approval_outcome = "denied_by_policy";
+                    return Err(McpRpcError::PolicyDenied(
+                        "MCP configuration or session changed during dispatch".to_owned(),
+                    ));
+                }
+                // A carried grant is informational only. The persisted session
+                // rule may have been revoked, or a stronger Ask may apply.
+                if decision.effect == PolicyEffect::Ask && attention_item_id.is_none() {
+                    approval_outcome = "approval_failed";
+                    let (approved, similar, item_id) = self
                         .request_mcp_tool_approval(
                             &rec,
                             raw_tool_name,
@@ -363,107 +684,73 @@ impl McpHub {
                         .await?;
                     attention_item_id = Some(item_id);
                     if !approved {
-                        let _ = self
-                            .record_audit(super::approval::McpAuditRecordInput {
-                                rec: &rec,
-                                raw_tool_name,
-                                namespaced,
-                                sess: sess.as_ref(),
-                                approval_policy,
-                                approval_outcome: "denied_by_user",
-                                attention_item_id: attention_item_id.as_deref(),
-                                arguments_json: &args_json,
-                                is_error: true,
-                                error_message: Some("user denied MCP tool invocation"),
-                                duration_ms: 0,
-                            })
-                            .await;
+                        approval_outcome = "denied_by_user";
                         return Err(McpRpcError::PolicyDenied(format!(
                             "user denied MCP tool invocation '{namespaced}'"
                         )));
                     }
-                    if granted_similar {
-                        if let Some(s) = sess.as_ref() {
-                            s.allow_similar_tools
-                                .lock()
-                                .await
-                                .insert((rec.id.clone(), raw_tool_name.to_owned()));
-                        }
-                        approval_outcome = "approved_similar".to_owned();
+                    grant_similar = similar;
+                    continue;
+                }
+                approval_outcome = if attention_item_id.is_some() {
+                    if grant_similar && let Some(s) = sess.as_ref() {
+                        self.policy.register_session_mcp_allow_similar(
+                            &s.thread_id,
+                            &rec.id,
+                            &rec.name,
+                            raw_tool_name,
+                        )?;
+                        s.allow_similar_tools
+                            .lock()
+                            .await
+                            .insert((rec.id.clone(), raw_tool_name.to_owned()));
+                        "approved_similar"
                     } else {
-                        approval_outcome = "approved_once".to_owned();
+                        "approved_once"
                     }
-                }
-            }
-        }
-
-        let started = Instant::now();
-        let client = self
-            .get_or_connect_instance(
-                &rec,
-                sess.as_ref().map(|s| s.workspace_id.as_str()),
-                sess.as_ref().map(|s| s.workspace_root.as_path()),
-                sess.as_ref(),
-            )
-            .await
-            .map_err(McpRpcError::from)?;
-
-        let call_res = client
-            .call_tool(raw_tool_name, arguments, progress_token)
-            .await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-
-        match call_res {
-            Ok(val) => {
-                let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                let err_text = if is_err {
-                    val.pointer("/content/0/text")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                } else if decision.origin == Some(PolicyOrigin::SessionAllowSimilar) {
+                    "approved_similar_cached"
                 } else {
-                    None
+                    "auto_allowed"
                 };
-                let _ = self
-                    .record_audit(super::approval::McpAuditRecordInput {
-                        rec: &rec,
-                        raw_tool_name,
-                        namespaced,
-                        sess: sess.as_ref(),
-                        approval_policy,
-                        approval_outcome: &approval_outcome,
-                        attention_item_id: attention_item_id.as_deref(),
-                        arguments_json: &args_json,
-                        is_error: is_err,
-                        error_message: err_text.as_deref(),
-                        duration_ms,
-                    })
+                let call = upstream
+                    .call_tool(raw_tool_name, arguments, progress_token)
                     .await;
-                Ok(val)
-            }
-            Err(err) => {
-                if !client.is_alive().await
-                    || err.code == legato_protocol::ErrorCode::Unauthorized
+                if let Err(err) = &call
+                    && (err.code == legato_protocol::ErrorCode::Unauthorized
+                        || !upstream.is_alive().await)
                 {
-                    let _ = self.stop_server_instances(&rec.id).await;
+                    self.stop_server_instances(&rec.id).await;
                 }
-                let _ = self
-                    .record_audit(super::approval::McpAuditRecordInput {
-                        rec: &rec,
-                        raw_tool_name,
-                        namespaced,
-                        sess: sess.as_ref(),
-                        approval_policy,
-                        approval_outcome: &approval_outcome,
-                        attention_item_id: attention_item_id.as_deref(),
-                        arguments_json: &args_json,
-                        is_error: true,
-                        error_message: Some(&err.detail),
-                        duration_ms,
-                    })
-                    .await;
-                Err(McpRpcError::from(err))
+                return call.map_err(McpRpcError::from);
             }
         }
+        .await;
+        let error = match &result {
+            Err(err) => Some(err.to_string()),
+            Ok(val) if val["isError"] == true => Some(
+                val.pointer("/content/0/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("MCP tool failed")
+                    .to_owned(),
+            ),
+            Ok(_) => None,
+        };
+        self.record_audit(super::approval::McpAuditRecordInput {
+            rec: &rec,
+            raw_tool_name,
+            namespaced,
+            sess: sess.as_ref(),
+            approval_policy,
+            approval_outcome,
+            attention_item_id: attention_item_id.as_deref(),
+            arguments_json: &args_json,
+            is_error: error.is_some(),
+            error_message: error.as_deref(),
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+        })
+        .await?;
+        result
     }
 
     async fn bridge_list_resources(
@@ -471,7 +758,7 @@ impl McpHub {
         run_token: Option<&str>,
     ) -> Result<Value, McpRpcError> {
         let mut out = Vec::new();
-        let (sess, records) = self.resolve_active_records(run_token).await;
+        let (sess, records) = self.discovery_records(run_token).await?;
         for rec in records {
             let Ok(client) = self
                 .get_or_connect_instance(
@@ -505,7 +792,7 @@ impl McpHub {
         run_token: Option<&str>,
     ) -> Result<Value, McpRpcError> {
         let mut out = Vec::new();
-        let (sess, records) = self.resolve_active_records(run_token).await;
+        let (sess, records) = self.discovery_records(run_token).await?;
         for rec in records {
             let Ok(client) = self
                 .get_or_connect_instance(
@@ -616,7 +903,7 @@ impl McpHub {
         run_token: Option<&str>,
     ) -> Result<Value, McpRpcError> {
         let mut out = Vec::new();
-        let (sess, records) = self.resolve_active_records(run_token).await;
+        let (sess, records) = self.discovery_records(run_token).await?;
         for rec in records {
             let Ok(client) = self
                 .get_or_connect_instance(
@@ -694,7 +981,7 @@ impl McpHub {
             .get("level")
             .and_then(Value::as_str)
             .unwrap_or("info");
-        let (sess, records) = self.resolve_active_records(run_token).await;
+        let (sess, records) = self.discovery_records(run_token).await?;
         for rec in records {
             if let Ok(client) = self
                 .get_or_connect_instance(
