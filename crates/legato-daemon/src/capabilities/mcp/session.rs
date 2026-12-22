@@ -309,6 +309,7 @@ impl McpHub {
             action_surface: legato_protocol::ActionSurface::AgentMcp,
             subrun_depth: 0,
         };
+        let code_mode_enabled = super::code::enabled(&discovery_cfg, &session);
         self.run_sessions
             .write()
             .await
@@ -333,6 +334,7 @@ impl McpHub {
             deduped_native_names,
             skill_prompt_section,
             progressive_catalog,
+            code_mode_enabled,
             activated_skills,
             prioritized_mcps,
         }
@@ -370,6 +372,7 @@ impl McpHub {
 
     /// Cleanly release a finished run token and terminate any `PerRun` MCP server instances.
     pub async fn release_run_session(&self, run_token: &str) {
+        self.code_registry.cancel(Some(run_token), None);
         self.run_sessions.write().await.remove(run_token);
         let to_close: Vec<Arc<McpUpstreamClient>> = {
             let mut guard = self.instances.lock().await;

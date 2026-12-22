@@ -7,6 +7,11 @@ use crate::codec::{enum_to_str, new_id, now_ms, sha256_hex, str_to_enum};
 use crate::error::{DbError, DbResult};
 use crate::pool::Store;
 
+// A snapshot, patch or recovery checkpoint can outlive all Code Mode references.
+const PUT_BLOB: &str = "INSERT INTO blob_store (hash, size_bytes, content, created_at)
+                       VALUES (?1, ?2, ?3, ?4)
+                       ON CONFLICT(hash) DO UPDATE SET code_only=0 WHERE code_only=1";
+
 impl Store {
     pub fn create_snapshot(
         &self,
@@ -110,11 +115,7 @@ impl Store {
     pub fn put_blob(&self, bytes: &[u8]) -> DbResult<String> {
         let hash = sha256_hex(bytes);
         self.with_write(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO blob_store (hash, size_bytes, content, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![hash, bytes.len() as i64, bytes, now_ms()],
-            )?;
+            conn.execute(PUT_BLOB, params![hash, bytes.len() as i64, bytes, now_ms()])?;
             Ok(hash)
         })
     }
@@ -132,10 +133,7 @@ impl Store {
         self.with_write(|conn| {
             let now = now_ms();
             crate::tx::tx_immediate(conn, |conn| {
-                let mut stmt = conn.prepare_cached(
-                    "INSERT OR IGNORE INTO blob_store (hash, size_bytes, content, created_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )?;
+                let mut stmt = conn.prepare_cached(PUT_BLOB)?;
                 for (hash, bytes) in &hashed {
                     stmt.execute(params![hash, bytes.len() as i64, bytes, now])?;
                 }
@@ -148,7 +146,7 @@ impl Store {
     pub fn get_blob(&self, hash: &str) -> DbResult<Vec<u8>> {
         self.with_read(|conn| {
             conn.query_row(
-                "SELECT content FROM blob_store WHERE hash = ?1",
+                "SELECT content FROM blob_store WHERE hash = ?1 AND code_only=0",
                 params![hash],
                 |row| row.get::<_, Vec<u8>>(0),
             )

@@ -636,6 +636,29 @@ test("Inbox separates actionable badge from activity, handles follow-up ask, con
   expect(app.shows("id:turn-located-1")).toBe(true);
 }, 25000);
 
+for (const [kind, offered, allowed] of [
+  ["mcp_tool_approval", false, false], ["mcp_tool_approval", true, true], ["permission", false, true],
+] as const) {
+  test(`Allow Similar in thread, Inbox and shortcuts (${kind}, offered=${offered})`, async () => {
+    const item = makePermissionItem({ kind });
+    if (!offered) item.options = item.options.filter(option => option.id !== "allow_similar");
+    const mock = createMockDaemon([item]);
+    const app = await open("../App.tsx", { width: 1240, height: 820, platform: "macos", modules: mock.modules });
+    await app.waitFor("id:session-1");
+    await app.press("id:session-1");
+    await app.waitFor(`id:inline-attention-${item.id}`);
+    expect(app.shows(`id:inline-allow-similar-${item.id}`)).toBe(allowed);
+    await app.press("id:nav-inbox");
+    await app.waitFor("id:attention-allow");
+    expect(app.shows("id:attention-allow-similar")).toBe(allowed);
+    await app.keyboard.press("mod+shift+enter");
+    if (!allowed) await app.press("id:attention-allow");
+    const decisions = () => mock.calls.filter(c => c.method === "attention.resolve");
+    await app.waitUntil(() => decisions().length > 0);
+    expect(decisions().map(c => c.params.action)).toEqual([allowed ? "allow_similar" : "allow"]);
+  }, 20000);
+}
+
 for (const [choice, action, selector] of [
   ["force_merge", "allow", "confirm"], ["ai_repair", "answer", "repair"], ["cancel", "deny", "cancel"],
 ] as const) {

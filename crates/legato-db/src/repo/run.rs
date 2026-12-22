@@ -124,8 +124,11 @@ impl Store {
             let run = conn
                 .query_row(&sql, params![now_ms(), run_id, expected_epoch], map_run)
                 .optional()?
-                .ok_or_else(|| DbError::Conflict("workflow checkpoint changed or is active".into()))?;
-            let thread = match super::thread::claim_thread_active_run(conn, &run.thread_id, run_id)? {
+                .ok_or_else(|| {
+                    DbError::Conflict("workflow checkpoint changed or is active".into())
+                })?;
+            let thread = match super::thread::claim_thread_active_run(conn, &run.thread_id, run_id)?
+            {
                 CasOutcome::Applied(thread) => Some(thread),
                 CasOutcome::Stale { current_status, .. } if current_status == run_id => None,
                 CasOutcome::Stale { .. } => {
@@ -744,6 +747,13 @@ impl Store {
     pub fn reconcile_interrupted_runs(&self) -> DbResult<Vec<Run>> {
         self.with_write_tx(|conn| {
             let now = now_ms();
+            // Code workers are process-local. Reconcile only at the explicit restart/drain
+            // boundary, never when another Store is opened on the same database.
+            conn.execute(
+                "UPDATE code_executions SET status='interrupted', finished_at=?1,
+                     calls=(SELECT COUNT(*) FROM code_calls WHERE execution_id=code_executions.id)
+                 WHERE status='running'", [now],
+            )?;
             let sql = format!("UPDATE runs SET status='interrupted', run_epoch=run_epoch+1,
                  resume_checkpoint_json=NULL, waiting_reason_json=NULL, finished_at=NULL,
                  error_code='DAEMON_RESTARTED', error_detail='Execution interrupted', updated_at=?1

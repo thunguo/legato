@@ -732,6 +732,8 @@ export type McpToolDiscoveryMode = "auto" | "progressive" | "eager";
 export interface McpDiscoveryConfig {
   mode: McpToolDiscoveryMode;
   progressive_threshold: number;
+  code_mode_enabled: boolean;
+  code_mode_workspace_ids: string[];
 }
 
 export interface McpDiscoveryConfigSetParams {

@@ -178,7 +178,8 @@ CREATE TABLE IF NOT EXISTS blob_store (
     hash       TEXT PRIMARY KEY NOT NULL,
     size_bytes INTEGER NOT NULL,
     content    BLOB NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    code_only  INTEGER NOT NULL DEFAULT 0 CHECK(code_only IN (0, 1))
 );
 
 -- 10. Patches (first-class Patch & Verify deliverable)
@@ -202,6 +203,7 @@ CREATE TABLE IF NOT EXISTS patches (
 );
 CREATE INDEX IF NOT EXISTS idx_patches_thread ON patches(thread_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_patches_run ON patches(run_id);
+CREATE INDEX IF NOT EXISTS idx_patches_blob ON patches(diff_blob_hash);
 
 -- 11. Review Comments (inline file/line comments on a Patch)
 CREATE TABLE IF NOT EXISTS review_comments (
@@ -420,6 +422,79 @@ CREATE TABLE IF NOT EXISTS mcp_audit_logs (
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_server_created ON mcp_audit_logs(server_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_workspace_created ON mcp_audit_logs(workspace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_run_created ON mcp_audit_logs(run_id, created_at DESC);
+
+-- Audit identities survive removal of the originating session, as do MCP audit logs.
+CREATE TABLE IF NOT EXISTS code_executions (
+    id            TEXT PRIMARY KEY NOT NULL,
+    request_hash  TEXT NOT NULL UNIQUE,
+    workspace_id  TEXT NOT NULL,
+    thread_id     TEXT NOT NULL,
+    run_id        TEXT NOT NULL,
+    node_id       TEXT NOT NULL,
+    attempt_epoch INTEGER NOT NULL,
+    script_hash   TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'running',
+    calls         INTEGER NOT NULL DEFAULT 0,
+    bytes         INTEGER NOT NULL DEFAULT 0,
+    truncated     INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0, 1)),
+    started_at    INTEGER NOT NULL,
+    finished_at   INTEGER,
+    CHECK((status = 'running') = (finished_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_code_executions_run ON code_executions(run_id, node_id, attempt_epoch);
+
+CREATE TABLE IF NOT EXISTS code_calls (
+    execution_id TEXT NOT NULL REFERENCES code_executions(id),
+    ordinal      INTEGER NOT NULL,
+    audit_id     TEXT NOT NULL UNIQUE REFERENCES mcp_audit_logs(id),
+    args_hash    TEXT NOT NULL,
+    schema_hash  TEXT NOT NULL,
+    PRIMARY KEY(execution_id, ordinal)
+);
+
+-- Keep only page receipts after the underlying payload expires.
+CREATE TABLE IF NOT EXISTS code_artifact_reads (
+    execution_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    artifact_id TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(execution_id, ordinal) REFERENCES code_calls(execution_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_code_artifact_reads_call ON code_artifact_reads(execution_id,ordinal);
+
+-- Resolve the entire attempt in one statement, including ownership and cancellation.
+CREATE VIEW IF NOT EXISTS code_attempts AS
+SELECT t.workspace_id, t.id AS thread_id, r.id AS run_id, n.id AS node_id, n.attempt_epoch,
+       r.status IN ('running','waiting_approval') AND
+       n.status IN ('running','waiting_approval') AS active
+FROM run_nodes n JOIN runs r ON r.id=n.run_id JOIN threads t ON t.id=r.thread_id
+WHERE n.status NOT IN ('cancelled','interrupted') AND r.status NOT IN ('cancelled','interrupted');
+
+CREATE TABLE IF NOT EXISTS code_artifacts (
+    id           TEXT PRIMARY KEY NOT NULL,
+    execution_id TEXT NOT NULL REFERENCES code_executions(id),
+    workspace_id TEXT NOT NULL,
+    node_id      TEXT NOT NULL REFERENCES run_nodes(id) ON DELETE CASCADE,
+    blob_hash    TEXT NOT NULL REFERENCES blob_store(hash),
+    size_bytes   INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_code_artifacts_workspace ON code_artifacts(workspace_id, execution_id, size_bytes);
+CREATE INDEX IF NOT EXISTS idx_code_artifacts_node ON code_artifacts(node_id);
+CREATE INDEX IF NOT EXISTS idx_code_artifacts_expiry ON code_artifacts(expires_at);
+CREATE INDEX IF NOT EXISTS idx_code_artifacts_blob ON code_artifacts(blob_hash);
+
+-- Covers both expiry and session deletion. Ordinary blob writers permanently clear
+-- code_only, including for snapshot manifests and recovery data held in JSON.
+CREATE TRIGGER IF NOT EXISTS code_artifacts_release_blob AFTER DELETE ON code_artifacts
+BEGIN
+    DELETE FROM blob_store WHERE hash=OLD.blob_hash AND code_only=1
+        AND NOT EXISTS (SELECT 1 FROM code_artifacts WHERE blob_hash=OLD.blob_hash)
+        AND NOT EXISTS (SELECT 1 FROM patches WHERE diff_blob_hash=OLD.blob_hash);
+END;
 
 -- 20. Thread Ledgers (Layer 1 versioned working memory with Git Fork/FF/Merge/Rollback semantics)
 CREATE TABLE IF NOT EXISTS thread_ledgers (

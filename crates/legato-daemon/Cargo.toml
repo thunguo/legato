@@ -13,6 +13,9 @@ name = "legatod"
 path = "src/main.rs"
 
 [dependencies]
+monty = "=1.8.0-beta.4"
+monty-types = "=1.8.0-beta.4"
+monty-alloc = { version = "=1.8.0-beta.4", features = ["exit-code"] }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true

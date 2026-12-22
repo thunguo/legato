@@ -1,5 +1,5 @@
-#[cfg(test)]
-mod p4_effects_http;
+mod inbound;
+mod pending;
 mod sse;
 mod stdio;
 mod streamable_http;
@@ -21,8 +21,9 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use legato_protocol::{ErrorCode, RpcError};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio::sync::{Mutex, RwLock};
 
+use self::pending::{CallMode, InFlight};
 use self::sse::SseTransport;
 use self::stdio::StdioTransport;
 use self::streamable_http::StreamableHttpTransport;
@@ -31,7 +32,6 @@ use crate::infra::error::McpRpcError;
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 pub type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
-pub(super) type PendingRpcMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 /// Build an HTTPS+HTTP/1.1 client reusing rustls + webpki roots from the workspace.
 pub fn build_http_client() -> Result<HttpClient, RpcError> {
@@ -106,9 +106,19 @@ enum TransportInner {
     Sse(SseTransport),
 }
 
+impl TransportInner {
+    async fn notify(&self, msg: &Value) -> Result<(), RpcError> {
+        match self {
+            TransportInner::Stdio(t) => t.notify(msg).await,
+            TransportInner::StreamableHttp(t) => t.notify(msg).await,
+            TransportInner::Sse(t) => t.notify(msg).await,
+        }
+    }
+}
+
 /// Unified upstream MCP client supporting `stdio`, `Streamable HTTP`, and legacy `SSE`.
 pub struct McpUpstreamClient {
-    inner: TransportInner,
+    inner: Arc<TransportInner>,
     timeout: Duration,
     next_id: AtomicI64,
     init_info: RwLock<Option<McpInitializeInfo>>,
@@ -117,7 +127,7 @@ pub struct McpUpstreamClient {
 
 impl std::fmt::Debug for McpUpstreamClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = match &self.inner {
+        let kind = match self.inner.as_ref() {
             TransportInner::Stdio(_) => "stdio",
             TransportInner::StreamableHttp(_) => "streamable_http",
             TransportInner::Sse(_) => "sse",
@@ -140,7 +150,7 @@ impl McpUpstreamClient {
     ) -> Result<Self, RpcError> {
         let transport = StdioTransport::spawn(command, args, cwd, env, callbacks).await?;
         let client = Self {
-            inner: TransportInner::Stdio(transport),
+            inner: Arc::new(TransportInner::Stdio(transport)),
             timeout,
             next_id: AtomicI64::new(1),
             init_info: RwLock::new(None),
@@ -167,7 +177,7 @@ impl McpUpstreamClient {
             callbacks,
         )?;
         let client = Self {
-            inner: TransportInner::StreamableHttp(transport),
+            inner: Arc::new(TransportInner::StreamableHttp(transport)),
             timeout,
             next_id: AtomicI64::new(1),
             init_info: RwLock::new(None),
@@ -195,7 +205,7 @@ impl McpUpstreamClient {
         )
         .await?;
         let client = Self {
-            inner: TransportInner::Sse(transport),
+            inner: Arc::new(TransportInner::Sse(transport)),
             timeout,
             next_id: AtomicI64::new(1),
             init_info: RwLock::new(None),
@@ -206,7 +216,7 @@ impl McpUpstreamClient {
     }
 
     pub async fn is_alive(&self) -> bool {
-        match &self.inner {
+        match self.inner.as_ref() {
             TransportInner::Stdio(t) => t.is_alive().await,
             TransportInner::Sse(t) => t.is_alive(),
             TransportInner::StreamableHttp(_) => true,
@@ -260,6 +270,16 @@ impl McpUpstreamClient {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.request_with_mode(method, params, CallMode::Normal)
+            .await
+    }
+
+    async fn request_with_mode(
+        &self,
+        method: &str,
+        params: Value,
+        mode: CallMode,
+    ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = json!({
             "jsonrpc": "2.0",
@@ -267,10 +287,28 @@ impl McpUpstreamClient {
             "method": method,
             "params": params
         });
-        match &self.inner {
-            TransportInner::Stdio(t) => t.request(id, &msg, self.timeout).await,
-            TransportInner::StreamableHttp(t) => t.request(id, &msg, self.timeout).await,
-            TransportInner::Sse(t) => t.request(id, &msg, self.timeout).await,
+        let mut call = InFlight::new(&self.inner, id, mode);
+        let exchange = async {
+            match self.inner.as_ref() {
+                TransportInner::Stdio(t) => t.request(&mut call, &msg).await,
+                TransportInner::StreamableHttp(t) => t.request(&mut call, &msg).await,
+                TransportInner::Sse(t) => t.request(&mut call, &msg).await,
+            }
+        };
+        // One deadline covers dispatch and all body frames. On timeout leave
+        // the guard armed, as when the execution owner drops the future.
+        match tokio::time::timeout(self.timeout, exchange).await {
+            Ok(result) => {
+                call.finish();
+                result
+            }
+            Err(_) => {
+                call.timed_out();
+                Err(RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("MCP request timed out after {}ms", self.timeout.as_millis()),
+                ))
+            }
         }
     }
 
@@ -280,11 +318,7 @@ impl McpUpstreamClient {
             "method": method,
             "params": params
         });
-        match &self.inner {
-            TransportInner::Stdio(t) => t.notify(&msg).await,
-            TransportInner::StreamableHttp(t) => t.notify(&msg).await,
-            TransportInner::Sse(t) => t.notify(&msg).await,
-        }
+        self.inner.notify(&msg).await
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Value>, RpcError> {
@@ -339,6 +373,43 @@ impl McpUpstreamClient {
         progress_token: Option<Value>,
         idempotency_key: Option<&str>,
     ) -> Result<Value, RpcError> {
+        self.call_tool_with_mode(
+            name,
+            arguments,
+            progress_token,
+            idempotency_key,
+            CallMode::Normal,
+        )
+        .await
+    }
+
+    /// Code children use the same metadata as direct calls. Dropping this future
+    /// cancels only its own in-flight JSON-RPC request on this upstream.
+    pub async fn call_code_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        progress_token: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        self.call_tool_with_mode(
+            name,
+            arguments,
+            progress_token,
+            idempotency_key,
+            CallMode::Code,
+        )
+        .await
+    }
+
+    async fn call_tool_with_mode(
+        &self,
+        name: &str,
+        arguments: Value,
+        progress_token: Option<Value>,
+        idempotency_key: Option<&str>,
+        mode: CallMode,
+    ) -> Result<Value, RpcError> {
         let mut params = json!({
             "name": name,
             "arguments": arguments
@@ -351,7 +422,7 @@ impl McpUpstreamClient {
         if let Some(key) = idempotency_key {
             params["_meta"]["legato.dev/idempotencyKey"] = json!(key);
         }
-        self.request("tools/call", params).await
+        self.request_with_mode("tools/call", params, mode).await
     }
 
     pub async fn list_resources(&self) -> Result<Vec<Value>, RpcError> {
@@ -434,7 +505,7 @@ impl McpUpstreamClient {
     }
 
     pub async fn close(&self) {
-        match &self.inner {
+        match self.inner.as_ref() {
             TransportInner::Stdio(t) => t.close().await,
             TransportInner::StreamableHttp(t) => t.close().await,
             TransportInner::Sse(t) => t.close().await,
@@ -443,7 +514,7 @@ impl McpUpstreamClient {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Stdio Transport
+// HTTP helpers
 // ---------------------------------------------------------------------------
 
 /// Both HTTP transports use only the metadata assembled by call_tool, never
@@ -509,10 +580,10 @@ pub(super) async fn post_json_raw(
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: JSON-RPC extraction, reverse responses, SSE parser, relative URLs
+// Helpers: JSON-RPC extraction, reverse responses, relative URLs
 // ---------------------------------------------------------------------------
 
-pub(super) fn extract_jsonrpc_result(val: &Value) -> Result<Value, RpcError> {
+pub(super) fn extract_jsonrpc_result(mut val: Value) -> Result<Value, RpcError> {
     if let Some(err) = val.get("error") {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
         let msg = err
@@ -528,7 +599,7 @@ pub(super) fn extract_jsonrpc_result(val: &Value) -> Result<Value, RpcError> {
             format!("MCP error ({code}): {msg}"),
         ));
     }
-    Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
+    Ok(val.get_mut("result").map_or_else(|| json!({}), Value::take))
 }
 
 pub(super) async fn build_reverse_response(
@@ -551,78 +622,6 @@ pub(super) async fn build_reverse_response(
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct SseEvent {
-    pub(super) event: Option<String>,
-    pub(super) data: String,
-}
-
-#[derive(Default)]
-pub(super) struct SseFrameParser {
-    raw_buf: Vec<u8>,
-    buf: String,
-    current_event: Option<String>,
-    data_lines: Vec<String>,
-}
-
-impl SseFrameParser {
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.raw_buf.extend_from_slice(bytes);
-        loop {
-            match std::str::from_utf8(&self.raw_buf) {
-                Ok(valid) => {
-                    self.buf.push_str(valid);
-                    self.raw_buf.clear();
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(prefix) = std::str::from_utf8(&self.raw_buf[..valid_up_to]) {
-                            self.buf.push_str(prefix);
-                        }
-                        self.raw_buf.drain(..valid_up_to);
-                    }
-                    if let Some(invalid_len) = err.error_len() {
-                        self.buf.push('\u{FFFD}');
-                        self.raw_buf.drain(..invalid_len);
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        let mut out = Vec::new();
-        while let Some(idx) = self.buf.find('\n') {
-            let mut line = self.buf[..idx].to_owned();
-            self.buf.drain(..=idx);
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                if !self.data_lines.is_empty() || self.current_event.is_some() {
-                    out.push(SseEvent {
-                        event: self.current_event.take(),
-                        data: self.data_lines.join("\n"),
-                    });
-                    self.data_lines.clear();
-                }
-                continue;
-            }
-            if line.starts_with(':') {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("event:") {
-                self.current_event = Some(rest.trim().to_owned());
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let cleaned = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_lines.push(cleaned.to_owned());
-            }
-        }
-        out
-    }
-}
-
 #[must_use]
 pub fn resolve_relative_url(base_url: &str, relative: &str) -> String {
     let trimmed = relative.trim();
@@ -641,3 +640,8 @@ pub fn resolve_relative_url(base_url: &str, relative: &str) -> String {
     }
     trimmed.to_owned()
 }
+
+#[cfg(test)]
+mod p4_effects_http;
+#[cfg(test)]
+mod tests;

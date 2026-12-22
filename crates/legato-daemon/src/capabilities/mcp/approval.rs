@@ -16,6 +16,13 @@ use super::transport::build_http_client;
 use super::{McpHub, RunMcpSession};
 use crate::infra::error::McpRpcError;
 
+pub(super) enum ToolApproval {
+    Once,
+    Similar,
+    Denied,
+    Expired(McpRpcError),
+}
+
 impl McpHub {
     // -----------------------------------------------------------------------
     // Approval (`AttentionKind::McpToolApproval`), Sampling & Elicitation
@@ -28,12 +35,21 @@ impl McpHub {
         namespaced: &str,
         args_json: &str,
         sess: Option<&RunMcpSession>,
-    ) -> Result<(bool, bool, String), McpRpcError> {
+        code: Option<&super::code::CodeCall<'_>>,
+    ) -> Result<(ToolApproval, String), McpRpcError> {
         let (ws_id, ws_name, thread_id, thread_title) = self
             .resolve_attention_scope(sess)
             .await
             .map_err(McpRpcError::from)?;
 
+        let once_only = code.and_then(|c| c.decision.get()).is_some_and(|d| {
+            d.origin == Some(legato_protocol::PolicyOrigin::BuiltinHardline)
+                || d.matched_rule_id.is_some()
+        });
+        let mut arguments = serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}));
+        if code.is_some() && !super::code_schema::allows_storage(&arguments) {
+            arguments = json!({"redacted":true,"sha256":super::code::digest(args_json.as_bytes())});
+        }
         let (item, rx) = self
             .attention
             .raise_blocking_with_waiter(
@@ -49,19 +65,30 @@ impl McpHub {
                     slot_key: sess.and_then(|s| s.slot_key.clone()),
                     slot_label: sess.and_then(|s| s.slot_label.clone()),
                     group_key: sess.map(|s| s.run_id.clone()),
-                    title: format!("MCP {} · {}", rec.name, raw_tool_name),
+                    title: match code {
+                        Some(c) => format!(
+                            "Code Mode #{} · {} · {}",
+                            c.ordinal, rec.name, raw_tool_name
+                        ),
+                        None => format!("MCP {} · {}", rec.name, raw_tool_name),
+                    },
                     question: format!(
                         "允许通过 MCP Server「{}」调用工具 `{}` 吗？",
                         rec.name, raw_tool_name
                     ),
-                    consequence: format!("调用命名空间工具 `{namespaced}`，结果将返回给当前执行者。"),
+                    consequence: format!(
+                        "调用命名空间工具 `{namespaced}`，结果将返回给当前执行者。"
+                    ),
                     evidence_json: json!({
                         "tool_name": namespaced,
                         "server_id": rec.id,
                         "server_name": rec.name,
                         "raw_tool": raw_tool_name,
                         "action_surface": sess.map(|s| s.action_surface),
-                        "arguments": serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}))
+                        "code_execution":code.map(|c|c.execution_id()),
+                        "code_ordinal":code.map(|c|c.ordinal),
+                        "tool_risk_class":code.and_then(|c|c.risk.get()),
+                        "arguments": arguments
                     })
                     .to_string(),
                     options: vec![
@@ -86,7 +113,10 @@ impl McpHub {
                             action: Some("deny".to_owned()),
                             high_impact: false,
                         },
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|o| !once_only || o.id != "allow_similar")
+                    .collect(),
                     original_input: sess
                         .map(|s| s.original_input.clone())
                         .unwrap_or_else(|| format!("MCP tool call: {namespaced}")),
@@ -100,17 +130,31 @@ impl McpHub {
             .map_err(McpRpcError::from)?;
 
         let item_id = item.id.clone();
-        match rx.await {
+        let answer = if let Some(c) = code {
+            match c.approval(rx).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    let _ = self
+                        .attention
+                        .expire_item(&item_id, "Code Mode cancelled or timed out")
+                        .await;
+                    return Ok((ToolApproval::Expired(e), item_id));
+                }
+            }
+        } else {
+            rx.await
+        };
+        match answer {
             Ok(envelope) => {
-                let (approved, similar) = match envelope.decision.action {
-                    AttentionDecisionAction::Allow => (true, false),
-                    AttentionDecisionAction::AllowSimilar => (true, true),
-                    _ => (false, false),
+                let decision = match envelope.decision.action {
+                    AttentionDecisionAction::Allow => ToolApproval::Once,
+                    AttentionDecisionAction::AllowSimilar if !once_only => ToolApproval::Similar,
+                    _ => ToolApproval::Denied,
                 };
                 let _ = envelope.ack_tx.send(Ok(NoteDeliveryMode::None));
-                Ok((approved, similar, item_id))
+                Ok((decision, item_id))
             }
-            Err(_) => Ok((false, false, item_id)),
+            Err(_) => Ok((ToolApproval::Denied, item_id)),
         }
     }
 
@@ -507,7 +551,7 @@ impl McpHub {
     pub(super) async fn record_audit(
         &self,
         entry: McpAuditRecordInput<'_>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<String, RpcError> {
         let server_id = entry.rec.id.clone();
         let server_name = entry.rec.name.clone();
         let raw_tool_name = entry.raw_tool_name.to_owned();
@@ -525,10 +569,11 @@ impl McpHub {
         let is_error = entry.is_error;
         let error_message = entry.error_message.map(str::to_owned);
         let duration_ms = entry.duration_ms;
+        let code = entry.code;
 
         self.db
             .run_write(move |s| {
-                s.insert_mcp_audit_log(legato_db::NewMcpAuditLog {
+                let audit = legato_db::NewMcpAuditLog {
                     server_id: &server_id,
                     server_name: &server_name,
                     tool_name: &raw_tool_name,
@@ -546,8 +591,13 @@ impl McpHub {
                     is_error,
                     error_message: error_message.as_deref(),
                     duration_ms,
-                })
-                .map(|_| ())
+                };
+                if let Some((execution, ordinal, args_hash, schema_hash)) = code {
+                    s.insert_code_call_audit(audit, &execution, ordinal, &args_hash, &schema_hash)
+                } else {
+                    s.insert_mcp_audit_log(audit)
+                }
+                .map(|entry| entry.id)
             })
             .await
             .map_err(RpcError::from)
@@ -567,4 +617,5 @@ pub(super) struct McpAuditRecordInput<'a> {
     pub is_error: bool,
     pub error_message: Option<&'a str>,
     pub duration_ms: u64,
+    pub code: Option<(String, u32, String, String)>,
 }

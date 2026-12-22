@@ -6,7 +6,7 @@ import { View, Text, Scroll, signal, effect, computed, keymap, windowSize } from
 import type { AttentionItem } from "./generated/protocol.ts";
 import { actionLayout, radii } from "./design";
 import { RiskBadge, reveal } from "./surfaces";
-import { AttentionDetail, attentionRiskTier, kindAccentColor, kindLabel } from "./attentionCard";
+import { AttentionDetail, attentionRiskTier, canAllowSimilar, kindAccentColor, kindLabel } from "./attentionCard";
 import { Segments } from "./controls";
 import { ThreadLedgerSummary } from "./threadLedger";
 import { mergeGate } from "./mergeLogic.ts";
@@ -158,6 +158,7 @@ export function Inbox(p: Props) {
       grp.items.find((it) => it.id === groupTabId()) ?? grp.primary;
     // Merge gates require an explicit option and a separate force confirmation.
     if (mergeGate(target)) return;
+    if (action === "allow_similar" && !canAllowSimilar(target)) return;
     if (
       target.kind !== "permission" &&
       target.kind !== "human_gate" &&

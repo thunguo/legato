@@ -1338,6 +1338,7 @@ async fn mcp_progressive_discovery_lazy_connect_pin_at_mcp_and_list_changed()
                 config: McpDiscoveryConfig {
                     mode: McpToolDiscoveryMode::Eager,
                     progressive_threshold: 20,
+                    ..Default::default()
                 },
             },
         )

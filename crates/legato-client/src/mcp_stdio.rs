@@ -55,6 +55,9 @@ pub async fn serve_mcp_stdio_with_run(
         None
     };
 
+    // Keep Code Mode tasks scoped to the relay. On EOF, their client and
+    // writer clones must not keep the connection alive for an Inbox timeout.
+    let mut scripts = tokio::task::JoinSet::new();
     let mut lines = BufReader::new(stdin).lines();
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
@@ -69,15 +72,26 @@ pub async fn serve_mcp_stdio_with_run(
         let tx = out_tx.clone();
         // Handle each MCP message concurrently so a tool call waiting on Inbox approval
         // never blocks `ping`, `notifications/cancelled`, or parallel tool calls.
-        tokio::spawn(async move {
+        let script = req["method"] == "tools/call"
+            && req
+                .pointer("/params/name")
+                .is_some_and(|v| v == "mcp_execute");
+        let relay = async move {
             if let Some(resp) = handle_mcp_request_with_run(&c, tok.as_deref(), &req).await
                 && let Ok(encoded) = serde_json::to_string(&resp)
             {
                 let _ = tx.send(encoded);
             }
-        });
+        };
+        while scripts.try_join_next().is_some() {}
+        if script {
+            scripts.spawn(relay);
+        } else {
+            tokio::spawn(relay);
+        }
     }
 
+    scripts.shutdown().await;
     drop(out_tx);
     if let Some(t) = notif_task {
         t.abort();

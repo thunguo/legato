@@ -162,6 +162,20 @@ impl Store {
         })
     }
 
+    /// Keep script snapshots and repeated visibility checks independent of schema size.
+    pub fn mcp_tool_identities(&self, server_id: &str) -> DbResult<Vec<(String, String)>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT tool_name, approved_hash FROM mcp_tool_schemas
+                 WHERE server_id = ?1 AND input_schema_json <> '' ORDER BY tool_name",
+            )?;
+            let identities = stmt
+                .query_map(params![server_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(identities)
+        })
+    }
+
     pub fn delete_mcp_tool_schemas_for_server(&self, server_id: &str) -> DbResult<usize> {
         self.with_write(|conn| {
             let removed = conn.execute(

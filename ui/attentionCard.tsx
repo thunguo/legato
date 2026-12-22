@@ -34,6 +34,12 @@ import {
   v2BudgetOverride,
 } from "./v2Bridge";
 
+export function canAllowSimilar(item: AttentionItem): boolean {
+  return item.kind === "permission" || (
+    item.kind === "mcp_tool_approval" && item.options.some(option => option.id === "allow_similar")
+  );
+}
+
 export function kindLabel(kind: AttentionKind): string {
   switch (kind) {
     case "permission":
@@ -1469,7 +1475,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
                     ? tr("批准继续", "Approve & Continue")
                     : tr("允许本次", "Allow Once")}
                 </ActionButton>
-                <If when={item().kind === "permission" || item().kind === "mcp_tool_approval"}>
+                <If when={canAllowSimilar(item())}>
                   <ActionButton
                     variant="secondary"
                     size="md"
@@ -1796,8 +1802,8 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
           <ActionButton variant="default" size="sm" disabled={busy()} onPress={() => void act("allow")}>
             {item().kind === "human_gate" ? tr("批准继续", "Approve") : tr("允许本次", "Allow")}
           </ActionButton>
-          <If when={item().kind === "permission" || item().kind === "mcp_tool_approval"}>
-            <ActionButton variant="secondary" size="sm" disabled={busy()} onPress={() => void act("allow_similar")}>
+          <If when={canAllowSimilar(item())}>
+            <ActionButton testID={"inline-allow-similar-" + item().id} variant="secondary" size="sm" disabled={busy()} onPress={() => void act("allow_similar")}>
               {tr("同类放行", "Allow Similar")}
             </ActionButton>
           </If>

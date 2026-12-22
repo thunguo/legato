@@ -1,6 +1,7 @@
 mod artifact;
 mod attention;
 mod budget;
+mod code_execution;
 mod context_receipt;
 mod custom_acp;
 mod discussion;
@@ -24,6 +25,7 @@ mod workflow;
 mod workspace;
 mod worktree_lease;
 
+pub use code_execution::NewCodeExecution;
 pub use context_receipt::NewContextReceipt;
 pub use mcp_audit::NewMcpAuditLog;
 pub use mcp_schema::McpToolSchemaRecord;

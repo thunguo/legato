@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,10 +12,12 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
-    BearerTokenProvider, HttpClient, McpClientCallbacks, PendingRpcMap, SseFrameParser,
-    build_http_client, build_reverse_response, extract_jsonrpc_result, post_json_raw,
-    resolve_relative_url,
+    BearerTokenProvider, HttpClient, McpClientCallbacks, build_http_client, build_reverse_response,
+    post_json_raw, resolve_relative_url,
 };
+
+use super::inbound::{Frames, Framing, SseEvent, shared_message};
+use super::pending::{InFlight, Pending};
 
 pub(super) struct SseTransport {
     client: HttpClient,
@@ -23,7 +25,7 @@ pub(super) struct SseTransport {
     headers: BTreeMap<String, String>,
     bearer_token: Option<String>,
     token_provider: Option<BearerTokenProvider>,
-    pending: PendingRpcMap,
+    pending: Pending,
     closed: Arc<AtomicBool>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -86,13 +88,13 @@ impl SseTransport {
             ));
         }
 
-        let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (ep_tx, ep_rx) = oneshot::channel::<String>();
         let mut ep_tx = Some(ep_tx);
 
         let base_url = sse_url.trim().to_owned();
-        let pending_reader = Arc::clone(&pending);
+        let pending_reader = pending.clone();
         let closed_reader = Arc::clone(&closed);
         let client_reader = client.clone();
         let headers_reader = headers.clone();
@@ -101,24 +103,29 @@ impl SseTransport {
 
         let reader_task = tokio::spawn(async move {
             let mut body = resp.into_body();
-            let mut parser = SseFrameParser::default();
+            let mut parser = Frames::new(Framing::Sse, Some(&pending_reader));
             let mut resolved_post_url: Option<String> = None;
 
             while let Some(Ok(frame)) = body.frame().await {
                 if let Ok(chunk) = frame.into_data() {
-                    for evt in parser.push(&chunk) {
-                        if evt.event.as_deref() == Some("endpoint") {
-                            let target = resolve_relative_url(&base_url, evt.data.trim());
+                    for part in chunk.split_inclusive(|&b| b == b'\n') {
+                        let Some(raw) = parser.push(part) else {
+                            continue;
+                        };
+                        let evt = SseEvent::parse(&raw);
+                        if evt.endpoint {
+                            let Ok(endpoint) = std::str::from_utf8(&evt.data) else {
+                                continue;
+                            };
+                            let target = resolve_relative_url(&base_url, endpoint.trim());
                             resolved_post_url = Some(target.clone());
                             if let Some(tx) = ep_tx.take() {
                                 let _ = tx.send(target);
                             }
                             continue;
                         }
-                        if evt.data.trim().is_empty() {
-                            continue;
-                        }
-                        let Ok(val) = serde_json::from_str::<Value>(&evt.data) else {
+                        let Some(val) = shared_message(&pending_reader, &evt.data, raw.len())
+                        else {
                             continue;
                         };
                         if let (Some(req_id), Some(method)) = (
@@ -159,23 +166,12 @@ impl SseTransport {
                             (callbacks.on_notification)(method.to_owned(), params);
                             continue;
                         }
-                        if let Some(id_num) = val.get("id").and_then(Value::as_i64)
-                            && let Some(tx) = pending_reader.lock().await.remove(&id_num)
-                        {
-                            let _ = tx.send(extract_jsonrpc_result(&val));
-                        }
                     }
                 }
             }
 
             closed_reader.store(true, Ordering::Release);
-            let mut map = pending_reader.lock().await;
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(RpcError::new(
-                    ErrorCode::AgentExecutionFailed,
-                    "MCP SSE stream closed",
-                )));
-            }
+            pending_reader.disconnect("MCP SSE stream closed");
         });
 
         let post_url = tokio::time::timeout(timeout, ep_rx)
@@ -223,40 +219,25 @@ impl SseTransport {
 
     pub(super) async fn request(
         &self,
-        id: i64,
+        call: &mut InFlight<'_>,
         msg: &Value,
-        timeout: Duration,
     ) -> Result<Value, RpcError> {
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
         let bearer = self.resolve_bearer().await;
-        if let Err(err) = post_json_raw(
+        let rx = call.register(&self.pending);
+        post_json_raw(
             &self.client,
             &self.post_url,
             &self.headers,
             bearer.as_deref(),
             msg,
         )
-        .await
-        {
-            self.pending.lock().await.remove(&id);
-            return Err(err);
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(RpcError::new(
+        .await?;
+        rx.await.map_err(|_| {
+            RpcError::new(
                 ErrorCode::AgentExecutionFailed,
                 "MCP SSE stream closed while waiting for response",
-            )),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(RpcError::new(
-                    ErrorCode::AgentExecutionFailed,
-                    format!("MCP SSE request timed out after {}ms", timeout.as_millis()),
-                ))
-            }
-        }
+            )
+        })?
     }
 
     pub(super) async fn notify(&self, msg: &Value) -> Result<(), RpcError> {
@@ -273,6 +254,7 @@ impl SseTransport {
 
     pub(super) async fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.pending.disconnect("MCP SSE stream closed");
         if let Some(t) = self.reader_task.lock().await.take() {
             t.abort();
         }

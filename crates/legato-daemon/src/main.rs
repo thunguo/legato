@@ -4,10 +4,24 @@ use std::process::ExitCode;
 use legato_client::DaemonClient;
 use legato_daemon::{DaemonConfig, start_server};
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+mod code_worker;
 
+#[global_allocator]
+static ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|arg| arg == "--code-worker") {
+        if raw_args.len() != 1 {
+            return ExitCode::FAILURE;
+        }
+        return code_worker::run();
+    }
+    run_daemon(raw_args)
+}
+
+#[tokio::main]
+async fn run_daemon(raw_args: Vec<String>) -> ExitCode {
     // Subcommand mode: `legatod mcp [--socket PATH] [--run TOKEN]`
     // Lightweight stdio MCP Hub bridge injected into each Harness subprocess.
     if raw_args.first().map(String::as_str) == Some("mcp") {

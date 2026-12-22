@@ -278,8 +278,14 @@ impl McpConfigStore {
             .state
             .write()
             .map_err(|_| RpcError::new(ErrorCode::InternalError, "mcp store lock poisoned"))?;
-        guard.discovery_config = cfg.clone();
-        save_atomic(&self.file_path, &guard)?;
+        cfg.code_mode_workspace_ids
+            .retain(|id| !id.trim().is_empty());
+        cfg.code_mode_workspace_ids.sort();
+        cfg.code_mode_workspace_ids.dedup();
+        let mut next = guard.clone();
+        next.discovery_config = cfg.clone();
+        save_atomic(&self.file_path, &next)?;
+        *guard = next;
         Ok(cfg)
     }
 

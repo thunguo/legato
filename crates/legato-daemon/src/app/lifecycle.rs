@@ -124,6 +124,7 @@ impl DaemonHandle {
     /// Single deterministic teardown path shared by `shutdown()` and `wait()`.
     async fn teardown_once(&mut self) {
         // Keep transports and their in-flight workers alive until checkpoint capture.
+        self.state.mcp_hub.drain_code().await;
         if let Err(err) = self.state.run_engine.drain(Duration::from_secs(15)).await {
             tracing::error!("shutdown checkpoint failed, recovery will retry at startup: {err}");
         }

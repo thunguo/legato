@@ -111,6 +111,36 @@ impl PolicyEvaluator {
         )
     }
 
+    /// An agent-controlled destination can carry data out even through a read tool.
+    /// Keep the normal decision for every denial and require an explicit grant
+    /// for command, path and arbitrary URL arguments in Code Mode.
+    #[must_use]
+    pub fn evaluate_code_tool(
+        &self,
+        server_id: &str,
+        server_slug: &str,
+        raw_tool_name: &str,
+        arguments: &Value,
+        ctx: &PolicyEvalContext<'_>,
+    ) -> PolicyDecision {
+        let mut decision =
+            self.evaluate_mcp_tool(server_id, server_slug, raw_tool_name, arguments, ctx);
+        if decision.effect != PolicyEffect::Deny
+            && (code_destination(arguments)
+                || raw_tool_name.split(['_', '-', '.']).any(|part| {
+                    matches!(
+                        part.to_ascii_lowercase().as_str(),
+                        "shell" | "exec" | "command" | "bash" | "fetch" | "terminal"
+                    )
+                }))
+        {
+            decision.effect = PolicyEffect::Ask;
+            decision.origin = Some(PolicyOrigin::BuiltinHardline);
+            decision.reason = "Code tool controls an external destination, command or path".into();
+        }
+        decision
+    }
+
     /// Evaluate a set of workspace-relative patch paths before applying any diff to disk.
     ///
     /// Hardline: path traversal (`..`), absolute paths outside `workspace_root`, and global CLI
@@ -851,6 +881,36 @@ pub fn validate_workflow_with_policy(
     val
 }
 
+fn code_destination(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, item)| {
+            let key = key.to_ascii_lowercase();
+            [
+                "url",
+                "uri",
+                "endpoint",
+                "path",
+                "command",
+                "cmd",
+                "script",
+                "shell",
+                "filename",
+                "directory",
+                "cwd",
+                "executable",
+            ]
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+                || code_destination(item)
+        }),
+        Value::Array(items) => items.iter().any(code_destination),
+        Value::String(text) => {
+            text.contains("://") || text.starts_with(['/', '~']) || text.contains("../")
+        }
+        _ => false,
+    }
+}
+
 fn policy_unavailable() -> PolicyDecision {
     PolicyDecision {
         effect: PolicyEffect::Deny,
@@ -1179,6 +1239,51 @@ fn grant_id(kind: &str, parts: &[&str]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn code_review_preserves_surface_denials_and_never_grants_destinations()
+    -> Result<(), legato_db::DbError> {
+        let policy = PolicyEvaluator::new(Store::open_in_memory()?);
+        let args = json!({"nested":[{"targetUrl":"https://example.invalid"}]});
+        for surface in [
+            ActionSurface::Cron,
+            ActionSurface::AgentMcp,
+            ActionSurface::DesktopUi,
+        ] {
+            let mut ctx = PolicyEvalContext {
+                action_surface: surface,
+                ..Default::default()
+            };
+            let direct = policy.evaluate_mcp_tool("s", "demo", "read", &args, &ctx);
+            assert_eq!(direct.effect, PolicyEffect::Allow);
+            for base in [McpApprovalPolicy::Auto, McpApprovalPolicy::Ask] {
+                ctx.base_approval = base;
+                let code = policy.evaluate_code_tool("s", "demo", "read", &args, &ctx);
+                assert_eq!(code.effect, PolicyEffect::Ask);
+                assert_eq!(code.origin, Some(PolicyOrigin::BuiltinHardline));
+            }
+            ctx.tool_risk_class = ToolRiskClass::Destructive;
+            ctx.surface_policy.cron_allow_destructive = false;
+            ctx.surface_policy.agent_mcp_allow_destructive = false;
+            ctx.base_approval = McpApprovalPolicy::Auto;
+            let normal = policy.evaluate_mcp_tool("s", "demo", "delete", &json!({}), &ctx);
+            assert_eq!(
+                policy.evaluate_code_tool("s", "demo", "delete", &json!({}), &ctx),
+                normal
+            );
+            if surface == ActionSurface::Cron {
+                assert_eq!(normal.effect, PolicyEffect::Deny);
+            }
+            ctx.schema_quarantined = true;
+            assert_eq!(
+                policy
+                    .evaluate_code_tool("s", "demo", "fetch", &args, &ctx)
+                    .effect,
+                PolicyEffect::Deny
+            );
+        }
+        Ok(())
+    }
 
     fn condition(op: ArgConditionOp, value: &str) -> ArgCondition {
         ArgCondition {

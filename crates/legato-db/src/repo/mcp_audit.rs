@@ -29,79 +29,28 @@ pub struct NewMcpAuditLog<'a> {
 
 impl Store {
     pub fn insert_mcp_audit_log(&self, entry: NewMcpAuditLog<'_>) -> DbResult<McpAuditLogEntry> {
-        let NewMcpAuditLog {
-            server_id,
-            server_name,
-            tool_name,
-            namespaced_name,
-            workspace_id,
-            thread_id,
-            run_id,
-            node_id,
-            agent_id,
-            approval_policy,
-            approval_outcome,
-            attention_item_id,
-            arguments_json,
-            idempotency_key,
-            is_error,
-            error_message,
-            duration_ms,
-        } = entry;
-        self.with_write(|conn| {
-            let id = new_id("mcpa");
-            let created_at = now_ms();
-            let policy_str = enum_to_str(&approval_policy)?;
-            conn.execute(
-                "INSERT INTO mcp_audit_logs (
-                    id, server_id, server_name, tool_name, namespaced_name,
-                    workspace_id, thread_id, run_id, node_id, agent_id,
-                    approval_policy, approval_outcome, attention_item_id,
-                    arguments_json, is_error, error_message, duration_ms, created_at, idempotency_key
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                params![
-                    id,
-                    server_id,
-                    server_name,
-                    tool_name,
-                    namespaced_name,
-                    workspace_id,
-                    thread_id,
-                    run_id,
-                    node_id,
-                    agent_id,
-                    policy_str,
-                    approval_outcome,
-                    attention_item_id,
-                    arguments_json,
-                    i64::from(is_error),
-                    error_message,
-                    i64::try_from(duration_ms).unwrap_or(i64::MAX),
-                    created_at,
-                    idempotency_key
-                ],
+        self.with_write(|conn| insert_audit(conn, entry))
+    }
+
+    pub fn insert_code_call_audit(
+        &self,
+        entry: NewMcpAuditLog<'_>,
+        execution: &str,
+        ordinal: u32,
+        args_hash: &str,
+        schema_hash: &str,
+    ) -> DbResult<McpAuditLogEntry> {
+        self.with_write_tx(|conn| {
+            let audit = insert_audit(conn, entry)?;
+            super::code_execution::link_call(
+                conn,
+                execution,
+                ordinal,
+                &audit.id,
+                args_hash,
+                schema_hash,
             )?;
-            Ok(McpAuditLogEntry {
-                id,
-                server_id: server_id.to_owned(),
-                server_name: server_name.to_owned(),
-                tool_name: tool_name.to_owned(),
-                namespaced_name: namespaced_name.to_owned(),
-                workspace_id: workspace_id.map(str::to_owned),
-                thread_id: thread_id.map(str::to_owned),
-                run_id: run_id.map(str::to_owned),
-                node_id: node_id.map(str::to_owned),
-                agent_id: agent_id.map(str::to_owned),
-                approval_policy,
-                approval_outcome: approval_outcome.to_owned(),
-                attention_item_id: attention_item_id.map(str::to_owned),
-                arguments_json: arguments_json.to_owned(),
-                idempotency_key: idempotency_key.map(str::to_owned),
-                is_error,
-                error_message: error_message.map(str::to_owned),
-                duration_ms,
-                created_at,
-            })
+            Ok(audit)
         })
     }
 
@@ -157,4 +106,82 @@ impl Store {
             Ok(rows)
         })
     }
+}
+
+fn insert_audit(
+    conn: &rusqlite::Connection,
+    entry: NewMcpAuditLog<'_>,
+) -> DbResult<McpAuditLogEntry> {
+    let NewMcpAuditLog {
+        server_id,
+        server_name,
+        tool_name,
+        namespaced_name,
+        workspace_id,
+        thread_id,
+        run_id,
+        node_id,
+        agent_id,
+        approval_policy,
+        approval_outcome,
+        attention_item_id,
+        arguments_json,
+        idempotency_key,
+        is_error,
+        error_message,
+        duration_ms,
+    } = entry;
+    let id = new_id("mcpa");
+    let created_at = now_ms();
+    let policy_str = enum_to_str(&approval_policy)?;
+    conn.execute(
+                "INSERT INTO mcp_audit_logs (
+                    id, server_id, server_name, tool_name, namespaced_name,
+                    workspace_id, thread_id, run_id, node_id, agent_id,
+                    approval_policy, approval_outcome, attention_item_id,
+                    arguments_json, is_error, error_message, duration_ms, created_at, idempotency_key
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    id,
+                    server_id,
+                    server_name,
+                    tool_name,
+                    namespaced_name,
+                    workspace_id,
+                    thread_id,
+                    run_id,
+                    node_id,
+                    agent_id,
+                    policy_str,
+                    approval_outcome,
+                    attention_item_id,
+                    arguments_json,
+                    i64::from(is_error),
+                    error_message,
+                    i64::try_from(duration_ms).unwrap_or(i64::MAX),
+                    created_at,
+                    idempotency_key
+                ],
+            )?;
+    Ok(McpAuditLogEntry {
+        id,
+        server_id: server_id.to_owned(),
+        server_name: server_name.to_owned(),
+        tool_name: tool_name.to_owned(),
+        namespaced_name: namespaced_name.to_owned(),
+        workspace_id: workspace_id.map(str::to_owned),
+        thread_id: thread_id.map(str::to_owned),
+        run_id: run_id.map(str::to_owned),
+        node_id: node_id.map(str::to_owned),
+        agent_id: agent_id.map(str::to_owned),
+        approval_policy,
+        approval_outcome: approval_outcome.to_owned(),
+        attention_item_id: attention_item_id.map(str::to_owned),
+        arguments_json: arguments_json.to_owned(),
+        idempotency_key: idempotency_key.map(str::to_owned),
+        is_error,
+        error_message: error_message.map(str::to_owned),
+        duration_ms,
+        created_at,
+    })
 }

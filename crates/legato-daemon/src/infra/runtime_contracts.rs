@@ -43,6 +43,8 @@ pub struct McpRunInjection {
     pub skill_prompt_section: Option<String>,
     /// Visible server summaries only when progressive tool discovery is active.
     pub progressive_catalog: Option<String>,
+    /// Hint only. McpHub rechecks both settings on every invocation.
+    pub code_mode_enabled: bool,
     /// Skill slugs explicitly activated by `$skill` directives in the user's prompt.
     pub activated_skills: Vec<String>,
     /// MCP server slugs/names explicitly prioritized by `@mcp:` directives in the user's prompt.

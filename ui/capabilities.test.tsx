@@ -1,6 +1,7 @@
 import { open, test, expect } from "nsh/test";
 import type {
   CapabilityScanResult,
+  McpDiscoveryConfig,
   McpServerView,
   ProviderPresetInfo,
   PushEvent,
@@ -209,7 +210,10 @@ function createCapabilityMockDaemon(granted = false, waiting?: RunWaitingReason)
     ],
   ]);
 
-  let discovery = { mode: "auto", progressive_threshold: 20 };
+  let discovery: McpDiscoveryConfig = {
+    mode: "auto", progressive_threshold: 40,
+    code_mode_enabled: false, code_mode_workspace_ids: ["ws_other"],
+  };
   const servers: McpServerView[] = [
     {
       id: "mcp_github",
@@ -530,6 +534,8 @@ function createCapabilityMockDaemon(granted = false, waiting?: RunWaitingReason)
             });
           case "workspace.list":
             return ok({ workspaces });
+          case "workspace.create":
+            return err("IO_ERROR", "Could not register this folder");
           case "agent.list":
           case "agent.probe":
             return ok({ agents: agentsList });
@@ -895,9 +901,12 @@ function createCapabilityMockDaemon(granted = false, waiting?: RunWaitingReason)
             return ok({ ...params, id: "rule-1", created_at: 1, updated_at: 1 });
           case "mcp.discovery_config_get":
             return ok(discovery);
-          case "mcp.discovery_config_set":
-            discovery = params.config as typeof discovery;
+          case "mcp.discovery_config_set": {
+            const config = params.config as McpDiscoveryConfig;
+            // The daemon returns sorted workspace IDs. Keep the original request for assertions.
+            discovery = { ...config, code_mode_workspace_ids: [...config.code_mode_workspace_ids].sort() };
             return ok(discovery);
+          }
           case "mcp.set_tool_policy": {
             const srv = servers.find((s) => s.id === params.server_id);
             if (!srv) return err("NOT_FOUND", "missing server");
@@ -1058,6 +1067,94 @@ test("Capabilities Hub, 3-Group Providers, Auto-Routing Cooldowns, and Handoff R
   expect(app.shows("id:reset-all-cooldowns-btn")).toBe(true);
 }, 30000);
 
+
+test("Code Mode preserves other workspaces and discovery options across independent switches", async () => {
+  const mock = createCapabilityMockDaemon();
+  const app = await open("../App.tsx", {
+    width: 1320, height: 960, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "zh-CN" },
+  });
+  await app.waitFor("id:settings");
+  await app.press("id:settings");
+  await app.press("id:hub-Skills 与 MCP");
+  await app.waitFor("id:cap-tab-mcp");
+  await app.press("id:cap-tab-mcp");
+  const saves = () => mock.calls.filter(c => c.method === "mcp.discovery_config_set");
+  const toggle = async (scope: "global" | "workspace") => {
+    const count = saves().length;
+    const id = `id:mcp-code-mode-${scope}`;
+    await app.waitUntil(() => app.enabled(id));
+    await app.press(id);
+    await app.waitUntil(() => saves().length === count + 1);
+  };
+  await app.waitFor("在「Legato」中启用 Code Mode");
+  await toggle("global");
+  await toggle("workspace");
+  await toggle("global");
+  await toggle("workspace");
+  const options = { mode: "auto", progressive_threshold: 40 };
+  expect(saves().map(c => c.params.config)).toEqual([
+    { ...options, code_mode_enabled: true, code_mode_workspace_ids: ["ws_other"] },
+    { ...options, code_mode_enabled: true, code_mode_workspace_ids: ["ws_other", "ws_1"] },
+    { ...options, code_mode_enabled: false, code_mode_workspace_ids: ["ws_1", "ws_other"] },
+    { ...options, code_mode_enabled: false, code_mode_workspace_ids: ["ws_other"] },
+  ]);
+}, 20000);
+
+test("Code Mode never opts another workspace in for an unregistered project folder", async () => {
+  const mock = createCapabilityMockDaemon();
+  const app = await open("../App.tsx", {
+    width: 1240, height: 820, platform: "macos",
+    storage: { "legato.v2.locale": "en-US" },
+    modules: { "legato-native": {
+      ...mock.modules["legato-native"],
+      "Daemon.pickFolder": () => JSON.stringify({ ok: true, data: { path: "/tmp/unregistered" } }),
+    } },
+  });
+  // The picker still returns the selected path when workspace.create fails.
+  await app.waitFor("id:select-project");
+  await app.press("id:select-project");
+  await app.press("id:open-folder");
+  await app.waitFor("unregistered");
+  expect(mock.calls.some(c => c.method === "workspace.create")).toBe(true);
+  await app.waitFor("id:settings");
+  await app.press("id:settings");
+  await app.press("id:hub-Skills 与 MCP");
+  await app.waitFor("Select a workspace first.");
+  await app.waitUntil(() => app.enabled("id:mcp-code-mode-global"));
+  expect(app.enabled("id:mcp-code-mode-workspace")).toBe(false);
+  expect(mock.calls.some(c => c.method === "mcp.discovery_config_set")).toBe(false);
+}, 20000);
+
+test("MCP discovery blocks writes after a failed read and retries a failed Code Mode save", async () => {
+  const mock = createCapabilityMockDaemon();
+  const native = mock.modules["legato-native"];
+  const call = native["Daemon.call"];
+  const failOnce = new Set(["mcp.discovery_config_get", "mcp.discovery_config_set"]);
+  native["Daemon.call"] = (...args) => failOnce.delete(String(args[0]))
+    ? JSON.stringify({ ok: false, error: { code: "IO_ERROR", jsonrpc_code: -32000, detail: "offline" } })
+    : call(...args);
+  const app = await open("../App.tsx", {
+    width: 1240, height: 820, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "en-US" },
+  });
+  await app.waitFor("id:settings");
+  await app.press("id:settings");
+  await app.press("id:hub-Skills 与 MCP");
+  await app.waitFor("id:mcp-discovery-reload");
+  expect(app.enabled("id:mcp-code-mode-global")).toBe(false);
+  expect(app.enabled("id:mcp-code-mode-workspace")).toBe(false);
+  await app.press("id:mcp-discovery-reload");
+  await app.waitUntil(() => app.enabled("id:mcp-code-mode-global"));
+  await app.press("id:mcp-code-mode-global");
+  await app.waitFor("Couldn’t save MCP settings. Try again.");
+  await app.press("id:mcp-code-mode-global");
+  const saved = () => mock.calls.find(c => c.method === "mcp.discovery_config_set");
+  await app.waitUntil(() => !!saved());
+  expect(saved()!.params.config).toEqual({
+    mode: "auto", progressive_threshold: 40, code_mode_enabled: true, code_mode_workspace_ids: ["ws_other"],
+  });
+}, 20000);
 
 test("Guardrails require complete argument conditions and preserve workspace scope", async () => {
   const mock = createCapabilityMockDaemon();

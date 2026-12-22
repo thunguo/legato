@@ -5,14 +5,65 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Incoming};
 use legato_protocol::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use super::{
-    BearerTokenProvider, HttpClient, MCP_PROTOCOL_VERSION, McpClientCallbacks, SseFrameParser,
-    build_http_client, build_reverse_response, extract_jsonrpc_result,
+    BearerTokenProvider, HttpClient, MCP_PROTOCOL_VERSION, McpClientCallbacks, build_http_client,
+    build_reverse_response, extract_jsonrpc_result,
 };
+
+use super::inbound::{Frames, Framing, SseEvent, decode};
+use super::pending::{CallMode, InFlight};
+
+struct ResponseBody {
+    body: Incoming,
+    mode: CallMode,
+    remaining: usize,
+}
+
+impl ResponseBody {
+    fn new(body: Incoming, mode: CallMode) -> Result<Self, RpcError> {
+        if body.size_hint().lower() > mode.limit() as u64 {
+            return Err(mode.too_large());
+        }
+        Ok(Self {
+            body,
+            mode,
+            remaining: mode.limit(),
+        })
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, RpcError> {
+        while let Some(frame) = self.body.frame().await {
+            let frame = frame.map_err(|err| {
+                RpcError::new(
+                    ErrorCode::AgentExecutionFailed,
+                    format!("MCP Streamable HTTP body read error: {err}"),
+                )
+            })?;
+            if let Ok(chunk) = frame.into_data() {
+                self.remaining = self
+                    .remaining
+                    .checked_sub(chunk.len())
+                    .ok_or_else(|| self.mode.too_large())?;
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn read(mut self, retain: usize) -> Result<Vec<u8>, RpcError> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            let keep = chunk.len().min(retain - bytes.len());
+            bytes.extend_from_slice(&chunk[..keep]);
+        }
+        Ok(bytes)
+    }
+}
 
 pub(super) struct StreamableHttpTransport {
     client: HttpClient,
@@ -92,29 +143,18 @@ impl StreamableHttpTransport {
 
     pub(super) async fn request(
         &self,
-        id: i64,
+        call: &mut InFlight<'_>,
         msg: &Value,
-        timeout: Duration,
     ) -> Result<Value, RpcError> {
         let mut req = self.build_post(msg).await?;
         super::apply_idempotency_key(req.headers_mut(), msg)?;
-        let resp = tokio::time::timeout(timeout, self.client.request(req))
-            .await
-            .map_err(|_| {
-                RpcError::new(
-                    ErrorCode::AgentExecutionFailed,
-                    format!(
-                        "MCP Streamable HTTP request timed out after {}ms",
-                        timeout.as_millis()
-                    ),
-                )
-            })?
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::AgentExecutionFailed,
-                    format!("MCP Streamable HTTP transport error: {err}"),
-                )
-            })?;
+        call.dispatched(req.headers().get("mcp-session-id"));
+        let resp = self.client.request(req).await.map_err(|err| {
+            RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                format!("MCP Streamable HTTP transport error: {err}"),
+            )
+        })?;
 
         let status = resp.status();
         if let Some(sid) = resp
@@ -139,13 +179,9 @@ impl StreamableHttpTransport {
                 "MCP Streamable HTTP server requires OAuth / Bearer authorization (HTTP 401)",
             ));
         }
+        let mut body = ResponseBody::new(resp.into_body(), call.mode)?;
         if !status.is_success() {
-            let body_bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
+            let body_bytes = body.read(8192).await?;
             let text = String::from_utf8_lossy(&body_bytes);
             return Err(RpcError::new(
                 ErrorCode::AgentExecutionFailed,
@@ -158,96 +194,81 @@ impl StreamableHttpTransport {
         }
 
         if content_type.contains("text/event-stream") {
-            let mut body = resp.into_body();
-            let mut parser = SseFrameParser::default();
-            let mut matched_result: Option<Result<Value, RpcError>> = None;
-
-            let stream_fut = async {
-                while let Some(frame_res) = body.frame().await {
-                    let frame = frame_res.map_err(|err| {
-                        RpcError::new(
-                            ErrorCode::AgentExecutionFailed,
-                            format!("Streamable HTTP SSE read error: {err}"),
+            let mut parser = Frames::new(Framing::Sse, None);
+            while let Some(chunk) = body.next_chunk().await? {
+                for part in chunk.split_inclusive(|&b| b == b'\n') {
+                    let Some(raw) = parser.push(part) else {
+                        continue;
+                    };
+                    let evt = SseEvent::parse(&raw);
+                    if evt.data.trim_ascii().is_empty() {
+                        continue;
+                    }
+                    let val = match decode(&evt.data, call.mode) {
+                        Ok(val) => val,
+                        Err(err) if err.retryable == Some(false) => return Err(err),
+                        Err(_) => continue,
+                    };
+                    if let (Some(req_id), Some(method)) = (
+                        val.get("id").cloned(),
+                        val.get("method").and_then(Value::as_str),
+                    ) {
+                        // Reverse server request delivered mid-stream: reply via POST!
+                        let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
+                        let reply = build_reverse_response(
+                            req_id,
+                            method.to_owned(),
+                            params,
+                            &self.callbacks,
                         )
-                    })?;
-                    if let Ok(chunk) = frame.into_data() {
-                        for evt in parser.push(&chunk) {
-                            if evt.data.trim().is_empty() {
-                                continue;
-                            }
-                            let Ok(val) = serde_json::from_str::<Value>(&evt.data) else {
-                                continue;
-                            };
-                            if let (Some(req_id), Some(method)) = (
-                                val.get("id").cloned(),
-                                val.get("method").and_then(Value::as_str),
-                            ) {
-                                // Reverse server request delivered mid-stream: reply via POST!
-                                let params =
-                                    val.get("params").cloned().unwrap_or_else(|| json!({}));
-                                let reply = build_reverse_response(
-                                    req_id,
-                                    method.to_owned(),
-                                    params,
-                                    &self.callbacks,
-                                )
-                                .await;
-                                if let Ok(reply_req) = self.build_post(&reply).await {
-                                    let _ = self.client.request(reply_req).await;
-                                }
-                            } else if let Some(method) = val.get("method").and_then(Value::as_str) {
-                                let params =
-                                    val.get("params").cloned().unwrap_or_else(|| json!({}));
-                                (self.callbacks.on_notification)(method.to_owned(), params);
-                            } else if val.get("id").and_then(Value::as_i64) == Some(id) {
-                                matched_result = Some(extract_jsonrpc_result(&val));
-                                return Ok(());
-                            }
+                        .await;
+                        if let Ok(reply_req) = self.build_post(&reply).await {
+                            let _ = self.client.request(reply_req).await;
                         }
+                    } else if let Some(method) = val.get("method").and_then(Value::as_str) {
+                        let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
+                        (self.callbacks.on_notification)(method.to_owned(), params);
+                    } else if val.get("id").and_then(Value::as_i64) == Some(call.id) {
+                        return extract_jsonrpc_result(val);
                     }
                 }
-                Ok::<(), RpcError>(())
-            };
-
-            tokio::time::timeout(timeout, stream_fut)
-                .await
-                .map_err(|_| {
-                    RpcError::new(
-                        ErrorCode::AgentExecutionFailed,
-                        "MCP Streamable HTTP SSE stream timed out",
-                    )
-                })??;
-
-            matched_result.unwrap_or_else(|| {
-                Err(RpcError::new(
-                    ErrorCode::AgentExecutionFailed,
-                    "MCP Streamable HTTP SSE stream ended without matching response",
-                ))
-            })
+            }
+            Err(RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                "MCP Streamable HTTP SSE stream ended without matching response",
+            ))
         } else {
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|err| {
-                    RpcError::new(
-                        ErrorCode::AgentExecutionFailed,
-                        format!("MCP Streamable HTTP body read error: {err}"),
-                    )
-                })?
-                .to_bytes();
-            let val: Value = serde_json::from_slice(&bytes).map_err(|err| {
-                RpcError::new(
+            let bytes = body.read(call.mode.limit()).await?;
+            let val = decode(&bytes, call.mode)?;
+            if val.get("id").and_then(Value::as_i64) != Some(call.id) {
+                return Err(RpcError::new(
                     ErrorCode::AgentExecutionFailed,
-                    format!("invalid MCP JSON response: {err}"),
-                )
-            })?;
-            extract_jsonrpc_result(&val)
+                    "MCP Streamable HTTP response id mismatch",
+                ));
+            }
+            extract_jsonrpc_result(val)
         }
     }
 
     pub(super) async fn notify(&self, msg: &Value) -> Result<(), RpcError> {
-        let req = self.build_post(msg).await?;
+        self.send_notification(self.build_post(msg).await?).await
+    }
+
+    pub(super) async fn cancel(
+        &self,
+        msg: &Value,
+        session: Option<HeaderValue>,
+    ) -> Result<(), RpcError> {
+        // Another response may have changed the pooled session since dispatch.
+        let mut req = self.build_post(msg).await?;
+        req.headers_mut().remove("mcp-session-id");
+        if let Some(session) = session {
+            req.headers_mut().insert("mcp-session-id", session);
+        }
+        self.send_notification(req).await
+    }
+
+    async fn send_notification(&self, req: Request<Full<Bytes>>) -> Result<(), RpcError> {
         let resp = self.client.request(req).await.map_err(|err| {
             RpcError::new(
                 ErrorCode::AgentExecutionFailed,
@@ -282,7 +303,3 @@ impl StreamableHttpTransport {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 3. Legacy HTTP+SSE Transport (MCP 2024-11-05)
-// ---------------------------------------------------------------------------

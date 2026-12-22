@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 41, "tables: {tables:?}");
+    assert_eq!(tables.len(), 45, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -23,6 +23,10 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "budget_incidents",
             "budget_policies",
             "budget_usage_ledger",
+            "code_artifact_reads",
+            "code_artifacts",
+            "code_calls",
+            "code_executions",
             "context_receipts",
             "custom_acp_harnesses",
             "discussion_rooms",
@@ -996,7 +1000,9 @@ fn scoped_bindings_ledgers_rooms_leases_artifacts_and_queue_work_end_to_end() ->
         None,
     )?;
     assert_eq!(
-        store.latest_node_artifact_by_key(&run.id, "cand_a")?.map(|a| a.id),
+        store
+            .latest_node_artifact_by_key(&run.id, "cand_a")?
+            .map(|a| a.id),
         Some(art.id)
     );
 
@@ -1095,7 +1101,10 @@ fn migrates_legacy_native_bindings_and_memory_items_online() -> DbResult<()> {
     // Legacy memory item preserved with default new columns and searchable.
     let mem = store.get_memory_item("m-1")?;
     assert_eq!(mem.content_md, "Keep replies short");
-    assert_eq!(mem.freshness_state, legato_protocol::MemoryFreshnessState::Fresh);
+    assert_eq!(
+        mem.freshness_state,
+        legato_protocol::MemoryFreshnessState::Fresh
+    );
     Ok(())
 }
 
@@ -1255,7 +1264,8 @@ fn wave2_context_receipts_custom_acp_seen_and_queue_reorder() -> DbResult<()> {
     let q1 = store.enqueue_thread_message(&thread.id, "first", &[], &[])?;
     let q2 = store.enqueue_thread_message(&thread.id, "second", &[], &[])?;
     let q3 = store.enqueue_thread_message(&thread.id, "third", &[], &[])?;
-    let reordered = store.reorder_thread_queue(&thread.id, &[q3.id.clone(), q1.id.clone(), q2.id.clone()])?;
+    let reordered =
+        store.reorder_thread_queue(&thread.id, &[q3.id.clone(), q1.id.clone(), q2.id.clone()])?;
     let prompts: Vec<&str> = reordered.iter().map(|m| m.prompt.as_str()).collect();
     assert_eq!(prompts, vec!["third", "first", "second"]);
 
@@ -1283,8 +1293,14 @@ fn wave2_context_receipts_custom_acp_seen_and_queue_reorder() -> DbResult<()> {
         resolver_ref: None,
     })?;
     assert_eq!(attn.seen_at, None);
-    assert_eq!(attn.axis_state, Some(legato_protocol::AttentionAxisState::InputRequired));
-    assert_eq!(store.mark_attention_seen(std::slice::from_ref(&attn.id))?, 1);
+    assert_eq!(
+        attn.axis_state,
+        Some(legato_protocol::AttentionAxisState::InputRequired)
+    );
+    assert_eq!(
+        store.mark_attention_seen(std::slice::from_ref(&attn.id))?,
+        1
+    );
     let updated = store.update_attention_telemetry(
         &attn.id,
         Some(legato_protocol::AttentionAxisState::LimitReached),
@@ -1292,7 +1308,10 @@ fn wave2_context_receipts_custom_acp_seen_and_queue_reorder() -> DbResult<()> {
         Some(4),
     )?;
     assert!(updated.seen_at.is_some());
-    assert_eq!(updated.axis_state, Some(legato_protocol::AttentionAxisState::LimitReached));
+    assert_eq!(
+        updated.axis_state,
+        Some(legato_protocol::AttentionAxisState::LimitReached)
+    );
     assert_eq!(updated.run_duration_ms, Some(15_400));
     assert_eq!(updated.tool_calls_count, Some(4));
     Ok(())

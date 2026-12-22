@@ -113,7 +113,7 @@
 | [McpDetailView](../../ui/capabilities.tsx#L1452) | AlertDialog、AlertDialogCancel、AlertDialogContent、AlertDialogDescription、AlertDialogFooter、AlertDialogHeader、AlertDialogTitle、Button、Select、Switch | CapabilityMark、ScopeSegment、Quiet、Icon | 设置页 · 一步确认并测试连接、OAuth 2.1 授权/吊销、批量工具策略（全部自动/全部询问）、审计日志与底部危险区卸载确认 |
 | [SkillInstallView](../../ui/capabilities.tsx#L2036) | Button、Field、FieldLabel、Input、Tabs、TabsContent、TabsList、TabsTrigger、Textarea | CapabilityMark、ScopeSegment、Quiet、Icon | 设置页 · 新建（实时 `$slug` 预览）/ Git URL 子目录 / 本地路径 / Zip 安装、脚本风险预览与分段范围选择 |
 | [SkillDetailView](../../ui/capabilities.tsx#L2435) | AlertDialog、AlertDialogCancel、AlertDialogContent、AlertDialogDescription、AlertDialogFooter、AlertDialogHeader、AlertDialogTitle、Badge、Button、Input、Switch、Textarea | CapabilityMark、ScopeSegment、Quiet | 设置页 · 1-Click 多文件切换、未保存脏状态检测与还原、人性化版本历史回滚与底部危险区卸载确认 |
-| [CapabilitiesPanel](../../ui/capabilities.tsx#L2851) | Badge、Button、Input、Switch、Tabs、TabsContent、TabsList、TabsTrigger | PageHeading、IconButton、Quiet、Icon、AgentMark、CapabilityMark、CapabilityImportView、McpInstallView、McpDetailView、SkillInstallView、SkillDetailView | 设置页 · 零标签噪音扁平列表、可点击检测导流条、内联筛选与 7 执行者原生配置隔离 |
+| [CapabilitiesPanel](../../ui/capabilities.tsx#L3213) | Badge、Button、Field、FieldContent、FieldDescription、FieldLabel、Input、Select、Switch、Tabs、TabsContent、TabsList、TabsTrigger | PageHeading、IconButton、Quiet、Icon、AgentMark、CapabilityMark、CapabilityImportView、McpInstallView、McpDetailView、SkillInstallView、SkillDetailView | 设置页 · 扁平列表、检测导入、内联筛选与 7 执行者原生配置隔离。MCP 渐进发现下方并列全局与当前工作区两项 Code Mode 开关，均开启时才可使用 `mcp_execute`。关闭全局开关保留各工作区的选择。 |
 
 ## [ui/chat.tsx](../../ui/chat.tsx)
 

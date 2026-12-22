@@ -121,6 +121,11 @@ pub struct McpDiscoveryConfig {
     pub mode: McpToolDiscoveryMode,
     #[serde(default = "default_progressive_threshold")]
     pub progressive_threshold: u32,
+    /// The master switch alone never enables code execution for a workspace.
+    #[serde(default)]
+    pub code_mode_enabled: bool,
+    #[serde(default)]
+    pub code_mode_workspace_ids: Vec<String>,
 }
 
 const fn default_progressive_threshold() -> u32 {
@@ -132,6 +137,8 @@ impl Default for McpDiscoveryConfig {
         Self {
             mode: McpToolDiscoveryMode::Auto,
             progressive_threshold: default_progressive_threshold(),
+            code_mode_enabled: false,
+            code_mode_workspace_ids: Vec::new(),
         }
     }
 }

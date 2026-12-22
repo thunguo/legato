@@ -12,9 +12,12 @@ pub(crate) fn initialize_schema(conn: &Connection) -> DbResult<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     migrate_before_schema(conn)?;
-    // Also install new tables (external_side_effects and pending_ledger_updates)
-    // and their indexes on existing databases with the same IF NOT EXISTS DDL.
+    // Install new tables, indexes, views and triggers on existing databases too.
     conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute(
+        "DELETE FROM code_artifacts WHERE expires_at <= ?1",
+        [crate::codec::now_ms()],
+    )?;
     migrate_workflow_retry_context(conn)?;
     migrate_legacy_approvals(conn)?;
     migrate_legacy_rules_memory(conn)?;
@@ -442,6 +445,11 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             "run_nodes",
             "native_session_cwd",
             "ALTER TABLE run_nodes ADD COLUMN native_session_cwd TEXT",
+        ),
+        (
+            "blob_store",
+            "code_only",
+            "ALTER TABLE blob_store ADD COLUMN code_only INTEGER NOT NULL DEFAULT 0 CHECK(code_only IN (0, 1))",
         ),
         (
             "mcp_audit_logs",

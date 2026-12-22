@@ -1,6 +1,8 @@
 mod approval;
 mod bridge;
 mod builtins;
+mod code;
+mod code_schema;
 mod management;
 pub mod oauth;
 pub mod scanner;
@@ -132,6 +134,7 @@ pub struct McpHub {
     pub(super) instances: Mutex<HashMap<InstanceKey, Arc<McpUpstreamClient>>>,
     pub(super) snapshots: RwLock<HashMap<String, McpServerRuntimeSnapshot>>,
     pub(super) run_sessions: RwLock<HashMap<String, RunMcpSession>>,
+    code_registry: Arc<code::Registry>,
     list_changed_lookup: std::sync::OnceLock<ListChangedLookup>,
     pub(super) delegate_bridge:
         std::sync::OnceLock<std::sync::Weak<dyn crate::infra::SubRunDelegateBridge>>,
@@ -177,6 +180,7 @@ impl McpHub {
             instances: Mutex::new(HashMap::new()),
             snapshots: RwLock::new(HashMap::new()),
             run_sessions: RwLock::new(HashMap::new()),
+            code_registry: Default::default(),
             list_changed_lookup: std::sync::OnceLock::new(),
             delegate_bridge: std::sync::OnceLock::new(),
             surface_policy: RwLock::new(legato_protocol::McpSurfacePolicy::default()),
@@ -198,9 +202,20 @@ impl McpHub {
         cfg: legato_protocol::McpDiscoveryConfig,
     ) -> Result<legato_protocol::McpDiscoveryConfig, RpcError> {
         let store = self.config_store.clone();
-        tokio::task::spawn_blocking(move || store.set_discovery_config(cfg))
+        let previous = store.discovery_config();
+        let saved = tokio::task::spawn_blocking(move || store.set_discovery_config(cfg))
             .await
-            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))??;
+        let current = self.discovery_config();
+        for session in self.run_sessions.read().await.values() {
+            if !code::enabled(&current, session) {
+                self.code_registry.cancel(Some(&session.run_token), None);
+            }
+            if session.mcp_list_changed && previous != current {
+                self.notify_tool_change(session);
+            }
+        }
+        Ok(saved)
     }
 
     /// Attach the L1 `SubRunDelegateBridge` as a `Weak` reference from L4 composition root
@@ -267,6 +282,7 @@ impl McpHub {
     }
 
     pub async fn shutdown_all(&self) {
+        self.drain_code().await;
         self.oauth.cancel_all().await;
         let drained: Vec<Arc<McpUpstreamClient>> = {
             let mut guard = self.instances.lock().await;

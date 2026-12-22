@@ -10,6 +10,8 @@ import {
   Button as ActionButton,
   Checkbox,
   Field,
+  FieldContent,
+  FieldDescription,
   FieldLabel,
   Input,
   Select,
@@ -3219,16 +3221,34 @@ export function CapabilitiesPanel(p: Props) {
   const filterQuery = signal("");
   const showStrictControls = signal(false);
   const surfacePolicy = signal<McpSurfacePolicy | null>(null);
-  const discoveryConfig = signal<McpDiscoveryConfig>({
-    mode: "auto",
-    progressive_threshold: 20,
-  });
+  const discoveryConfig = signal<McpDiscoveryConfig>();
+  const discoveryBusy = signal(false);
+  const discoveryError = signal("");
+  const discoveryDisabled = () => discoveryBusy() || !discoveryConfig();
   const loading = signal(true);
   const notice = signal("");
 
   const currentWorkspaceRoot = () => c.cwd() || undefined;
   const currentWorkspaceId = () =>
     v2WorkspaceForPath(c.cwd())?.id ?? v2ActiveWorkspaceId() ?? undefined;
+  const codeModeWorkspace = () => {
+    const cwd = c.cwd();
+    const ws = v2WorkspaceForPath(cwd);
+    // The bridge falls back to another workspace for unregistered folders.
+    const root = (path: string) => path.trim().replace(/\/+$/, "") || "/";
+    return cwd && ws && root(cwd) !== root(ws.root_path) ? undefined : ws;
+  };
+  const globalCodeModeLabel = () => tr("全局允许 Code Mode", "Allow Code Mode globally");
+  const workspaceCodeModeLabel = () => {
+    const name = codeModeWorkspace()?.name;
+    return name
+      ? tr(`在「${name}」中启用 Code Mode`, `Enable Code Mode in ${name}`)
+      : tr("在当前工作区启用 Code Mode", "Enable Code Mode in this workspace");
+  };
+  const workspaceCodeModeEnabled = () => {
+    const id = codeModeWorkspace()?.id;
+    return !!id && !!discoveryConfig()?.code_mode_workspace_ids?.includes(id);
+  };
 
   const unimportedTotal = computed(() => {
     const s = scan();
@@ -3259,19 +3279,18 @@ export function CapabilitiesPanel(p: Props) {
     if (markBusy) loading.set(true);
     try {
       const wsRoot = currentWorkspaceRoot();
-      const [skRes, mcpRes, scanRes, surfPol, discCfg] = await Promise.all([
+      const [skRes, mcpRes, scanRes, surfPol] = await Promise.all([
         v2SkillList({ workspace_root: wsRoot }),
         v2McpList({}),
         v2CapabilityScan({ workspace_root: wsRoot }),
         v2McpSurfacePolicyGet().catch(() => null),
-        v2McpDiscoveryConfigGet().catch(() => null),
+        loadDiscoveryConfig(),
       ]);
       skills.set(skRes.skills);
       servers.set(mcpRes.servers);
       strictHarnesses.set(mcpRes.strict_harnesses);
       scan.set(scanRes);
       if (surfPol) surfacePolicy.set(surfPol);
-      if (discCfg) discoveryConfig.set(discCfg);
     } catch (e) {
       notice.set((e as Error).message);
     } finally {
@@ -3316,15 +3335,42 @@ export function CapabilitiesPanel(p: Props) {
     }
   }
 
-  async function updateDiscoveryConfig(patch: Partial<McpDiscoveryConfig>) {
-    const next: McpDiscoveryConfig = { ...discoveryConfig(), ...patch };
+  // Each write replaces the entire config, including other workspaces’ opt-ins.
+  async function loadDiscoveryConfig() {
+    if (discoveryBusy()) return;
+    discoveryBusy.set(true);
+    discoveryError.set("");
     try {
-      const saved = await v2McpDiscoveryConfigSet({ config: next });
-      discoveryConfig.set(saved);
-      notice.set(tr("已更新 MCP 工具渐进发现策略", "Updated MCP progressive discovery settings"));
-    } catch (e) {
-      notice.set((e as Error).message);
+      discoveryConfig.set(await v2McpDiscoveryConfigGet());
+    } catch {
+      discoveryConfig.set(undefined);
+      discoveryError.set(tr("未能读取 MCP 设置。", "Couldn’t load MCP settings."));
+    } finally {
+      discoveryBusy.set(false);
     }
+  }
+
+  async function updateDiscoveryConfig(patch: Partial<McpDiscoveryConfig>) {
+    const config = discoveryConfig();
+    if (!config || discoveryBusy()) return;
+    discoveryBusy.set(true);
+    discoveryError.set("");
+    try {
+      discoveryConfig.set(await v2McpDiscoveryConfigSet({ config: { ...config, ...patch } }));
+    } catch {
+      discoveryError.set(tr("未能保存 MCP 设置，请重试。", "Couldn’t save MCP settings. Try again."));
+    } finally {
+      discoveryBusy.set(false);
+    }
+  }
+
+  function setWorkspaceCodeMode(checked: boolean) {
+    const id = codeModeWorkspace()?.id;
+    if (!id || checked === workspaceCodeModeEnabled()) return;
+    const ids = discoveryConfig()?.code_mode_workspace_ids ?? [];
+    void updateDiscoveryConfig({
+      code_mode_workspace_ids: checked ? [...ids, id] : ids.filter((other) => other !== id),
+    });
   }
 
   async function updateSurfacePolicy(patch: Partial<McpSurfacePolicy>) {
@@ -3823,7 +3869,9 @@ export function CapabilitiesPanel(p: Props) {
                     size="md"
                     style={{ width: "100%" }}
                     triggerTestID="mcp-discovery-mode-select"
-                    value={discoveryConfig().mode}
+                    accessibilityLabel={tr("暴露策略", "Discovery Mode")}
+                    disabled={discoveryDisabled()}
+                    value={discoveryConfig()?.mode ?? "auto"}
                     items={[
                       { value: "auto", title: tr("自动阈值（推荐）", "Auto Threshold (Recommended)") },
                       { value: "progressive", title: tr("始终渐进发现", "Always Progressive") },
@@ -3837,7 +3885,7 @@ export function CapabilitiesPanel(p: Props) {
                   />
                 </Field>
               </View>
-              <If when={discoveryConfig().mode === "auto"}>
+              <If when={discoveryConfig()?.mode === "auto"}>
                 <View style={{ width: 170 }}>
                   <Field>
                     <FieldLabel>
@@ -3847,7 +3895,9 @@ export function CapabilitiesPanel(p: Props) {
                       size="md"
                       style={{ width: "100%" }}
                       triggerTestID="mcp-discovery-threshold-select"
-                      value={String(discoveryConfig().progressive_threshold)}
+                      accessibilityLabel={tr("自动切换阈值", "Auto Threshold")}
+                      disabled={discoveryDisabled()}
+                      value={String(discoveryConfig()?.progressive_threshold)}
                       items={[
                         { value: "10", title: tr("超过 10 个工具", "> 10 tools") },
                         { value: "20", title: tr("超过 20 个工具", "> 20 tools") },
@@ -3864,6 +3914,46 @@ export function CapabilitiesPanel(p: Props) {
                 </View>
               </If>
             </View>
+            <Field orientation="horizontal" disabled={discoveryDisabled()}>
+              <FieldContent>
+                <FieldLabel><Text>{globalCodeModeLabel()}</Text></FieldLabel>
+                <FieldDescription><Text>{tr(
+                  "允许智能体在沙盒脚本中组合调用 MCP 工具。每次调用仍须遵守审批规则。",
+                  "Agents can combine MCP tools in sandboxed scripts. Approval rules still apply to each call.",
+                )}</Text></FieldDescription>
+              </FieldContent>
+              <Switch
+                testID="mcp-code-mode-global"
+                accessibilityLabel={globalCodeModeLabel()}
+                checked={discoveryConfig()?.code_mode_enabled ?? false}
+                onChange={({ checked }) => void updateDiscoveryConfig({ code_mode_enabled: checked })}
+              />
+            </Field>
+            <Field orientation="horizontal" disabled={discoveryDisabled() || !codeModeWorkspace()?.id}>
+              <FieldContent>
+                <FieldLabel><Text>{workspaceCodeModeLabel()}</Text></FieldLabel>
+                <FieldDescription><Text>{!codeModeWorkspace()?.id
+                  ? tr("请先选择工作区。", "Select a workspace first.")
+                  : tr(
+                    "全局和工作区开关都打开后，才能使用 mcp_execute。",
+                    "Both switches must be on to use mcp_execute in this workspace.",
+                  )}</Text></FieldDescription>
+              </FieldContent>
+              <Switch
+                testID="mcp-code-mode-workspace"
+                accessibilityLabel={workspaceCodeModeLabel()}
+                checked={workspaceCodeModeEnabled()}
+                onChange={({ checked }) => setWorkspaceCodeMode(checked)}
+              />
+            </Field>
+            <If when={discoveryError()}>
+              <View style={{ ...row, gap: 8 }}>
+                <Text role="alert" style={{ ...text(12, 500, t().warning), flex: 1 }}>{discoveryError()}</Text>
+                <ActionButton variant="ghost" size="sm" testID="mcp-discovery-reload" onPress={() => void loadDiscoveryConfig()}>
+                  {tr("重新读取", "Reload")}
+                </ActionButton>
+              </View>
+            </If>
           </View>
 
           {/* Wave 3: Action Surface Security Boundaries (Desktop / Agent MCP / Cron) */}
