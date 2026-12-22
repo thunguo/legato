@@ -8,6 +8,7 @@ pub mod types;
 
 pub use error::{DbError, DbResult};
 pub use pool::Store;
+pub use repo::external_effects::{EffectScope, ExternalOperation};
 pub use repo::{
     McpToolSchemaRecord, NewContextReceipt, NewMcpAuditLog, WorkflowFrozenDefRecord,
 };

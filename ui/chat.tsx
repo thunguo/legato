@@ -8,6 +8,7 @@ import {MetricPill, StateLine, WhisperTip} from "./surfaces";
 import { AgentMark } from "./agentMark";
 import { LegatoSlur, MiniLevels } from "./agentScore";
 import { Request, pendingLabel } from "./interaction";
+import { RunResumeAction } from "./runResume";
 import { InlineAttentionCard } from "./attentionCard";
 import {Goals} from "./goals";
 import {Recovery} from "./continuity";
@@ -602,6 +603,12 @@ function InProgress(p:{c:Client;turn:Turn;hasAttentionCard?:boolean}){
 
   function status(){
     if(p.turn.cancel_requested&&!ended())return tr("正在停止","Stopping");
+    if(p.turn.state==="queued"){
+      const wait=p.turn.waitingReason;
+      if(wait?.kind==="waiting_concurrency_slot")return tr(`排队中 · 第 ${wait.position} 位`,`Queue position ${wait.position}`);
+      if(wait?.kind==="waiting_cooldown")return tr("等待冷却结束","Waiting for cooldown");
+      return states.queued;
+    }
     if(p.turn.state==="waiting")return pendingLabel(c.data().inbox,p.turn.turn).state;
     const info=p.turn.codex;
     const active=c.feedback(p.turn.turn)?.active;
@@ -613,6 +620,24 @@ function InProgress(p:{c:Client;turn:Turn;hasAttentionCard?:boolean}){
     const suffix=info.phase==="retrying"?tr(` · 第 ${info.retries} 次`,` · attempt ${info.retries}`):"";
     return (stages[info.phase]??states.running)+suffix;
   }
+  function detail(){
+    if(p.turn.state==="unknown")return tr("未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。","No final receipt received. Inspect diffs and activity before retrying.");
+    if(p.turn.state!=="queued"||p.turn.cancel_requested)return;
+    const wait=p.turn.waitingReason;
+    if(wait?.kind==="waiting_concurrency_slot")return tr(
+      `已达到并发上限 ${wait.limit}，有空位时将自动开始。`,
+      `Concurrency limit of ${wait.limit} reached. Starts automatically when a slot opens.`,
+    );
+    if(wait?.kind==="waiting_cooldown"){
+      const reset=new Date(wait.reset_at_ms);
+      const when=reset.toDateString()===new Date().toDateString()?reset.toLocaleTimeString():reset.toLocaleString();
+      const [agent,source,...target]=wait.slot_key.split("::");
+      const name=nameOf(agent==="agy"?"antigravity":agent);
+      const slot=source==="native_official"?tr(`${name} 官方登录`,`${name} (Official)`)
+        :source==="gateway"?`${name} · ${target.join("::")}`:wait.slot_key;
+      return tr(`${slot} · ${when} 后自动重试`,`${slot} · Retries automatically after ${when}`);
+    }
+  }
   return <View style={{gap:9}}>
     <If when={p.turn.recovery && !p.turn.recovery.resolved}>
       <Recovery c={c} session={c.sid()} turn={p.turn.turn} harness={p.turn.harness} target={p.turn.recovery?.target||""} access={p.turn.options.access}/>
@@ -620,9 +645,9 @@ function InProgress(p:{c:Client;turn:Turn;hasAttentionCard?:boolean}){
     <If when={p.turn.recovery?.successor}><Text style={muted(12)}>{tr(`已从此处继续 · 第 ${p.turn.recovery?.successor} 轮`,`Continued here · Turn ${p.turn.recovery?.successor}`)}</Text></If>
     <View style={{...row,gap:10,flexWrap:"wrap",alignItems:"center"}}>
       <View style={{flex:1,minWidth:180,overflow:"hidden"}}>
-        <StateLine id={"progress-"+p.turn.turn} icon={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"}
+        <StateLine id={"progress-"+p.turn.turn} icon={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":p.turn.state==="queued"?"clock":"activity"}
           tone={p.turn.state==="failed"?"failed":p.turn.state==="cancelled"?"normal":p.turn.state==="running"?"active":"waiting"}
-          title={status()} detail={p.turn.state==="unknown"?tr("未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。","No final receipt received. Inspect diffs and activity before retrying."):undefined}/>
+          title={status()} detail={detail()}/>
         <If when={p.turn.error}><FailureDetail error={p.turn.error||""}/></If>
         <If when={p.turn.failoverOffer}>
           {offer => (
@@ -895,6 +920,7 @@ function Conversation(p:Props) {
       style={[actionLayout.stack, {alignSelf:"flex-start"}]}>
               <Text style={text(12,500,t().primary)}>{tr("再次引用这组材料","Reuse Attachments")}</Text>
             </ActionButton></If>
+            <If when={turn().round&&turn().state==="queued"}><InProgress c={c} turn={turn()}/></If>
             <If when={turn().round}>{g=>{
               const runUuid=()=>turn().handoff?.runUuid||v2RunUuidForTurn(turn().turn)||"";
               const threadUuid=()=>v2ThreadUuidForSession(c.sid())||"";
@@ -1100,10 +1126,15 @@ function Conversation(p:Props) {
                 <ActivityTrail c={c} turn={turn().turn} waiting={turn().state==="waiting"}/>
                 </View>
               </If>
-              <If when={turn().state!=="done"&&!(turn().state==="waiting"&&attentionForTurn(turn().turn).length>0)}><InProgress c={c} turn={turn()} hasAttentionCard={attentionForTurn(turn().turn).length>0}/></If>
+              <If when={turn().state!=="done"&&turn().state!=="interrupted"&&!(turn().state==="waiting"&&attentionForTurn(turn().turn).length>0)}><InProgress c={c} turn={turn()} hasAttentionCard={attentionForTurn(turn().turn).length>0}/></If>
             </View>;
             }}
             </If>
+            </If>
+            <If when={turn().state==="interrupted"}>
+              <If when={turn().interruptedEpoch != null} else={<Text testID={"turn-interrupted-"+v2RunUuidForTurn(turn().turn)} style={text(13,500,t().warning)}>{states.interrupted}</Text>}>
+                <RunResumeAction c={c} runId={v2RunUuidForTurn(turn().turn)||""} threadId={v2ThreadUuidForSession(c.sid())||""} epoch={turn().interruptedEpoch}/>
+              </If>
             </If>
             <Each of={attentionForTurn(turn().turn)} key={item=>item.id}>{item=>
               <InlineAttentionCard c={c} item={item()}/>

@@ -73,7 +73,7 @@ pub(super) async fn handle(
             } else {
                 decode_params(params)?
             };
-            encode_result(svc.auto_routing_reset_cooldown(p))
+            encode_result(svc.auto_routing_reset_cooldown(p).await)
         }
         "provider.presets" => encode_result(svc.provider_presets()),
         "provider.list" => encode_result(svc.provider_list()),
@@ -132,6 +132,9 @@ pub(super) async fn handle(
             encode_result(svc.budget_override(p)?)
         }
         "orchestration.resource_status" => encode_result(svc.resource_status().await),
+        "orchestration.set_concurrency_limits" => {
+            encode_result(svc.set_concurrency_limits(decode_params(params)?).await?)
+        }
         "orchestration.rate_limit_holds" => encode_result(svc.rate_limit_holds().await),
         "orchestration.doctor" => {
             let p: DoctorParams = decode_params_or_default(params)?;

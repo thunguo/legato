@@ -8,14 +8,17 @@ use crate::error::{DbError, DbResult};
 use crate::pool::Store;
 use crate::types::CasOutcome;
 
+mod workflow_retry;
+
 const RUN_SELECT_COLS: &str = "id, thread_id, shape, status, run_epoch, isolation_mode, prompt,
     primary_agent_id, workflow_def_id, base_snapshot_id,
     summary_md, error_code, error_detail,
-    started_at, finished_at, created_at, updated_at";
+    started_at, finished_at, created_at, updated_at, waiting_reason_json";
 
 const NODE_SELECT_COLS: &str = "id, run_id, node_key, kind, label, agent_id, model, status,
     attempt_epoch, deps_json, worktree_path, input_text, output_md, exit_code,
-    tokens_in, tokens_out, cost_usd, error_code, started_at, finished_at";
+    tokens_in, tokens_out, cost_usd, error_code, started_at, finished_at,
+    retry_count, attempt_count, last_retry_feedback";
 
 impl Store {
     pub fn create_run(
@@ -35,6 +38,7 @@ impl Store {
                 shape,
                 status: RunStatus::Queued,
                 run_epoch: 1,
+                waiting_reason: None,
                 isolation_mode,
                 prompt: prompt.to_owned(),
                 primary_agent_id: primary_agent_id.map(str::to_owned),
@@ -73,11 +77,84 @@ impl Store {
     }
 
     pub fn get_run(&self, run_id: &str) -> DbResult<Run> {
-        self.with_read(|conn| {
-            let sql = format!("SELECT {RUN_SELECT_COLS} FROM runs WHERE id = ?1");
-            conn.query_row(&sql, params![run_id], map_run)
+        self.with_read(|conn| read_run(conn, run_id))
+    }
+
+    /// Queue updates advance the same epoch observed by run_updated consumers. A late queue
+    /// position must never overwrite cancellation, interruption or a later admission attempt.
+    pub fn set_queued_run_reason(
+        &self,
+        run_id: &str,
+        expected_epoch: i64,
+        reason: &legato_protocol::RunWaitingReason,
+    ) -> DbResult<Option<Run>> {
+        let json = serde_json::to_string(reason)?;
+        self.with_write_tx(|conn| {
+            let sql = format!(
+                "UPDATE runs SET waiting_reason_json = ?1, run_epoch = run_epoch + 1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'queued' AND run_epoch = ?4
+                 RETURNING {RUN_SELECT_COLS}"
+            );
+            let updated = conn
+                .query_row(&sql, params![json, now_ms(), run_id, expected_epoch], map_run)
+                .optional()?;
+            if let Some(run) = &updated {
+                super::ledger::sync_run_ledger(conn, run)?;
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Reserve a workflow checkpoint before resetting nodes. A concurrent resume or a
+    /// chat run owning this thread rolls back the entire reservation.
+    pub fn queue_workflow_resume(
+        &self,
+        run_id: &str,
+        expected_epoch: i64,
+    ) -> DbResult<(Run, Option<legato_protocol::Thread>)> {
+        self.with_write_tx(|conn| {
+            let sql = format!(
+                "UPDATE runs SET status = 'queued', run_epoch = run_epoch + 1,
+                 waiting_reason_json = NULL, finished_at = NULL, error_code = NULL,
+                 error_detail = NULL, updated_at = ?1
+                 WHERE id = ?2 AND run_epoch = ?3 AND shape = 'dag'
+                 AND status IN ('waiting_approval', 'failed', 'succeeded', 'cancelled')
+                 RETURNING {RUN_SELECT_COLS}"
+            );
+            let run = conn
+                .query_row(&sql, params![now_ms(), run_id, expected_epoch], map_run)
                 .optional()?
-                .ok_or_else(|| DbError::NotFound(format!("run {run_id}")))
+                .ok_or_else(|| DbError::Conflict("workflow checkpoint changed or is active".into()))?;
+            let thread = match super::thread::claim_thread_active_run(conn, &run.thread_id, run_id)? {
+                CasOutcome::Applied(thread) => Some(thread),
+                CasOutcome::Stale { current_status, .. } if current_status == run_id => None,
+                CasOutcome::Stale { .. } => {
+                    return Err(DbError::Conflict("thread already has an active run".into()));
+                }
+            };
+            super::ledger::sync_run_ledger(conn, &run)?;
+            Ok((run, thread))
+        })
+    }
+
+    /// The admission ticket is single use. Recheck both fences after the async budget
+    /// check so a stale worker can never start a newer queued generation.
+    pub fn start_queued_run(&self, run_id: &str, expected_epoch: i64) -> DbResult<Option<Run>> {
+        self.with_write_tx(|conn| {
+            let sql = format!(
+                "UPDATE runs SET status = 'running', run_epoch = run_epoch + 1,
+                 waiting_reason_json = NULL, started_at = COALESCE(started_at, ?1), updated_at = ?1
+                 WHERE id = ?2 AND status = 'queued' AND run_epoch = ?3
+                 AND EXISTS (SELECT 1 FROM threads WHERE id = runs.thread_id AND active_run_id = ?2)
+                 RETURNING {RUN_SELECT_COLS}"
+            );
+            let updated = conn
+                .query_row(&sql, params![now_ms(), run_id, expected_epoch], map_run)
+                .optional()?;
+            if let Some(run) = &updated {
+                super::ledger::sync_run_ledger(conn, run)?;
+            }
+            Ok(updated)
         })
     }
 
@@ -102,7 +179,7 @@ impl Store {
         error_code: Option<&str>,
         error_detail: Option<&str>,
     ) -> DbResult<Run> {
-        self.with_write(|conn| {
+        self.with_write_tx(|conn| {
             let now = now_ms();
             let started_at = matches!(status, RunStatus::Running).then_some(now);
             let finished_at = status.is_terminal().then_some(now);
@@ -110,13 +187,14 @@ impl Store {
                 "UPDATE runs
                  SET status = ?1,
                      run_epoch = run_epoch + 1,
+                     waiting_reason_json = NULL,
                      summary_md = COALESCE(?2, summary_md),
                      error_code = COALESCE(?3, error_code),
                      error_detail = COALESCE(?4, error_detail),
                      started_at = COALESCE(started_at, ?5),
                      finished_at = COALESCE(?6, finished_at),
                      updated_at = ?7
-                 WHERE id = ?8",
+                 WHERE id = ?8 AND status != 'interrupted'",
                 params![
                     enum_to_str(&status)?,
                     summary_md,
@@ -131,9 +209,10 @@ impl Store {
             if changed == 0 {
                 return Err(DbError::NotFound(format!("run {run_id}")));
             }
-            Ok(())
-        })?;
-        self.get_run(run_id)
+            let run = read_run(conn, run_id)?;
+            super::ledger::sync_run_ledger(conn, &run)?;
+            Ok(run)
+        })
     }
 
     /// Atomic CAS #3: transition a run's status ONLY if its current status is in `allowed_from`
@@ -168,6 +247,7 @@ impl Store {
                 "UPDATE runs
                  SET status = ?1,
                      run_epoch = run_epoch + 1,
+                     waiting_reason_json = NULL,
                      summary_md = COALESCE(?2, summary_md),
                      error_code = COALESCE(?3, error_code),
                      error_detail = COALESCE(?4, error_detail),
@@ -195,6 +275,7 @@ impl Store {
                 )
                 .optional()?
             {
+                super::ledger::sync_run_ledger(conn, &updated)?;
                 Ok(CasOutcome::Applied(updated))
             } else {
                 let latest = conn
@@ -232,6 +313,9 @@ impl Store {
                 model: model.map(str::to_owned),
                 status: NodeStatus::Pending,
                 attempt_epoch: 1,
+                retry_count: 0,
+                attempt_count: 0,
+                last_retry_feedback: None,
                 deps: deps.to_vec(),
                 worktree_path: None,
                 input_text: input_text.map(str::to_owned),
@@ -295,7 +379,8 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT n.id, n.run_id, n.node_key, n.kind, n.label, n.agent_id, n.model, n.status,
                         n.attempt_epoch, n.deps_json, n.worktree_path, n.input_text, n.output_md, n.exit_code,
-                        n.tokens_in, n.tokens_out, n.cost_usd, n.error_code, n.started_at, n.finished_at
+                        n.tokens_in, n.tokens_out, n.cost_usd, n.error_code, n.started_at, n.finished_at,
+                        n.retry_count, n.attempt_count, n.last_retry_feedback
                  FROM run_nodes n
                  JOIN runs r ON r.id = n.run_id
                  WHERE r.thread_id = ?1
@@ -357,7 +442,7 @@ impl Store {
                      error_code = COALESCE(?6, error_code),
                      started_at = COALESCE(started_at, ?7),
                      finished_at = COALESCE(?8, finished_at)
-                 WHERE id = ?9",
+                 WHERE id = ?9 AND status != 'interrupted'",
                 params![
                     enum_to_str(&status)?,
                     output_md,
@@ -654,63 +739,40 @@ impl Store {
         })
     }
 
-    /// Startup reconciliation (G12): mark any `queued`/`running` runs left over from a prior
-    /// daemon process as `cancelled` and clear stale `threads.active_run_id`.
+    /// Revoke ownership and fence all abandoned writers as one restart boundary.
+    /// A durable, pending human gate still has a database resolver after restart.
     pub fn reconcile_interrupted_runs(&self) -> DbResult<Vec<Run>> {
-        self.with_write(|conn| {
+        self.with_write_tx(|conn| {
             let now = now_ms();
-            let ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM runs WHERE status IN ('queued', 'running')",
-                )?;
-                let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
-                mapped.collect::<Result<Vec<_>, _>>()?
-            };
-            if !ids.is_empty() {
-                conn.execute(
-                    "UPDATE runs
-                     SET status = 'cancelled',
-                         error_code = COALESCE(error_code, 'DAEMON_RESTARTED'),
-                         error_detail = COALESCE(error_detail, 'interrupted by daemon restart; safe to resume'),
-                         finished_at = COALESCE(finished_at, ?1),
-                         updated_at = ?1
-                     WHERE status IN ('queued', 'running')",
-                    params![now],
-                )?;
-                conn.execute(
-                    "UPDATE run_nodes
-                     SET status = 'cancelled', finished_at = COALESCE(finished_at, ?1)
-                     WHERE status = 'running'",
-                    params![now],
-                )?;
+            let sql = format!("UPDATE runs SET status='interrupted', run_epoch=run_epoch+1,
+                 resume_checkpoint_json=NULL, waiting_reason_json=NULL, finished_at=NULL,
+                 error_code='DAEMON_RESTARTED', error_detail='Execution interrupted', updated_at=?1
+                 WHERE status IN ('queued','running','waiting_approval')
+                   AND NOT (status='waiting_approval' AND EXISTS (
+                     SELECT 1 FROM attention_items a JOIN run_nodes n ON a.node_id=n.id
+                     WHERE a.run_id=runs.id AND n.run_id=runs.id AND n.kind='gate'
+                       AND n.status='waiting_approval' AND a.kind='human_gate'
+                       AND a.status IN ('pending','asking','needs_redo','awaiting_delivery')))
+                 RETURNING {RUN_SELECT_COLS}");
+            let runs = conn.prepare(&sql)?.query_map([now],map_run)?.collect::<Result<Vec<_>,_>>()?;
+            for run in &runs {
+                super::ledger::sync_run_ledger(conn, run)?;
+                conn.execute("UPDATE run_nodes SET status='interrupted', attempt_epoch=attempt_epoch+1,
+                    finished_at=NULL WHERE run_id=?1 AND status IN ('pending','running','waiting_approval')", [&run.id])?;
             }
-            // ALWAYS clear stale `threads.active_run_id` even when `ids` is empty
-            // (e.g. when `attention.reconcile_on_startup()` already transitioned crashed runs to `failed`).
-            conn.execute(
-                "UPDATE threads
-                 SET active_run_id = NULL, updated_at = ?1
-                 WHERE active_run_id IS NOT NULL
-                   AND active_run_id NOT IN (
-                       SELECT id FROM runs WHERE status IN ('queued', 'running', 'waiting_approval')
-                   )",
-                params![now],
-            )?;
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                let select_sql = format!("SELECT {RUN_SELECT_COLS} FROM runs WHERE id = ?1");
-                if let Some(run) = conn
-                    .query_row(&select_sql, params![id], map_run)
-                    .optional()?
-                {
-                    out.push(run);
-                }
-            }
-            Ok(out)
+            conn.execute("UPDATE threads SET active_run_id=NULL, active_run_epoch=active_run_epoch+1, updated_at=?1
+                 WHERE active_run_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM runs WHERE id=threads.active_run_id AND status IN ('queued','running','waiting_approval'))", [now])?;
+            Ok(runs)
         })
     }
+}
+
+pub(super) fn read_run(conn: &rusqlite::Connection, run_id: &str) -> DbResult<Run> {
+    let sql = format!("SELECT {RUN_SELECT_COLS} FROM runs WHERE id = ?1");
+    conn.query_row(&sql, params![run_id], map_run)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("run {run_id}")))
 }
 
 fn map_run(row: &Row<'_>) -> rusqlite::Result<Run> {
@@ -723,6 +785,20 @@ fn map_run(row: &Row<'_>) -> rusqlite::Result<Run> {
         shape: str_to_enum(&shape)?,
         status: str_to_enum(&status)?,
         run_epoch: row.get(4)?,
+        waiting_reason: if status == "queued" {
+            row.get::<_, Option<String>>(17)?
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()
+                .map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        17,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })?
+        } else {
+            None
+        },
         isolation_mode: str_to_enum(&isolation)?,
         prompt: row.get(6)?,
         primary_agent_id: row.get(7)?,
@@ -755,6 +831,9 @@ fn map_run_node(row: &Row<'_>) -> rusqlite::Result<RunNode> {
         model: row.get(6)?,
         status: str_to_enum(&status)?,
         attempt_epoch: row.get(8)?,
+        retry_count: row.get(20)?,
+        attempt_count: row.get(21)?,
+        last_retry_feedback: row.get(22)?,
         deps,
         worktree_path: row.get(10)?,
         input_text: row.get(11)?,

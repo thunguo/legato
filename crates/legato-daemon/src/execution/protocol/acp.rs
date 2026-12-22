@@ -70,7 +70,7 @@ impl AcpWarmPool {
         }
     }
 
-    async fn take(&self, key: &WarmAcpKey) -> Option<WarmAcpConn> {
+    async fn take(&self, key: &WarmAcpKey, session_id: &str) -> Option<WarmAcpConn> {
         let mut guard = self.entries.lock().await;
         // Evict expired warm entries first.
         let expired_keys: Vec<WarmAcpKey> = guard
@@ -82,6 +82,10 @@ impl AcpWarmPool {
             if let Some(mut conn) = guard.remove(&ek) {
                 graceful_terminate_tokio(&mut conn.child, Duration::from_millis(300)).await;
             }
+        }
+        // A sibling branch or a more recent turn may have populated the same pool key.
+        if guard.get(key)?.session_id != session_id {
+            return None;
         }
         let mut conn = guard.remove(key)?;
         // Verify child has not exited while idle.
@@ -204,8 +208,8 @@ pub async fn run(
     // Only reuse a warm connection when resuming the exact session (never reuse across fresh/forked runs
     // or when custom ephemeral gateway config files must be swapped).
     let can_use_warm_pool = !prepared.using_gateway && prepared.scoped_file_arg.is_none();
-    let warm_conn = if can_use_warm_pool && req.resume_session_id.is_some() {
-        global_warm_acp_pool().take(&warm_key).await
+    let warm_conn = if can_use_warm_pool && let Some(sid) = req.resume_session_id.as_deref() {
+        global_warm_acp_pool().take(&warm_key, sid).await
     } else {
         None
     };
@@ -222,6 +226,7 @@ pub async fn run(
         reused_warm,
     ) = if let Some(mut warm) = warm_conn {
         let sid = warm.session_id.clone();
+        ctx.checkpoint_native_session(&req.cwd, &sid).await?;
         let mut n_id = warm.next_req_id;
         let mut p_id = None;
         let mut cfg_seq = warm.last_config_seq;
@@ -397,6 +402,9 @@ pub async fn run(
                     )
                     .await?;
                 } else {
+                    if pending_resume.is_some() {
+                        ctx.set_native_session(&req.cwd, None).await?;
+                    }
                     send_rpc(
                         &mut stdin,
                         &json!({
@@ -413,6 +421,7 @@ pub async fn run(
                 }
             } else if id_num == 2 {
                 if msg.get("error").is_some() {
+                    ctx.set_native_session(&req.cwd, None).await?;
                     send_rpc(
                         &mut stdin,
                         &json!({
@@ -434,6 +443,7 @@ pub async fn run(
                         .or(req.resume_session_id.as_deref())
                         .unwrap_or("")
                         .to_owned();
+                    ctx.checkpoint_native_session(&req.cwd, &sid).await?;
                     session_id = Some(sid.clone());
                     session_meta = result.clone();
                     configure_session_and_prompt(
@@ -470,6 +480,7 @@ pub async fn run(
                         )
                     })?
                     .to_owned();
+                ctx.checkpoint_native_session(&req.cwd, &sid).await?;
                 session_id = Some(sid.clone());
                 session_meta = result.clone();
                 configure_session_and_prompt(

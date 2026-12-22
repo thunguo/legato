@@ -16,7 +16,7 @@ type Props={c:Client};
 type GroupProps=Props&{g:Group;inbox?:boolean};
 const slotName=(m:Member)=>letter(m.slot)+" · "+nameOf(m.prefs.harness);
 const modeName={compare:"并行比较",side:"即时分支",talk:"协作讨论"};
-const phase={running:"进行中",choice:"等待选择",done:"已完成",dismissed:"已保留",queued:"等待开始",failed:"未完成",paused:"已暂停"};
+const phase={get interrupted(){return states.interrupted},running:"进行中",choice:"等待选择",done:"已完成",dismissed:"已保留",queued:"等待开始",failed:"未完成",paused:"已暂停"};
 const clean=(s:string)=>s.replace(/\[LEGATO_(END|NEXT:[A-D])\]\s*$/,"").trim();
 const stat=(s:string)=>{const lines=s.split("\n").slice(2);return "+"+lines.filter(l=>l.startsWith("+")).length+"  −"+lines.filter(l=>l.startsWith("-")).length;};
 

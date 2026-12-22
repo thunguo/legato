@@ -1,4 +1,5 @@
 pub mod fs_ops;
+pub(crate) mod merge_queue;
 pub mod patch_apply;
 pub mod pool;
 pub mod snapshot;
@@ -17,7 +18,7 @@ pub use fs_ops::{
 pub use patch_apply::{
     apply_patch_elastic, apply_patch_hunks_to_workspace, apply_patch_to_workspace,
     apply_raw_diff_elastic, revert_patch_in_workspace, run_verify_command_in_dir,
-    two_stage_clean_merge_worktree, verify_diff_in_staging_worktree, verify_patch_command,
+    verify_diff_in_staging_worktree, verify_patch_command,
 };
 #[allow(unused_imports)]
 pub use pool::{WorktreePool, global_worktree_pool};

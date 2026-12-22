@@ -8,6 +8,37 @@ use crate::types::CasOutcome;
 
 const THREAD_SELECT_COLS: &str = "id, workspace_id, project_id, title, mode, pinned, archived, active_run_id, active_run_epoch, created_at, updated_at, title_source";
 
+pub(super) fn claim_thread_active_run(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> DbResult<CasOutcome<Thread>> {
+    let now = now_ms();
+    let update_sql = format!(
+        "UPDATE threads
+         SET active_run_id = ?1,
+             active_run_epoch = active_run_epoch + 1,
+             updated_at = ?2
+         WHERE id = ?3 AND active_run_id IS NULL
+         RETURNING {THREAD_SELECT_COLS}"
+    );
+    if let Some(updated) = conn
+        .query_row(&update_sql, params![run_id, now, thread_id], map_thread)
+        .optional()?
+    {
+        return Ok(CasOutcome::Applied(updated));
+    }
+    let cur_sql = format!("SELECT {THREAD_SELECT_COLS} FROM threads WHERE id = ?1");
+    let cur = conn
+        .query_row(&cur_sql, params![thread_id], map_thread)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
+    Ok(CasOutcome::Stale {
+        current_epoch: cur.active_run_epoch,
+        current_status: cur.active_run_id.unwrap_or_else(|| "idle".to_owned()),
+    })
+}
+
 impl Store {
     pub fn create_thread(
         &self,
@@ -171,31 +202,28 @@ impl Store {
         thread_id: &str,
         run_id: &str,
     ) -> DbResult<CasOutcome<Thread>> {
+        self.with_write_tx(|conn| claim_thread_active_run(conn, thread_id, run_id))
+    }
+
+    /// Fence a wake-up against cancellation and a newer queued generation in the same
+    /// transaction as the normal thread claim. None means the waiter is obsolete.
+    pub fn claim_queued_run(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        expected_epoch: i64,
+    ) -> DbResult<Option<CasOutcome<Thread>>> {
         self.with_write_tx(|conn| {
-            let now = now_ms();
-            let update_sql = format!(
-                "UPDATE threads
-                 SET active_run_id = ?1,
-                     active_run_epoch = active_run_epoch + 1,
-                     updated_at = ?2
-                 WHERE id = ?3 AND active_run_id IS NULL
-                 RETURNING {THREAD_SELECT_COLS}"
-            );
-            if let Some(updated) = conn
-                .query_row(&update_sql, params![run_id, now, thread_id], map_thread)
-                .optional()?
-            {
-                return Ok(CasOutcome::Applied(updated));
+            let current: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND thread_id = ?2
+                 AND status = 'queued' AND run_epoch = ?3)",
+                params![run_id, thread_id, expected_epoch],
+                |row| row.get(0),
+            )?;
+            if !current {
+                return Ok(None);
             }
-            let cur_sql = format!("SELECT {THREAD_SELECT_COLS} FROM threads WHERE id = ?1");
-            let cur = conn
-                .query_row(&cur_sql, params![thread_id], map_thread)
-                .optional()?
-                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
-            Ok(CasOutcome::Stale {
-                current_epoch: cur.active_run_epoch,
-                current_status: cur.active_run_id.unwrap_or_else(|| "idle".to_owned()),
-            })
+            claim_thread_active_run(conn, thread_id, run_id).map(Some)
         })
     }
 
@@ -488,6 +516,8 @@ impl Store {
             .rfind(|l| l.created_at <= cutoff_ts || l.source_run_id.as_deref() == Some(target_run_id))
         {
             snap.thread_id = forked.id.clone();
+            // No run or session goal is waiting on the new thread.
+            snap.blocked_reason = None;
             snap.rev = 1;
             snap.parent_rev = None;
             let _ = self.insert_thread_ledger(&snap);

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod p4_effects_rollback;
 mod title;
 
 use std::path::PathBuf;
@@ -11,8 +13,9 @@ use legato_protocol::{
     ThreadLedgerGetParams, ThreadLedgerGetResult, ThreadListParams, ThreadListResult,
     ThreadQueueDeleteParams, ThreadQueueDeleteResult, ThreadQueueEvent, ThreadQueueMessageParams,
     ThreadQueueReorderParams, ThreadQueueReorderResult, ThreadQueueUpdateParams,
-    ThreadRenameParams, ThreadRollbackParams, ThreadRollbackResult, ThreadSearchResult,
-    ThreadSnapshot, ThreadSummarizeContinueParams, ThreadSummarizeContinueResult, TitleSource,
+    ThreadRenameParams, ThreadRollbackParams, ThreadRollbackPreviewResult, ThreadRollbackResult,
+    ThreadSearchResult, ThreadSnapshot, ThreadSummarizeContinueParams,
+    ThreadSummarizeContinueResult, TitleSource,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -230,11 +233,7 @@ impl ThreadService {
         let item = self
             .store
             .run_write(move |s| {
-                s.update_queued_thread_message(
-                    &params.id,
-                    params.prompt.as_deref(),
-                    next_status,
-                )
+                s.update_queued_thread_message(&params.id, params.prompt.as_deref(), next_status)
             })
             .await
             .map_err(RpcError::from)?;
@@ -533,6 +532,10 @@ impl ThreadService {
                     source_run_id: None,
                     source_shape: None,
                     goal_md,
+                    acceptance_criteria: latest_ledger
+                        .map(|l| l.acceptance_criteria)
+                        .unwrap_or_default(),
+                    blocked_reason: None,
                     decisions,
                     constraints,
                     verified_anchors: anchors,
@@ -567,11 +570,129 @@ impl ThreadService {
             .run_read(move |s| s.list_queued_thread_messages(&tid))
             .await
         {
-            self.publisher.emit(PushEvent::ThreadQueueUpdated(ThreadQueueEvent {
-                thread_id: thread_id.to_owned(),
-                items,
-            }));
+            self.publisher
+                .emit(PushEvent::ThreadQueueUpdated(ThreadQueueEvent {
+                    thread_id: thread_id.to_owned(),
+                    items,
+                }));
         }
+    }
+
+    pub async fn rollback_preview(
+        &self,
+        params: ThreadRollbackParams,
+    ) -> Result<ThreadRollbackPreviewResult, RpcError> {
+        self.rollback_context().preview(params).await
+    }
+
+    pub async fn rollback(
+        &self,
+        params: ThreadRollbackParams,
+    ) -> Result<ThreadRollbackResult, RpcError> {
+        self.rollback_context().rollback(params).await
+    }
+
+    fn rollback_context(&self) -> RollbackContext<'_> {
+        RollbackContext {
+            store: &self.store,
+            publisher: &self.publisher,
+        }
+    }
+}
+
+struct RollbackContext<'a> {
+    store: &'a Store,
+    publisher: &'a EventPublisher,
+}
+
+impl RollbackContext<'_> {
+    async fn preview(
+        &self,
+        params: ThreadRollbackParams,
+    ) -> Result<ThreadRollbackPreviewResult, RpcError> {
+        Ok(self
+            .store
+            .run_read(move |s| {
+                let irreversible_side_effects =
+                    s.rollback_side_effects(&params.thread_id, &params.target_run_id)?;
+                Ok(ThreadRollbackPreviewResult {
+                    thread_id: params.thread_id,
+                    target_run_id: params.target_run_id,
+                    mode: params.mode,
+                    irreversible_side_effects,
+                })
+            })
+            .await?)
+    }
+
+    async fn publish_receipt(&self, result: &ThreadRollbackResult, target_run_id: &str) {
+        use std::fmt::Write;
+        let mut notice = match result.mode {
+            RollbackMode::CodeOnlyKeepMemory => format!(
+                "已仅回滚代码更改（恢复 {} 个文件，移除 {} 个文件），已保留对话与踩坑记录。",
+                result.restored_files, result.removed_files,
+            ),
+            _ if result.irreversible_side_effects.is_empty() => return,
+            RollbackMode::CodeAndChat => "已回滚代码与对话。".to_owned(),
+            RollbackMode::ForkThread => "已创建对话分支。".to_owned(),
+        };
+        if !result.irreversible_side_effects.is_empty() {
+            notice.push_str("\n以下外部操作无法自动撤回，结果未确认的操作请先核实：");
+            for e in &result.irreversible_side_effects {
+                let state = if e.status == legato_protocol::ExternalSideEffectStatus::Completed {
+                    "已完成"
+                } else {
+                    "结果未确认"
+                };
+                let _ = write!(
+                    notice,
+                    "\n- {}（{state}）`{}`",
+                    e.summary, e.idempotency_key
+                );
+            }
+        }
+        let tid = result
+            .forked_thread_id
+            .as_ref()
+            .unwrap_or(&result.thread_id)
+            .clone();
+        let rid = result
+            .forked_thread_id
+            .is_none()
+            .then(|| target_run_id.to_owned());
+        match self
+            .store
+            .run_write(move |s| {
+                s.append_tagged_message(
+                    &tid,
+                    rid.as_deref(),
+                    None,
+                    MessageRole::System,
+                    None,
+                    &notice,
+                    Some("rollback_notice"),
+                )
+            })
+            .await
+        {
+            Ok(msg) => {
+                self.publisher.emit(PushEvent::MessageCreated(msg));
+            }
+            Err(err) => tracing::warn!(%err, "failed to persist rollback receipt"),
+        }
+    }
+
+    async fn rollback(
+        &self,
+        params: ThreadRollbackParams,
+    ) -> Result<ThreadRollbackResult, RpcError> {
+        // Re-read on confirmation, even if the caller already obtained a preview.
+        let preview = self.preview(params.clone()).await?;
+        let result = self
+            .apply(params, preview.irreversible_side_effects)
+            .await?;
+        self.publish_receipt(&result, &preview.target_run_id).await;
+        Ok(result)
     }
 
     /// Three-state turn rollback (D13 / G9):
@@ -581,9 +702,10 @@ impl ThreadService {
     /// - `CodeOnlyKeepMemory`: restores pre-run base snapshot ONLY, keeps chat history, and appends
     ///   a negative lesson to `ThreadLedger` so the next turn avoids repeating the rolled-back path.
     /// - `ForkThread`: clones messages & ThreadLedger up to `target_run_id` into a fresh thread.
-    pub async fn rollback(
+    async fn apply(
         &self,
         params: ThreadRollbackParams,
+        irreversible_side_effects: Vec<legato_protocol::ExternalSideEffect>,
     ) -> Result<ThreadRollbackResult, RpcError> {
         let tid = params.thread_id.clone();
         let rid = params.target_run_id.clone();
@@ -616,6 +738,7 @@ impl ThreadService {
                     .emit(PushEvent::ThreadUpdated(forked.clone()));
                 return Ok(ThreadRollbackResult {
                     mode: RollbackMode::ForkThread,
+                    irreversible_side_effects,
                     thread_id: thread.id,
                     forked_thread_id: Some(forked.id),
                     restored_files: 0,
@@ -647,41 +770,20 @@ impl ThreadService {
                 target_run.prompt.chars().take(100).collect::<String>()
             );
             let ledger = append_negative_lesson_to_ledger(
-                &self.store,
+                self.store,
                 &thread.id,
                 &target_run.id,
                 &lesson,
                 &ws_root,
             )
             .await;
-            let tid_msg = thread.id.clone();
-            let rid_msg = target_run.id.clone();
-            let notice = format!(
-                "已仅回滚代码更改（恢复 {restored_files} 个文件，移除 {removed_files} 个文件），已保留对话与踩坑记录。"
-            );
-            if let Ok(msg) = self
-                .store
-                .run_write(move |s| {
-                    s.append_tagged_message(
-                        &tid_msg,
-                        Some(&rid_msg),
-                        None,
-                        MessageRole::System,
-                        None,
-                        &notice,
-                        Some("rollback_notice"),
-                    )
-                })
-                .await
-            {
-                self.publisher.emit(PushEvent::MessageCreated(msg));
-            }
             let rev = ledger.as_ref().map(|l| l.rev);
             if let Some(l) = ledger {
                 self.publisher.emit(PushEvent::ThreadLedgerUpdated(l));
             }
             return Ok(ThreadRollbackResult {
                 mode: RollbackMode::CodeOnlyKeepMemory,
+                irreversible_side_effects,
                 thread_id: thread.id,
                 forked_thread_id: None,
                 restored_files,
@@ -725,6 +827,7 @@ impl ThreadService {
 
         Ok(ThreadRollbackResult {
             mode: RollbackMode::CodeAndChat,
+            irreversible_side_effects,
             thread_id: thread.id,
             forked_thread_id: None,
             restored_files,
@@ -733,7 +836,9 @@ impl ThreadService {
             ledger_rev: Some(keep_rev),
         })
     }
+}
 
+impl ThreadService {
     /// Read-only artifact lookup exposed to `L3 capabilities/mcp/builtins.rs` (`legato_read_artifact`)
     /// so MCP Hub NEVER depends on `RunService` or `RunEngine` (strict 6-layer DAG!).
     pub async fn read_artifact_detail(&self, artifact_id: &str) -> Result<String, RpcError> {
@@ -842,10 +947,16 @@ fn format_node_artifact_for_mcp(art: &NodeArtifact) -> String {
         art.summary_md
     );
     if !art.stdout_tail.trim().is_empty() {
-        out.push_str(&format!("\n## Stdout Tail\n```\n{}\n```\n", art.stdout_tail));
+        out.push_str(&format!(
+            "\n## Stdout Tail\n```\n{}\n```\n",
+            art.stdout_tail
+        ));
     }
     if !art.stderr_tail.trim().is_empty() {
-        out.push_str(&format!("\n## Stderr Tail\n```\n{}\n```\n", art.stderr_tail));
+        out.push_str(&format!(
+            "\n## Stderr Tail\n```\n{}\n```\n",
+            art.stderr_tail
+        ));
     }
     out
 }

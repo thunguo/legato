@@ -3,6 +3,8 @@
 // over UDS JSON-RPC 2.0 + zero-polling 32ms-coalesced PushEvent stream.
 
 import { Storage } from "nsh";
+import { currentInterruption, latestRun } from "./stores/runResume.ts";
+import type { MergeFailure } from "./mergeLogic.ts";
 import { emptyWork, type Flow, type Graph, type Node as FlowNode, type StepKind, type Work } from "./flow";
 import {
   type AgentAuthEvent,
@@ -43,6 +45,7 @@ import {
   type CapabilityScopeSetResult,
   type ClaudeNativeMemoryMode,
   type CompareJudgeResult,
+  type ConcurrencyLimits,
   type ContextReceiptDetail,
   type CustomAcpDeleteResult,
   type CustomAcpHarnessSpec,
@@ -220,6 +223,8 @@ import {
   type ThreadQueueDeleteResult,
   type ThreadQueueReorderResult,
   type ThreadQueueUpdateParams,
+  type ThreadRollbackParams,
+  type ThreadRollbackPreviewResult,
   type ThreadRollbackResult,
   type ThreadSummarizeContinueParams,
   type ThreadSummarizeContinueResult,
@@ -377,8 +382,9 @@ const streamByNode = new Map<string, string>();
 const streamByRun = new Map<string, string>();
 const handoffByRun = new Map<string, HandoffReceipt>();
 const failoverOfferByRun = new Map<string, FailoverOfferEvent>();
-const lastRunEpochById = new Map<string, number>();
-const lastNodeEpochById = new Map<string, number>();
+const latestRuns = new Map<string, Run>();
+const latestNodes = new Map<string, RunNode>();
+const missingInterruptionIds = new Set<string>();
 const lastLeaseEpochById = new Map<string, number>();
 const lastFailoverEpochByRun = new Map<string, number>();
 const setupLogsByAgent = new Map<string, string[]>();
@@ -426,6 +432,23 @@ function nextClientRequestId(prefix = "ui"): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
 }
 
+function rememberRun(run: Run): Run {
+  const current = latestRun(latestRuns.get(run.id), run);
+  latestRuns.set(run.id, current);
+  return current;
+}
+
+function rememberNode(node: RunNode): RunNode {
+  const current = latestNodes.get(node.id);
+  if (current && (node.attempt_epoch ?? 1) < (current.attempt_epoch ?? 1)) return current;
+  latestNodes.set(node.id, node);
+  return node;
+}
+
+function visibleActivity(item: AttentionItem): boolean {
+  return !missingInterruptionIds.has(item.id) && currentInterruption(item, latestRuns.get(item.run_id ?? ""));
+}
+
 function upsertAttentionItemCache(item: AttentionItem): void {
   attentionItemsById.set(item.id, item);
   const all = [...attentionItemsById.values()];
@@ -443,20 +466,15 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
     streamByNode.set(ev.data.node_id, (streamByNode.get(ev.data.node_id) ?? "") + ev.data.chunk);
     streamByRun.set(ev.data.run_id, (streamByRun.get(ev.data.run_id) ?? "") + ev.data.chunk);
   } else if (ev.event === "run_node_updated") {
-    const incomingEpoch = ev.data.attempt_epoch ?? 1;
-    const prevEpoch = lastNodeEpochById.get(ev.data.id) ?? 0;
-    if (incomingEpoch < prevEpoch) return "delta";
-    lastNodeEpochById.set(ev.data.id, incomingEpoch);
+    if (rememberNode(ev.data) !== ev.data) return "delta";
     kind = "structural";
     if (ev.data.output_md) streamByNode.set(ev.data.id, ev.data.output_md);
   } else if (ev.event === "run_updated") {
-    const incomingEpoch = ev.data.run_epoch ?? 1;
-    const prevEpoch = lastRunEpochById.get(ev.data.id) ?? 0;
-    if (incomingEpoch < prevEpoch) return "delta";
-    lastRunEpochById.set(ev.data.id, incomingEpoch);
+    if (rememberRun(ev.data) !== ev.data) return "delta";
     kind = "structural";
     if (
       ev.data.status === "succeeded" ||
+      ev.data.status === "interrupted" ||
       ev.data.status === "failed" ||
       ev.data.status === "cancelled"
     ) {
@@ -925,7 +943,7 @@ export function v2AttentionSnapshot(): {
   unreadActivityCount: number;
   latestSeq: number;
 } {
-  const items = [...attentionItemsById.values()].sort((a, b) => b.updated_at - a.updated_at);
+  const items = [...attentionItemsById.values()].filter(visibleActivity).sort((a, b) => b.updated_at - a.updated_at);
   return {
     items,
     actionableCount: countActionableAttention(items),
@@ -938,7 +956,7 @@ export function v2AttentionForThread(session: number): AttentionItem[] {
   const threadId = threadNumToUuid.get(session);
   if (!threadId) return [];
   return [...attentionItemsById.values()]
-    .filter((i) => i.thread_id === threadId)
+    .filter((i) => i.thread_id === threadId && visibleActivity(i))
     .sort((a, b) => b.created_at - a.created_at);
 }
 
@@ -1775,6 +1793,8 @@ function mapRunState(status: Run["status"]): string {
       return "running";
     case "waiting_approval":
       return "waiting";
+    case "interrupted":
+      return "interrupted";
     case "succeeded":
       return "done";
     case "failed":
@@ -1792,6 +1812,8 @@ function mapNodeState(status: RunNode["status"]): string {
       return "running";
     case "waiting_approval":
       return "waiting";
+    case "interrupted":
+      return "interrupted";
     case "succeeded":
       return "done";
     case "failed":
@@ -2194,13 +2216,15 @@ async function buildSnapshot(args: Record<string, unknown>) {
   if (requestedSession > 0) {
     const threadUuid = threadNumToUuid.get(requestedSession);
     if (threadUuid) {
+      const priorLedger = ledgerByThread.get(threadUuid);
       const snap = await transport.call("thread.get", { thread_id: threadUuid });
       const ws = wsById.get(snap.thread.workspace_id);
       const cwd = ws && ws.root_path !== "." ? normalizeWorkspacePath(ws.root_path) : null;
 
       // Hydrate M1/M2 live four-shape caches directly from ThreadSnapshot.
-      runsByThread.set(threadUuid, snap.runs);
-      if (snap.ledger) ledgerByThread.set(threadUuid, snap.ledger);
+      const runs = snap.runs.map(rememberRun);
+      runsByThread.set(threadUuid, runs);
+      cacheLedgerRead(threadUuid, priorLedger, snap.ledger);
       if (Array.isArray(snap.discussions)) {
         discussionsByThread.set(threadUuid, snap.discussions);
         for (const r of snap.discussions) discussionsById.set(r.id, r);
@@ -2240,7 +2264,7 @@ async function buildSnapshot(args: Record<string, unknown>) {
       const nodesByRun = new Map<string, RunNode[]>();
       for (const n of snap.nodes) {
         const list = nodesByRun.get(n.run_id) ?? [];
-        list.push(n);
+        list.push(rememberNode(n));
         nodesByRun.set(n.run_id, list);
       }
       for (const [rid, list] of nodesByRun) {
@@ -2262,14 +2286,14 @@ async function buildSnapshot(args: Record<string, unknown>) {
         (max, m) => Math.max(max, m.created_at),
         0,
       );
-      const orderedRuns = [...snap.runs]
+      const orderedRuns = [...runs]
         .sort((a, b) => a.created_at - b.created_at)
         .filter((run) => {
           const active =
             run.status === "queued" ||
             run.status === "running" ||
             run.status === "waiting_approval";
-          if (active) return true;
+          if (active || run.status === "interrupted") return true;
           if (
             rbCutoff &&
             (run.id === rbCutoff.targetRunId ||
@@ -2428,11 +2452,14 @@ async function buildSnapshot(args: Record<string, unknown>) {
               cwd: cwd ?? ".",
               mode: run.shape === "discuss" ? ("talk" as const) : ("compare" as const),
               state:
+                run.status === "queued" ? ("queued" as const) :
                 run.status === "succeeded"
                   ? ("choice" as const)
                   : run.status === "failed"
                     ? ("failed" as const)
-                    : ("running" as const),
+                    : run.status === "interrupted"
+                      ? ("interrupted" as const)
+                      : ("running" as const),
               prompt: run.prompt,
               meta: {
                 team: rNodes.map((n) => ({
@@ -2487,6 +2514,10 @@ async function buildSnapshot(args: Record<string, unknown>) {
         return {
           turn: tnum,
           state,
+          waitingReason: run.status === "queued" ? run.waiting_reason : undefined,
+          interruptedEpoch: run.status === "interrupted" && run.shape !== "discuss" && rNodes.length > 0 &&
+            !(run.shape === "single" && rNodes.some(node => node.node_key === "fusion_chef"))
+            ? run.run_epoch : undefined,
           harness,
           prompt: run.prompt,
           error: run.error_detail,
@@ -4248,6 +4279,13 @@ export async function v2MemorySettingsSet(
   return updated;
 }
 
+export async function v2ThreadRollbackPreview(
+  params: ThreadRollbackParams,
+): Promise<ThreadRollbackPreviewResult> {
+  await ensureBootstrapped();
+  return transport.call("thread.rollback_preview", params);
+}
+
 export async function v2ThreadRollback(
   threadId: string,
   targetRunId: string,
@@ -4259,6 +4297,9 @@ export async function v2ThreadRollback(
     target_run_id: targetRunId,
     mode,
   });
+  if (res.thread_id !== threadId || res.mode !== mode || !Array.isArray(res.irreversible_side_effects)) {
+    throw new Error(tr("回执不完整或与所选操作不符。", "The receipt is incomplete or doesn’t match your selection."));
+  }
   if (mode === "code_and_chat") {
     const existingRuns = runsByThread.get(threadId) ?? [];
     const target = existingRuns.find((r) => r.id === targetRunId);
@@ -4315,6 +4356,35 @@ export async function v2RunSteer(runId: string, text: string): Promise<RunSteerR
   const res = await transport.call("run.steer", { run_id: runId, text });
   emitPush("structural");
   return res;
+}
+
+export function v2LatestRun(runId: string): Run | undefined {
+  return latestRuns.get(runId);
+}
+
+// Inbox activity may point to a thread that has never been selected in this window.
+export async function v2CheckInterruption(threadId: string, runId: string): Promise<void> {
+  await ensureBootstrapped();
+  const snap = await transport.call("thread.get", { thread_id: threadId });
+  const run = snap.runs.find((r) => r.id === runId && r.thread_id === threadId);
+  if (run) rememberRun(run);
+  else {
+    for (const item of attentionItemsById.values()) {
+      if (item.kind === "run_interrupted" && item.run_id === runId && item.thread_id === threadId) {
+        missingInterruptionIds.add(item.id);
+      }
+    }
+  }
+  emitPush("structural");
+}
+
+export async function v2RunResume(runId: string): Promise<RunStartResult> {
+  await ensureBootstrapped();
+  const result = await transport.call("run.resume", { run_id: runId });
+  rememberRun(result.run);
+  nodesByRunCache.set(runId, result.nodes.map(rememberNode));
+  emitPush("structural");
+  return result;
 }
 
 export async function v2RunStart(params: RunStartParams): Promise<RunStartResult> {
@@ -4422,6 +4492,37 @@ export async function v2RunCrossDiscuss(
   return res;
 }
 
+export async function v2MergeSettings(workspace_id: string, enabled?: boolean) {
+  await ensureBootstrapped();
+  return transport.call("patch.merge_settings", { workspace_id, enabled });
+}
+
+export async function v2ApplyPatch(patch_id: string, hunk_ids?: string[]) {
+  await ensureBootstrapped();
+  const patch = hunk_ids
+    ? await transport.call("patch.apply_hunks", { patch_id, hunk_ids })
+    : await transport.call("patch.apply", { patch_id });
+  emitPush("structural");
+  return patch;
+}
+
+export async function v2ForceMerge({ patch_id, token, hunk_ids, adopt_candidate }: MergeFailure) {
+  await ensureBootstrapped();
+  const patch = await transport.call("patch.force_merge", { patch_id, token, hunk_ids, adopt_candidate });
+  emitPush("structural");
+  return patch;
+}
+
+export async function v2RepairMerge({ patch_id, token, hunk_ids }: MergeFailure, agent: AgentSelection) {
+  await ensureBootstrapped();
+  const result = await transport.call("patch.repair_merge", {
+    patch_id, token, hunk_ids, agent: { ...agent, agent_id: daemonAgentId(agent.agent_id) },
+  });
+  turnNum(result.run.id);
+  emitPush("structural");
+  return result;
+}
+
 export async function v2PatchDiff(patchId: string): Promise<PatchGetDiffResult> {
   await ensureBootstrapped();
   return transport.call("patch.get_diff", { patch_id: patchId });
@@ -4500,15 +4601,21 @@ export function v2DismissAutoSavedMemory(memoryId: string): void {
   }
 }
 
+function cacheLedgerRead(threadId: string, before: ThreadLedger | undefined, result?: ThreadLedger | null): void {
+  // A push or a new snapshot may win the race. Rollback can legitimately lower the rev or clear it.
+  if (ledgerByThread.get(threadId) !== before) return;
+  if (result === null) ledgerByThread.delete(threadId);
+  else if (result?.thread_id === threadId) ledgerByThread.set(threadId, result);
+}
+
 export async function v2ThreadLedgerGet(
   threadId: string,
   rev?: number,
 ): Promise<ThreadLedgerGetResult> {
   await ensureBootstrapped();
+  const before = ledgerByThread.get(threadId);
   const res = await transport.call("thread.ledger_get", { thread_id: threadId, rev });
-  if (res.ledger && rev === undefined) {
-    ledgerByThread.set(threadId, res.ledger);
-  }
+  if (rev === undefined) cacheLedgerRead(threadId, before, res.ledger);
   return res;
 }
 
@@ -4852,7 +4959,18 @@ export async function v2BudgetOverride(
 
 export async function v2ResourceStatus(): Promise<ResourceGuardSnapshot> {
   await ensureBootstrapped();
+  const before = cachedResourceGuard;
   const snap = await transport.call("orchestration.resource_status", {});
+  // A push or a completed edit can supersede a read in flight.
+  if (cachedResourceGuard && cachedResourceGuard !== before) return cachedResourceGuard;
+  cachedResourceGuard = snap;
+  cachedRateLimitHolds = snap.active_holds;
+  return snap;
+}
+
+export async function v2SetConcurrencyLimits(limits: ConcurrencyLimits): Promise<ResourceGuardSnapshot> {
+  await ensureBootstrapped();
+  const snap = await transport.call("orchestration.set_concurrency_limits", limits);
   cachedResourceGuard = snap;
   cachedRateLimitHolds = snap.active_holds;
   return snap;

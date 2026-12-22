@@ -3,6 +3,7 @@ import type {
   AttentionItem,
   AttentionMessage,
   PushEvent,
+  ThreadLedger,
   Workspace,
 } from "./generated/protocol.ts";
 
@@ -113,7 +114,12 @@ function makeActivityItem(overrides: Partial<AttentionItem> = {}): AttentionItem
   };
 }
 
-function createMockDaemon(initialItems: AttentionItem[], opts?: { failFirstResolveConflict?: boolean }) {
+function createMockDaemon(initialItems: AttentionItem[], opts?: {
+  failFirstResolveConflict?: boolean;
+  interrupted?: "single" | "dag" | "compare" | "fusion";
+  failFirstInterruptionCheck?: boolean;
+  ledgers?: Record<string, ThreadLedger>;
+}) {
   const items = new Map<string, AttentionItem>(
     initialItems.map((i) => [i.id, JSON.parse(JSON.stringify(i)) as AttentionItem]),
   );
@@ -126,6 +132,17 @@ function createMockDaemon(initialItems: AttentionItem[], opts?: { failFirstResol
   let pushWaiter: ((frame: { closed: boolean; seq?: number; push?: PushEvent }) => void) | null = null;
   let seq = 10;
   let conflictThrown = false;
+  let resumed = false;
+  let checkFailed = false;
+  const resumeShape = opts?.interrupted === "fusion" ? "single" : opts?.interrupted;
+  const interruptedRun = {
+    id: "run_2", thread_id: "thr_2", shape: resumeShape, status: "interrupted", run_epoch: 3,
+    prompt: "Fix SQLite WAL lock", created_at: 10, updated_at: 20,
+  };
+  const interruptedNode = {
+    id: "node_2", run_id: "run_2", node_key: opts?.interrupted === "fusion" ? "fusion_chef" : "main", kind: "agent", label: "Codex",
+    agent_id: "codex", status: "interrupted", attempt_epoch: 5, deps: [], output_md: "",
+  };
 
   const emit = (push: PushEvent) => {
     seq += 1;
@@ -278,9 +295,32 @@ function createMockDaemon(initialItems: AttentionItem[], opts?: { failFirstResol
               threads: wsId ? allThreads.filter((t) => t.workspace_id === wsId) : allThreads,
             });
           }
+          case "run.resume": {
+            if (resumeShape === "single" && calls.filter((c) => c.method === method).length === 1) {
+              return err("CONFLICT", "thread busy or no saved attempts");
+            }
+            resumed = true;
+            return ok({
+              run: { ...interruptedRun, status: "queued", run_epoch: 4, updated_at: 30 },
+              nodes: [{ ...interruptedNode, status: "pending", attempt_epoch: 6 }],
+            });
+          }
+          case "thread.ledger_get":
+            return ok({ ledger: opts?.ledgers?.[String(params.thread_id)] ?? null });
           case "thread.get": {
             const tid = String(params.thread_id || "thr_1");
             const isOne = tid === "thr_1";
+            if (!isOne && opts?.failFirstInterruptionCheck && !checkFailed) {
+              checkFailed = true;
+              return err("UNAVAILABLE", "Snapshot unavailable");
+            }
+            // Replay stale snapshots after acceptance. The resume result must take precedence.
+            if (!isOne && resumeShape) {
+              return ok({
+                thread: allThreads[1], messages: [], patches: [],
+                runs: [interruptedRun], nodes: [interruptedNode],
+              });
+            }
             return ok({
               thread: allThreads.find((t) => t.id === tid) ?? allThreads[0],
               messages: [
@@ -476,6 +516,8 @@ function createMockDaemon(initialItems: AttentionItem[], opts?: { failFirstResol
             return ok({ events: [], latest_seq: seq, needs_snapshot: false });
           case "workflow.templates":
             return ok({ templates: [] });
+          case "memory.list":
+            return ok({ items: [] });
           case "rule.list":
             return ok({ rules: [] });
           case "provider.list":
@@ -491,8 +533,35 @@ function createMockDaemon(initialItems: AttentionItem[], opts?: { failFirstResol
     },
   };
 
-  return { modules, calls, emit, items };
+  return { modules, calls, emit, items, resumed: () => resumed };
 }
+
+test("Inbox and session overview show only the selected thread’s blocker and acceptance criteria", async () => {
+  const ledger: ThreadLedger = {
+    thread_id: "thr_1", rev: 3, goal_md: "Review authentication", created_at: 1,
+    blocked_reason: "Waiting for staging access", acceptance_criteria: ["Keep cookies valid", " ", "Test expired sessions"],
+    decisions: [], constraints: [], verified_anchors: [], changes_digest: [], open_questions: [],
+  };
+  const mock = createMockDaemon([makePermissionItem(), makeActivityItem()], { ledgers: { thr_1: ledger } });
+  const app = await open("../App.tsx", { width: 1240, height: 820, platform: "macos", modules: mock.modules });
+  await app.waitFor("id:nav-inbox");
+  await app.press("id:nav-inbox");
+  await app.waitFor("id:inbox-ledger-perm-group:run_1-criteria");
+  await app.waitFor("id:attention-ledger-attn_perm_1-blocked");
+  await app.waitFor("2. Test expired sessions");
+  expect(mock.calls.filter(c => c.method === "thread.ledger_get" && c.params.thread_id === "thr_1").length).toBe(1);
+  await app.press("id:inbox-tab-activity");
+  await app.waitFor("id:attention-detail-attn_done_1");
+  await app.waitUntil(() => mock.calls.some(c => c.method === "thread.ledger_get" && c.params.thread_id === "thr_2"));
+  expect(app.shows("id:attention-ledger-attn_done_1")).toBe(false);
+  expect(app.shows("2. Test expired sessions")).toBe(false);
+  await app.press("id:session-1");
+  await app.waitFor("id:overview-panel");
+  await app.press("id:overview-panel");
+  await app.waitFor("id:overview-ledger-blocked");
+  await app.waitFor("id:overview-ledger-criteria");
+  await app.waitFor("2. Test expired sessions");
+}, 20000);
 
 test("Inbox separates actionable badge from activity, handles follow-up ask, conflict draft preservation, resolve, and jump-back", async () => {
   const perm = makePermissionItem();
@@ -566,3 +635,112 @@ test("Inbox separates actionable badge from activity, handles follow-up ask, con
   await app.waitFor("id:turn-located-1");
   expect(app.shows("id:turn-located-1")).toBe(true);
 }, 25000);
+
+for (const [choice, action, selector] of [
+  ["force_merge", "allow", "confirm"], ["ai_repair", "answer", "repair"], ["cancel", "deny", "cancel"],
+] as const) {
+  test(`Merge verification gate sends only the selected decision (${choice})`, async () => {
+    const gate = makePermissionItem({
+      kind: "human_gate", id: "failed_merge", title: "Merge verification failed",
+      evidence_json: JSON.stringify({ kind: "merge_verification_failed", log: "cargo check failed" }),
+      options: [
+        { id: "force_merge", action: "allow", high_impact: true, label: "Force", description: null },
+        { id: "ai_repair", action: "answer", high_impact: false, label: "Repair", description: null },
+        { id: "cancel", action: "deny", high_impact: false, label: "Cancel", description: null },
+      ],
+    });
+    const mock = createMockDaemon([gate]);
+    const calls = () => mock.calls.filter(c => c.method === "attention.resolve");
+    const app = await open("../App.tsx", { width: 1240, height: 820, platform: "macos", modules: mock.modules });
+    await app.waitFor("id:nav-inbox");
+    await app.press("id:nav-inbox");
+    await app.waitFor("id:merge-gate-log");
+    expect(app.shows("id:attention-allow")).toBe(false);
+    expect(app.shows("id:attention-exit-plan-modes")).toBe(false);
+    if (choice === "force_merge") {
+      await app.keyboard.press("r");
+      await app.press("id:merge-gate-force");
+      await app.waitFor("id:merge-gate-back");
+      await app.press("id:merge-gate-back");
+      await app.waitUntil(() => !app.shows("id:merge-gate-confirm"));
+      expect(calls().length).toBe(0);
+      await app.press("id:merge-gate-force");
+    }
+    await app.waitFor("id:merge-gate-" + selector);
+    await app.press("id:merge-gate-" + selector);
+    await app.waitUntil(() => calls().length > 0);
+    expect(calls().length).toBe(1);
+    expect(calls()[0]!.params.action).toBe(action);
+    expect(calls()[0]!.params.selected_option_ids).toEqual([choice]);
+    expect(calls()[0]!.params.exit_plan_action).toBe(undefined);
+  }, 20000);
+}
+
+test("An unopened thread must still be interrupted after retrying its status check", async () => {
+  const item = makeActivityItem({
+    id: "old-notice", kind: "run_interrupted", resolver_ref: "3", node_id: null,
+    title: "运行已中断", summary: null, summary_state: "none",
+  });
+  const mock = createMockDaemon([item], { failFirstInterruptionCheck: true });
+  const app = await open("../App.tsx", { width: 1240, height: 820, platform: "macos", modules: mock.modules });
+  await app.waitFor("id:nav-inbox");
+  await app.press("id:nav-inbox");
+  await app.waitFor("id:inbox-tab-activity");
+  await app.press("id:inbox-tab-activity");
+  await app.waitFor("id:resume-check-run_2");
+  expect(app.shows("id:attention-resume-run_2")).toBe(false);
+  await app.press("id:resume-check-run_2");
+  await app.waitUntil(() => !app.shows("id:inbox-row-old-notice"));
+  expect(mock.calls.some((c) => c.method === "run.resume")).toBe(false);
+}, 20000);
+
+test("An interrupted fusion cannot be resumed as a normal chat turn", async () => {
+  const mock = createMockDaemon([makeActivityItem()], { interrupted: "fusion" });
+  const app = await open("../App.tsx", { width: 1240, height: 820, platform: "macos", modules: mock.modules });
+  for (const id of ["nav-inbox", "inbox-tab-activity", "attention-jump-source"]) {
+    await app.waitFor("id:" + id);
+    await app.press("id:" + id);
+  }
+  await app.waitFor("id:turn-interrupted-run_2");
+  expect(app.shows("id:turn-resume-run_2")).toBe(false);
+  expect(mock.calls.some(c => c.method === "run.resume")).toBe(false);
+}, 20000);
+
+for (const shape of ["single", "dag", "compare"] as const) {
+  test(`Interrupted ${shape} resumes in place and retires its stale activity`, async () => {
+    const item = makeActivityItem({
+      id: "interruption", kind: "run_interrupted", resolver_ref: "3", node_id: null,
+      title: "运行已中断", summary: null, summary_state: "none",
+    });
+    const mock = createMockDaemon([item], { interrupted: shape });
+    const app = await open("../App.tsx", { width: 1240, height: 820, platform: "macos", modules: mock.modules });
+    const calls = () => mock.calls.filter((c) => c.method === "run.resume");
+    await app.waitFor("id:nav-inbox");
+    await app.press("id:nav-inbox");
+    await app.waitFor("id:inbox-tab-activity");
+    expect(app.shows("id:inbox-row-interruption")).toBe(false);
+    await app.press("id:inbox-tab-activity");
+    await app.waitFor("id:attention-resume-run_2");
+    expect(app.shows("id:attention-allow")).toBe(false);
+    expect(calls().length).toBe(0);
+    if (shape === "single") {
+      await app.press("id:attention-resume-run_2");
+      await app.waitFor("id:resume-error-run_2");
+      expect(app.texts().some(text => text.includes("会话正忙") || text.includes("session is busy"))).toBe(true);
+      expect(mock.items.get(item.id)?.status).toBe("read");
+      await app.press("id:attention-resume-run_2");
+    } else {
+      await app.press("id:attention-jump-source");
+      await app.waitFor("id:turn-resume-run_2");
+      await app.press("id:turn-resume-run_2");
+      await app.waitUntil(() => !app.shows("id:turn-resume-run_2"));
+      await app.press("id:nav-inbox");
+      await app.waitFor("id:inbox-tab-activity");
+      await app.press("id:inbox-tab-activity");
+    }
+    await app.waitUntil(() => mock.resumed() && !app.shows("id:inbox-row-interruption"));
+    expect(calls().length).toBe(shape === "single" ? 2 : 1);
+    expect(calls()[0]!.params).toEqual({ run_id: "run_2" });
+    expect(mock.calls.some((c) => c.method === "attention.resolve" || c.method === "run.start")).toBe(false);
+  }, 20000);
+}

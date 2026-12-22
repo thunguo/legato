@@ -64,6 +64,7 @@ pub(super) struct RunMcpSession {
     pub(super) thread_title: String,
     pub(super) run_id: String,
     pub(super) node_id: String,
+    pub(super) attempt_epoch: i64,
     pub(super) agent_id: String,
     pub(super) mcp_list_changed: bool,
     pub(super) slot_key: Option<String>,

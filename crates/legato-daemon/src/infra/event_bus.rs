@@ -71,16 +71,28 @@ impl EventPublisher {
         }
         let (run_id, node_id, thread_id) = extract_event_scope(&event);
         let persist = || {
-            self.store
+            if matches!(
+                event,
+                PushEvent::RunUpdated(_) | PushEvent::SessionGoalUpdated(_)
+            ) && let Some(tid) = thread_id.as_deref()
+            {
+                return self
+                    .store
+                    .persist_status_with_ledger(run_id.as_deref(), tid, &event)
+                    .unwrap_or_default();
+            }
+            let seq = self
+                .store
                 .persist_push_event(
                     run_id.as_deref(),
                     node_id.as_deref(),
                     thread_id.as_deref(),
                     &event,
                 )
-                .unwrap_or(0)
+                .unwrap_or(0);
+            (seq, None)
         };
-        let seq = match Handle::try_current() {
+        let (seq, ledger) = match Handle::try_current() {
             Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(persist)
             }
@@ -88,6 +100,10 @@ impl EventPublisher {
         };
         let _ = self.durable_tx.send((seq, event.clone()));
         let _ = self.events_tx.send((seq, event));
+        if let Some(update) = ledger {
+            let _ = self.durable_tx.send(update.clone());
+            let _ = self.events_tx.send(update);
+        }
         seq
     }
 }
@@ -124,18 +140,20 @@ fn extract_event_scope(event: &PushEvent) -> (Option<String>, Option<String>, Op
             Some(a.node_id.clone()),
             Some(a.thread_id.clone()),
         ),
-        PushEvent::ThreadLedgerUpdated(l) => (
-            l.source_run_id.clone(),
-            None,
-            Some(l.thread_id.clone()),
-        ),
-        PushEvent::DiscussionUpdated(d) => (Some(d.run_id.clone()), None, Some(d.thread_id.clone())),
+        PushEvent::ThreadLedgerUpdated(l) => {
+            (l.source_run_id.clone(), None, Some(l.thread_id.clone()))
+        }
+        PushEvent::DiscussionUpdated(d) => {
+            (Some(d.run_id.clone()), None, Some(d.thread_id.clone()))
+        }
         PushEvent::WorktreeLeaseUpdated(w) => (
             Some(w.run_id.clone()),
             w.node_id.clone(),
             Some(w.thread_id.clone()),
         ),
-        PushEvent::NodeArtifactCreated(a) => (Some(a.run_id.clone()), Some(a.node_id.clone()), None),
+        PushEvent::NodeArtifactCreated(a) => {
+            (Some(a.run_id.clone()), Some(a.node_id.clone()), None)
+        }
         PushEvent::ThreadQueueUpdated(q) => (None, None, Some(q.thread_id.clone())),
         PushEvent::HandoffPrepared(h) => (Some(h.run_id.clone()), None, Some(h.thread_id.clone())),
         PushEvent::PatchUpdated(p) => (

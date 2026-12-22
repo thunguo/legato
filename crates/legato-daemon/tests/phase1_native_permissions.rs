@@ -228,12 +228,23 @@ async fn phase1_bridges_native_passthrough_dsh_pi_codex_claude_and_warm_acp_mode
         Some("test"),
     )?;
 
+    let node = handle.state.store.update_run_node(
+        &node.id,
+        legato_protocol::NodeStatus::Running,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let persisted_session = || handle.state.store.run_node_native_session(&node.id);
     let make_ctx = |agent_id: &str,
                     native: NativePermissionSelection,
                     tier: PermissionRiskTier,
                     smart: bool| {
         let (_tx, rx) = watch::channel(false);
         BridgeAttentionContext {
+            native_session_epoch: Some(node.attempt_epoch),
             attention: Arc::clone(&handle.state.attention),
             workspace_id: ws.id.clone(),
             workspace_name: ws.name.clone(),
@@ -312,6 +323,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         )
         .await?;
         assert_eq!(out.full_text, "CLAUDE_OK");
+        assert_eq!(persisted_session()?.as_deref(), Some("cs1"));
     }
     let claude_lines: Vec<String> = std::fs::read_to_string(&claude_args_log)?
         .lines()
@@ -388,6 +400,7 @@ done
     )
     .await?;
     assert_eq!(out.full_text, "CODEX_OK");
+    assert_eq!(persisted_session()?.as_deref(), Some("thr_p1"));
     let codex_wire = std::fs::read_to_string(&codex_wire_log)?;
     assert!(codex_wire.contains(r#""sandbox":"workspace-write""#));
     assert!(codex_wire.contains(r#""approvalPolicy":"on-request""#));
@@ -407,6 +420,7 @@ printf '%s\n' '{{"type":"agent_end"}}'
             log = pi_args_log.display()
         ),
     )?;
+    let mut pi_sessions = Vec::new();
     for sel in [
         NativePermissionSelection::ToolSet {
             allowed_tools: Vec::new(),
@@ -446,6 +460,27 @@ printf '%s\n' '{{"type":"agent_end"}}'
         )
         .await?;
         assert_eq!(out.full_text, "PI_OK");
+        let sid = out.native_session_id.ok_or("missing Pi session file")?;
+        assert_eq!(persisted_session()?.as_ref(), Some(&sid));
+        pi_sessions.push(sid);
+        if pi_sessions.len() == 2 {
+            assert_ne!(pi_sessions[0], pi_sessions[1]);
+            let resumed = AdapterRunRequest {
+                resume_session_id: Some(pi_sessions[0].clone()),
+                ..req_pi
+            };
+            let out = run_bidirectional(
+                &mock_pi,
+                CliDialect::GenericAcp,
+                None,
+                &resumed,
+                &ctx_pi,
+                &tx,
+                None,
+            )
+            .await?;
+            assert_eq!(out.native_session_id.as_ref(), Some(&pi_sessions[0]));
+        }
     }
     let pi_lines: Vec<String> = std::fs::read_to_string(&pi_args_log)?
         .lines()
@@ -453,6 +488,7 @@ printf '%s\n' '{{"type":"agent_end"}}'
         .collect();
     assert!(pi_lines[0].contains("--no-tools"));
     assert!(pi_lines[1].contains("--tools read,edit"));
+    assert!(pi_lines[2].contains(&format!("--session {}", pi_sessions[0])));
 
     // 4. Warm ACP Pool reuse across `session/set_mode(modeId)` switches + live `availableModes` capture!
     let acp_spawns = tmp.path().join("acp_spawns.txt");
@@ -470,6 +506,10 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/new"'*)
       printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"sessionId":"kimi_warm_1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default","name":"Default"}},{{"id":"plan","name":"Plan"}},{{"id":"auto","name":"Auto"}}]}}}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' "$line" >> "{modes_log}"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
       ;;
     *'"method":"session/set_mode"'*)
       printf '%s\n' "$line" >> "{modes_log}"
@@ -570,6 +610,31 @@ done
     );
     let modes_wire = std::fs::read_to_string(&acp_modes_log)?;
     assert!(modes_wire.contains(r#""modeId":"auto""#));
+
+    // A different interrupted branch in the same thread must load its own session.
+    let req_k3 = AdapterRunRequest {
+        resume_session_id: Some("interrupted-branch".to_owned()),
+        ..req_k2
+    };
+    let out3 = run_bidirectional(
+        &mock_kimi,
+        CliDialect::GenericAcp,
+        None,
+        &req_k3,
+        &ctx_k2,
+        &tx2,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        out3.native_session_id.as_deref(),
+        Some("interrupted-branch")
+    );
+    assert_eq!(std::fs::read_to_string(&acp_spawns)?.lines().count(), 2);
+    assert!(
+        std::fs::read_to_string(&acp_modes_log)?.contains(r#""sessionId":"interrupted-branch""#)
+    );
+    assert_eq!(persisted_session()?.as_deref(), Some("interrupted-branch"));
 
     shutdown_warm_acp_pool().await;
     handle.shutdown().await;

@@ -1,7 +1,12 @@
 use legato_protocol::{
     LedgerAnchor, LedgerConstraint, LedgerDecision, RunShape, ThreadLedger, WorkspaceFingerprint,
 };
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+mod lifecycle;
+#[cfg(test)]
+mod stage4_ledger_tests;
+pub(super) use lifecycle::{sync_goal_ledger, sync_run_ledger};
 
 use crate::codec::{enum_to_str, now_ms, str_to_enum};
 use crate::error::DbResult;
@@ -10,6 +15,11 @@ use crate::pool::Store;
 impl Store {
     /// Insert a new versioned `ThreadLedger` revision (returns the persisted ledger with exact rev).
     pub fn insert_thread_ledger(&self, ledger: &ThreadLedger) -> DbResult<ThreadLedger> {
+        self.with_write_tx(|conn| Self::insert_ledger(conn, ledger))
+    }
+
+    fn insert_ledger(conn: &Connection, ledger: &ThreadLedger) -> DbResult<ThreadLedger> {
+        let criteria_json = serde_json::to_string(&ledger.acceptance_criteria)?;
         let decisions_json = serde_json::to_string(&ledger.decisions)?;
         let constraints_json = serde_json::to_string(&ledger.constraints)?;
         let anchors_json = serde_json::to_string(&ledger.verified_anchors)?;
@@ -20,33 +30,30 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let shape_str = ledger
-            .source_shape
-            .map(|s| enum_to_str(&s))
-            .transpose()?;
+        let shape_str = ledger.source_shape.map(|s| enum_to_str(&s)).transpose()?;
         let created_at = if ledger.created_at > 0 {
             ledger.created_at
         } else {
             now_ms()
         };
 
-        self.with_write(|conn| {
-            let next_rev: i64 = if ledger.rev > 0 {
-                ledger.rev
-            } else {
-                let max_rev: i64 = conn.query_row(
-                    "SELECT COALESCE(MAX(rev), 0) FROM thread_ledgers WHERE thread_id = ?1",
-                    params![ledger.thread_id],
-                    |row| row.get(0),
-                )?;
-                max_rev + 1
-            };
-            conn.execute(
+        let next_rev: i64 = if ledger.rev > 0 {
+            ledger.rev
+        } else {
+            let max_rev: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(rev), 0) FROM thread_ledgers WHERE thread_id = ?1",
+                params![ledger.thread_id],
+                |row| row.get(0),
+            )?;
+            max_rev + 1
+        };
+        conn.execute(
                 "INSERT OR REPLACE INTO thread_ledgers (
                     thread_id, rev, parent_rev, source_run_id, source_shape,
                     goal_md, decisions_json, constraints_json, verified_anchors_json,
-                    changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at,
+                        acceptance_criteria_json, blocked_reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     ledger.thread_id,
                     next_rev,
@@ -61,21 +68,29 @@ impl Store {
                     questions_json,
                     fp_json,
                     created_at,
+                    criteria_json,
+                    ledger.blocked_reason,
                 ],
             )?;
-            let mut saved = ledger.clone();
-            saved.rev = next_rev;
-            saved.created_at = created_at;
-            Ok(saved)
-        })
+        let mut saved = ledger.clone();
+        saved.rev = next_rev;
+        saved.created_at = created_at;
+        Ok(saved)
     }
 
     pub fn get_latest_thread_ledger(&self, thread_id: &str) -> DbResult<Option<ThreadLedger>> {
-        self.with_read(|conn| {
-            conn.query_row(
+        self.with_read(|conn| Self::latest_ledger(conn, thread_id))
+    }
+
+    pub(super) fn latest_ledger(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> DbResult<Option<ThreadLedger>> {
+        conn.query_row(
                 "SELECT thread_id, rev, parent_rev, source_run_id, source_shape,
                         goal_md, decisions_json, constraints_json, verified_anchors_json,
-                        changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at
+                        changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at,
+                        acceptance_criteria_json, blocked_reason
                  FROM thread_ledgers
                  WHERE thread_id = ?1
                  ORDER BY rev DESC
@@ -85,7 +100,6 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
-        })
     }
 
     pub fn get_thread_ledger_at_rev(
@@ -97,7 +111,8 @@ impl Store {
             conn.query_row(
                 "SELECT thread_id, rev, parent_rev, source_run_id, source_shape,
                         goal_md, decisions_json, constraints_json, verified_anchors_json,
-                        changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at
+                        changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at,
+                        acceptance_criteria_json, blocked_reason
                  FROM thread_ledgers
                  WHERE thread_id = ?1 AND rev = ?2",
                 params![thread_id, rev],
@@ -113,7 +128,8 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT thread_id, rev, parent_rev, source_run_id, source_shape,
                         goal_md, decisions_json, constraints_json, verified_anchors_json,
-                        changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at
+                        changes_digest_json, open_questions_json, workspace_fingerprint_json, created_at,
+                        acceptance_criteria_json, blocked_reason
                  FROM thread_ledgers
                  WHERE thread_id = ?1
                  ORDER BY rev ASC",
@@ -188,8 +204,7 @@ fn map_thread_ledger(row: &Row<'_>) -> rusqlite::Result<ThreadLedger> {
     let questions_json: String = row.get(10)?;
     let fp_json: Option<String> = row.get(11)?;
 
-    let decisions: Vec<LedgerDecision> =
-        serde_json::from_str(&decisions_json).unwrap_or_default();
+    let decisions: Vec<LedgerDecision> = serde_json::from_str(&decisions_json).unwrap_or_default();
     let constraints: Vec<LedgerConstraint> =
         serde_json::from_str(&constraints_json).unwrap_or_default();
     let verified_anchors: Vec<LedgerAnchor> =
@@ -207,6 +222,8 @@ fn map_thread_ledger(row: &Row<'_>) -> rusqlite::Result<ThreadLedger> {
         source_run_id: row.get(3)?,
         source_shape,
         goal_md: row.get(5)?,
+        acceptance_criteria: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+        blocked_reason: row.get(14)?,
         decisions,
         constraints,
         verified_anchors,

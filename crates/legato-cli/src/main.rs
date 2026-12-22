@@ -333,7 +333,7 @@ async fn handle_upgrade_stop(socket_path: &Path) -> ExitCode {
         }
     };
     match client
-        .shutdown_for_upgrade(Some("cli upgrade-stop".to_owned()), Some(3_000))
+        .shutdown_for_upgrade(Some("cli upgrade-stop".to_owned()), Some(15_000))
         .await
     {
         Ok(res) => {

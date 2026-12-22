@@ -37,8 +37,8 @@ pub(super) async fn handle(
         "daemon.status" => encode_result(state.status().await),
         "daemon.shutdown_for_upgrade" => {
             let p: ShutdownForUpgradeParams = decode_params_or_default(params)?;
-            let grace = Duration::from_millis(p.grace_period_ms.unwrap_or(2_000).min(15_000));
-            let drained_runs = state.run_engine.drain(grace).await;
+            let grace = Duration::from_millis(p.grace_period_ms.unwrap_or(15_000));
+            let drained_runs = state.run_engine.drain(grace).await?;
             let shutdown_tx = state.shutdown_tx.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;

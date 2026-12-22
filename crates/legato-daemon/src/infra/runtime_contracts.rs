@@ -119,6 +119,7 @@ pub trait RunCapabilityBridge: Send + Sync + std::fmt::Debug {
         _risk_tier: PermissionRiskTier,
         _action_surface: ActionSurface,
         _subrun_depth: u8,
+        _attempt_epoch: i64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }

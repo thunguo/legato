@@ -71,8 +71,8 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 1. `workspaces` — Calm Studio / Engineering ADE roots
 2. `projects` — Git repositories inside a workspace
 3. `threads` — primary conversation & task container (with monotonic `active_run_epoch` CAS fence)
-4. `runs` — polymorphic execution (`single | discuss | compare | dag`) with monotonic `run_epoch` & terminal CAS protection
-5. `run_nodes` — `agent`, `command`, or `gate` nodes (with per-candidate `worktree_path` & `attempt_epoch` failover/cancel fence)
+4. `runs` — polymorphic execution (`single | discuss | compare | dag`) with monotonic `run_epoch`, `waiting_reason_json`, `resume_context_json` and `resume_checkpoint_json`
+5. `run_nodes` — `agent`, `command`, or `gate` nodes with per-candidate `worktree_path`, an `attempt_epoch` fence, scoped native session ID, slot and working directory, `retry_count`, `attempt_count` and `last_retry_feedback`
 6. `messages` (+ `messages_fts` virtual index & triggers) — full-text + CJK searchable history
 7. `events` — sequenced append-only run, handoff, and `events.replay` push log
 8. `snapshots` — atomic pre/post-run rollback manifests
@@ -84,7 +84,7 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 14. `mcp_audit_logs` — per-invocation MCP tool audit & approval history
 15. `native_bindings` — scoped `(thread_id × scope_kind × scope_id × agent_id)` native CLI session IDs + `ledger_rev` for `HotResume` & `Away-Delta` (branches never clobber `main`)
 16. `workflow_defs` — saved declarative workflows with validated 5-field cron schedules
-17. `thread_ledgers` — Layer 1 Git-style versioned per-thread working memory (`decisions`, `constraints`, `verified_anchors`, `workspace_fingerprint`)
+17. `thread_ledgers` — Layer 1 Git-style versioned per-thread working memory (`decisions`, `constraints`, `verified_anchors`, `workspace_fingerprint`, `acceptance_criteria_json`, `blocked_reason`)
 18. `discussion_rooms` / `room_messages` — persisted shared-bus multi-Harness Discussion Rooms, Claims Board, and structured `DecisionPacket`
 19. `worktree_leases` — dependency-ready Compare / Fusion / Workflow worktree lifecycle, `lease_epoch` CAS verify fence & restart reconciliation
 20. `node_artifacts` — typed upstream → downstream Workflow DAG artifacts & resume checkpoints
@@ -92,6 +92,23 @@ NSH UI (Domain Stores + 32ms PushEventBatcher)
 22. `memory_auto_settings` — global settings for background `SmallModel` extraction, Dreaming, and native memory coexistence
 23. `policy_rules` / `workspace_policy_settings` — declarative L0 hard guardrails (`Deny > Ask > Allow`, MCP arg conditions, PatchPath, CommandExec, structured `SessionAllowSimilar` grants) physically isolated from `memory_items`, plus workspace `strict_workflow_safety` elevation
 24. `mcp_tool_schemas` — cached MCP tool definitions (descriptions + input schemas + SHA-256 drift hashes + quarantine flags) powering lazy upstream connection and progressive tool discovery (`mcp_search_tools` / `mcp_call_tool`)
+25. `workflow_frozen_defs` — immutable run definition and fingerprint, chat loan, pause point and rework count
+26. `external_side_effects` — operation status and idempotency key retained across local history edits, linked to `mcp_audit_logs.idempotency_key` for MCP calls
+27. `pending_ledger_updates` — newest unpublished ledger revision per thread, with rollback cleanup by foreign key cascade
+
+## Interruption and recovery
+
+`daemon.shutdown_for_upgrade` closes run admission and waits up to 15 seconds for running work. At the deadline the daemon fences unfinished runs and nodes in one SQLite transaction, cancels workers and captures their final workspace state. Startup applies the same reconciliation before worktree garbage collection. Pending durable human gates keep their own resolver. A CLI approval loses its live responder and expires. Each interrupted Single, Compare or DAG run gets one activity notice per epoch. A specialized `run.fuse` worker retains its files and must be retried from the source comparison because a chat turn lacks the fusion inputs.
+
+`run.resume` validates retained directories and snapshot ownership. It checks the frozen workflow fingerprint and current workspace policy, then claims the run and thread together. A chat loan, competing owner or stale epoch aborts the transaction. Only interrupted attempts return to pending. A native session can resume only in its original provider slot and directory. Partial diffs live in `blob_store`. The original worktrees remain authoritative. The DAG scheduler reads feedback and retry counters from the same nodes it resumed.
+
+The existing L1 `ResourceGuardState` resizes global and per-workspace permits in place. `orchestration.set_concurrency_limits` persists both values in the orchestration store. Queued `run_updated` events carry a position and limit or a cooldown deadline. The L4 reconciler is tracked alongside Cron and session goals. It calls L2 `RunService` on permit release, run completion or hold expiry. Admission checks the run epoch and thread owner before waking the worker.
+
+## Merge verification and rollback
+
+Parallel branches are applied in deterministic order to an isolated staging tree. A conflict leaves the shared tree untouched and retains the branches. Compare adoption, joins and three-way merges use the project check with a 30-second cap unless `workspaces.merge_verify_enabled` disables it. Verification failure exposes logs, an explicit force decision and an AI repair path. Publication rechecks the target tree and policy under the repository write lock. Git checks the whole delta before applying it. Byte and permission backups support recovery from reported write failures. This does not guarantee filesystem atomicity across power loss.
+
+Legato records MCP writes, Git pushes and Forge mutations before dispatch. The key includes run, node, attempt epoch, operation and sequence. HTTP requests carry `Idempotency-Key` where supported. Remote deduplication depends on the upstream service. Resume supplies a summary of completed operations. `thread.rollback_preview` and the final rollback result report irreversible and uncertain effects for all three local rollback modes.
 
 ## Guardrails and tool discovery
 

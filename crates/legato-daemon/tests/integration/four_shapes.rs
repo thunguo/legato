@@ -17,7 +17,7 @@ use tempfile::tempdir;
 
 use super::common::{test_config, wait_run_succeeded};
 
-fn init_git_repo(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn init_git_repo(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     for args in [
         &["init"][..],
@@ -43,7 +43,7 @@ fn init_git_repo(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-async fn setup_workspace_and_thread(
+pub(super) async fn setup_workspace_and_thread(
     client: &DaemonClient,
     repo: &std::path::Path,
     title: &str,

@@ -40,6 +40,9 @@ impl RunEngine {
         &self,
         req: SubRunDelegateRequest,
     ) -> Result<SubRunDelegateRecord, RpcError> {
+        let admission = self.admission().await?;
+        let mut interrupt = self.inline_worker(&admission);
+        drop(admission);
         let next_depth = req.parent_depth.saturating_add(1);
         if next_depth > MAX_SUBRUN_DEPTH {
             return Err(RpcError::new(
@@ -213,12 +216,12 @@ impl RunEngine {
             acc
         });
 
-        let run_fut = adapter.run_streaming(adapter_req, delta_tx);
-        tokio::pin!(run_fut);
+        let mut run_fut = Box::pin(adapter.run_streaming(adapter_req, delta_tx));
 
         let mut steer_notes: Vec<String> = Vec::new();
         let outcome = loop {
             tokio::select! {
+                _ = interrupt.wait_for(|v| *v) => break None,
                 res = &mut run_fut => break Some(res),
                 Some(note) = steer_rx.recv() => {
                     steer_notes.push(note);
@@ -231,6 +234,8 @@ impl RunEngine {
             }
         };
 
+        // The future owns the channel sender while streaming. Close it before joining.
+        drop(run_fut);
         self.subrun_handles.lock().await.remove(&subrun_id);
         let streamed_acc = stream_task.await.unwrap_or_default();
 
@@ -239,7 +244,14 @@ impl RunEngine {
             None => {
                 record.status = SubRunDelegateStatus::Cancelled;
                 record.output_preview = truncate_chars(&streamed_acc, 4000);
-                record.error = Some("Cancelled by user from Sub-Agent Roster".to_owned());
+                record.error = Some(
+                    if *interrupt.borrow() {
+                        "Daemon shutdown"
+                    } else {
+                        "Cancelled by user from Sub-Agent Roster"
+                    }
+                    .to_owned(),
+                );
             }
             Some(Ok(out)) => {
                 let mut text = if out.full_text.trim().is_empty() {
@@ -388,11 +400,22 @@ pub async fn patrol_active_session_goals(
             .collect::<Vec<_>>()
             .join("\n");
 
+        let tid_criteria = goal.thread_id.clone();
+        let criteria = store
+            .run_read(move |s| s.get_latest_thread_ledger(&tid_criteria))
+            .await
+            .ok()
+            .flatten()
+            .map(|ledger| ledger.acceptance_criteria.join("\n"))
+            .unwrap_or_default();
         let verdict_raw = engine
             .small_model()
             .generate(
                 "Evaluate whether the session goal is satisfied. Reply with JSON {\"verdict\":\"done\"|\"blocked\"|\"keep_going\",\"reason\":\"...\"}.",
-                &format!("Goal: {}\n\nRecent transcript:\n{}", goal.goal_md, recent_md),
+                &format!(
+                    "Goal: {}\nAcceptance criteria:\n{}\n\nRecent transcript:\n{}",
+                    goal.goal_md, truncate_chars(&criteria, 1600), recent_md
+                ),
             )
             .await
             .unwrap_or_default();

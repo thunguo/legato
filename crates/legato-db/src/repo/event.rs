@@ -1,5 +1,5 @@
 use legato_protocol::{EventsReplayResult, PushEvent, SequencedPushEvent};
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::codec::now_ms;
 use crate::error::DbResult;
@@ -50,24 +50,62 @@ impl Store {
         thread_id: Option<&str>,
         event: &PushEvent,
     ) -> DbResult<u64> {
-        let payload = serde_json::to_string(event)?;
-        self.with_write(|conn| {
-            conn.execute(
-                "INSERT INTO events (run_id, node_id, thread_id, event_type, payload_json, created_at)
-                 VALUES (?1, ?2, ?3, 'push_event', ?4, ?5)",
-                params![run_id, node_id, thread_id, payload, now_ms()],
-            )?;
-            let seq_i64 = conn.last_insert_rowid();
-            // Keep the replay buffer bounded while preserving recent durable push history.
-            if seq_i64 > MAX_RETAINED_PUSH_EVENTS && seq_i64 % 500 == 0 {
-                let cutoff = seq_i64 - MAX_RETAINED_PUSH_EVENTS;
-                let _ = conn.execute(
-                    "DELETE FROM events WHERE event_type = 'push_event' AND seq <= ?1",
-                    params![cutoff],
-                );
+        self.with_write(|conn| Self::insert_push(conn, run_id, node_id, thread_id, event))
+    }
+
+    /// Atomically append a run/goal event and the latest unpublished ledger, if any.
+    /// Using the revision instead of wall time handles delayed or duplicate notifications.
+    pub fn persist_status_with_ledger(
+        &self,
+        run_id: Option<&str>,
+        thread_id: &str,
+        event: &PushEvent,
+    ) -> DbResult<(u64, Option<(u64, PushEvent)>)> {
+        self.with_write_tx(|conn| {
+            let seq = Self::insert_push(conn, run_id, None, Some(thread_id), event)?;
+            let pending: Option<i64> = conn
+                .query_row(
+                    "DELETE FROM pending_ledger_updates WHERE thread_id=?1 RETURNING rev",
+                    [thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(rev) = pending
+                && let Some(ledger) = Self::latest_ledger(conn, thread_id)?
+                && ledger.rev == rev
+                && ledger.source_run_id.is_none()
+            {
+                let update = PushEvent::ThreadLedgerUpdated(ledger);
+                let next = Self::insert_push(conn, None, None, Some(thread_id), &update)?;
+                return Ok((seq, Some((next, update))));
             }
-            Ok(u64::try_from(seq_i64).unwrap_or(0))
+            Ok((seq, None))
         })
+    }
+
+    fn insert_push(
+        conn: &Connection,
+        run_id: Option<&str>,
+        node_id: Option<&str>,
+        thread_id: Option<&str>,
+        event: &PushEvent,
+    ) -> DbResult<u64> {
+        let payload = serde_json::to_string(event)?;
+        conn.execute(
+            "INSERT INTO events (run_id, node_id, thread_id, event_type, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, 'push_event', ?4, ?5)",
+            params![run_id, node_id, thread_id, payload, now_ms()],
+        )?;
+        let seq_i64 = conn.last_insert_rowid();
+        // Keep the replay buffer bounded while preserving recent durable push history.
+        if seq_i64 > MAX_RETAINED_PUSH_EVENTS && seq_i64 % 500 == 0 {
+            let cutoff = seq_i64 - MAX_RETAINED_PUSH_EVENTS;
+            let _ = conn.execute(
+                "DELETE FROM events WHERE event_type = 'push_event' AND seq <= ?1",
+                params![cutoff],
+            );
+        }
+        Ok(u64::try_from(seq_i64).unwrap_or(0))
     }
 
     /// Replay persisted `PushEvent` frames strictly after `since_seq`.

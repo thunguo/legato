@@ -27,7 +27,7 @@ use crate::execution::diff_hunks::{
 use crate::execution::engine::RunEngine;
 use crate::execution::engine::detect_fastest_verify_command;
 use crate::execution::isolation::{
-    apply_patch_elastic, cleanup_worktree_path, verify_diff_in_staging_worktree,
+    cleanup_worktree_path, verify_diff_in_staging_worktree,
 };
 use crate::execution::ledger::{
     append_negative_lesson_to_ledger, commit_compare_outcome_to_ledger,
@@ -83,6 +83,15 @@ impl RunService {
         Ok(result)
     }
 
+    pub(crate) async fn admission_changed(&self) {
+        self.run_engine.resources().changed().await;
+    }
+
+    pub(crate) async fn reconcile_queued_runs(&self, now_ms: i64) -> legato_protocol::ResourceGuardSnapshot {
+        self.run_engine.reconcile_queued_runs(now_ms).await;
+        self.run_engine.resource_guard_snapshot().await
+    }
+
     pub(crate) async fn stop_title_tasks(&self) {
         let pending = self.title_tasks.lock().await.take();
         if let Some(mut tasks) = pending {
@@ -98,6 +107,10 @@ impl RunService {
             }
         }
         Ok(())
+    }
+
+    pub async fn resume(&self, run_id: String) -> Result<RunStartResult, RpcError> {
+        self.run_engine.resume_interrupted(run_id).await
     }
 
     pub async fn cancel(&self, run_id: String) -> Result<RunCancelResult, RpcError> {
@@ -302,7 +315,71 @@ impl RunService {
         Ok(patch)
     }
 
+    pub async fn force_merge(
+        &self,
+        params: legato_protocol::ForceMergeParams,
+    ) -> Result<legato_protocol::Patch, RpcError> {
+        let id = params.patch_id.clone();
+        let (patch, root) = self
+            .store
+            .run_read(move |s| {
+                let patch = s.get_patch(&id)?;
+                let thread = s.get_thread(&patch.thread_id)?;
+                Ok((
+                    patch,
+                    PathBuf::from(s.get_workspace(&thread.workspace_id)?.root_path),
+                ))
+            })
+            .await?;
+        if params.adopt_candidate {
+            if !params.hunk_ids.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "adoption requires the entire candidate",
+                ));
+            }
+            let result = self
+                .fuse_inner(
+                    RunFuseParams {
+                        source_run_id: patch.run_id,
+                        adopt_patch_id: Some(patch.id),
+                        apply_immediately: true,
+                        ..Default::default()
+                    },
+                    Some(params.token),
+                )
+                .await?;
+            return result
+                .patch
+                .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "missing adopted patch"));
+        }
+        let store = self.store.clone();
+        let (applied, _) = tokio::task::spawn_blocking(move || {
+            crate::execution::isolation::merge_queue::apply_candidate(
+                &store,
+                &patch.id,
+                &root,
+                &params.hunk_ids,
+                false,
+                Some(&params.token),
+            )
+        })
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))??;
+        self.publisher
+            .emit(PushEvent::PatchUpdated(applied.clone()));
+        Ok(applied)
+    }
+
     pub async fn fuse(&self, params: RunFuseParams) -> Result<RunFuseResult, RpcError> {
+        self.fuse_inner(params, None).await
+    }
+
+    async fn fuse_inner(
+        &self,
+        params: RunFuseParams,
+        force: Option<String>,
+    ) -> Result<RunFuseResult, RpcError> {
         let run_id = params.source_run_id.clone();
         let (source_run, ws_root) = self
             .store
@@ -315,6 +392,19 @@ impl RunService {
             .await
             .map_err(RpcError::from)?;
 
+        if force.is_some() && source_run.shape != RunShape::Compare {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "adoption requires a Compare run",
+            ));
+        }
+        let merge_command = params
+            .instructions
+            .as_deref()
+            .and_then(|s| s.strip_prefix("verify:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         match params.strategy {
             FuseStrategy::AdoptCandidate => {
                 // Resolve exact target patch by `adopt_patch_id` OR `adopt_node_id` (NEVER default to patches[0]).
@@ -358,7 +448,15 @@ impl RunService {
                     let pid = candidate.id.clone();
                     let ws_c = ws_root.clone();
                     let (applied, mode) = tokio::task::spawn_blocking(move || {
-                        apply_patch_elastic(&store, &pid, &ws_c)
+                        crate::execution::isolation::merge_queue::apply_candidate_with_command(
+                            &store,
+                            &pid,
+                            &ws_c,
+                            &[],
+                            true,
+                            force.as_deref(),
+                            merge_command.as_deref(),
+                        )
                     })
                     .await
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
@@ -415,10 +513,10 @@ impl RunService {
 
                 Ok(RunFuseResult {
                     strategy: FuseStrategy::AdoptCandidate,
+                    verify_log: patch.verification_log.clone(),
                     patch: Some(patch),
                     run: None,
                     apply_mode,
-                    verify_log: None,
                 })
             }
             FuseStrategy::MixByFile => {
@@ -481,11 +579,8 @@ impl RunService {
                 self.publisher.emit(PushEvent::PatchUpdated(fused.clone()));
 
                 let mut verify_log = None;
-                if params.verify_before_apply.unwrap_or(false)
-                    || params
-                        .instructions
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("verify:"))
+                if !params.apply_immediately
+                    && (params.verify_before_apply.unwrap_or(false) || merge_command.is_some())
                 {
                     let verify_cmd_override = params
                         .instructions
@@ -526,10 +621,19 @@ impl RunService {
                     let pid = fused.id.clone();
                     let ws_c = ws_root.clone();
                     let (applied, mode) = tokio::task::spawn_blocking(move || {
-                        apply_patch_elastic(&store, &pid, &ws_c)
+                        crate::execution::isolation::merge_queue::apply_candidate_with_command(
+                            &store,
+                            &pid,
+                            &ws_c,
+                            &[],
+                            true,
+                            None,
+                            merge_command.as_deref(),
+                        )
                     })
                     .await
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    verify_log = applied.verification_log.clone();
                     self.publisher
                         .emit(PushEvent::PatchUpdated(applied.clone()));
                     let files_list: Vec<String> = applied
@@ -647,7 +751,7 @@ impl RunService {
                     .filter(|s| !s.is_empty());
                 let verify_cmd = detect_fastest_verify_command(&ws_root, verify_cmd_override);
                 let mut verify_log = None;
-                if params.verify_before_apply.unwrap_or(true) {
+                if !params.apply_immediately && params.verify_before_apply.unwrap_or(true) {
                     let home = self.run_engine.home_dir().to_path_buf();
                     let ws_c = ws_root.clone();
                     let slot_id = format!("hunk_verify_{}", fused.id);
@@ -680,10 +784,19 @@ impl RunService {
                     let pid = fused.id.clone();
                     let ws_c = ws_root.clone();
                     let (applied, mode) = tokio::task::spawn_blocking(move || {
-                        apply_patch_elastic(&store, &pid, &ws_c)
+                        crate::execution::isolation::merge_queue::apply_candidate_with_command(
+                            &store,
+                            &pid,
+                            &ws_c,
+                            &[],
+                            true,
+                            None,
+                            merge_command.as_deref(),
+                        )
                     })
                     .await
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    verify_log = applied.verification_log.clone();
                     self.publisher
                         .emit(PushEvent::PatchUpdated(applied.clone()));
                     let files_list: Vec<String> = applied

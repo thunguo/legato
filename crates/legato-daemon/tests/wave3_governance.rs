@@ -299,6 +299,7 @@ async fn wave3_end_to_end_delegation_budget_mcp_governance_dag_and_cli_rpcs()
             &ThreadGoalSetParams {
                 thread_id: thread.id.clone(),
                 goal_md: "All tests pass cleanly".to_owned(),
+                acceptance_criteria: None,
                 max_turns: 4,
                 max_tokens: 50_000,
                 silence_check_secs: 45,

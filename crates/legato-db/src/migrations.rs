@@ -12,10 +12,61 @@ pub(crate) fn initialize_schema(conn: &Connection) -> DbResult<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     migrate_before_schema(conn)?;
+    // Also install new tables (external_side_effects and pending_ledger_updates)
+    // and their indexes on existing databases with the same IF NOT EXISTS DDL.
     conn.execute_batch(SCHEMA_SQL)?;
+    migrate_workflow_retry_context(conn)?;
     migrate_legacy_approvals(conn)?;
     migrate_legacy_rules_memory(conn)?;
     Ok(())
+}
+
+fn migrate_workflow_retry_context(conn: &Connection) -> DbResult<()> {
+    // Run after schema creation so even pre-artifact databases have node_artifacts.
+    crate::tx::tx_immediate(conn, |conn| {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('run_nodes')")?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let missing = |name: &str| !columns.iter().any(|col| col == name);
+        if missing("retry_count") {
+            conn.execute(
+                "ALTER TABLE run_nodes ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if missing("attempt_count") {
+            conn.execute(
+                "ALTER TABLE run_nodes ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if missing("last_retry_feedback") {
+            conn.execute(
+                "ALTER TABLE run_nodes ADD COLUMN last_retry_feedback TEXT",
+                [],
+            )?;
+        }
+        if missing("retry_count") || missing("attempt_count") {
+            // Legacy attempt numbers restarted at one on resume. Count surviving artifacts
+            // too, and account for failed commands already reset before the next dispatch.
+            // Epochs alone also include cancellation, manual resets and agent failover.
+            conn.execute(
+                "UPDATE run_nodes AS n
+                 SET attempt_count = MAX(n.attempt_count, a.highest, a.total),
+                     retry_count = CASE WHEN n.kind = 'command'
+                         THEN MAX(n.retry_count, a.highest - 1, MIN(a.failures, n.attempt_epoch - 1))
+                         ELSE n.retry_count END
+                 FROM (SELECT node_id, MAX(attempt) AS highest, COUNT(*) AS total,
+                              SUM(verdict = 'fail') AS failures
+                       FROM node_artifacts GROUP BY node_id) AS a
+                 WHERE n.id = a.node_id",
+                [],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
@@ -247,10 +298,22 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         let alters: &[(&str, &str)] = &[
-            ("seen_at", "ALTER TABLE attention_items ADD COLUMN seen_at INTEGER"),
-            ("axis_state", "ALTER TABLE attention_items ADD COLUMN axis_state TEXT"),
-            ("run_duration_ms", "ALTER TABLE attention_items ADD COLUMN run_duration_ms INTEGER"),
-            ("tool_calls_count", "ALTER TABLE attention_items ADD COLUMN tool_calls_count INTEGER"),
+            (
+                "seen_at",
+                "ALTER TABLE attention_items ADD COLUMN seen_at INTEGER",
+            ),
+            (
+                "axis_state",
+                "ALTER TABLE attention_items ADD COLUMN axis_state TEXT",
+            ),
+            (
+                "run_duration_ms",
+                "ALTER TABLE attention_items ADD COLUMN run_duration_ms INTEGER",
+            ),
+            (
+                "tool_calls_count",
+                "ALTER TABLE attention_items ADD COLUMN tool_calls_count INTEGER",
+            ),
         ];
         for (col, sql) in alters {
             if !cols.iter().any(|c| c == col) {
@@ -328,8 +391,23 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         }
     }
 
-    // 9. Phase 2 monotonic fencing-token epoch columns for atomic CAS concurrency safety.
-    let epoch_alters: &[(&str, &str, &str)] = &[
+    // 9. Monotonic fencing tokens, recovery state and merge verification settings.
+    let column_alters: &[(&str, &str, &str)] = &[
+        (
+            "workspaces",
+            "merge_verify_enabled",
+            "ALTER TABLE workspaces ADD COLUMN merge_verify_enabled INTEGER",
+        ),
+        (
+            "runs",
+            "resume_context_json",
+            "ALTER TABLE runs ADD COLUMN resume_context_json TEXT",
+        ),
+        (
+            "runs",
+            "resume_checkpoint_json",
+            "ALTER TABLE runs ADD COLUMN resume_checkpoint_json TEXT",
+        ),
         (
             "threads",
             "active_run_epoch",
@@ -341,9 +419,34 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             "ALTER TABLE runs ADD COLUMN run_epoch INTEGER NOT NULL DEFAULT 1",
         ),
         (
+            "runs",
+            "waiting_reason_json",
+            "ALTER TABLE runs ADD COLUMN waiting_reason_json TEXT",
+        ),
+        (
             "run_nodes",
             "attempt_epoch",
             "ALTER TABLE run_nodes ADD COLUMN attempt_epoch INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "run_nodes",
+            "native_session_id",
+            "ALTER TABLE run_nodes ADD COLUMN native_session_id TEXT",
+        ),
+        (
+            "run_nodes",
+            "native_session_slot_key",
+            "ALTER TABLE run_nodes ADD COLUMN native_session_slot_key TEXT",
+        ),
+        (
+            "run_nodes",
+            "native_session_cwd",
+            "ALTER TABLE run_nodes ADD COLUMN native_session_cwd TEXT",
+        ),
+        (
+            "mcp_audit_logs",
+            "idempotency_key",
+            "ALTER TABLE mcp_audit_logs ADD COLUMN idempotency_key TEXT",
         ),
         (
             "worktree_leases",
@@ -351,7 +454,7 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             "ALTER TABLE worktree_leases ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 1",
         ),
     ];
-    for (table, col, alter_sql) in epoch_alters {
+    for (table, col, alter_sql) in column_alters {
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -369,6 +472,28 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             if !cols.iter().any(|c| c == col) {
                 conn.execute(alter_sql, [])?;
             }
+        }
+    }
+
+    // Existing ledgers may have been upgraded only partially before a restart.
+    for (column, ddl) in [
+        (
+            "acceptance_criteria_json",
+            "ALTER TABLE thread_ledgers ADD COLUMN acceptance_criteria_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "blocked_reason",
+            "ALTER TABLE thread_ledgers ADD COLUMN blocked_reason TEXT",
+        ),
+    ] {
+        let needs_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_ledgers'))
+                AND NOT EXISTS(SELECT 1 FROM pragma_table_info('thread_ledgers') WHERE name = ?1)",
+            params![column],
+            |row| row.get(0),
+        )?;
+        if needs_column {
+            conn.execute(ddl, [])?;
         }
     }
 

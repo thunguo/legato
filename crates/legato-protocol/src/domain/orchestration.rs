@@ -456,6 +456,13 @@ pub struct RateLimitHold {
     pub held_run_ids: Vec<String>,
 }
 
+/// Daemon-wide cap and the maximum share any single workspace can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ConcurrencyLimits {
+    pub global_limit: u32,
+    pub workspace_limit: u32,
+}
+
 /// Real-time concurrency semaphore, 2s process-tree RSS guard, and sleep-prevention status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
 pub struct ResourceGuardSnapshot {

@@ -1,5 +1,6 @@
 pub mod context;
 pub mod lifecycle;
+mod reconciler;
 pub mod transport;
 
 pub use context::DaemonState;

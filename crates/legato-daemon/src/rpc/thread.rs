@@ -48,21 +48,11 @@ pub(super) async fn handle(
         }
         "workspace.get_harness_permissions" => {
             let p: WorkspaceGetHarnessPermissionsParams = decode_params(params)?;
-            encode_result(
-                state
-                    .workspace_service
-                    .get_harness_permissions(p)
-                    .await?,
-            )
+            encode_result(state.workspace_service.get_harness_permissions(p).await?)
         }
         "workspace.set_harness_permission" => {
             let p: WorkspaceSetHarnessPermissionParams = decode_params(params)?;
-            encode_result(
-                state
-                    .workspace_service
-                    .set_harness_permission(p)
-                    .await?,
-            )
+            encode_result(state.workspace_service.set_harness_permission(p).await?)
         }
         "project.create" => {
             let p: ProjectCreateParams = decode_params(params)?;
@@ -146,6 +136,10 @@ pub(super) async fn handle(
         "thread.goal_stop" => {
             let p: ThreadGoalStopParams = decode_params(params)?;
             encode_result(state.thread_service.goal_stop(p).await?)
+        }
+        "thread.rollback_preview" => {
+            let p: ThreadRollbackParams = decode_params(params)?;
+            encode_result(state.thread_service.rollback_preview(p).await?)
         }
         "thread.rollback" => {
             let p: ThreadRollbackParams = decode_params(params)?;

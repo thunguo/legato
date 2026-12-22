@@ -154,6 +154,8 @@ function statusLabel(status: CanvasNodeItem["status"]): string {
       return tr("待审批", "Awaiting Gate");
     case "skipped":
       return tr("已跳过", "Skipped");
+    case "interrupted":
+      return tr("已中断", "Interrupted");
     case "cancelled":
       return tr("已取消", "Cancelled");
     default:
@@ -171,7 +173,7 @@ function statusColor(status: CanvasNodeItem["status"]): string {
   if (status === "failed") return t().danger;
   if (status === "succeeded") return t().success;
   if (status === "running") return t().primary;
-  if (status === "waiting_approval") return t().warning;
+  if (status === "waiting_approval" || status === "interrupted") return t().warning;
   return t().muted;
 }
 

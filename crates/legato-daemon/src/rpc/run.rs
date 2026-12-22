@@ -26,6 +26,10 @@ pub(super) async fn handle(
             let p: RunStartParams = decode_params(params)?;
             encode_result(state.run_service.start(p).await?)
         }
+        "run.resume" => {
+            let p: legato_protocol::RunResumeParams = decode_params(params)?;
+            encode_result(state.run_service.resume(p.run_id).await?)
+        }
         "run.cancel" => {
             let p: RunCancelParams = decode_params(params)?;
             encode_result(state.run_service.cancel(p.run_id).await?)

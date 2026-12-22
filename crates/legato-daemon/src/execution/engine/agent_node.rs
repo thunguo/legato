@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use legato_db::NewAttentionItem;
 use legato_protocol::{
@@ -12,7 +11,9 @@ use legato_protocol::{
 use tokio::sync::mpsc;
 
 use super::RunEngine;
-use crate::execution::context_spine::{ContextSpineInput, prepare_agent_context};
+use crate::execution::context_spine::{
+    ContextSpineInput, NativeSessionSource, prepare_agent_attempt_context,
+};
 use crate::execution::isolation::{SnapshotManifest, diff_workspace_against_manifest};
 use crate::execution::routing::{current_slot_for_run, format_slot_label, next_failover_candidate};
 use crate::execution::types::{AdapterRunRequest, BridgeAttentionContext};
@@ -55,7 +56,7 @@ impl RunEngine {
 
         let nid_running = node.id.clone();
         let mut attempt_epoch = node.attempt_epoch;
-        if let Ok(legato_db::CasOutcome::Applied(running)) = self
+        let running = self
             .store
             .run_write(move |s| {
                 s.update_run_node_if_epoch(
@@ -69,23 +70,25 @@ impl RunEngine {
                     None,
                 )
             })
-            .await
-        {
-            attempt_epoch = running.attempt_epoch;
-            self.emit(PushEvent::RunNodeUpdated(running));
-        }
+            .await?
+            .into_applied()
+            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "stale agent attempt"))?;
+        attempt_epoch = running.attempt_epoch;
+        self.emit(PushEvent::RunNodeUpdated(running));
 
         for attempt_idx in 0..MAX_FAILOVER_ATTEMPTS {
+            if self.is_interrupting() {
+                return Err(Self::draining_error());
+            }
             if attempt_idx > 0 {
+                let _admission = self.admission().await?;
                 // Fence out any late callback from the previous attempt before launching failover.
                 let nid_adv = node.id.clone();
-                if let Ok(advanced) = self
+                attempt_epoch = self
                     .store
                     .run_write(move |s| s.advance_node_attempt_epoch(&nid_adv))
-                    .await
-                {
-                    attempt_epoch = advanced.attempt_epoch;
-                }
+                    .await?
+                    .attempt_epoch;
             }
             let slot_key = execution_slot_key(&current_slot);
             tried_keys.push(slot_key.clone());
@@ -112,8 +115,17 @@ impl RunEngine {
             let cwd_ctx = cwd.to_path_buf();
             let refs_ctx = references.to_vec();
             let excl_ctx = excluded_memory_ids.to_vec();
+            let node_id_ctx = node.id.clone();
+            let resuming = ctx.resuming;
             let mut prepared = tokio::task::spawn_blocking(move || {
-                prepare_agent_context(
+                let source = if attempt_idx > 0 {
+                    NativeSessionSource::Fresh
+                } else if resuming {
+                    NativeSessionSource::InterruptedNode(&node_id_ctx)
+                } else {
+                    NativeSessionSource::Scoped
+                };
+                let prepared = prepare_agent_attempt_context(
                     &store_ctx,
                     ContextSpineInput {
                         run_id: &rid_ctx,
@@ -128,16 +140,35 @@ impl RunEngine {
                         references: &refs_ctx,
                         excluded_memory_ids: &excl_ctx,
                     },
-                )
+                    source,
+                )?;
+                // Record a reused session before launch. Fresh attempts (including
+                // failover) clear stale IDs until the bridge acquires a new one.
+                store_ctx.set_run_node_native_session(
+                    &node_id_ctx,
+                    attempt_epoch,
+                    &slot_ctx,
+                    &cwd_ctx.display().to_string(),
+                    prepared.resume_session_id.as_deref(),
+                )?;
+                Ok::<_, RpcError>(prepared)
             })
             .await
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+            if ctx.resuming {
+                let id = run.id.clone();
+                let effects = self.store.run_read(move |s| s.completed_side_effect_summary(&id)).await?;
+                if !effects.is_empty() {
+                    let context = prepared.system_context.get_or_insert_with(String::new);
+                    context.push_str("\nPreviously issued external operations (do not repeat completed operations):\n");
+                    context.push_str(&effects);
+                }
+            }
             let prepared_memory_rev = prepared.injected_memory_rev;
             let prepared_ledger_rev = prepared.injected_ledger_rev;
             let prepared_included_count = prepared.included_count;
             let prepared_total_count = prepared.total_count;
             let prepared_truncated_count = prepared.truncated_count;
-            let effective_resume_sid = prepared.resume_session_id.clone();
             if let Some((from_label, summary_line)) = failover_banner.take() {
                 prepared.receipt.mode = HandoffMode::CrossAgentPacket;
                 prepared.receipt.from_agent_id = Some(from_label.clone());
@@ -151,7 +182,6 @@ impl RunEngine {
                     ctx.push_str(&prev_ctx);
                 }
                 prepared.system_context = Some(ctx);
-                prepared.resume_session_id = None;
             }
             let prepared_mode_str = match prepared.receipt.mode {
                 HandoffMode::HotResume => "hot_resume",
@@ -357,6 +387,7 @@ impl RunEngine {
                             active_risk_tier,
                             legato_protocol::ActionSurface::AgentMcp,
                             0,
+                            attempt_epoch,
                         )
                         .await;
 
@@ -437,6 +468,7 @@ impl RunEngine {
                         role_label: role_label.to_owned(),
                         binding_override: Some(current_slot.binding.clone()),
                         attention_ctx: Some(BridgeAttentionContext {
+                            native_session_epoch: Some(attempt_epoch),
                             attention: Arc::clone(&self.attention),
                             workspace_id: ws_id,
                             workspace_name: ws_name,
@@ -493,6 +525,9 @@ impl RunEngine {
             };
             let (result, attempt_risk_tier) = result;
 
+            if self.is_interrupting() {
+                return Err(Self::draining_error());
+            }
             if *cancel_rx.borrow() {
                 let nid_c = node.id.clone();
                 if let Ok(legato_db::CasOutcome::Applied(cancelled)) = self
@@ -523,10 +558,7 @@ impl RunEngine {
                     }
                     // Persist native CLI session binding tagged with exact slot_key and last_injected_memory_rev
                     // so HotResume detects memory changes accurately and cross-source switches never reuse incompatible sessions.
-                    let native_sid_opt = out
-                        .native_session_id
-                        .clone()
-                        .or_else(|| effective_resume_sid.clone());
+                    let reported_sid = out.native_session_id.filter(|sid| !sid.trim().is_empty());
                     let tid_s = run.thread_id.clone();
                     let aid_s = agent_id.clone();
                     let cwd_str = cwd.display().to_string();
@@ -540,9 +572,23 @@ impl RunEngine {
                         "cwd": cwd_str,
                     })
                     .to_string();
-                    if let Ok(legato_db::CasOutcome::Applied(done_node)) = self
+                    if let legato_db::CasOutcome::Applied(done_node) = self
                         .store
                         .run_write(move |s| {
+                            // Custom adapters may report the ID only at completion. If
+                            // omitted, keep the last confirmed ID, including any fallback.
+                            let acquired_sid = s.run_node_native_session(&nid_s)?;
+                            if let Some(sid) = reported_sid.as_deref()
+                                && acquired_sid.as_deref() != Some(sid)
+                            {
+                                s.set_run_node_native_session(
+                                    &nid_s,
+                                    attempt_epoch,
+                                    &slot_key,
+                                    &cwd_str,
+                                    Some(sid),
+                                )?;
+                            }
                             let cas = s.update_run_node_if_epoch(
                                 &nid_s,
                                 attempt_epoch,
@@ -554,7 +600,7 @@ impl RunEngine {
                                 None,
                             )?;
                             if cas.is_applied()
-                                && let Some(native_sid) = native_sid_opt.as_deref()
+                                && let Some(native_sid) = reported_sid.or(acquired_sid).as_deref()
                             {
                                 let _ = s.upsert_scoped_native_binding(
                                     &tid_s,
@@ -569,7 +615,7 @@ impl RunEngine {
                             }
                             Ok(cas)
                         })
-                        .await
+                        .await?
                     {
                         self.emit(PushEvent::RunNodeUpdated(done_node));
                     }
@@ -582,6 +628,32 @@ impl RunEngine {
                     {
                         orch.slot_cooldowns
                             .record_failure(&slot_key, failure_kind, &err.detail);
+                        use legato_protocol::ExecutionFailureKind::{QuotaExhausted, RateLimited};
+                        if matches!(failure_kind, QuotaExhausted | RateLimited)
+                            && let Some(reset_at_ms) = orch.slot_cooldowns.cooldown_reset_at_ms(&slot_key)
+                        {
+                            let provider_id = match &current_slot.binding {
+                                AgentBinding::NativeOfficial => None,
+                                AgentBinding::LegatoGateway { target_id, .. } => Some(target_id.clone()),
+                            };
+                            self.resources.register_rate_limit_hold(
+                                legato_protocol::RateLimitHold {
+                                    slot_key: slot_key.clone(),
+                                    provider_id,
+                                    account_scoped: failure_kind == QuotaExhausted,
+                                    reason: if failure_kind == QuotaExhausted {
+                                        "Account quota exhausted".to_owned()
+                                    } else {
+                                        "Slot rate limited".to_owned()
+                                    },
+                                    reset_at_ms,
+                                    held_run_ids: Vec::new(),
+                                },
+                                &self.publisher,
+                            ).await;
+                        } else {
+                            self.resources.notify_change();
+                        }
 
                         if let Some(next_slot) = next_failover_candidate(&self.agents, &tried_keys)
                         {
@@ -890,6 +962,7 @@ impl RunEngine {
         if p_dec.effect == legato_protocol::PolicyEffect::Ask && p_dec.origin.is_some() {
             let (_, _, thread_title) = self.thread_context_meta(&run.thread_id);
             let bridge = BridgeAttentionContext {
+                native_session_epoch: None,
                 attention: self.attention.clone(),
                 workspace_id: ctx.workspace_id.clone(),
                 workspace_name: ctx.workspace_label.clone(),
@@ -951,14 +1024,16 @@ impl RunEngine {
                     evaluator.evaluate_command_for_harness(cmd_str, Some(cwd), &scope, "workflow");
             }
         }
+        let command_epoch = node.attempt_epoch;
         if p_dec.effect == legato_protocol::PolicyEffect::Deny {
             let nid_deny = node.id.clone();
             let reason_db = p_dec.reason.clone();
-            if let Ok(failed_node) = self
+            if let Ok(legato_db::CasOutcome::Applied(failed_node)) = self
                 .store
                 .run_write(move |s| {
-                    s.update_run_node(
+                    s.update_run_node_if_epoch(
                         &nid_deny,
+                        command_epoch,
                         NodeStatus::Failed,
                         Some(&reason_db),
                         Some(126),
@@ -975,11 +1050,12 @@ impl RunEngine {
         }
 
         let nid_cmd_run = node.id.clone();
-        if let Ok(running) = self
+        let running = self
             .store
             .run_write(move |s| {
-                s.update_run_node(
+                s.update_run_node_if_epoch(
                     &nid_cmd_run,
+                    command_epoch,
                     NodeStatus::Running,
                     None,
                     None,
@@ -988,30 +1064,45 @@ impl RunEngine {
                     None,
                 )
             })
-            .await
-        {
-            self.emit(PushEvent::RunNodeUpdated(running));
-        }
+            .await?
+            .into_applied()
+            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "stale workflow command attempt"))?;
+        self.emit(PushEvent::RunNodeUpdated(running));
 
-        let cmd_owned = cmd_str.to_owned();
+        let mut cmd_owned = cmd_str.to_owned();
+        let effect_store = self.store.clone();
+        let effect_run = run.id.clone();
+        let effect_node = node.id.clone();
+        let effect_epoch = node.attempt_epoch;
         let run_dir = cwd.clone();
         let env_pairs =
             crate::execution::isolation::shared_worktree_env_for_slot(repo_root, &node.id);
-        let output = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::task::spawn_blocking(move || {
-                let mut cmd = std::process::Command::new("sh");
-                cmd.arg("-c").arg(cmd_owned).current_dir(run_dir);
-                for (k, v) in env_pairs {
-                    cmd.env(k, v);
-                }
-                cmd.output()
-            }),
-        )
+        let (effects, cmd_owned) = tokio::task::spawn_blocking(move || {
+            let effects = crate::execution::external_effects::CommandEffects::reserve(
+                &effect_store,
+                legato_db::EffectScope::Node {
+                    run_id: &effect_run,
+                    node_id: &effect_node,
+                    attempt_epoch: effect_epoch,
+                },
+                &mut cmd_owned,
+            )?;
+            Ok::<_, RpcError>((effects, cmd_owned))
+        })
         .await
-        .map_err(|_| RpcError::new(ErrorCode::AgentExecutionFailed, "command node timed out"))?
-        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
-        .map_err(|err| RpcError::new(ErrorCode::IoError, err.to_string()))?;
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(cmd_owned)
+            .current_dir(run_dir)
+            .envs(env_pairs);
+        let output = super::drain::run_command(cmd, ctx.cancel_rx.clone()).await;
+        let success = output.as_ref().ok().map(|o| o.status.success());
+        let effect_store = self.store.clone();
+        tokio::task::spawn_blocking(move || effects.finish(&effect_store, success))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let output = output?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1023,15 +1114,6 @@ impl RunEngine {
         let exit_code = output.status.code().unwrap_or(-1);
         let success = output.status.success();
 
-        self.emit(PushEvent::RunDelta(RunDeltaEvent {
-            run_id: run.id.clone(),
-            node_id: node.id.clone(),
-            thread_id: run.thread_id.clone(),
-            agent_id: None,
-            chunk: combined.clone(),
-            done: true,
-        }));
-
         let nid_done = node.id.clone();
         let combined_db = combined.clone();
         let status = if success {
@@ -1040,11 +1122,12 @@ impl RunEngine {
             NodeStatus::Failed
         };
         let err_code = (!success).then_some("AGENT_EXECUTION_FAILED");
-        if let Ok(done_node) = self
+        let done_node = self
             .store
             .run_write(move |s| {
-                s.update_run_node(
+                s.update_run_node_if_epoch(
                     &nid_done,
+                    command_epoch,
                     status,
                     Some(&combined_db),
                     Some(exit_code),
@@ -1053,10 +1136,18 @@ impl RunEngine {
                     err_code,
                 )
             })
-            .await
-        {
-            self.emit(PushEvent::RunNodeUpdated(done_node));
-        }
+            .await?
+            .into_applied()
+            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "stale workflow command result"))?;
+        self.emit(PushEvent::RunDelta(RunDeltaEvent {
+            run_id: run.id.clone(),
+            node_id: node.id.clone(),
+            thread_id: run.thread_id.clone(),
+            agent_id: None,
+            chunk: combined.clone(),
+            done: true,
+        }));
+        self.emit(PushEvent::RunNodeUpdated(done_node));
 
         Ok(CommandNodeOutcome {
             exit_code,

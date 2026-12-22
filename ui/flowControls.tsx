@@ -21,11 +21,9 @@ import {
   v2RunActivitiesForRun,
   v2RunEscalateCompare,
   v2RunStart,
-  v2SessionNumForThread,
   v2ThreadQueueDelete,
   v2ThreadQueueReorder,
   v2ThreadQueueUpdate,
-  v2ThreadRollback,
   v2ThreadUuidForSession,
   v2WorkflowPlanFromPrompt,
 } from "./v2Bridge";
@@ -388,7 +386,6 @@ export function TurnEscalationBar(p: {
   const { c } = p;
   const busy = signal(false);
   const showRollback = signal(false);
-  const notice = signal("");
 
   const secondAgent = computed(() => {
     const cur = p.turn.harness;
@@ -472,41 +469,14 @@ export function TurnEscalationBar(p: {
     }
   }
 
-  async function doRollback(mode: RollbackMode) {
-    const tid = v2ThreadUuidForSession(c.sid());
-    if (!tid || !p.runId || busy()) return;
-    busy.set(true);
-    try {
-      const res = await v2ThreadRollback(tid, p.runId, mode);
-      showRollback.set(false);
-      notice.set(
-        mode === "fork_thread"
-          ? tr("已从该轮创建新分支会话", "Forked new thread from this turn")
-          : mode === "code_only_keep_memory"
-            ? tr(
-                `已回滚 ${res.restored_files} 个文件并保留踩坑经验`,
-                `Rolled back ${res.restored_files} file(s); lesson preserved in ledger`,
-              )
-            : tr(
-                `已回滚代码与后续对话（恢复 ${res.restored_files} 个文件）`,
-                `Rolled back code & chat (${res.restored_files} file(s) restored)`,
-              ),
-      );
-      c.flowRevision.update((n) => n + 1);
-      if (mode === "fork_thread" && res.forked_thread_id) {
-        const forkedSid = v2SessionNumForThread(res.forked_thread_id);
-        c.switchTo(forkedSid);
-      } else {
-        c.refresh(true);
-      }
-    } catch (e) {
-      c.error.set((e as Error).message);
-    } finally {
-      busy.set(false);
-    }
+  function previewRollback(mode: RollbackMode) {
+    const thread_id = v2ThreadUuidForSession(c.sid());
+    if (!thread_id || !p.runId || busy() || c.rollbackRequest()) return;
+    c.rollbackRequest.set({ thread_id, target_run_id: p.runId, mode });
+    showRollback.set(false);
   }
 
-  const visible = () => !!p.activeFrontier || !!p.hovered || showRollback() || !!notice();
+  const visible = () => !!p.activeFrontier || !!p.hovered || showRollback();
 
   return (
     <If when={p.turn.state === "done" && !!p.runId}>
@@ -576,9 +546,6 @@ export function TurnEscalationBar(p: {
               {tr("回滚", "Rollback")}
             </Text>
           </ActionButton>
-          <If when={notice()}>
-            <Text style={{ ...text(11.5, 500, t().success), marginLeft: 4 }}>{notice()}</Text>
-          </If>
         </View>
 
         <If when={showRollback()}>
@@ -599,11 +566,11 @@ export function TurnEscalationBar(p: {
               size="xs"
               testID={"rollback-code-chat-" + p.turn.turn}
               disabled={busy()}
-              onPress={() => void doRollback("code_and_chat")}
+              onPress={() => previewRollback("code_and_chat")}
               style={[actionLayout.row, { paddingHorizontal: 8, backgroundColor: t().raised, borderRadius: radii.tag }]}
             >
               <Text style={text(11.5, 500, t().ink)}>
-                {tr("回滚代码与对话", "Rollback Code & Chat")}
+                {tr("回滚代码与对话…", "Roll Back Code & Chat…")}
               </Text>
             </ActionButton>
             <ActionButton
@@ -611,11 +578,11 @@ export function TurnEscalationBar(p: {
               size="xs"
               testID={"rollback-code-only-" + p.turn.turn}
               disabled={busy()}
-              onPress={() => void doRollback("code_only_keep_memory")}
+              onPress={() => previewRollback("code_only_keep_memory")}
               style={[actionLayout.row, { paddingHorizontal: 8, backgroundColor: t().raised, borderRadius: radii.tag }]}
             >
               <Text style={text(11.5, 500, t().ink)}>
-                {tr("只回滚代码（保留踩坑记忆）", "Code Only (Keep Lesson)")}
+                {tr("只回滚代码（保留踩坑记忆）…", "Code Only (Keep Lesson)…")}
               </Text>
             </ActionButton>
             <ActionButton
@@ -623,11 +590,11 @@ export function TurnEscalationBar(p: {
               size="xs"
               testID={"rollback-fork-" + p.turn.turn}
               disabled={busy()}
-              onPress={() => void doRollback("fork_thread")}
+              onPress={() => previewRollback("fork_thread")}
               style={[actionLayout.row, { paddingHorizontal: 8 }]}
             >
               <Text style={muted(11.5, 500)}>
-                {tr("从此节点开分支", "Fork Thread")}
+                {tr("从此节点开分支…", "Fork Thread…")}
               </Text>
             </ActionButton>
           </View>

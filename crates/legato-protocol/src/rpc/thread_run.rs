@@ -122,6 +122,11 @@ pub struct RunStartResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunResumeParams {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct RunCancelParams {
     pub run_id: String,
 }
@@ -336,6 +341,37 @@ pub struct ThreadRollbackParams {
     pub mode: RollbackMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSideEffectStatus {
+    Pending,
+    Completed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ExternalSideEffect {
+    pub idempotency_key: String,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub attempt_epoch: i64,
+    pub op: String,
+    pub call_seq: i64,
+    pub summary: String,
+    pub status: ExternalSideEffectStatus,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadRollbackPreviewResult {
+    pub thread_id: String,
+    pub target_run_id: String,
+    pub mode: RollbackMode,
+    pub irreversible_side_effects: Vec<ExternalSideEffect>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct ThreadRollbackResult {
     pub mode: RollbackMode,
@@ -347,6 +383,8 @@ pub struct ThreadRollbackResult {
     pub invalidated_bindings: usize,
     #[serde(default)]
     pub ledger_rev: Option<i64>,
+    #[serde(default)]
+    pub irreversible_side_effects: Vec<ExternalSideEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -643,6 +681,9 @@ pub struct WorkflowRpiTemplateResult {
 pub struct ThreadGoalSetParams {
     pub thread_id: String,
     pub goal_md: String,
+    /// Omit to use the goal itself. An explicit empty list clears previous criteria.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_criteria: Option<Vec<String>>,
     #[serde(default = "default_goal_max_turns")]
     pub max_turns: u32,
     #[serde(default = "default_goal_max_tokens")]

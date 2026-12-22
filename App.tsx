@@ -10,6 +10,8 @@ import {Launcher} from "./ui/launcher";
 import {Dock} from "./ui/terminal";
 import { Panel } from "./ui/panel";
 import { Chat } from "./ui/chat";
+import { PatchMergeRecovery } from "./ui/mergeVerification";
+import { RollbackDialog } from "./ui/rollback";
 import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
@@ -62,6 +64,10 @@ function App(){
      </View>
      <Dock c={c}/>
     </View>
+    <If when={c.rollbackRequest()}><RollbackDialog c={c} request={c.rollbackRequest()!}/></If>
+    <Each of={c.mergeFailure() ? [c.mergeFailure()!] : []} key={failure => failure.token}>
+      {failure => <PatchMergeRecovery c={c} failure={failure()}/>}
+    </Each>
     <If when={c.launcher()}><If when={c.launcher()==="outline"} else={<Launcher c={c}/>}><OutlinePanel c={c}/></If></If>
   </View>;
 }

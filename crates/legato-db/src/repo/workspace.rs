@@ -66,6 +66,28 @@ impl Store {
         })
     }
 
+    pub fn merge_verify_override(&self, workspace_id: &str) -> DbResult<Option<bool>> {
+        self.with_read(|conn| {
+            Ok(conn.query_row(
+                "SELECT merge_verify_enabled FROM workspaces WHERE id = ?1",
+                [workspace_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub fn set_merge_verify_override(&self, workspace_id: &str, enabled: bool) -> DbResult<()> {
+        self.with_write(|conn| {
+            if conn.execute(
+                "UPDATE workspaces SET merge_verify_enabled = ?2, updated_at = ?3 WHERE id = ?1",
+                params![workspace_id, enabled, now_ms()],
+            )? == 0 {
+                return Err(DbError::NotFound(format!("workspace {workspace_id}")));
+            }
+            Ok(())
+        })
+    }
+
     pub fn get_workspace(&self, workspace_id: &str) -> DbResult<Workspace> {
         self.with_read(|conn| {
             conn.query_row(

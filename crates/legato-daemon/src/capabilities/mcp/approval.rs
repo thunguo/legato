@@ -521,6 +521,7 @@ impl McpHub {
         let approval_outcome = entry.approval_outcome.to_owned();
         let attention_item_id = entry.attention_item_id.map(str::to_owned);
         let arguments_json = entry.arguments_json.to_owned();
+        let idempotency_key = entry.idempotency_key.map(str::to_owned);
         let is_error = entry.is_error;
         let error_message = entry.error_message.map(str::to_owned);
         let duration_ms = entry.duration_ms;
@@ -541,6 +542,7 @@ impl McpHub {
                     approval_outcome: &approval_outcome,
                     attention_item_id: attention_item_id.as_deref(),
                     arguments_json: &arguments_json,
+                    idempotency_key: idempotency_key.as_deref(),
                     is_error,
                     error_message: error_message.as_deref(),
                     duration_ms,
@@ -561,6 +563,7 @@ pub(super) struct McpAuditRecordInput<'a> {
     pub approval_outcome: &'a str,
     pub attention_item_id: Option<&'a str>,
     pub arguments_json: &'a str,
+    pub idempotency_key: Option<&'a str>,
     pub is_error: bool,
     pub error_message: Option<&'a str>,
     pub duration_ms: u64,

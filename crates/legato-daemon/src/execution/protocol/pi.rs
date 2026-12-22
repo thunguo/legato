@@ -60,7 +60,9 @@ pub async fn run(
         } else if perm_mode != PermissionMode::ReadOnly && !ctx.thread_id.is_empty() {
             let sess_dir = super::thread_bridge_session_dir(&ctx.thread_id, "pi", &req.cwd);
             if std::fs::create_dir_all(&sess_dir).is_ok() {
-                let sess_file = sess_dir.join("session.jsonl");
+                // Only an explicit resume ID may reopen a prior session. Parallel
+                // branches and fresh attempts in one thread need distinct files.
+                let sess_file = sess_dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
                 let sid = sess_file.display().to_string();
                 cmd.args(["--session", &sid]);
                 Some(sid)
@@ -140,6 +142,10 @@ pub async fn run(
             format!("failed to spawn pi --mode rpc: {err}"),
         )
     })?;
+
+    if let Some(sid) = effective_session_id.as_deref() {
+        ctx.checkpoint_native_session(&req.cwd, sid).await?;
+    }
 
     let mut stdin = child
         .stdin()

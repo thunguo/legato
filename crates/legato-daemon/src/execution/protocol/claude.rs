@@ -281,8 +281,10 @@ pub async fn run(
         };
 
         if let Some(sid) = val.get("session_id").and_then(Value::as_str)
-            && !sid.is_empty()
+            && !sid.trim().is_empty()
+            && native_session_id.as_deref() != Some(sid)
         {
+            ctx.checkpoint_native_session(&req.cwd, sid).await?;
             native_session_id = Some(sid.to_owned());
         }
 

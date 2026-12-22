@@ -82,23 +82,29 @@ impl DaemonState {
         // Reconcile non-terminal blocking items, interrupted runs, discussions, worktree leases,
         // and orphan worktree directories after restart / hot upgrade before accepting RPCs (G12).
         let _ = attention.reconcile_on_startup();
-        let _ = store.reconcile_interrupted_runs();
+        store.reconcile_interrupted_runs()?;
+        let mut retained = crate::execution::engine::capture_interrupted_runs(
+            &store,
+            &runtime_info.home_dir,
+            &attention,
+        )?;
         let _ = store.reconcile_interrupted_discussions();
         let _ = store.reconcile_interrupted_worktree_leases();
         if let Ok(all_leases) = store.list_all_worktree_leases() {
-            let retained: std::collections::HashSet<PathBuf> = all_leases
-                .into_iter()
-                .filter(|l| {
-                    matches!(
-                        l.status,
-                        legato_protocol::WorktreeLeaseStatus::AwaitingDecision
-                            | legato_protocol::WorktreeLeaseStatus::ParkedInDiscuss
-                            | legato_protocol::WorktreeLeaseStatus::Running
-                            | legato_protocol::WorktreeLeaseStatus::Fusing
-                    )
-                })
-                .map(|l| PathBuf::from(l.worktree_path))
-                .collect();
+            retained.extend(
+                all_leases
+                    .into_iter()
+                    .filter(|l| {
+                        matches!(
+                            l.status,
+                            legato_protocol::WorktreeLeaseStatus::AwaitingDecision
+                                | legato_protocol::WorktreeLeaseStatus::ParkedInDiscuss
+                                | legato_protocol::WorktreeLeaseStatus::Running
+                                | legato_protocol::WorktreeLeaseStatus::Fusing
+                        )
+                    })
+                    .map(|l| PathBuf::from(l.worktree_path)),
+            );
             let _ = crate::execution::isolation::reconcile_orphan_worktree_dirs(
                 &runtime_info.home_dir,
                 &retained,

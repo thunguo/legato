@@ -224,8 +224,13 @@ impl AgentAdapter for LocalStreamingAdapter {
                 });
             }
 
+            let session_id = req
+                .resume_session_id
+                .clone()
+                .unwrap_or_else(|| format!("demo_sess_{agent_id}_{}", uuid::Uuid::new_v4()));
             // Emit structured RunActivity events so UI activity timelines activate cleanly even in demo/mock mode.
             if let Some(ref att) = req.attention_ctx {
+                att.checkpoint_native_session(&req.cwd, &session_id).await?;
                 crate::execution::protocol::emit_activity(
                     att,
                     legato_protocol::RunActivityKind::ThinkingDelta,
@@ -276,7 +281,17 @@ impl AgentAdapter for LocalStreamingAdapter {
             let mut full_text = String::new();
             for segment in segments.drain(..) {
                 if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                    if let Some(ref att) = req.attention_ctx {
+                        let mut cancel = att.cancel_rx.clone();
+                        tokio::select! {
+                            _ = crate::execution::protocol::wait_for_cancel(&mut cancel) => {
+                                return Err(RpcError::new(ErrorCode::Conflict, "run cancelled"));
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
                 if let Some(ref att) = req.attention_ctx
                     && let Some(ref rx_arc) = att.steer_rx
@@ -309,9 +324,6 @@ impl AgentAdapter for LocalStreamingAdapter {
 
             let tokens_in = i64::try_from(req.prompt.len() / 4 + 16).unwrap_or(16);
             let tokens_out = i64::try_from(full_text.len() / 4 + 8).unwrap_or(32);
-            let session_id = req
-                .resume_session_id
-                .unwrap_or_else(|| format!("demo_sess_{agent_id}"));
 
             Ok(AdapterRunOutput {
                 full_text,

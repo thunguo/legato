@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 39, "tables: {tables:?}");
+    assert_eq!(tables.len(), 41, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -27,6 +27,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "custom_acp_harnesses",
             "discussion_rooms",
             "events",
+            "external_side_effects",
             "mcp_audit_logs",
             "mcp_tool_schemas",
             "memory_auto_settings",
@@ -36,6 +37,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "native_bindings",
             "node_artifacts",
             "patches",
+            "pending_ledger_updates",
             "plan_comments",
             "policy_rules",
             "projects",
@@ -910,6 +912,8 @@ fn scoped_bindings_ledgers_rooms_leases_artifacts_and_queue_work_end_to_end() ->
         source_run_id: Some(run.id.clone()),
         source_shape: Some(RunShape::Single),
         goal_md: "Refactor auth middleware".to_owned(),
+        acceptance_criteria: vec![],
+        blocked_reason: None,
         decisions: vec![],
         constraints: vec![],
         verified_anchors: vec![],
@@ -1409,6 +1413,7 @@ fn wave3_budget_subruns_goals_schema_quarantine_and_rolling_backups()
     let goal = store.upsert_session_goal(&legato_protocol::ThreadGoalSetParams {
         thread_id: thread.id.clone(),
         goal_md: "Make all auth tests pass".to_owned(),
+        acceptance_criteria: None,
         max_turns: 6,
         max_tokens: 100_000,
         silence_check_secs: 45,

@@ -1,6 +1,6 @@
 //! M2.4 Workflow / DAG Execution Engine:
 //! - Structured `NodeArtifact` persistence on every completed node + automatic Upstream→Downstream injection
-//! - Topology-aware Worktree isolation (serial chain shares workflow worktree; parallel write branches run in child worktrees and elastically merge back)
+//! - Topology-aware Worktree isolation (serial chain shares workflow worktree; parallel write branches join atomically through staging)
 //! - Bounded `on_fail` self-healing loop (default max 2 retries, real `stderr` injection into `target_node_key`, automatic Inbox escalation when exhausted)
 //! - Polymorphic nodes (`Agent`, `Command`, `Gate`, `Discuss`, `Compare`)
 //! - Checkpoint Resume (`workflow.resume_from_node`) preserving upstream `NodeArtifact`s
@@ -19,9 +19,10 @@ use legato_protocol::{
 use tokio::sync::watch;
 
 use super::RunEngine;
+use super::dispatch::workspace as execution_workspace;
 use crate::execution::isolation::{
-    SnapshotManifest, apply_raw_diff_elastic, capture_snapshot, cleanup_worktree_path,
-    diff_workspace_against_manifest, prepare_isolated_slot,
+    SnapshotManifest, capture_snapshot, cleanup_worktree_path,
+    diff_workspace_against_manifest,
 };
 use crate::execution::ledger::advance_thread_ledger;
 
@@ -37,6 +38,21 @@ enum ResumeSource {
 }
 
 impl RunEngine {
+    async fn reserve_workflow_worker(&self, run: &Run) -> Result<Run, RpcError> {
+        if self.active_cancels.lock().await.contains_key(&run.id) {
+            return Err(RpcError::new(ErrorCode::Conflict, "workflow worker still active"));
+        }
+        let rid = run.id.clone();
+        let epoch = run.run_epoch;
+        let (queued, owner) = self.store
+            .run_write(move |s| s.queue_workflow_resume(&rid, epoch))
+            .await?;
+        if let Some(thread) = owner {
+            self.emit(PushEvent::ThreadUpdated(thread));
+        }
+        Ok(queued)
+    }
+
     /// Resume a workflow gate node that was reattached after daemon restart
     /// (when the original in-memory task & `oneshot` waiter are no longer present).
     pub async fn resume_reattached_dag_gate(
@@ -46,6 +62,7 @@ impl RunEngine {
         approved: bool,
         note: Option<&str>,
     ) -> Result<(), RpcError> {
+        let _admission = self.admission().await?;
         let rid = run_id.to_owned();
         let (run, workspace, mut all_nodes) = self
             .store
@@ -80,6 +97,13 @@ impl RunEngine {
         } else {
             None
         };
+        let exec_cwd = if approved {
+            execution_workspace::workflow_root(
+                &self.home_dir, Path::new(&workspace.root_path), &run, &all_nodes,
+            )?
+        } else {
+            PathBuf::from(&workspace.root_path)
+        };
         let next_node_status = if approved {
             NodeStatus::Succeeded
         } else {
@@ -92,8 +116,9 @@ impl RunEngine {
             ),
             None => (if approved { "Approved" } else { "Rejected" }).to_owned(),
         };
+        let run = self.reserve_workflow_worker(&run).await?;
         let nid_upd = node_id.to_owned();
-        let node = self
+        let node = match self
             .store
             .run_write(move |s| {
                 s.update_run_node(
@@ -107,7 +132,20 @@ impl RunEngine {
                 )
             })
             .await
-            .map_err(RpcError::from)?;
+        {
+            Ok(node) => node,
+            Err(err) => {
+                self.fail_queued_worker(&run, err.to_string()).await;
+                return Err(err.into());
+            }
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .await
+            .insert(run.id.clone(), cancel_tx);
+
+        self.emit(PushEvent::RunUpdated(run.clone()));
         all_nodes[gate_index] = node.clone();
         self.emit(PushEvent::RunNodeUpdated(node.clone()));
 
@@ -116,7 +154,7 @@ impl RunEngine {
             &run.id,
             &node.id,
             &node.node_key,
-            1,
+            node.attempt_count.max(1),
             if approved {
                 NodeVerdict::Pass
             } else {
@@ -138,18 +176,6 @@ impl RunEngine {
 
         let cwd = PathBuf::from(&workspace.root_path);
 
-        if let Ok(resumed_run) =
-            self.store
-                .update_run_status(&run.id, RunStatus::Running, None, None, None)
-        {
-            self.emit(PushEvent::RunUpdated(resumed_run));
-        }
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_cancels
-            .lock()
-            .await
-            .insert(run.id.clone(), cancel_tx);
         let eff_perm = if run.isolation_mode == IsolationMode::ReadOnly {
             PermissionMode::ReadOnly
         } else {
@@ -176,6 +202,8 @@ impl RunEngine {
                 .cloned()
                 .collect();
 
+            // Rejecting a gate or completing the final gate launches no execution.
+            let _permits;
             let outcome = if !approved {
                 for rem in remaining {
                     let rem_id = rem.id.clone();
@@ -203,7 +231,8 @@ impl RunEngine {
             } else {
                 completed_keys.insert(node.node_key.clone());
                 let resume_ctx = super::RunExecutionContext {
-                    cwd: cwd.clone(),
+                    resuming: false,
+                    cwd: exec_cwd,
                     workspace_label: ws_label.clone(),
                     workspace_id: ws_id.clone(),
                     references: Vec::new(),
@@ -221,6 +250,13 @@ impl RunEngine {
                     cancel_rx: cancel_rx.clone(),
                     seed_diff_bytes: None,
                 };
+                let Some(permits) = engine
+                    .start_queued_worker(&run_clone, &remaining, &resume_ctx)
+                    .await
+                else {
+                    return;
+                };
+                _permits = permits;
                 engine
                     .execute_dag_nodes_with_completed(
                         &run_clone,
@@ -255,6 +291,7 @@ impl RunEngine {
         params: WorkflowResumeParams,
         source: ResumeSource,
     ) -> Result<RunStartResult, RpcError> {
+        let _admission = self.admission().await?;
         let rid = params.run_id.clone();
         let (run, all_nodes, thread, workspace) = self
             .store
@@ -289,10 +326,9 @@ impl RunEngine {
         let dag_def = self
             .validated_resume_def(&run, &workspace, &all_nodes, Some(&params))
             .await?;
-        if let ResumeSource::Rework {
-            rollback_workspace,
-            rework_count,
-        } = source
+        let orig_cwd = PathBuf::from(&workspace.root_path);
+        let exec_cwd = execution_workspace::workflow_root(&self.home_dir, &orig_cwd, &run, &all_nodes)?;
+        if let ResumeSource::Rework { rework_count, .. } = source
         {
             let max_reworks = dag_def
                 .nodes
@@ -310,21 +346,10 @@ impl RunEngine {
                 ));
             }
 
-            // Automatically roll back workspace to pre-run snapshot so rework never builds on dirty remnants!
-            if rollback_workspace && let Some(snap_id) = run.base_snapshot_id.clone() {
-                let st = self.store.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::execution::isolation::restore_snapshot(&st, &snap_id)
-                })
-                .await;
-            }
-
-            let rid_inc = params.run_id.clone();
-            let _ = self
-                .store
-                .run_write(move |s| s.increment_workflow_rework(&rid_inc))
-                .await;
         }
+        let updated_run = self.reserve_workflow_worker(&run).await?;
+        let rollback = matches!(source, ResumeSource::Rework { rollback_workspace: true, .. })
+            .then(|| run.base_snapshot_id.clone()).flatten();
 
         // Compute transitive dependents of `from_node_key` so only the target and downstream steps re-run.
         let mut to_rerun: HashSet<String> = HashSet::new();
@@ -345,12 +370,14 @@ impl RunEngine {
         let from_key = params.from_node_key.clone();
         let override_prompt = params.override_prompt.clone();
         let rid_w = run.id.clone();
-        let tid_w = run.thread_id.clone();
         let rerun_set = to_rerun.clone();
 
-        let (updated_run, updated_nodes) = self
+        let updated_nodes = match self
             .store
             .run_write(move |s| {
+                if matches!(source, ResumeSource::Rework { .. }) {
+                    s.increment_workflow_rework(&rid_w)?;
+                }
                 if matches!(source, ResumeSource::AfterChat) {
                     s.set_workflow_borrowed_for_chat(&rid_w, false, None)?;
                 }
@@ -367,12 +394,22 @@ impl RunEngine {
                         refreshed.push(node.clone());
                     }
                 }
-                let r = s.update_run_status(&rid_w, RunStatus::Running, None, None, None)?;
-                let _ = s.set_thread_active_run(&tid_w, Some(&rid_w));
-                Ok((r, refreshed))
+                Ok(refreshed)
             })
             .await
-            .map_err(RpcError::from)?;
+        {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                self.fail_queued_worker(&updated_run, err.to_string()).await;
+                return Err(err.into());
+            }
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .await
+            .insert(updated_run.id.clone(), cancel_tx);
 
         self.emit(PushEvent::RunUpdated(updated_run.clone()));
         for n in &updated_nodes {
@@ -385,21 +422,6 @@ impl RunEngine {
             .map(|n| n.node_key.clone())
             .collect();
 
-        // Reuse existing workflow worktree if one is still on disk; otherwise run in workspace root.
-        let existing_wt = updated_nodes
-            .iter()
-            .filter_map(|n| n.worktree_path.as_deref())
-            .map(PathBuf::from)
-            .find(|p| p.is_dir());
-        let exec_cwd = existing_wt.unwrap_or_else(|| PathBuf::from(&workspace.root_path));
-        let orig_cwd = PathBuf::from(&workspace.root_path);
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_cancels
-            .lock()
-            .await
-            .insert(updated_run.id.clone(), cancel_tx);
-
         let engine = Arc::clone(self);
         let run_bg = updated_run.clone();
         let nodes_bg = updated_nodes.clone();
@@ -408,6 +430,7 @@ impl RunEngine {
 
         tokio::spawn(async move {
             let ctx = super::RunExecutionContext {
+                resuming: false,
                 cwd: exec_cwd.clone(),
                 workspace_label: ws_label,
                 workspace_id: ws_id,
@@ -426,6 +449,26 @@ impl RunEngine {
                 cancel_rx,
                 seed_diff_bytes: None,
             };
+            let Some(_permits) = engine.start_queued_worker(&run_bg, &nodes_bg, &ctx).await else {
+                return;
+            };
+            if let Some(snap_id) = rollback {
+                let store = engine.store.clone();
+                let restored = tokio::task::spawn_blocking(move || {
+                    crate::execution::isolation::restore_snapshot(&store, &snap_id)
+                })
+                .await;
+                let error = match restored {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(err) => Some(err.to_string()),
+                };
+                if let Some(detail) = error {
+                    let err = RpcError::new(ErrorCode::InternalError, detail);
+                    engine.finalize_resumed_dag_run(&run_bg, &orig_cwd, Err(err)).await;
+                    return;
+                }
+            }
             let outcome = engine
                 .execute_dag_nodes_with_completed(&run_bg, &nodes_bg, completed_keys, &ctx, None)
                 .await;
@@ -446,6 +489,10 @@ impl RunEngine {
         orig_cwd: &Path,
         outcome: Result<String, RpcError>,
     ) {
+        if self.defer_finalization(&outcome) {
+            self.unregister_worker(&run_clone.id).await;
+            return;
+        }
         let (terminal_kind, terminal_output, terminal_error, final_run) = match outcome {
             Ok(summary) => {
                 let tid = run_clone.thread_id.clone();
@@ -488,7 +535,8 @@ impl RunEngine {
                 if let Some(msg) = msg_opt {
                     self.emit(PushEvent::MessageCreated(msg));
                 }
-                if let Some(ledger) = advance_thread_ledger(
+                if matches!(res, Ok(Some(_)))
+                    && let Some(ledger) = advance_thread_ledger(
                     &self.store,
                     None,
                     &run_clone.thread_id,
@@ -562,7 +610,10 @@ impl RunEngine {
             }
             _ => false,
         };
-        self.active_cancels.lock().await.remove(&run_clone.id);
+        self.unregister_worker(&run_clone.id).await;
+        if self.is_draining() {
+            return;
+        }
         if released
             || self
                 .store
@@ -579,7 +630,7 @@ impl RunEngine {
         }
     }
 
-    async fn validated_resume_def(
+    pub(super) async fn validated_resume_def(
         &self,
         run: &Run,
         workspace: &Workspace,
@@ -760,11 +811,13 @@ impl RunEngine {
             .store
             .run_write(move |s| {
                 let _ = s.set_workflow_borrowed_for_chat(&rid_w, true, pk_w.as_deref());
-                s.set_thread_active_run(&tid_w, None)
+                s.clear_thread_active_run_if(&tid_w, &rid_w)
             })
             .await
             .map_err(RpcError::from)?;
-        self.emit(PushEvent::ThreadUpdated(updated_thread));
+        if let Some(thread) = updated_thread.into_applied() {
+            self.emit(PushEvent::ThreadUpdated(thread));
+        }
 
         Ok(legato_protocol::RunDagBorrowResult {
             run_id: run.id,
@@ -800,7 +853,9 @@ impl RunEngine {
         ctx: &super::RunExecutionContext,
         pre_snapshot: Option<&SnapshotManifest>,
     ) -> Result<String, RpcError> {
-        self.execute_dag_nodes_with_completed(run, nodes, HashSet::new(), ctx, pre_snapshot)
+        let completed = nodes.iter().filter(|n| ctx.resuming && n.status == NodeStatus::Succeeded)
+            .map(|n| n.node_key.clone()).collect();
+        self.execute_dag_nodes_with_completed(run, nodes, completed, ctx, pre_snapshot)
             .await
     }
 
@@ -823,11 +878,20 @@ impl RunEngine {
             })
             .unwrap_or_default();
 
-        let nodes_by_key: HashMap<String, RunNode> = all_nodes
+        let mut nodes_by_key: HashMap<String, RunNode> = all_nodes
             .iter()
             .map(|n| (n.node_key.clone(), n.clone()))
             .collect();
 
+        // Succeeded agents can still have an unjoined child when interrupted mid-layer.
+        // Their dependencies must wait for the join, but their attempts must never rerun.
+        if ctx.resuming && run.isolation_mode == IsolationMode::WorktreeCow {
+            for node in all_nodes {
+                if execution_workspace::branch_path(&ctx.cwd, node).is_some() {
+                    completed.remove(&node.node_key);
+                }
+            }
+        }
         let mut outputs: Vec<String> = Vec::new();
         let mut remaining_keys: Vec<String> = all_nodes
             .iter()
@@ -835,26 +899,21 @@ impl RunEngine {
             .map(|n| n.node_key.clone())
             .collect();
         let mut rejected_gate = false;
-        let mut retry_counts: HashMap<String, u32> = HashMap::new();
-        let mut attempt_counts: HashMap<String, u32> = HashMap::new();
-        let mut retry_feedback: HashMap<String, String> = HashMap::new();
-        let mut skipped_by_route: HashSet<String> = HashSet::new();
-
-        // Persist workflow worktree anchor on nodes so checkpoint resume can reuse it.
-        if ctx.cwd.is_dir() && run.isolation_mode == IsolationMode::WorktreeCow {
-            let wt_str = ctx.cwd.display().to_string();
-            for n in all_nodes {
-                let nid = n.id.clone();
-                let wt = wt_str.clone();
-                let _ = self
-                    .store
-                    .run_write(move |s| s.update_run_node_worktree(&nid, &wt))
-                    .await;
-            }
-        }
+        let fingerprint = ctx.dag_def.as_ref().map(WorkflowDef::compute_fingerprint);
+        let mut skipped_by_route: HashSet<String> = all_nodes.iter()
+            .filter(|n| ctx.resuming && n.status == NodeStatus::Skipped)
+            .map(|n| n.node_key.clone()).collect();
+        remaining_keys.retain(|key| !skipped_by_route.contains(key));
 
         while !remaining_keys.is_empty() {
-            if *ctx.cancel_rx.borrow() || rejected_gate {
+            // Stop at the layer boundary before claiming another attempt or consuming retries.
+            if self.is_draining() {
+                return Err(Self::draining_error());
+            }
+            if *ctx.cancel_rx.borrow() {
+                return Err(RpcError::new(ErrorCode::Conflict, "workflow cancelled"));
+            }
+            if rejected_gate {
                 for key in remaining_keys.drain(..) {
                     if let Some(node) = nodes_by_key.get(&key) {
                         let nid = node.id.clone();
@@ -919,6 +978,13 @@ impl RunEngine {
                     let Some(node) = nodes_by_key.get(k) else {
                         return false;
                     };
+                    if waits_for_repair(
+                        node,
+                        wf_nodes_by_key.get(k).and_then(|wn| wn.on_fail.as_ref()),
+                        &completed,
+                    ) {
+                        return false;
+                    }
                     if node.deps.is_empty() {
                         return true;
                     }
@@ -986,6 +1052,19 @@ impl RunEngine {
                 ));
             }
 
+            // A durable approval parks the whole run. Never leave another writer or
+            // a second live gate in a run that reconciliation must preserve unchanged.
+            let mut ready_keys = ready_keys;
+            if let Some(index) = ready_keys.iter().position(|key| {
+                nodes_by_key
+                    .get(key)
+                    .is_some_and(|node| node.kind == NodeKind::Gate)
+            }) {
+                let gate = ready_keys.remove(index);
+                remaining_keys.append(&mut ready_keys);
+                ready_keys.push(gate);
+            }
+
             // Evaluate optional conditional route hints from already-persisted upstream artifacts.
             for key in &ready_keys {
                 if let Some(wn) = wf_nodes_by_key.get(key)
@@ -1014,7 +1093,7 @@ impl RunEngine {
             // - Serial node (`ready_keys.len() == 1`): directly shares workflow worktree `ctx.cwd`
             //   so downstream steps see upstream edits with zero cloning overhead!
             // - Parallel write fan-out (`>= 2` write-capable Agent nodes ready together):
-            //   each branch gets an isolated child worktree and elastically merges back at join!
+            //   each branch gets an isolated child worktree and joins in a single staged merge.
             let parallel_agent_count = ready_keys
                 .iter()
                 .filter(|k| {
@@ -1024,20 +1103,57 @@ impl RunEngine {
                 })
                 .count();
             let isolate_parallel_writes = parallel_agent_count >= 2
-                && run.isolation_mode == IsolationMode::WorktreeCow
-                && ctx.cwd.is_dir();
+                && run.isolation_mode == IsolationMode::WorktreeCow;
+            let mut recovered_branches = Vec::new();
+            ready_keys.retain(|key| {
+                if let Some(node) = nodes_by_key.get(key)
+                    && ctx.resuming
+                    && node.status == NodeStatus::Succeeded
+                    && execution_workspace::branch_path(&ctx.cwd, node).is_some()
+                {
+                    recovered_branches.push(node.clone());
+                    return false;
+                }
+                true
+            });
 
-            let mut handles = Vec::with_capacity(ready_keys.len());
-            for key in ready_keys {
-                let Some(mut node) = nodes_by_key.get(&key).cloned() else {
-                    continue;
-                };
-                let attempt = {
-                    let c = attempt_counts.entry(key.clone()).or_insert(0);
-                    *c += 1;
-                    *c
-                };
-                let extra_feedback = retry_feedback.remove(&key);
+            // Claim before spawning. SQLite supplies the authoritative attempts, retry budget,
+            // and feedback on initial dispatch, checkpoint resume and gate reattachment alike.
+            let (failed, ready): (Vec<_>, Vec<_>) = ready_keys
+                .iter()
+                .filter_map(|key| nodes_by_key.get(key).cloned())
+                .partition(|node| {
+                    ctx.resuming
+                        && node.kind == NodeKind::Command
+                        && node.status == NodeStatus::Failed
+                        && node.error_code.as_deref() == Some("AGENT_EXECUTION_FAILED")
+                });
+            // A drain can land after command completion but before the retry transaction.
+            // Process that failure once without executing an uncharged command on resume.
+            let mut recovered_failures = Vec::with_capacity(failed.len());
+            for node in failed {
+                let key = node.node_key.clone();
+                let policy = wf_nodes_by_key.get(&key).and_then(|wn| wn.on_fail.clone());
+                let rid = run.id.clone();
+                let artifact = self
+                    .store
+                    .run_read(move |s| s.latest_node_artifact_by_key(&rid, &key))
+                    .await?;
+                recovered_failures.push(recover_command_failure(node, artifact, policy));
+            }
+            let rid = run.id.clone();
+            let fp = fingerprint.clone();
+            let admission = self.admission().await?;
+            let claimed = self
+                .store
+                .run_write(move |s| s.begin_workflow_attempts_cas(&rid, fp.as_deref(), &ready))
+                .await?;
+            let mut handles = Vec::with_capacity(claimed.len());
+            for mut node in claimed {
+                let key = node.node_key.clone();
+                let attempt = node.attempt_count;
+                nodes_by_key.insert(key.clone(), node.clone());
+                self.emit(PushEvent::RunNodeUpdated(node.clone()));
                 let wf_node = wf_nodes_by_key.get(&key).cloned();
 
                 let engine = Arc::clone(self);
@@ -1051,49 +1167,32 @@ impl RunEngine {
                         .build_upstream_artifacts_prompt(&run_c.id, &node.deps)
                         .await;
                     let base_input = node.input_text.clone().unwrap_or_default();
-                    let mut enriched_input = base_input.clone();
-                    if !upstream_context.is_empty() && node.kind != NodeKind::Command {
-                        enriched_input = format!("{enriched_input}\n\n{upstream_context}");
-                    }
-                    if let Some(fb) = extra_feedback
-                        && node.kind != NodeKind::Command
-                    {
-                        enriched_input = format!("{enriched_input}\n\n{fb}");
-                    }
-                    node.input_text = Some(enriched_input);
+                    node.input_text = Some(attempt_input(&node, &upstream_context));
 
                     // Capture per-node pre-snapshot so we compute exact `changed_files` & `patch_id` for NodeArtifact!
                     let mut branch_ctx = ctx_c.clone();
                     let mut child_wt_path: Option<PathBuf> = None;
                     let mut node_pre_snap: Option<SnapshotManifest> = None;
 
-                    if isolate_parallel_writes && node.kind == NodeKind::Agent {
-                        let slot_id = format!("dag_{}_{}_{attempt}", run_c.id, node.node_key);
+                    if node.kind == NodeKind::Agent
+                        && (isolate_parallel_writes
+                            || (ctx_c.resuming
+                                && run_c.isolation_mode == IsolationMode::WorktreeCow
+                                && execution_workspace::branch_path(&ctx_c.cwd, &node).is_some()))
+                    {
                         let home = engine.home_dir.clone();
-                        let base_dir = ctx_c.cwd.clone();
-                        let s_c = engine.store.clone();
-                        let tid_c = run_c.thread_id.clone();
-                        let rid_c = run_c.id.clone();
-                        if let Some((wt_path, manifest)) = tokio::task::spawn_blocking(move || {
-                            let lease = prepare_isolated_slot(&home, &base_dir, &slot_id).ok()?;
-                            let (_sid, man) = capture_snapshot(
-                                &s_c,
-                                &lease.worktree_path,
-                                &tid_c,
-                                Some(&rid_c),
-                                "pre_dag_branch",
-                            )
-                            .ok()?;
-                            Some((lease.worktree_path, man))
+                        let base = ctx_c.cwd.clone();
+                        let store = engine.store.clone();
+                        let run = run_c.clone();
+                        let branch = node.clone();
+                        let (path, manifest) = tokio::task::spawn_blocking(move || {
+                            execution_workspace::branch(&store, &home, &base, &run, &branch)
                         })
                         .await
-                        .ok()
-                        .flatten()
-                        {
-                            branch_ctx.cwd = wt_path.clone();
-                            child_wt_path = Some(wt_path);
-                            node_pre_snap = Some(manifest);
-                        }
+                        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                        branch_ctx.cwd = path.clone();
+                        child_wt_path = Some(path);
+                        node_pre_snap = Some(manifest);
                     } else if branch_ctx.cwd.is_dir() && node.kind == NodeKind::Agent {
                         let s_c = engine.store.clone();
                         let dir_c = branch_ctx.cwd.clone();
@@ -1129,14 +1228,12 @@ impl RunEngine {
                             if let Some(before) = node_pre_snap {
                                 let s_d = engine.store.clone();
                                 let dir_d = branch_ctx.cwd.clone();
-                                if let Some(computed) = tokio::task::spawn_blocking(move || {
-                                    diff_workspace_against_manifest(&s_d, &dir_d, &before).ok()
+                                let computed = tokio::task::spawn_blocking(move || {
+                                    diff_workspace_against_manifest(&s_d, &dir_d, &before)
                                 })
                                 .await
-                                .ok()
-                                .flatten()
-                                    && !computed.files_changed.is_empty()
-                                {
+                                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                                if !computed.files_changed.is_empty() {
                                     changed_files = computed
                                         .files_changed
                                         .iter()
@@ -1485,52 +1582,92 @@ impl RunEngine {
                 }));
             }
 
-            let mut layer_results = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let res = handle
-                    .await
+            drop(admission);
+            let mut layer_results = Vec::with_capacity(handles.len() + recovered_branches.len());
+            // Join every writer before propagating a gate pause or a failed branch.
+            for result in futures_util::future::join_all(handles).await {
+                let res = result
                     .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
                 layer_results.push(res);
             }
-
-            // Merge parallel branch diffs back into the shared workflow worktree cleanly.
-            // Never swallow merge conflicts — keep conflicting branch worktree intact and fail explicitly.
-            for res in &layer_results {
-                if let Some(ref diff_text) = res.branch_diff_text
-                    && res.child_wt_path.is_some()
-                    && !diff_text.trim().is_empty()
-                {
-                    let base = ctx.cwd.clone();
-                    let diff_owned = diff_text.clone();
-                    let store = self.store.clone();
-                    let thread_id = run.thread_id.clone();
-                    let run_id = run.id.clone();
-                    let merge_res = tokio::task::spawn_blocking(move || {
-                        crate::execution::isolation::patch_apply::enforce_diff_policy(
-                            &store,
-                            &thread_id,
-                            &run_id,
-                            &base,
-                            diff_owned.as_bytes(),
-                        )?;
-                        apply_raw_diff_elastic("dag_branch_merge", diff_owned.as_bytes(), &base)
+            for node in recovered_branches {
+                let store = self.store.clone();
+                let home = self.home_dir.clone();
+                let root = ctx.cwd.clone();
+                let run = run.clone();
+                layer_results.push(tokio::task::spawn_blocking(move || {
+                    let (path, before) = execution_workspace::branch(&store, &home, &root, &run, &node)?;
+                    let diff = diff_workspace_against_manifest(&store, &path, &before)?;
+                    Ok::<_, RpcError>(DagNodeStepOutcome {
+                        key: node.node_key,
+                        section: format!("## {}\n\n{}", node.label, node.output_md),
+                        gate_rejected: false,
+                        failed_command: None,
+                        child_wt_path: Some(path),
+                        branch_diff_text: Some(diff.diff_text),
                     })
+                })
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??);
+            }
+            if self.is_interrupting() {
+                return Err(Self::draining_error());
+            }
+
+            // Freeze the entire layer in node-key order before touching the shared tree.
+            let mut branches: Vec<_> = layer_results
+                .iter_mut()
+                .filter(|res| res.child_wt_path.is_some())
+                .map(|res| {
+                    (
+                        res.key.clone(),
+                        res.branch_diff_text.take().unwrap_or_default().into_bytes(),
+                    )
+                })
+                .collect();
+            branches.sort_by(|a, b| a.0.cmp(&b.0));
+            if let Some((first, _)) = branches.first() {
+                let agent = nodes_by_key.get(first).ok_or_else(|| {
+                    RpcError::new(ErrorCode::InternalError, "missing parallel branch")
+                })?;
+                self.join_parallel_branches(run, ctx, agent, branches)
                     .await
-                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-                    if let Err(err) = merge_res {
-                        return Err(RpcError::new(
-                            ErrorCode::PatchApplyConflict,
-                            format!(
-                                "parallel workflow branch '{}' failed to merge cleanly (branch worktree preserved at {}): {}",
-                                res.key,
-                                res.child_wt_path
-                                    .as_deref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default(),
-                                err.detail
-                            ),
+                    .map_err(|mut err| {
+                        let paths = layer_results
+                            .iter()
+                            .filter_map(|r| r.child_wt_path.as_deref())
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>();
+                        err.detail.push_str(&format!(
+                            "\nPreserved branch worktrees: {}",
+                            paths.join(", ")
                         ));
-                    }
+                        err
+                    })?;
+            }
+
+            if self.is_interrupting() {
+                return Err(Self::draining_error());
+            }
+            // Only a successful join releases branch anchors. Later retries and restarts
+            // must see the shared tree rather than a child that has already been consumed.
+            for result in &layer_results {
+                if result.child_wt_path.is_some()
+                    && let Some(node) = nodes_by_key.get_mut(&result.key)
+                {
+                    let id = node.id.clone();
+                    let root = ctx.cwd.display().to_string();
+                    *node = self
+                        .store
+                        .run_write(move |s| s.update_run_node_worktree(&id, &root))
+                        .await?;
+                    self.emit(PushEvent::RunNodeUpdated(node.clone()));
+                }
+            }
+
+            for res in &layer_results {
+                if self.is_interrupting() {
+                    return Err(Self::draining_error());
                 }
                 if let Some(ref wt_path) = res.child_wt_path {
                     let repo = ctx.cwd.clone();
@@ -1541,7 +1678,10 @@ impl RunEngine {
             }
 
             // Process results and handle bounded `on_fail` self-healing loops!
-            for res in layer_results {
+            for res in layer_results.into_iter().chain(recovered_failures) {
+                if self.is_interrupting() {
+                    return Err(Self::draining_error());
+                }
                 if let Some(failed) = res.failed_command {
                     let Some(policy) = failed.retry_policy.clone() else {
                         self.escalate_command_failure_to_inbox(run, &failed, 0, 0)
@@ -1555,12 +1695,13 @@ impl RunEngine {
                         ));
                     };
 
-                    let used = retry_counts
-                        .get(&failed.node.node_key)
-                        .copied()
-                        .unwrap_or(0);
+                    let used = failed.node.retry_count;
                     let max_retries = policy.max_retries.clamp(1, 5);
-                    if used >= max_retries || !nodes_by_key.contains_key(&policy.target_node_key) {
+                    let Some(target) = nodes_by_key
+                        .get(&policy.target_node_key)
+                        .filter(|_| used < max_retries)
+                        .cloned()
+                    else {
                         self.escalate_command_failure_to_inbox(run, &failed, used, max_retries)
                             .await;
                         return Err(RpcError::new(
@@ -1570,11 +1711,9 @@ impl RunEngine {
                                 failed.node.node_key, failed.exit_code
                             ),
                         ));
-                    }
+                    };
 
-                    // Trigger bounded self-healing loop!
                     let next_retry = used + 1;
-                    retry_counts.insert(failed.node.node_key.clone(), next_retry);
                     outputs.push(format!(
                         "{}\n\n> Auto self-heal ({next_retry}/{max_retries}): routing real stderr back to `{}`.",
                         res.section, policy.target_node_key
@@ -1596,27 +1735,45 @@ impl RunEngine {
                         failed.stdout_tail,
                         failed.node.node_key
                     );
-                    retry_feedback.insert(policy.target_node_key.clone(), feedback_block);
-
-                    // Re-queue `target_node_key` AND `failed.node.node_key` (plus any nodes in between).
-                    let mut reopen: HashSet<String> = HashSet::new();
-                    reopen.insert(policy.target_node_key.clone());
-                    reopen.insert(failed.node.node_key.clone());
-                    for k in &reopen {
-                        completed.remove(k);
-                        if !remaining_keys.contains(k) {
-                            remaining_keys.push(k.clone());
+                    let fp = fingerprint.clone();
+                    let reopened = self
+                        .store
+                        .run_write(move |s| {
+                            // Agent failover can advance the epoch within one DAG dispatch.
+                            // Only adopt its final epoch for that same completed attempt.
+                            let target = if target.status == NodeStatus::Running {
+                                let actual = s.get_run_node(&target.id)?;
+                                if actual.status != NodeStatus::Succeeded
+                                    || actual.attempt_count != target.attempt_count
+                                {
+                                    return Err(legato_db::DbError::Conflict(format!(
+                                        "stale repair attempt for {}",
+                                        target.id
+                                    )));
+                                }
+                                actual
+                            } else {
+                                target
+                            };
+                            s.retry_workflow_nodes_cas(
+                                &failed.node,
+                                &target,
+                                max_retries,
+                                &feedback_block,
+                                fp.as_deref(),
+                            )
+                        })
+                        .await?;
+                    // Only publish a committed pair. The next dispatch needs the advanced
+                    // epochs or its completion will be rejected as a stale callback.
+                    for reset in reopened {
+                        let key = reset.node_key.clone();
+                        completed.remove(&key);
+                        if !remaining_keys.contains(&key) {
+                            remaining_keys.push(key.clone());
                         }
-                        if let Some(rn) = nodes_by_key.get(k) {
-                            let rn_id = rn.id.clone();
-                            if let Ok(reset) = self
-                                .store
-                                .run_write(move |s| s.reset_run_node_for_resume(&rn_id, None))
-                                .await
-                            {
-                                self.emit(PushEvent::RunNodeUpdated(reset));
-                            }
-                        }
+                        nodes_by_key.insert(key, reset.clone());
+                        self.emit(PushEvent::RunNodeUpdated(reset));
                     }
                     continue;
                 }
@@ -1806,37 +1963,49 @@ impl RunEngine {
             workspace_label.to_owned()
         };
 
+        // Publish the node, run and durable waiter before drain can reconcile. Never hold
+        // admission while waiting for a human to respond.
+        let admission = self.admission().await?;
         let nid_wait = node.id.clone();
         let rid_wait = run.id.clone();
         let prompt_wait = prompt.to_owned();
-        if let Ok((waiting_node, waiting_run)) = self
+        let epoch = node.attempt_epoch;
+        let (waiting_node, waiting_run) = self
             .store
             .run_write(move |s| {
                 let wn = s
-                    .update_run_node(
+                    .update_run_node_if_epoch(
                         &nid_wait,
+                        epoch,
                         NodeStatus::WaitingApproval,
                         Some(&prompt_wait),
                         None,
                         None,
                         None,
                         None,
-                    )
-                    .ok();
-                let wr = s
-                    .update_run_status(&rid_wait, RunStatus::WaitingApproval, None, None, None)
-                    .ok();
+                    )?
+                    .into_applied();
+                let wr = if wn.is_some() {
+                    s.transition_run_status_cas(
+                        &rid_wait,
+                        &[RunStatus::Running, RunStatus::WaitingApproval],
+                        RunStatus::WaitingApproval,
+                        None,
+                        None,
+                        None,
+                    )?
+                    .into_applied()
+                } else {
+                    None
+                };
                 Ok((wn, wr))
             })
-            .await
-        {
-            if let Some(wn) = waiting_node {
-                self.emit(PushEvent::RunNodeUpdated(wn));
-            }
-            if let Some(wr) = waiting_run {
-                self.emit(PushEvent::RunUpdated(wr));
-            }
-        }
+            .await?;
+        let (Some(wn), Some(wr)) = (waiting_node, waiting_run) else {
+            return Err(RpcError::new(ErrorCode::Conflict, "stale gate attempt"));
+        };
+        self.emit(PushEvent::RunNodeUpdated(wn));
+        self.emit(PushEvent::RunUpdated(wr));
 
         let (item, rx) = self
             .attention
@@ -1887,7 +2056,11 @@ impl RunEngine {
             )
             .await?;
 
-        let (approved, gate_note) = tokio::select! {
+        drop(admission);
+        let mut draining = self.drain.draining.subscribe();
+        let (approved, gate_note, ack, note_mode) = tokio::select! {
+            biased;
+            _ = async { let _ = draining.wait_for(|v| *v).await; } => return Err(Self::draining_error()),
             res = rx => match res {
                 Ok(envelope) => {
                     let ok = matches!(
@@ -1906,16 +2079,16 @@ impl RunEngine {
                     } else {
                         NoteDeliveryMode::None
                     };
-                    let _ = envelope.ack_tx.send(Ok(note_mode));
-                    (ok, trimmed_note)
+                    (ok, trimmed_note, envelope.ack_tx, note_mode)
                 }
-                Err(_) => (false, None),
+                Err(_) => return Err(RpcError::new(ErrorCode::Conflict, "gate waiter closed")),
             },
-            _ = cancel_rx.changed() => {
+            _ = async { let _ = cancel_rx.wait_for(|v| *v).await; } => {
                 let _ = self.attention.expire_item(&item.id, "运行已取消").await;
-                (false, None)
+                return Err(RpcError::new(ErrorCode::Conflict, "workflow cancelled"));
             }
         };
+        let _admission = self.admission().await?;
 
         let next_node_status = if approved {
             NodeStatus::Succeeded
@@ -1931,35 +2104,37 @@ impl RunEngine {
         };
         let rid_resume = run.id.clone();
         let nid_upd = node.id.clone();
-        if let Ok((resumed_run, updated_node)) = self
+        let epoch = node.attempt_epoch;
+        let (resumed_run, updated_node) = self
             .store
             .run_write(move |s| {
-                let rr = s
-                    .update_run_status(&rid_resume, RunStatus::Running, None, None, None)
-                    .ok();
-                let un = s
-                    .update_run_node(
-                        &nid_upd,
-                        next_node_status,
-                        Some(&gate_output),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .ok();
-                Ok((rr, un))
+                let rr = s.transition_run_status_cas(
+                    &rid_resume,
+                    &[RunStatus::WaitingApproval, RunStatus::Running],
+                    RunStatus::Running,
+                    None,
+                    None,
+                    None,
+                )?;
+                let un = s.update_run_node_if_epoch(
+                    &nid_upd,
+                    epoch,
+                    next_node_status,
+                    Some(&gate_output),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok((rr.into_applied(), un.into_applied()))
             })
-            .await
-        {
-            if let Some(rr) = resumed_run {
-                self.emit(PushEvent::RunUpdated(rr));
-            }
-            if let Some(un) = updated_node {
-                self.emit(PushEvent::RunNodeUpdated(un));
-            }
-        }
-
+            .await?;
+        let (Some(rr), Some(un)) = (resumed_run, updated_node) else {
+            return Err(RpcError::new(ErrorCode::Conflict, "stale gate decision"));
+        };
+        self.emit(PushEvent::RunUpdated(rr));
+        self.emit(PushEvent::RunNodeUpdated(un));
+        let _ = ack.send(Ok(note_mode));
         Ok(approved)
     }
 }
@@ -1981,6 +2156,73 @@ struct DagNodeStepOutcome {
     failed_command: Option<FailedCommandInfo>,
     child_wt_path: Option<PathBuf>,
     branch_diff_text: Option<String>,
+}
+
+// The repair target can be a transitive ancestor or one arm of an AnySuccess join.
+// The direct dependencies may already be satisfied while the repair is still pending.
+fn waits_for_repair(
+    node: &RunNode,
+    policy: Option<&legato_protocol::WorkflowRetryPolicy>,
+    completed: &HashSet<String>,
+) -> bool {
+    node.status == NodeStatus::Pending
+        && node.retry_count > 0
+        && policy.is_some_and(|p| !completed.contains(&p.target_node_key))
+}
+
+fn recover_command_failure(
+    node: RunNode,
+    artifact: Option<NodeArtifact>,
+    retry_policy: Option<legato_protocol::WorkflowRetryPolicy>,
+) -> DagNodeStepOutcome {
+    let artifact = artifact.filter(|a| {
+        a.node_id == node.id && a.attempt == node.attempt_count && a.verdict == NodeVerdict::Fail
+    });
+    let exit_code = node.exit_code.unwrap_or(-1);
+    let (stdout_tail, stderr_tail, artifact_id) = match artifact {
+        Some(a) => (a.stdout_tail, a.stderr_tail, Some(a.id)),
+        // Command completion commits before its artifact. Never reuse a previous attempt.
+        None => (
+            tail_chars(&node.output_md, MAX_ARTIFACT_TAIL_CHARS),
+            String::new(),
+            None,
+        ),
+    };
+    DagNodeStepOutcome {
+        key: node.node_key.clone(),
+        section: format!(
+            "## {} (Command Failed · exit {exit_code})\n\n```\n{}\n```",
+            node.label, node.output_md
+        ),
+        gate_rejected: false,
+        failed_command: Some(FailedCommandInfo {
+            command: node.input_text.clone().unwrap_or_default(),
+            node,
+            exit_code,
+            stdout_tail,
+            stderr_tail,
+            artifact_id,
+            retry_policy,
+        }),
+        child_wt_path: None,
+        branch_diff_text: None,
+    }
+}
+
+fn attempt_input(node: &RunNode, upstream: &str) -> String {
+    let mut input = node.input_text.clone().unwrap_or_default();
+    // A retry must never turn stderr or an artifact into executable shell input.
+    if node.kind != NodeKind::Command {
+        for part in [Some(upstream), node.last_retry_feedback.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+        {
+            input.push_str("\n\n");
+            input.push_str(part);
+        }
+    }
+    input
 }
 
 fn tail_chars(s: &str, max_chars: usize) -> String {
@@ -2044,3 +2286,6 @@ fn evaluate_unselected_route_targets(
         .filter(|t| !matched_targets.contains(t))
         .collect()
 }
+
+#[cfg(test)]
+mod phase4_retry_input;

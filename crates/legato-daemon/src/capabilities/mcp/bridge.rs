@@ -114,7 +114,7 @@ impl McpHub {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => self.bridge_list_tools(run_token).await,
-            "tools/call" => self.bridge_call_tool(run_token, &params).await,
+            "tools/call" => self.bridge_call_tool(run_token, &params, &id).await,
             "resources/list" => self.bridge_list_resources(run_token).await,
             "resources/templates/list" => self.bridge_list_resource_templates(run_token).await,
             "resources/read" => self.bridge_read_resource(run_token, &params).await,
@@ -476,6 +476,7 @@ impl McpHub {
         self: &Arc<Self>,
         run_token: Option<&str>,
         params: &Value,
+        request_id: &Value,
     ) -> Result<Value, McpRpcError> {
         let namespaced = params
             .get("name")
@@ -505,7 +506,13 @@ impl McpHub {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             return self
-                .bridge_call_upstream_tool(run_token, target_tool, target_args, progress_token)
+                .bridge_call_upstream_tool(
+                    run_token,
+                    target_tool,
+                    target_args,
+                    progress_token,
+                    request_id,
+                )
                 .await;
         }
 
@@ -541,7 +548,7 @@ impl McpHub {
             .unwrap_or_else(|e| Err(McpRpcError::Internal(e.to_string())));
         }
 
-        self.bridge_call_upstream_tool(run_token, namespaced, arguments, progress_token)
+        self.bridge_call_upstream_tool(run_token, namespaced, arguments, progress_token, request_id)
             .await
     }
 
@@ -551,6 +558,7 @@ impl McpHub {
         namespaced: &str,
         arguments: Value,
         progress_token: Option<Value>,
+        request_id: &Value,
     ) -> Result<Value, McpRpcError> {
         let (server_slug, raw_tool_name) = namespaced.split_once("__").ok_or_else(|| {
             McpRpcError::MethodNotFound(format!("unknown MCP tool '{namespaced}'"))
@@ -573,6 +581,7 @@ impl McpHub {
 
         let started = Instant::now();
         let mut approval_outcome = "validation_failed";
+        let mut idempotency_key = None;
         let mut attention_item_id = None;
         // Keep one audit exit for direct and nested calls, including failures
         // during catalog verification, connection and Inbox delivery.
@@ -713,9 +722,51 @@ impl McpHub {
                 } else {
                     "auto_allowed"
                 };
+                // Reserve only after the last schema, policy and session check.
+                // Direct and progressive tool calls share this dispatch boundary.
+                if ctx.tool_risk_class != legato_protocol::ToolRiskClass::Read {
+                    let identity = run_token.map(|token| format!("{token}:{request_id}"));
+                    let session = sess.clone();
+                    let name = namespaced.to_owned();
+                    idempotency_key = Some(
+                        self.db
+                            .run_write(move |db| {
+                                let scope = session.as_ref().map_or(
+                                    legato_db::EffectScope::Standalone,
+                                    |s| legato_db::EffectScope::Node {
+                                        run_id: &s.run_id,
+                                        node_id: &s.node_id,
+                                        attempt_epoch: s.attempt_epoch,
+                                    },
+                                );
+                                db.begin_external_side_effect(
+                                    scope,
+                                    legato_db::ExternalOperation::McpWrite(&name),
+                                    identity.as_deref(),
+                                )
+                            })
+                            .await?,
+                    );
+                }
                 let call = upstream
-                    .call_tool(raw_tool_name, arguments, progress_token)
+                    .call_tool(
+                        raw_tool_name,
+                        arguments,
+                        progress_token,
+                        idempotency_key.as_deref(),
+                    )
                     .await;
+                if let Some(key) = idempotency_key.clone() {
+                    use legato_protocol::ExternalSideEffectStatus as Status;
+                    let status = match &call {
+                        Ok(value) if value["isError"] == true => Status::Failed,
+                        Ok(value) if value.is_object() => Status::Completed,
+                        _ => Status::Unknown,
+                    };
+                    self.db
+                        .run_write(move |db| db.finish_external_side_effect(&key, status))
+                        .await?;
+                }
                 if let Err(err) = &call
                     && (err.code == legato_protocol::ErrorCode::Unauthorized
                         || !upstream.is_alive().await)
@@ -745,6 +796,7 @@ impl McpHub {
             approval_outcome,
             attention_item_id: attention_item_id.as_deref(),
             arguments_json: &args_json,
+            idempotency_key: idempotency_key.as_deref(),
             is_error: error.is_some(),
             error_message: error.as_deref(),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),

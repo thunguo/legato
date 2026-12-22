@@ -4,6 +4,9 @@ import type {
   McpServerView,
   ProviderPresetInfo,
   PushEvent,
+  ResourceGuardSnapshot,
+  Run,
+  RunWaitingReason,
   SkillView,
   Workspace,
 } from "./generated/protocol.ts";
@@ -113,7 +116,17 @@ function makePresets(): ProviderPresetInfo[] {
   ];
 }
 
-function createCapabilityMockDaemon(granted = false) {
+function createCapabilityMockDaemon(granted = false, waiting?: RunWaitingReason) {
+  const resources: ResourceGuardSnapshot = {
+    global_limit: 6, workspace_limit: 3, global_running: 2, process_tree_rss_mb: 128,
+    rss_limit_mb: 2048, rss_paused_runs: [], caffeinate_active: false, active_holds: [],
+  };
+  const queued: Run = {
+    id: "run_1", thread_id: "thr_1", shape: "single", status: "queued", run_epoch: 1,
+    waiting_reason: waiting, isolation_mode: "worktree_cow", prompt: "Review PR #42 and run the tests",
+    primary_agent_id: "codex", workflow_def_id: null, base_snapshot_id: null, summary_md: null,
+    error_code: null, error_detail: null, started_at: null, finished_at: null, created_at: 10, updated_at: 30,
+  };
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const workspaces = [makeWorkspace()];
   let strictHarnesses: string[] = [];
@@ -469,7 +482,7 @@ function createCapabilityMockDaemon(granted = false) {
       "Daemon.nextEvent": () => {
         if (!pushedHandoff) {
           pushedHandoff = true;
-          const push: PushEvent = {
+          const push: PushEvent = waiting ? { event: "run_updated", data: queued } : {
             event: "handoff_prepared",
             data: {
               run_id: "run_1",
@@ -529,7 +542,7 @@ function createCapabilityMockDaemon(granted = false) {
                   project_id: null,
                   title: "重构网关容灾与能力中枢",
                   mode: "engineering",
-                  active_run_id: null,
+                  active_run_id: waiting ? queued.id : null,
                   archived: false,
                   last_agent_id: "codex",
                   created_at: 1,
@@ -545,13 +558,16 @@ function createCapabilityMockDaemon(granted = false) {
                 project_id: null,
                 title: "重构网关容灾与能力中枢",
                 mode: "engineering",
-                active_run_id: null,
+                active_run_id: waiting ? queued.id : null,
                 archived: false,
                 last_agent_id: "codex",
                 created_at: 1,
                 updated_at: 100,
               },
-              messages: [
+              messages: waiting ? [{
+                id: "m1", thread_id: queued.thread_id, run_id: queued.id, node_id: null,
+                role: "user", agent_id: null, content_md: queued.prompt, tag: null, created_at: 10,
+              }] : [
                 {
                   id: "m1",
                   thread_id: "thr_1",
@@ -575,7 +591,8 @@ function createCapabilityMockDaemon(granted = false) {
                   created_at: 20,
                 },
               ],
-              runs: [
+              // The earlier snapshot must not erase a newer run_updated queue position.
+              runs: waiting ? [{ ...queued, waiting_reason: null, updated_at: 10 }] : [
                 {
                   id: "run_1",
                   thread_id: "thr_1",
@@ -597,14 +614,14 @@ function createCapabilityMockDaemon(granted = false) {
                   label: "Codex CLI",
                   agent_id: "codex",
                   model: "gpt-5.4",
-                  status: "succeeded",
+                  status: waiting ? "pending" : "succeeded",
                   deps: [],
                   worktree_path: null,
                   input_text: "",
-                  output_md: "已接管上下文并通过 `github__search_repositories` 核对变更，全部 61 项单测通过。",
+                  output_md: waiting ? "" : "已接管上下文并通过 `github__search_repositories` 核对变更，全部 61 项单测通过。",
                   error_message: null,
-                  started_at: 11,
-                  finished_at: 20,
+                  started_at: waiting ? null : 11,
+                  finished_at: waiting ? null : 20,
                 },
               ],
               patches: [],
@@ -615,6 +632,8 @@ function createCapabilityMockDaemon(granted = false) {
             return ok({ events: [], latest_seq: 11, needs_snapshot: false });
           case "workflow.templates":
             return ok({ templates: [] });
+          case "memory.list":
+            return ok({ items: [] });
           case "rule.list":
             return ok({ rules: [] });
           case "provider.presets":
@@ -851,6 +870,14 @@ function createCapabilityMockDaemon(granted = false) {
             srv.health = "ready";
             return ok(srv);
           }
+          case "orchestration.resource_status":
+            return ok(resources);
+          case "orchestration.set_concurrency_limits":
+            resources.global_limit = Number(params.global_limit);
+            resources.workspace_limit = Number(params.workspace_limit);
+            return ok(resources);
+          case "patch.merge_settings":
+            return ok({ workspace_id: params.workspace_id, enabled: params.enabled ?? true });
           case "policy.list":
             return ok({ rules: [], strict_workflow_safety: false });
           case "policy.list_session_grants":
@@ -1044,6 +1071,12 @@ test("Guardrails require complete argument conditions and preserve workspace sco
   await app.waitFor("id:settings-guardrails");
   await app.press("id:settings-guardrails");
   await app.waitFor("id:guardrails-add-toggle");
+  const mergeCalls = () => mock.calls.filter(c => c.method === "patch.merge_settings");
+  await app.waitUntil(() => app.enabled("id:guardrails-merge-verify-switch"));
+  expect(mergeCalls()[0]!.params).toEqual({ workspace_id: "ws_1" });
+  await app.press("id:guardrails-merge-verify-switch");
+  await app.waitUntil(() => mergeCalls().some(c => c.params.enabled === false));
+  expect(mergeCalls().at(-1)!.params).toEqual({ workspace_id: "ws_1", enabled: false });
   await app.press("id:guardrails-add-toggle");
   await app.press("id:guardrails-select-target");
   await app.press("MCP 工具与参数条件");
@@ -1100,4 +1133,86 @@ test("Session grants show the command, harness and cwd and can be revoked", asyn
   await app.waitUntil(() => !app.shows("id:session-grants-count-badge"));
   expect(mock.calls.find((c) => c.method === "policy.revoke")?.params).toEqual({ rule_id: "session-1" });
   expect(app.shows("id:session-grants-section")).toBe(false);
+}, 20000);
+
+test("Concurrency settings validate both limits and persist them together", async () => {
+  const mock = createCapabilityMockDaemon();
+  const app = await open("../App.tsx", {
+    width: 1320, height: 960, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "zh-CN" },
+  });
+  await app.waitFor("id:settings");
+  await app.press("id:settings");
+  await app.press("id:settings-guardrails");
+  await app.waitFor("id:concurrency-global");
+  expect(app.texts()).toContain("全局并发上限");
+  expect(app.texts()).toContain("每个工作区的并发上限");
+  const saves = () => mock.calls.filter(c => c.method === "orchestration.set_concurrency_limits");
+  expect(app.enabled("id:concurrency-save")).toBe(false);
+  await app.type("id:concurrency-workspace", "1");
+  await app.waitFor("工作区上限不能超过全局上限。");
+  expect(app.enabled("id:concurrency-save")).toBe(false);
+  expect(saves().length).toBe(0);
+  await app.type("id:concurrency-global", "2");
+  await app.press("id:concurrency-save");
+  await app.waitFor("并发上限已保存。");
+  expect(saves().map(c => c.params)).toEqual([{ global_limit: 62, workspace_limit: 31 }]);
+  await app.press("id:settings-general");
+  await app.press("id:settings-guardrails");
+  await app.waitFor("全局运行中 2 / 62");
+  expect(app.enabled("id:concurrency-save")).toBe(false);
+}, 20000);
+
+test("Concurrency retries failed reads and keeps edits after a failed save", async () => {
+  const mock = createCapabilityMockDaemon();
+  const native = mock.modules["legato-native"];
+  const call = native["Daemon.call"];
+  const failOnce = new Set(["orchestration.resource_status", "orchestration.set_concurrency_limits"]);
+  native["Daemon.call"] = (...args) => failOnce.delete(String(args[0]))
+    ? JSON.stringify({ ok: false, error: { code: "IO_ERROR", jsonrpc_code: -32000, detail: "offline" } })
+    : call(...args);
+  const app = await open("../App.tsx", {
+    width: 1240, height: 820, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "en-US" },
+  });
+  await app.waitFor("id:settings");
+  await app.press("id:settings");
+  await app.press("id:settings-guardrails");
+  await app.waitFor("id:concurrency-retry");
+  await app.press("id:concurrency-retry");
+  await app.waitFor("id:concurrency-global");
+  await app.type("id:concurrency-global", "4");
+  await app.press("id:concurrency-save");
+  await app.waitFor("Couldn’t save limits. Try again.");
+  await app.press("id:concurrency-save");
+  await app.waitFor("Concurrency limits saved.");
+  expect(mock.calls.find(c => c.method === "orchestration.set_concurrency_limits")?.params)
+    .toEqual({ global_limit: 64, workspace_limit: 3 });
+}, 20000);
+
+test("Concurrency run_updated shows queue position and limit over an older snapshot", async () => {
+  const mock = createCapabilityMockDaemon(false, { kind: "waiting_concurrency_slot", position: 2, limit: 6 });
+  const app = await open("../App.tsx", {
+    width: 1240, height: 820, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "en-US" },
+  });
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.waitFor("Queue position 2");
+  expect(app.shows("1 queued")).toBe(true);
+  expect(app.shows("Concurrency limit of 6 reached. Starts automatically when a slot opens.")).toBe(true);
+}, 20000);
+
+test("Concurrency run_updated shows the cooling slot and retry time", async () => {
+  const mock = createCapabilityMockDaemon(false, {
+    kind: "waiting_cooldown", slot_key: "codex::native_official", reset_at_ms: Date.now() + 120000,
+  });
+  const app = await open("../App.tsx", {
+    width: 1240, height: 820, platform: "macos", modules: mock.modules,
+    storage: { "legato.v2.locale": "zh-CN" },
+  });
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.waitFor("等待冷却结束");
+  expect(app.texts().some(s => /Codex CLI 官方登录 .*\d.*后自动重试/.test(s))).toBe(true);
 }, 20000);

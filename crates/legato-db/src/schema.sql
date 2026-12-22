@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     root_path         TEXT NOT NULL UNIQUE,
     mode              TEXT NOT NULL DEFAULT 'calm',
     default_isolation TEXT NOT NULL DEFAULT 'direct_snapshot',
+    merge_verify_enabled INTEGER,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL
 );
@@ -49,11 +50,14 @@ CREATE TABLE IF NOT EXISTS runs (
     shape            TEXT NOT NULL,
     status           TEXT NOT NULL,
     run_epoch        INTEGER NOT NULL DEFAULT 1,
+    waiting_reason_json TEXT,
     isolation_mode   TEXT NOT NULL,
     prompt           TEXT NOT NULL,
     primary_agent_id TEXT,
     workflow_def_id  TEXT,
     base_snapshot_id TEXT,
+    resume_context_json TEXT,
+    resume_checkpoint_json TEXT,
     summary_md       TEXT,
     error_code       TEXT,
     error_detail     TEXT,
@@ -75,8 +79,14 @@ CREATE TABLE IF NOT EXISTS run_nodes (
     model         TEXT,
     status        TEXT NOT NULL,
     attempt_epoch INTEGER NOT NULL DEFAULT 1,
+    retry_count   INTEGER NOT NULL DEFAULT 0,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_retry_feedback TEXT,
     deps_json     TEXT NOT NULL DEFAULT '[]',
     worktree_path TEXT,
+    native_session_id TEXT,
+    native_session_slot_key TEXT,
+    native_session_cwd TEXT,
     input_text    TEXT,
     output_md     TEXT NOT NULL DEFAULT '',
     exit_code     INTEGER,
@@ -89,6 +99,18 @@ CREATE TABLE IF NOT EXISTS run_nodes (
     UNIQUE(run_id, node_key)
 );
 CREATE INDEX IF NOT EXISTS idx_run_nodes_run ON run_nodes(run_id);
+
+-- Only interruption and its claim transfer a live native session across epochs.
+-- A retry or failover can be interrupted before its new adapter even starts.
+CREATE TRIGGER IF NOT EXISTS run_nodes_reset_native_session
+AFTER UPDATE OF attempt_epoch ON run_nodes
+WHEN NEW.attempt_epoch <> OLD.attempt_epoch AND OLD.native_session_id IS NOT NULL
+     AND NEW.status <> 'interrupted'
+     AND NOT (OLD.status = 'interrupted' AND NEW.status = 'pending')
+BEGIN
+    UPDATE run_nodes SET native_session_id = NULL, native_session_slot_key = NULL,
+                         native_session_cwd = NULL WHERE id = NEW.id;
+END;
 
 -- 6. Messages + FTS5 full-text search index
 CREATE TABLE IF NOT EXISTS messages (
@@ -387,6 +409,7 @@ CREATE TABLE IF NOT EXISTS mcp_audit_logs (
     agent_id          TEXT,
     approval_policy   TEXT NOT NULL,
     approval_outcome  TEXT NOT NULL,
+    idempotency_key   TEXT,
     attention_item_id TEXT,
     arguments_json    TEXT NOT NULL DEFAULT '{}',
     is_error          INTEGER NOT NULL DEFAULT 0,
@@ -411,11 +434,20 @@ CREATE TABLE IF NOT EXISTS thread_ledgers (
     verified_anchors_json    TEXT NOT NULL DEFAULT '[]',
     changes_digest_json      TEXT NOT NULL DEFAULT '[]',
     open_questions_json      TEXT NOT NULL DEFAULT '[]',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    blocked_reason           TEXT,
     workspace_fingerprint_json TEXT,
     created_at               INTEGER NOT NULL,
     PRIMARY KEY (thread_id, rev)
 );
 CREATE INDEX IF NOT EXISTS idx_thread_ledgers_thread_rev ON thread_ledgers(thread_id, rev DESC);
+
+-- Coalesce unpublished goal/run status changes per thread. Rollback discards stale revisions.
+CREATE TABLE IF NOT EXISTS pending_ledger_updates (
+    thread_id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL,
+    FOREIGN KEY (thread_id, rev) REFERENCES thread_ledgers(thread_id, rev) ON DELETE CASCADE
+);
 
 -- 21. Discussion Rooms (Shared Room Bus + Claims Board + DecisionPacket persistence)
 CREATE TABLE IF NOT EXISTS discussion_rooms (
@@ -710,3 +742,25 @@ CREATE TABLE IF NOT EXISTS workspace_policy_settings (
     strict_workflow_safety INTEGER NOT NULL DEFAULT 0,
     updated_at             INTEGER NOT NULL
 );
+
+-- Immutable attribution survives local rollback and node replacement.
+CREATE TABLE IF NOT EXISTS external_side_effects (
+    idempotency_key TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT,
+    thread_id TEXT,
+    run_id TEXT,
+    node_id TEXT,
+    attempt_epoch INTEGER NOT NULL,
+    op TEXT NOT NULL,
+    call_seq INTEGER NOT NULL CHECK(call_seq > 0),
+    request_hash TEXT UNIQUE,
+    summary TEXT NOT NULL,
+    is_write INTEGER NOT NULL CHECK(is_write IN (0, 1)),
+    status TEXT NOT NULL CHECK(status IN ('pending','completed','failed','unknown')),
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_effects_attempt
+    ON external_side_effects(run_id, node_id, attempt_epoch, workspace_id, call_seq);
+CREATE INDEX IF NOT EXISTS idx_effects_rollback
+    ON external_side_effects(workspace_id, thread_id, created_at);

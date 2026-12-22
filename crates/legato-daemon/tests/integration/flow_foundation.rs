@@ -706,7 +706,21 @@ async fn g12_startup_reconciliation_cleans_interrupted_state_and_orphan_worktree
         "stale active_run_id must be cleared on restart"
     );
     let runs = handle.state.store.list_runs(&thr.id)?;
-    assert_eq!(runs[0].status, RunStatus::Cancelled);
+    assert_eq!(runs[0].status, RunStatus::Interrupted);
+    let checkpoint = handle
+        .state
+        .store
+        .resume_checkpoint(&runs[0].id)?
+        .ok_or("missing checkpoint")?;
+    assert_eq!(checkpoint.run_epoch, runs[0].run_epoch);
+    // Discuss retains its room but does not offer a chat or workflow resume.
+    assert!(
+        handle
+            .state
+            .store
+            .interruption_notice_id(&runs[0].id, runs[0].run_epoch)?
+            .is_none()
+    );
 
     let rooms = handle.state.store.list_discussion_rooms(&thr.id)?;
     assert_eq!(rooms[0].status, DiscussionRoomStatus::AwaitingDecision);

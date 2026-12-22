@@ -89,6 +89,7 @@ impl TestBridgeHarness {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         (
             BridgeAttentionContext {
+                native_session_epoch: None,
                 attention: Arc::clone(&self.attention),
                 workspace_id: self.ws_id.clone(),
                 workspace_name: "BridgeWS".to_owned(),
@@ -1846,5 +1847,133 @@ nodes:
         assert_eq!(root.join("executed").exists(), !deny);
     }
     daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_session_recovery_uses_node_id_and_persists_fallback_before_turn_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::execution::context_spine::{
+        ContextSpineInput, NativeSessionSource, prepare_agent_attempt_context,
+    };
+    use legato_protocol::{BindingScopeKind, HandoffMode, MessageRole};
+
+    let h = TestBridgeHarness::new("codex")?;
+    let (mut ctx, _cancel) = h.ctx("codex", PermissionMode::Ask);
+    let node = h.store.update_run_node(
+        &h.node_id,
+        NodeStatus::Running,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    ctx.native_session_epoch = Some(node.attempt_epoch);
+    let cwd = h.cwd.display().to_string();
+    h.store.append_message(
+        &h.thread_id,
+        None,
+        None,
+        MessageRole::Assistant,
+        Some("codex"),
+        "prior turn",
+    )?;
+    h.store
+        .upsert_native_binding(&h.thread_id, "codex", "other-turn", &cwd, "{}")?;
+    let prepare = |scope, source| {
+        prepare_agent_attempt_context(
+            &h.store,
+            ContextSpineInput {
+                run_id: &h.run_id,
+                thread_id: &h.thread_id,
+                workspace_id: &h.ws_id,
+                target_agent_id: "codex",
+                target_slot_key: ctx.slot_key.as_deref(),
+                binding_scope_kind: scope,
+                binding_scope_id: if scope == BindingScopeKind::Main {
+                    ""
+                } else {
+                    &h.node_id
+                },
+                cwd: &h.cwd,
+                prompt: "continue",
+                references: &[],
+                excluded_memory_ids: &[],
+            },
+            source,
+        )
+    };
+    let main = BindingScopeKind::Main;
+    let resume = || NativeSessionSource::InterruptedNode(&h.node_id);
+    assert_eq!(
+        prepare(main, NativeSessionSource::Scoped)?
+            .resume_session_id
+            .as_deref(),
+        Some("other-turn")
+    );
+    assert_eq!(prepare(main, resume())?.resume_session_id, None);
+    ctx.checkpoint_native_session(&h.cwd, "interrupted").await?;
+    for scope in [main, BindingScopeKind::Compare, BindingScopeKind::Workflow] {
+        let prepared = prepare(scope, resume())?;
+        assert_eq!(prepared.receipt.mode, HandoffMode::HotResume);
+        assert_eq!(prepared.resume_session_id.as_deref(), Some("interrupted"));
+    }
+    assert_eq!(
+        prepare(main, NativeSessionSource::Fresh)?.resume_session_id,
+        None
+    );
+
+    let mock = h.write_mock_script(
+        "mock_stale_session.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialized': continue
+    reply = {'jsonrpc':'2.0', 'id':msg['id']}
+    if method == 'initialize': reply['result'] = {'userAgent':'mock'}
+    elif method == 'thread/resume':
+        assert msg['params']['threadId'] == 'interrupted'
+        reply['error'] = {'code':-1, 'message':'missing session'}
+    elif method == 'thread/start':
+        assert msg['id'] == 3
+        reply['result'] = {'thread':{'id':'replacement'}}
+    elif method == 'turn/start':
+        reply['error'] = {'code':-1, 'message':'interrupted before output'}
+    print(json.dumps(reply), flush=True)
+    if method == 'turn/start': break
+"#,
+    )?;
+    let req = AdapterRunRequest {
+        agent_id: "codex".to_owned(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "continue".to_owned(),
+        system_context: None,
+        resume_session_id: prepare(main, resume())?.resume_session_id,
+        isolation_mode: IsolationMode::DirectSnapshot,
+        cwd: h.cwd.clone(),
+        role_label: "Test".to_owned(),
+        binding_override: None,
+        attention_ctx: None,
+        mcp_injection: None,
+        native_permission: None,
+        disable_claude_auto_memory: false,
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = run_bidirectional(&mock, CliDialect::Codex, None, &req, &ctx, &tx, None).await;
+    assert!(matches!(outcome, Err(err) if err.detail.contains("interrupted before output")));
+    assert_eq!(
+        h.store.run_node_native_session(&node.id)?.as_deref(),
+        Some("replacement")
+    );
+    assert_eq!(
+        h.store
+            .get_native_session_id(&h.thread_id, "codex")?
+            .as_deref(),
+        Some("other-turn")
+    );
     Ok(())
 }

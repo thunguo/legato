@@ -25,6 +25,7 @@ pub enum RunStatus {
     Queued,
     Running,
     WaitingApproval,
+    Interrupted,
     Succeeded,
     Failed,
     Cancelled,
@@ -58,6 +59,7 @@ pub enum NodeStatus {
     Pending,
     Running,
     WaitingApproval,
+    Interrupted,
     Succeeded,
     Failed,
     Skipped,
@@ -102,6 +104,34 @@ pub struct Thread {
     pub updated_at: i64,
 }
 
+/// Live admission state of a queued run. Positions start at one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunWaitingReason {
+    WaitingConcurrencySlot { position: u32, limit: u32 },
+    WaitingCooldown { slot_key: String, reset_at_ms: i64 },
+}
+
+/// Captured once per interrupted generation. Branches keep independent worktrees and sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct NodeResumeCheckpoint {
+    pub node_key: String,
+    pub worktree_path: Option<String>,
+    pub partial_diff_blob_hash: Option<String>,
+    pub native_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunResumeCheckpoint {
+    pub run_id: String,
+    pub run_epoch: i64,
+    pub worktree_path: Option<String>,
+    pub partial_diff_blob_hash: Option<String>,
+    pub native_session_id: Option<String>,
+    pub interrupted_node_keys: Vec<String>,
+    pub nodes: Vec<NodeResumeCheckpoint>,
+}
+
 /// Core Concept 3: Polymorphic Run (`single | discuss | compare | dag`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct Run {
@@ -111,6 +141,8 @@ pub struct Run {
     pub status: RunStatus,
     #[serde(default = "default_epoch_one")]
     pub run_epoch: i64,
+    #[serde(default)]
+    pub waiting_reason: Option<RunWaitingReason>,
     pub isolation_mode: IsolationMode,
     pub prompt: String,
     pub primary_agent_id: Option<String>,
@@ -137,6 +169,15 @@ pub struct RunNode {
     pub status: NodeStatus,
     #[serde(default = "default_epoch_one")]
     pub attempt_epoch: i64,
+    /// Automatic retries charged to this failing command, across resumes.
+    #[serde(default)]
+    pub retry_count: u32,
+    /// DAG dispatches, independent of cancellation and provider failover epochs.
+    #[serde(default)]
+    pub attempt_count: u32,
+    /// Latest self-heal instructions routed to this repair target.
+    #[serde(default)]
+    pub last_retry_feedback: Option<String>,
     pub deps: Vec<String>,
     pub worktree_path: Option<String>,
     pub input_text: Option<String>,

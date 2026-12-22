@@ -41,7 +41,7 @@ export const settingsSections=[
  {name:"执行者",en:"Agents",icon:"activity",id:"open-hub",keywords:"本机连接 检测 工具 Harness 登录 agents probe install login claude codex antigravity kimi opencode deepseek pi"},
  {name:"供应商与网关",en:"Providers & Gateway",icon:"shield_check",id:"settings-providers",keywords:"第三方 API Key 中转站 网关 Coding Plan 套餐 Ollama LM Studio 本地模型 OpenRouter DeepSeek Anthropic OpenAI Gemini Kimi 智谱 火山 MiniMax 隔离 provider gateway relay vault"},
  {name:"Skills 与 MCP",en:"Skills & MCP",icon:"sparkles",id:"hub-Skills 与 MCP",keywords:"技能 扩展 插件 服务 导入 严格模式 OAuth 审批 审计 渐进发现 固定 skills mcp tools capabilities hub progressive discovery"},
- {name:"安全护栏",en:"Guardrails",icon:"shield_check",id:"settings-guardrails",keywords:"护栏 策略 拒绝 放行 询问 补丁路径 命令拦截 参数条件 工作流安全 policy guardrails deny ask allow patch command mcp args strict"},
+ {name:"安全护栏",en:"Guardrails",icon:"shield_check",id:"settings-guardrails",keywords:"护栏 策略 拒绝 放行 询问 补丁路径 命令拦截 参数条件 工作流安全 合入前验证 全局并发 工作区并发 上限 排队 policy guardrails deny ask allow patch command mcp args strict merge verify concurrency concurrent runs global workspace limits queue"},
  {name:"自动路由",en:"Routing & Failover",icon:"git_branch",id:"hub-自动路由",keywords:"默认执行者 首选 备用 接力链 跨订阅 限额 冷却 容灾池 分类 规则 关键词 routing failover handoff pool"},
  {name:"快捷键",en:"Shortcuts",icon:"square_pen",id:"settings-shortcuts",keywords:"键盘 命令 快捷方式 shortcuts keymap"},
  {name:"关于 Legato",en:"About Legato",icon:"circle_help",id:"settings-about",keywords:"版本 构建号 客户端 build about daemon"}

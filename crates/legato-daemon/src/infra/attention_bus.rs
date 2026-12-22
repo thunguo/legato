@@ -10,7 +10,7 @@ use legato_protocol::{
     AttentionDecision, AttentionDecisionAction, AttentionItem, AttentionKind, AttentionListParams,
     AttentionListResult, AttentionMarkReadResult, AttentionMarkSeenResult, AttentionMessage,
     AttentionResolveParams, AttentionResolveResult, AttentionStatus, AttentionSummary,
-    AttentionSummaryState, ErrorCode, NodeStatus, NoteDeliveryMode, PushEvent, RpcError, RunStatus,
+    AttentionSummaryState, ErrorCode, NodeStatus, NoteDeliveryMode, PushEvent, RpcError,
 };
 use tokio::sync::{Mutex, oneshot};
 
@@ -220,21 +220,10 @@ impl AttentionBus {
                         self.publisher.emit(PushEvent::AttentionChanged(exp));
                         reconciled += 1;
                     }
-                    if let Some(run_id) = &item.run_id
-                        && let Ok(run) = self.store.get_run(run_id)
-                        && matches!(run.status, RunStatus::Running | RunStatus::WaitingApproval)
-                        && let Ok(failed) = self.store.update_run_status(
-                            run_id,
-                            RunStatus::Failed,
-                            None,
-                            Some("DAEMON_UPGRADING"),
-                            Some("Daemon restarted while harness subprocess was waiting for input"),
-                        )
-                    {
-                        self.publisher.emit(PushEvent::RunUpdated(failed));
-                    }
+                    // The run and all its attempts are fenced in a single startup transaction.
                 }
-                AttentionKind::RunCompleted
+                AttentionKind::RunInterrupted
+                | AttentionKind::RunCompleted
                 | AttentionKind::RunFailed
                 | AttentionKind::HandoffDone => {}
             }
@@ -572,6 +561,11 @@ impl AttentionBus {
             match tokio::time::timeout(Duration::from_secs(10), ack_rx).await {
                 Ok(Ok(Ok(mode))) => Ok(mode),
                 Ok(Ok(Err(e))) => Err(e),
+                // A gate waiter may detach for shutdown with the envelope still queued.
+                // Only an explicit acknowledgment proves the gate transition was saved.
+                Ok(Err(_)) if item.kind == AttentionKind::HumanGate => {
+                    Err("gate detached before acknowledging the decision".to_owned())
+                }
                 Ok(Err(_)) => {
                     // Producer dropped ack_tx after consuming decision cleanly; infer note mode.
                     Ok(if !has_note {

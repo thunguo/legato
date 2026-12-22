@@ -1129,6 +1129,7 @@ impl RunEngine {
             role_label: role_label.to_owned(),
             binding_override: Some(slot.binding.clone()),
             attention_ctx: Some(BridgeAttentionContext {
+                native_session_epoch: None,
                 attention: Arc::clone(&self.attention),
                 workspace_id: ws_id,
                 workspace_name: ws_name,
@@ -1275,6 +1276,7 @@ impl RunEngine {
         self: &Arc<Self>,
         params: DiscussionConvergeParams,
     ) -> Result<DiscussionRoom, RpcError> {
+        let admission = self.admission().await?;
         let extra = params.extra_rounds.unwrap_or(0);
         let active_handle = self.active_rooms.lock().await.get(&params.room_id).cloned();
         if let Some(handle) = active_handle.as_ref() {
@@ -1306,6 +1308,7 @@ impl RunEngine {
             let engine = Arc::clone(self);
             let mut room_cont = updated.clone();
             let extra_capped = extra.min(6);
+            let cancel_rx = self.inline_worker(&admission);
             tokio::spawn(async move {
                 let rid_q = room_cont.run_id.clone();
                 let tid_q = room_cont.thread_id.clone();
@@ -1325,7 +1328,6 @@ impl RunEngine {
                 let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RoomControlCmd>();
                 let (initial_floor_tx, _) = watch::channel(false);
                 let floor_cancel_tx = Arc::new(Mutex::new(initial_floor_tx));
-                let (_cancel_tx, cancel_rx) = watch::channel(false);
                 engine.active_rooms.lock().await.insert(
                     room_cont.id.clone(),
                     ActiveRoomHandle {

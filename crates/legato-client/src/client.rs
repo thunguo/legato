@@ -214,10 +214,10 @@ impl DaemonClient {
                             "auto-upgrade {} -> {expected_version}",
                             hello.daemon_version
                         )),
-                        Some(2_000),
+                        Some(15_000),
                     )
                     .await?;
-                wait_for_socket_cleared(socket_path, Duration::from_secs(3)).await;
+                wait_for_socket_cleared(socket_path, Duration::from_secs(15)).await;
                 Ok(UpgradeNegotiation::DrainedForRestart {
                     previous_version: hello.daemon_version,
                 })
@@ -241,10 +241,10 @@ impl DaemonClient {
                 let _ = self
                     .shutdown_for_upgrade(
                         Some("protocol mismatch auto-upgrade".to_owned()),
-                        Some(2_000),
+                        Some(15_000),
                     )
                     .await?;
-                wait_for_socket_cleared(socket_path, Duration::from_secs(3)).await;
+                wait_for_socket_cleared(socket_path, Duration::from_secs(15)).await;
                 Ok(UpgradeNegotiation::DrainedForRestart {
                     previous_version: "legacy".to_owned(),
                 })

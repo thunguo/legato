@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use legato_db::Store;
+use legato_db::{EffectScope, ExternalOperation, Store};
 use legato_protocol::{
     ErrorCode, ForgeContextItem, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
     GitFetchForgeParams, GitGenerateCommitParams, GitGenerateCommitResult, GitPushParams,
@@ -199,11 +199,10 @@ impl WorkspaceService {
             .resolve_workspace_or_worktree(&params.workspace_id, params.worktree_path.as_deref())
             .await?;
         let rel = params.rel_path.clone();
-        let (content, mtime_ms) = tokio::task::spawn_blocking(move || {
-            read_safe_workspace_file_with_meta(&base, &rel)
-        })
-        .await
-        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let (content, mtime_ms) =
+            tokio::task::spawn_blocking(move || read_safe_workspace_file_with_meta(&base, &rel))
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
         Ok(WorkspaceReadFileResult {
             rel_path: params.rel_path,
             content,
@@ -324,9 +323,17 @@ impl WorkspaceService {
         let root = self.workspace_root(&params.workspace_id).await?;
         let remote = params.remote;
         let branch = params.branch;
-        tokio::task::spawn_blocking(move || git_push(&root, remote.as_deref(), branch.as_deref()))
-            .await
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::execution::external_effects::dispatch(
+                &store,
+                EffectScope::Workspace(&params.workspace_id),
+                ExternalOperation::GitPush,
+                |key| git_push(&root, remote.as_deref(), branch.as_deref(), key),
+            )
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
     }
 
     pub async fn git_fetch_forge(
@@ -336,15 +343,28 @@ impl WorkspaceService {
         let root = self.workspace_root(&params.workspace_id).await?;
         let kind = params.kind;
         let number = params.number;
-        tokio::task::spawn_blocking(move || git_fetch_forge_context(&root, kind, &number))
-            .await
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::execution::external_effects::dispatch(
+                &store,
+                EffectScope::Workspace(&params.workspace_id),
+                ExternalOperation::ForgeRead,
+                |_| git_fetch_forge_context(&root, kind, &number),
+            )
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
     }
 
     pub async fn terminal_run(&self, params: TerminalRunParams) -> Result<TerminalBlock, RpcError> {
         let root = self.workspace_root(&params.workspace_id).await?;
         self.terminals
-            .run_command(params.workspace_id, root, params.command)
+            .run_command(
+                self.store.clone(),
+                params.workspace_id,
+                root,
+                params.command,
+            )
             .await
     }
 
@@ -480,9 +500,10 @@ impl WorkspaceService {
         let main_root = self.workspace_root(&params.workspace_id).await?;
         let home = self.home_dir.clone();
         let wid = params.workspace_id.clone();
-        let status = tokio::task::spawn_blocking(move || disable_spotlight(&home, &wid, &main_root))
-            .await
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let status =
+            tokio::task::spawn_blocking(move || disable_spotlight(&home, &wid, &main_root))
+                .await
+                .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
         self.publisher
             .emit(PushEvent::SpotlightChanged(status.clone()));
         Ok(status)
@@ -503,7 +524,10 @@ impl WorkspaceService {
                 "workspace.pack requires workspace_id or root_path",
             ));
         };
-        let max_bytes = params.max_bytes.unwrap_or(128 * 1024).clamp(4096, 1024 * 1024);
+        let max_bytes = params
+            .max_bytes
+            .unwrap_or(128 * 1024)
+            .clamp(4096, 1024 * 1024);
         let root_clone = root.clone();
         tokio::task::spawn_blocking(move || pack_workspace_markdown(&root_clone, max_bytes))
             .await

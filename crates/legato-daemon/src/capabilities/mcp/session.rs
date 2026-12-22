@@ -40,6 +40,7 @@ impl RunCapabilityBridge for McpHub {
         risk_tier: legato_protocol::PermissionRiskTier,
         action_surface: legato_protocol::ActionSurface,
         subrun_depth: u8,
+        attempt_epoch: i64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let tok = run_token.to_owned();
         Box::pin(async move {
@@ -48,6 +49,7 @@ impl RunCapabilityBridge for McpHub {
                 sess.risk_tier = risk_tier;
                 sess.action_surface = action_surface;
                 sess.subrun_depth = subrun_depth;
+                sess.attempt_epoch = attempt_epoch;
             }
         })
     }
@@ -286,6 +288,7 @@ impl McpHub {
             thread_title: reg.thread_title,
             run_id: reg.run_id,
             node_id: reg.node_id,
+            attempt_epoch: 1,
             mcp_list_changed: self
                 .list_changed_lookup
                 .get()

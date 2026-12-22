@@ -29,6 +29,15 @@ pub(super) async fn handle(
             let p: PatchVerifyParams = decode_params(params)?;
             encode_result(state.patch_service.verify(p).await?)
         }
+        "patch.merge_settings" => {
+            encode_result(state.patch_service.merge_settings(decode_params(params)?).await?)
+        }
+        "patch.force_merge" => {
+            encode_result(state.run_service.force_merge(decode_params(params)?).await?)
+        }
+        "patch.repair_merge" => encode_result(
+            state.patch_service.repair_merge(&state.run_engine, decode_params(params)?).await?,
+        ),
         "patch.apply" => {
             let p: PatchApplyParams = decode_params(params)?;
             encode_result(state.patch_service.apply(p).await?)

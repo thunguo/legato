@@ -5,7 +5,12 @@ import {
 } from "nsh-longbridge";
 import { View, Text, Scroll, signal, linkedSignal, computed, effect } from "nsh";
 import { DiffView, TextView } from "nsh/base";
+import { RunResumeAction } from "./runResume";
+import { interruptionEpoch } from "./stores/runResume.ts";
 import { AgentMark } from "./agentMark";
+import { ThreadLedgerSummary } from "./threadLedger";
+import { mergeGate } from "./mergeLogic.ts";
+import { MergeGateActions, MergeLog, mergeTitle } from "./mergeVerification";
 import { MetricPill, RiskBadge, type RiskLevel } from "./surfaces";
 import type {
   AttentionDecisionAction,
@@ -49,6 +54,8 @@ export function kindLabel(kind: AttentionKind): string {
       return tr("MCP 采样确认", "MCP Sampling");
     case "run_completed":
       return tr("任务完成", "Run Completed");
+    case "run_interrupted":
+      return tr("任务已中断", "Run Interrupted");
     case "run_failed":
       return tr("任务失败", "Run Failed");
     case "handoff_done":
@@ -58,7 +65,7 @@ export function kindLabel(kind: AttentionKind): string {
 
 export function kindAccentColor(item: AttentionItem): string {
   if (!item.blocking) {
-    if (item.kind === "run_failed" || item.summary_state === "failed") return t().warning;
+    if (item.kind === "run_interrupted" || item.kind === "run_failed" || item.summary_state === "failed") return t().warning;
     if (item.kind === "handoff_done") return t().primary;
     return t().success;
   }
@@ -110,6 +117,9 @@ export function attentionRiskTier(item: AttentionItem): {
   rollbackSafe: boolean;
 } {
   if (!item.blocking) {
+    if (item.kind === "run_interrupted") {
+      return { level: "write", label: tr("已中断", "Interrupted"), icon: "circle_alert", rollbackSafe: false };
+    }
     if (item.kind === "run_failed") {
       return { level: "write", label: tr("运行失败", "Failed"), icon: "circle_alert", rollbackSafe: false };
     }
@@ -309,6 +319,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
   const itemId = computed(() => item().id);
   const evidenceJson = computed(() => item().evidence_json);
   const evidence = computed(() => parseEvidence(evidenceJson()));
+  const gate = computed(() => mergeGate(item()));
 
   const showRawEvidence = signal(false);
   const expandPrompt = signal(false);
@@ -400,11 +411,11 @@ export function AttentionDetail(p: AttentionDetailProps) {
         expected_version: current.version,
         action,
         selected_option_ids: optionIds,
-        answer_text: answerText().trim() || undefined,
-        note: noteText().trim() || undefined,
-        command_override,
+        answer_text: gate() ? undefined : answerText().trim() || undefined,
+        note: gate() ? undefined : noteText().trim() || undefined,
+        command_override: gate() ? undefined : command_override,
         exit_plan_action:
-          current.kind === "human_gate" && action === "allow"
+          current.kind === "human_gate" && !gate() && action === "allow"
             ? exitPlanAction()
             : undefined,
         chosen_node_id:
@@ -418,8 +429,10 @@ export function AttentionDetail(p: AttentionDetailProps) {
       }
       noteText.set("");
       answerText.set("");
-      const actionLabel =
-        action === "allow"
+      const actionLabel = gate()
+        ? action === "allow" ? tr("已请求强制合入", "Force merge requested")
+          : action === "answer" ? tr("已请求 AI 修复", "AI repair requested") : tr("已取消合入", "Merge canceled")
+        : action === "allow"
           ? tr("已允许", "Allowed")
           : action === "allow_similar"
             ? tr("已同类放行", "Allowed similar")
@@ -437,7 +450,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
               `(Note sent as next message to ${nameOf(current.agent_id || "claude")})`,
             )
           : "";
-      p.onResolved?.(`${actionLabel} · ${current.title}${extraNote}`);
+      p.onResolved?.(`${actionLabel} · ${gate() ? mergeTitle() : current.title}${extraNote}`);
     } catch (err) {
       localError.set(err instanceof Error ? err.message : String(err));
     } finally {
@@ -509,14 +522,16 @@ export function AttentionDetail(p: AttentionDetailProps) {
   const longPrompt = () => item().original_input.length > 180;
   const isPermissionKind = () =>
     item().kind === "permission" ||
-    item().kind === "human_gate" ||
+    (item().kind === "human_gate" && !gate()) ||
     item().kind === "mcp_tool_approval" ||
     item().kind === "mcp_sampling";
   const isQuestionKind = () =>
     item().kind === "question" || item().kind === "mcp_elicitation";
 
   const heroTitle = () => {
+    if (gate()) return mergeTitle();
     const it = item();
+    if (it.kind === "run_interrupted") return it.thread_title || tr("继续任务", "Resume Run");
     if (!it.blocking && it.summary_state === "ready" && it.summary?.headline) {
       return it.summary.headline;
     }
@@ -621,7 +636,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
                     {kindLabel(item().kind)}
                   </Text>
                 </View>
-                <If when={item().axis_state === "limit_reached" || item().axis_state === "unknown"}>
+                <If when={item().kind !== "run_interrupted" && (item().axis_state === "limit_reached" || item().axis_state === "unknown")}>
                   <MetricPill
                     tone={item().axis_state === "limit_reached" ? "warning" : "neutral"}
                     label={
@@ -645,6 +660,8 @@ export function AttentionDetail(p: AttentionDetailProps) {
               </View>
             </View>
           </View>
+
+          <ThreadLedgerSummary c={p.c} threadId={item().thread_id} id={"attention-ledger-" + item().id} />
 
           {/* Status / Conflict / Error notices */}
           <If when={conflictNotice()}>
@@ -778,6 +795,9 @@ export function AttentionDetail(p: AttentionDetailProps) {
           {/* ACTIVITY LANE: Model-generated structured summary (ZERO rule-concat fallback) */}
           <If when={!item().blocking}>
             <View style={{ gap: 20 }}>
+              <If when={item().kind === "run_interrupted" && item().run_id}>
+                <RunResumeAction c={p.c} runId={item().run_id!} threadId={item().thread_id} epoch={interruptionEpoch(item())} inbox />
+              </If>
               <If when={item().kind === "handoff_done"}>
                 <View style={{ gap: 8 }}>
                   <Text style={{ ...text(14, 400, t().ink), lineHeight: 22 }}>
@@ -944,7 +964,8 @@ export function AttentionDetail(p: AttentionDetailProps) {
           <If when={item().blocking}>
             <View style={{ gap: 20 }}>
               {/* 3. What needs deciding & calm impact callout */}
-              <If when={showQuestionLine() || item().consequence.trim()}>
+              <If when={gate()}>{g => <MergeLog id="merge-gate-log" log={g().log} workflow />}</If>
+              <If when={!gate() && (showQuestionLine() || item().consequence.trim())}>
                 <View style={{ gap: 6 }}>
                   <If when={showQuestionLine()}>
                     <If
@@ -982,7 +1003,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
               </If>
 
               {/* 4. Structured Evidence Sheet (crisp Menlo Regular 400) */}
-              <If when={hasEvidence()}>
+              <If when={!gate() && hasEvidence()}>
                 <View
                   style={{
                     borderRadius: radii.sheet,
@@ -1365,7 +1386,7 @@ export function AttentionDetail(p: AttentionDetailProps) {
           }}
         >
           <View style={{ width: "100%", maxWidth: 680, alignSelf: "center", gap: 10 }}>
-            <If when={!isQuestionKind() || showNoteField() || Boolean(noteText().trim())}>
+            <If when={!gate() && (!isQuestionKind() || showNoteField() || Boolean(noteText().trim()))}>
               <Input
                 testID="attention-note-input"
                 accessibilityLabel={tr("补充说明", "Supplementary note")}
@@ -1379,6 +1400,10 @@ export function AttentionDetail(p: AttentionDetailProps) {
             </If>
 
             <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <If when={gate()}>
+                <MergeGateActions id="merge-gate" item={item()} busy={busy()}
+                  decide={(action, optionIds) => void submitDecision(action, { optionIds })} />
+              </If>
               <If when={isPermissionKind()}>
                 <If when={item().kind === "human_gate"}>
                   <View
@@ -1577,12 +1602,13 @@ export function AttentionDetail(p: AttentionDetailProps) {
 export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
   const item = () => p.item;
   const evidence = computed(() => parseEvidence(item().evidence_json));
+  const gate = computed(() => mergeGate(item()));
   const busy = signal(false);
   const answerText = signal("");
   const selectedOption = signal("");
   const errMsg = signal("");
 
-  async function act(action: AttentionDecisionAction, chosenNodeId?: string) {
+  async function act(action: AttentionDecisionAction, chosenNodeId?: string, optionIds?: string[]) {
     if (busy()) return;
     busy.set(true);
     errMsg.set("");
@@ -1591,8 +1617,8 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
         item_id: item().id,
         expected_version: item().version,
         action,
-        selected_option_ids: selectedOption() ? [selectedOption()] : undefined,
-        answer_text: answerText().trim() || undefined,
+        selected_option_ids: optionIds ?? (selectedOption() ? [selectedOption()] : undefined),
+        answer_text: gate() ? undefined : answerText().trim() || undefined,
         chosen_node_id: chosenNodeId,
       });
       if (res.conflict) {
@@ -1628,7 +1654,7 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
         />
         <Text style={text(12, 600, kindAccentColor(item()))}>{kindLabel(item().kind)}</Text>
         <Text style={{ ...text(13.5, 600, t().ink), flex: 1, numberOfLines: 1 }}>
-          {item().title}
+          {gate() ? mergeTitle() : item().title}
         </Text>
         <ActionButton
           variant="ghost"
@@ -1643,7 +1669,8 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
         </ActionButton>
       </View>
 
-      <If when={item().question.trim() && item().question.trim() !== item().title.trim()}>
+      <If when={gate()}>{g => <MergeLog id="merge-inline-log" log={g().log} workflow />}</If>
+      <If when={!gate() && item().question.trim() && item().question.trim() !== item().title.trim()}>
         <If
           when={/[`*_]/.test(item().question)}
           else={<Text style={{ ...text(13, 400, t().copy), lineHeight: 20 }}>{item().question}</Text>}
@@ -1658,7 +1685,7 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
         </If>
       </If>
 
-      <If when={item().consequence.trim()}>
+      <If when={!gate() && item().consequence.trim()}>
         <View style={{ ...row, gap: 6, alignItems: "center" }}>
           <Icon name="circle_alert" size={13} color={t().warning} />
           <Text style={{ ...muted(12, 400), flex: 1, lineHeight: 18 }}>
@@ -1761,7 +1788,11 @@ export function InlineAttentionCard(p: { c: Client; item: AttentionItem }) {
       </If>
 
       <View style={{ ...row, gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
-        <If when={item().kind === "permission" || item().kind === "human_gate" || item().kind === "mcp_tool_approval" || item().kind === "mcp_sampling"}>
+        <If when={gate()}>
+          <MergeGateActions id="merge-inline" item={item()} busy={busy()}
+            decide={(action, ids) => void act(action, undefined, ids)} />
+        </If>
+        <If when={item().kind === "permission" || (item().kind === "human_gate" && !gate()) || item().kind === "mcp_tool_approval" || item().kind === "mcp_sampling"}>
           <ActionButton variant="default" size="sm" disabled={busy()} onPress={() => void act("allow")}>
             {item().kind === "human_gate" ? tr("批准继续", "Approve") : tr("允许本次", "Allow")}
           </ActionButton>

@@ -64,7 +64,7 @@
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [AttentionDetail](../../ui/attentionCard.tsx#L243) | Button、Input | Icon | 收件箱右侧详情 · 三层语义抬头、居中阅读流 + 底部固定决策坞、Menlo 代码证据区、追问与摘要重试 |
+| [AttentionDetail](../../ui/attentionCard.tsx#L316) | Button、Input | Icon、ThreadLedgerSummary | 收件箱右侧详情 · 三层语义抬头、居中阅读流 + 底部固定决策坞、Menlo 代码证据区、追问与摘要重试 |
 | [InlineAttentionCard](../../ui/attentionCard.tsx#L1257) | Button、Input | Icon | 会话内同步待办卡 · 轻细描边单步允许/拒绝与跳收件箱详情 |
 
 ## [ui/automation.tsx](../../ui/automation.tsx)
@@ -134,7 +134,7 @@
 | [OperationBurst](../../ui/chat.tsx#L377) | Button | Icon、OperationEntry | 路径 |
 | [ReplyStream](../../ui/chat.tsx#L401) | — | Body、OperationEntry、OperationBurst | 路径 |
 | [CodexTime](../../ui/chat.tsx#L442) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
-| [InProgress](../../ui/chat.tsx#L455) | — | Recovery、StateLine、FailureDetail、Button | 路径 |
+| [InProgress](../../ui/chat.tsx#L599) | — | Recovery、StateLine、FailureDetail、Button | 会话内任务状态 · 并发排位与上限、槽位冷却与自动重试时间、取消排队 |
 | [Conversation](../../ui/chat.tsx#L545) | Badge、Button | Icon、IconButton、FlowCards、InlineAttentionCard、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
 | [Chat](../../ui/chat.tsx#L825) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
 | [ActivityTrail](../../ui/chat.tsx#L849) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
@@ -159,6 +159,14 @@
 | [IconButton](../../ui/common.tsx#L70) | Button | Hint、Icon | 路径、主界面、Gallery |
 | [Button](../../ui/common.tsx#L78) | Button | Hint、Icon | 路径、主界面、Gallery |
 | [Empty](../../ui/common.tsx#L88) | Empty、EmptyHeader、EmptyMedia、EmptyTitle、EmptyDescription | Icon | 路径、主界面 |
+
+## [ui/concurrency.tsx](../../ui/concurrency.tsx)
+
+设置 → 安全护栏 → 并发任务数。全局和每个工作区的上限一起保存，立即生效。
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [ConcurrencySettings](../../ui/concurrency.tsx#L13) | Field、FieldLabel、NumberInput、FieldError、Button | PolicyGuardrailsPanel、SectionEyebrow | 实时用量、正整数与上限关系校验、保存失败保留编辑、读取失败重试 |
 
 ## [ui/continuity.tsx](../../ui/continuity.tsx)
 
@@ -343,7 +351,7 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 | [MemoryImportView](../../ui/memory.tsx#L557) | Button、Checkbox | Quiet、PageHeading | 独立首次只读导入子视图、全选与整行勾选 |
 | [MemoryCliExportView](../../ui/memory.tsx#L700) | Button、Field、FieldLabel、Select | Quiet、PageHeading、Icon | 独立手动导出到 CLI 子视图（先备份再写入独立托管区块） |
 | [UnifiedMemoryView](../../ui/memory.tsx#L878) | Button、Input、Select、Tabs、TabsList、TabsTrigger | PageHeading、Quiet、Icon、IconButton、MemoryDetailView、MemoryRow、MemoryImportView、MemoryCliExportView、MemorySuggestionBar | Golden Gate 主列表与三子视图、单基线范围标签与搜索、克制导入提示条、待确认与撤销条 |
-| [MemoryPage](../../ui/memory.tsx#L1265) | Button | Settings、UnifiedMemoryView、Icon、Button、CopyText、QuietButton、ProjectRules、Section、ReviewSettings | 统一规则与记忆入口 + 精简项目主页（移除项目指令/记忆子标签） |
+| [MemoryPage](../../ui/memory.tsx#L1818) | Button | Settings、UnifiedMemoryView、Icon、Button、CopyText、QuietButton、ProjectRules、Section、ReviewSettings、ThreadLedgerSummary | 统一规则与记忆入口 + 精简项目主页（移除项目指令/记忆子标签） |
 | [Material](../../ui/memory.tsx#L1421) | Button | Icon、QuietButton、CopyText | 路径 |
 | [Inputs](../../ui/memory.tsx#L1465) | — | Icon、CopyText、Button、Section、Material、Budget、DecisionPanel、QuietButton | 实时本轮注入预览、本轮排除、固定本轮原文 |
 | [Inspector](../../ui/memory.tsx#L1661) | — | Inputs、CopyText、Section、Material、Button | 路径、主界面 |
@@ -514,9 +522,9 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Inbox](../../ui/requests.tsx#L41) | Button | ReceiptBanner、AttentionDetail、Empty、Icon、IconButton、Button、Segments | 路径、主界面 · 双栏收件箱、单行分栏头、三层轻盈列表排版与同运行分组页签（工作空间筛选与历史/已读收敛至顶栏） |
+| [Inbox](../../ui/requests.tsx#L53) | Button | ReceiptBanner、AttentionDetail、ThreadLedgerSummary、Empty、Icon、IconButton、Button、Segments | 路径、主界面 · 双栏收件箱、单行分栏头、三层轻盈列表排版与同运行分组页签（工作空间筛选与历史/已读收敛至顶栏） |
 | [Inbox.ReceiptBanner](../../ui/requests.tsx#L204) | — | Icon、IconButton | 路径 |
-| [Running](../../ui/requests.tsx#L551) | Card、Button | Empty、Icon、Button | 路径、主界面 |
+| [Running](../../ui/requests.tsx#L836) | Card、Button | Empty、Icon、Button、ThreadLedgerSummary | 路径、主界面 |
 
 ## [ui/results.tsx](../../ui/results.tsx)
 
@@ -537,6 +545,14 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 |---|---|---|---|
 | [ReviewSettings](../../ui/review.tsx#L12) | Card、Checkbox | Button、Selector、IconButton | 独立 · 命令预授权与自动修复的独立勾选 |
 | [ReviewCard](../../ui/review.tsx#L63) | Card、Button、Textarea | Icon、Button | 独立 · 审查结果、反馈输入和重试 |
+
+## [ui/runResume.tsx](../../ui/runResume.tsx)
+
+收件箱动态与会话共用的中断任务续跑操作
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [RunResumeAction](../../ui/runResume.tsx#L8) | Button | AttentionDetail、Chat | 单次点击从保存的进度继续，按运行代次校验，显示进行中与可重试错误，续跑后移除对应动态 |
 
 ## [ui/runViews.tsx](../../ui/runViews.tsx)
 
@@ -564,13 +580,22 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 |---|---|---|---|
 | [SeatChips](../../ui/seats.tsx#L7) | Button | Icon | 路径、主界面 |
 
+## [ui/threadLedger.tsx](../../ui/threadLedger.tsx)
+
+项目会话、运行中列表与收件箱按会话读取最新脉络。同一会话的并发读取共用请求，后续推送更新显示。
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [ThreadLedgerSummary](../../ui/threadLedger.tsx#L11) | — | LedgerDetails | 列表展示阻塞原因、验收标准条数及首条预览，悬停查看完整内容 |
+| [LedgerDetails](../../ui/threadLedger.tsx#L38) | — | View、Text | 会话脉络与收件箱详情显示完整阻塞原因和逐条验收标准，缺失或空白时隐藏对应项 |
+
 ## [ui/sessionOverview.tsx](../../ui/sessionOverview.tsx)
 
 会话脉络侧栏：实时 ThreadLedger 目标、已拍板决议、红线与坑点、代码锚点及四态产物索引
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [SessionOverviewPanel](../../ui/sessionOverview.tsx#L36) | Button | AgentMark、Empty、Icon | 主界面 · Layer 1 线程脉络（Goal/Decisions/Pitfalls/Anchors）与讨论/对比/工作流/文件产物一键跳转 |
+| [SessionOverviewPanel](../../ui/sessionOverview.tsx#L114) | Button | AgentMark、Empty、Icon、LedgerDetails | 主界面 · Layer 1 线程脉络（Goal/Decisions/Pitfalls/Anchors）与讨论/对比/工作流/文件产物一键跳转 |
 
 ## [ui/settings.tsx](../../ui/settings.tsx)
 
@@ -775,3 +800,24 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 |---|---|---|---|
 | [Specimens](../../playground/Specimens.tsx#L29) | Input、Button | Icon、PhaseMark、Modes、RunViews、Segments、Identity、OptionRow、Button、NodeFace、Transcript、SwitchRow、DiffView | Gallery |
 | [Specimens.Modes](../../playground/Specimens.tsx#L35) | — | Segments | Gallery |
+
+## [ui/rollback.tsx](../../ui/rollback.tsx)
+
+从已完成轮次的回滚菜单进入。确认前核对预览，完成后使用实际回执。窗口级弹框在删除轮次或切换到分支会话后保留结果。
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [RollbackDialog](../../ui/rollback.tsx#L70) | AlertDialog、AlertDialogContent、AlertDialogHeader、AlertDialogTitle、AlertDialogDescription、AlertDialogFooter、AlertDialogCancel、AlertDialogAction | TurnEscalationBar、ExternalActions | 三种模式、取消、错误重试、确认和回执 |
+| [ExternalActions](../../ui/rollback.tsx#L36) | — | Scroll、Text | 列出无法自动撤回的外部操作，标明结果未确认及无记录状态 |
+
+## [ui/mergeVerification.tsx](../../ui/mergeVerification.tsx)
+
+合入验证在「设置 → 安全护栏」按工作区保存。会话差异显示独立任务的补丁，失败时保留原有选择并展示可复制的验证日志。工作流在收件箱与对话中提供相同的决定，强制合入需要再次确认。取消确认会返回原有选项，取消合入才会拒绝工作流请求。
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [MergeVerificationSetting](../../ui/mergeVerification.tsx#L24) | Field、FieldContent、FieldLabel、FieldDescription、Switch、Button | PolicyGuardrailsPanel | 按工作区读取、保存、读取失败重试 |
+| [MergeLog](../../ui/mergeVerification.tsx#L70) | — | Scroll、Text | 多行纯文本、选择复制、空日志 |
+| [MergeGateActions](../../ui/mergeVerification.tsx#L88) | Button、AlertDialog | AttentionDetail、InlineAttentionCard | 取消、AI 修复、强制合入二次确认 |
+| [PatchMergeRecovery](../../ui/mergeVerification.tsx#L137) | AlertDialog、Button | MergeLog | 候选采纳、补丁与片段的原始范围、独立修复 |
+| [SessionPatchPreview](../../ui/mergeVerification.tsx#L208) | Checkbox、Button | DiffView、Scroll | 显示完整差异、选择代码片段、应用补丁 |

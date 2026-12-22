@@ -96,7 +96,8 @@ impl StreamableHttpTransport {
         msg: &Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
-        let req = self.build_post(msg).await?;
+        let mut req = self.build_post(msg).await?;
+        super::apply_idempotency_key(req.headers_mut(), msg)?;
         let resp = tokio::time::timeout(timeout, self.client.request(req))
             .await
             .map_err(|_| {

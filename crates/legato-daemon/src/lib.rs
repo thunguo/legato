@@ -26,6 +26,10 @@ pub mod test_support {
         apply_raw_diff_elastic, capture_snapshot, diff_workspace_against_manifest,
         restore_snapshot, unified_diff_file,
     };
+    pub use crate::execution::ledger::{
+        advance_thread_ledger, append_negative_lesson_to_ledger, commit_compare_outcome_to_ledger,
+        commit_decision_packet_to_ledger, format_away_delta_markdown, format_ledger_markdown,
+    };
     pub use crate::execution::protocol::{
         BridgeAttentionContext, request_attention_decision, run_bidirectional,
         shutdown_warm_acp_pool,

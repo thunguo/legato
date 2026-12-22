@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod p4_effects_http;
 mod sse;
 mod stdio;
 mod streamable_http;
@@ -335,6 +337,7 @@ impl McpUpstreamClient {
         name: &str,
         arguments: Value,
         progress_token: Option<Value>,
+        idempotency_key: Option<&str>,
     ) -> Result<Value, RpcError> {
         let mut params = json!({
             "name": name,
@@ -344,6 +347,9 @@ impl McpUpstreamClient {
             && let Some(obj) = params.as_object_mut()
         {
             obj.insert("_meta".to_owned(), json!({ "progressToken": token }));
+        }
+        if let Some(key) = idempotency_key {
+            params["_meta"]["legato.dev/idempotencyKey"] = json!(key);
         }
         self.request("tools/call", params).await
     }
@@ -440,6 +446,19 @@ impl McpUpstreamClient {
 // 1. Stdio Transport
 // ---------------------------------------------------------------------------
 
+/// Both HTTP transports use only the metadata assembled by call_tool, never
+/// tool arguments or ambient pooled connection state. Replace static headers.
+fn apply_idempotency_key(headers: &mut http::HeaderMap, body: &Value) -> Result<(), RpcError> {
+    if body["method"] == "tools/call"
+        && let Some(key) = body["params"]["_meta"]["legato.dev/idempotencyKey"].as_str()
+    {
+        let value = HeaderValue::from_str(key)
+            .map_err(|_| RpcError::new(ErrorCode::InvalidParams, "invalid idempotency key"))?;
+        headers.insert("idempotency-key", value);
+    }
+    Ok(())
+}
+
 pub(super) async fn post_json_raw(
     client: &HttpClient,
     url: &str,
@@ -468,11 +487,12 @@ pub(super) async fn post_json_raw(
             builder = builder.header(name, val);
         }
     }
-    let req = builder
+    let mut req = builder
         .body(Full::new(Bytes::from(payload)))
         .map_err(|err| {
             RpcError::new(ErrorCode::InternalError, format!("HTTP build error: {err}"))
         })?;
+    apply_idempotency_key(req.headers_mut(), body)?;
     let resp = client.request(req).await.map_err(|err| {
         RpcError::new(
             ErrorCode::AgentExecutionFailed,

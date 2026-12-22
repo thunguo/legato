@@ -1,27 +1,43 @@
-use std::path::{Path, PathBuf};
+pub(super) mod workspace;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use legato_protocol::{
-    AttentionKind, ErrorCode, IsolationMode, MessageRole, PushEvent, RpcError, Run, RunNode,
-    RunShape, RunStatus, WorktreeLeaseStatus,
+    AttentionKind, ErrorCode, IsolationMode, MessageRole, NodeStatus, PushEvent, RpcError, Run,
+    RunNode, RunShape, RunStatus, WorktreeLeaseStatus,
 };
 
 use super::RunEngine;
-use crate::execution::isolation::{
-    SnapshotManifest, WorktreeLease, apply_raw_diff_elastic, capture_snapshot,
-    diff_workspace_against_manifest, prepare_isolated_slot,
-};
+use crate::execution::isolation::{SnapshotManifest, WorktreeLease, diff_workspace_against_manifest};
 use crate::execution::ledger::{advance_thread_ledger, enrich_thread_ledger_in_place};
 
+fn resumed_output(node: &RunNode, resuming: bool) -> Option<Result<String, RpcError>> {
+    if !resuming || node.status == NodeStatus::Pending {
+        return None;
+    }
+    Some(match node.status {
+        NodeStatus::Succeeded | NodeStatus::Skipped => Ok(node.output_md.clone()),
+        _ => Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!("node {} cannot resume from {:?}", node.node_key, node.status),
+        )),
+    })
+}
+
 impl RunEngine {
-    pub(super) async fn execute_run_task(
-        self: Arc<Self>,
-        run: Run,
-        nodes: Vec<RunNode>,
-        ctx: super::RunExecutionContext,
-    ) {
-        // Two-level concurrency semaphore (per-workspace + global limit) prevents laptop meltdown.
-        let _concurrency_permits = self.resources.acquire_permits(&ctx.workspace_id).await;
+    /// All worker launches, including workflow and compare continuations, use the same
+    /// admission queue and keep the returned permits through finalization.
+    pub(super) async fn start_queued_worker(
+        &self,
+        run: &Run,
+        nodes: &[RunNode],
+        ctx: &super::RunExecutionContext,
+    ) -> Option<super::resource_guard::RunConcurrencyPermits> {
+        let Some(permits) = self.acquire_run_permits(run, nodes, ctx).await else {
+            self.unregister_worker(&run.id).await;
+            return None;
+        };
 
         // L0 BudgetGuard check: strictly separates SubscriptionIncluded (never halted) vs MeteredApi.
         let (billing_kind, provider_id) = ctx
@@ -48,98 +64,104 @@ impl RunEngine {
             )
             .await
         {
-            let rid_fail = run.id.clone();
-            let detail = budget_err.detail.clone();
-            if let Ok(legato_db::CasOutcome::Applied(failed)) = self
-                .store
-                .run_write(move |s| {
-                    s.transition_run_status_cas(
-                        &rid_fail,
-                        &[RunStatus::Queued, RunStatus::Running],
-                        RunStatus::Failed,
-                        None,
-                        Some("CONFLICT"),
-                        Some(&detail),
-                    )
-                })
-                .await
-            {
-                self.emit(PushEvent::RunUpdated(failed));
-            }
-            let tid_clear = run.thread_id.clone();
-            let rid_clear = run.id.clone();
-            if let Ok(legato_db::CasOutcome::Applied(thr)) = self
-                .store
-                .run_write(move |s| s.clear_thread_active_run_if(&tid_clear, &rid_clear))
-                .await
-            {
-                self.emit(PushEvent::ThreadUpdated(thr));
-            }
-            self.active_cancels.lock().await.remove(&run.id);
-            self.run_permissions.lock().await.remove(&run.id);
-            return;
+            self.fail_queued_worker(run, budget_err.detail).await;
+            return None;
         }
 
-        let rid_running = run.id.clone();
-        match self
+        let Ok(_admission) = self.admission().await else {
+            self.unregister_worker(&run.id).await;
+            return None;
+        };
+        let rid = run.id.clone();
+        let epoch = permits.epoch;
+        match self.store.run_write(move |s| s.start_queued_run(&rid, epoch)).await {
+            Ok(Some(running)) => {
+                self.emit(PushEvent::RunUpdated(running));
+                Some(permits)
+            }
+            Ok(None) => {
+                self.unregister_worker(&run.id).await;
+                None
+            }
+            Err(err) => {
+                self.fail_queued_worker(run, err.to_string()).await;
+                None
+            }
+        }
+    }
+
+    pub(super) async fn fail_queued_worker(&self, run: &Run, detail: String) {
+        let rid = run.id.clone();
+        if let Ok(legato_db::CasOutcome::Applied(failed)) = self
             .store
             .run_write(move |s| {
                 s.transition_run_status_cas(
-                    &rid_running,
+                    &rid,
                     &[RunStatus::Queued],
-                    RunStatus::Running,
+                    RunStatus::Failed,
                     None,
-                    None,
-                    None,
+                    Some("CONFLICT"),
+                    Some(&detail),
                 )
             })
             .await
         {
-            Ok(legato_db::CasOutcome::Applied(running)) => {
-                self.emit(PushEvent::RunUpdated(running));
+            self.emit(PushEvent::RunUpdated(failed));
+            let tid = run.thread_id.clone();
+            let rid = run.id.clone();
+            if let Ok(legato_db::CasOutcome::Applied(thread)) = self
+                .store
+                .run_write(move |s| s.clear_thread_active_run_if(&tid, &rid))
+                .await
+            {
+                self.emit(PushEvent::ThreadUpdated(thread));
             }
-            Ok(legato_db::CasOutcome::Stale { .. }) => {
-                // Run was already cancelled before starting; release ownership safely and exit.
-                let tid_clear = run.thread_id.clone();
-                let rid_clear = run.id.clone();
-                if let Ok(legato_db::CasOutcome::Applied(thr)) = self
-                    .store
-                    .run_write(move |s| s.clear_thread_active_run_if(&tid_clear, &rid_clear))
-                    .await
-                {
-                    self.emit(PushEvent::ThreadUpdated(thr));
-                }
-                self.active_cancels.lock().await.remove(&run.id);
-                self.run_permissions.lock().await.remove(&run.id);
-                return;
-            }
-            Err(_) => {}
         }
+        self.unregister_worker(&run.id).await;
+    }
+
+    pub(super) async fn execute_run_task(
+        self: Arc<Self>,
+        run: Run,
+        nodes: Vec<RunNode>,
+        ctx: super::RunExecutionContext,
+    ) {
+        let Some(_concurrency_permits) = self.start_queued_worker(&run, &nodes, &ctx).await else {
+            return;
+        };
 
         let orig_cwd = ctx.cwd.clone();
         // Prepare isolation workspace (WorktreeCoW or DirectSnapshot) + pre-run atomic snapshot.
         let (exec_cwd, worktree_lease, pre_snapshot, seed_result) = self
-            .prepare_execution_workspace(&run, &orig_cwd, ctx.seed_diff_bytes.as_deref())
+            .prepare_execution_workspace(&run, &nodes, &ctx)
             .await;
         let exec_ctx = super::RunExecutionContext {
             cwd: exec_cwd.clone(),
             ..ctx
         };
 
+        if self.is_interrupting() {
+            self.unregister_worker(&run.id).await;
+            return;
+        }
         let outcome: Result<String, RpcError> = if let Err(error) = seed_result {
             Err(error)
         } else {
             match run.shape {
                 RunShape::Single => {
                     if let Some(node) = nodes.first() {
-                        self.execute_agent_node(
-                            &run,
-                            node,
-                            &exec_ctx,
-                            pre_snapshot.as_ref(),
-                            "Primary Answer",
-                        )
-                        .await
+                        if let Some(output) = resumed_output(node, exec_ctx.resuming) {
+                            output
+                        } else {
+                            self.execute_agent_node(
+                                &run,
+                                node,
+                                &exec_ctx,
+                                pre_snapshot.as_ref(),
+                                "Primary Answer",
+                            )
+                            .await
+                        }
                     } else {
                         Err(RpcError::new(
                             ErrorCode::InternalError,
@@ -162,6 +184,11 @@ impl RunEngine {
             }
         };
 
+        if self.defer_finalization(&outcome) {
+            self.unregister_worker(&run.id).await;
+            return;
+        }
+
         // Capture post-run Patch if workspace files changed relative to pre-run snapshot.
         let mut changed_files_summary: Vec<String> = Vec::new();
         if let Some(before) = pre_snapshot {
@@ -174,6 +201,7 @@ impl RunEngine {
             .ok()
             .flatten();
             if let Some(computed) = computed_opt
+                && !self.is_interrupting()
                 && !computed.files_changed.is_empty()
             {
                 changed_files_summary = computed
@@ -215,6 +243,11 @@ impl RunEngine {
             }
         }
 
+        if self.is_interrupting() {
+            self.unregister_worker(&run.id).await;
+            return;
+        }
+
         let mut terminal_kind: Option<AttentionKind> = None;
         let mut terminal_output = String::new();
         let mut terminal_error: Option<String> = None;
@@ -238,7 +271,19 @@ impl RunEngine {
                 let (msg_opt, updated_run) = self
                     .store
                     .run_write(move |s| {
-                        let msg_opt = if status == RunStatus::Succeeded {
+                        let cas = s.transition_run_status_cas(
+                            &rid,
+                            &[
+                                RunStatus::Queued,
+                                RunStatus::Running,
+                                RunStatus::WaitingApproval,
+                            ],
+                            status,
+                            Some(&summary),
+                            None,
+                            None,
+                        )?;
+                        let msg_opt = if cas.is_applied() && status == RunStatus::Succeeded {
                             if run_shape == RunShape::Compare {
                                 // Never dump raw unchosen Compare candidate bodies into main `messages`
                                 // (prevents context pollution when candidates are discarded).
@@ -270,23 +315,7 @@ impl RunEngine {
                         } else {
                             None
                         };
-                        let cas = s.transition_run_status_cas(
-                            &rid,
-                            &[
-                                RunStatus::Queued,
-                                RunStatus::Running,
-                                RunStatus::WaitingApproval,
-                            ],
-                            status,
-                            Some(&summary),
-                            None,
-                            None,
-                        )?;
-                        let updated = match cas {
-                            legato_db::CasOutcome::Applied(u) => Some(u),
-                            legato_db::CasOutcome::Stale { .. } => None,
-                        };
-                        Ok((msg_opt, updated))
+                        Ok((msg_opt, cas.into_applied()))
                     })
                     .await
                     .map(|(m, u)| (m, Ok(u)))
@@ -299,7 +328,8 @@ impl RunEngine {
                 // Advance Layer 1 ThreadLedger cleanly and synchronously via the instant
                 // deterministic fast path so run completion & `active_run_id` release NEVER block
                 // on an outbound SmallModel HTTP call (W0-4).
-                if status == RunStatus::Succeeded
+                if matches!(updated_run, Ok(Some(_)))
+                    && status == RunStatus::Succeeded
                     && matches!(run.shape, RunShape::Single | RunShape::Dag)
                     && let Some(ledger) = advance_thread_ledger(
                         &self.store,
@@ -457,9 +487,10 @@ impl RunEngine {
             }
             _ => false,
         };
-        self.active_cancels.lock().await.remove(&run.id);
-        self.active_steers.lock().await.remove(&run.id);
-        self.run_permissions.lock().await.remove(&run.id);
+        self.unregister_worker(&run.id).await;
+        if self.is_draining() {
+            return;
+        }
 
         // Drain queued work ONLY when this run released ownership (or thread is currently idle),
         // upholding Quint `QueueDrainsOnlyOnOwnerRelease`.
@@ -476,92 +507,44 @@ impl RunEngine {
         }
     }
 
-    pub(super) async fn prepare_execution_workspace(
+    async fn prepare_execution_workspace(
         &self,
         run: &Run,
-        cwd: &Path,
-        seed_diff_bytes: Option<&[u8]>,
+        nodes: &[RunNode],
+        ctx: &super::RunExecutionContext,
     ) -> (
         PathBuf,
         Option<WorktreeLease>,
         Option<SnapshotManifest>,
         Result<(), RpcError>,
     ) {
-        if !cwd.is_dir() || run.isolation_mode == IsolationMode::ReadOnly {
-            return (cwd.to_path_buf(), None, None, Ok(()));
-        }
-
         let store = self.store.clone();
         let home = self.home_dir.clone();
-        let root = cwd.to_path_buf();
-        let run_id = run.id.clone();
-        let thread_id = run.thread_id.clone();
-        let isolation = run.isolation_mode;
-        let seed_owned = seed_diff_bytes.map(|b| b.to_vec());
-
-        tokio::task::spawn_blocking(move || {
-            let mut lease = None;
-            let exec_dir = if isolation == IsolationMode::WorktreeCow {
-                match prepare_isolated_slot(&home, &root, &run_id) {
-                    Ok(wt) => {
-                        let p = wt.worktree_path.clone();
-                        lease = Some(wt);
-                        p
-                    }
-                    Err(_) => root.clone(),
-                }
-            } else {
-                root.clone()
-            };
-
-            // Capture private Git Ref base snapshot (`refs/legato/turns/<run_id>/base`) for pure Turn Diffs.
-            let _ = crate::execution::isolation::capture_private_turn_ref(
-                &exec_dir,
-                &format!("{run_id}/base"),
-            );
-            let manifest =
-                match capture_snapshot(&store, &exec_dir, &thread_id, Some(&run_id), "pre_run") {
-                    Ok((snap_id, manifest)) => {
-                        let _ = store.update_run_base_snapshot(&run_id, &snap_id);
-                        Some(manifest)
-                    }
-                    Err(_) => None,
-                };
-            // Carry forward interrupted `WorktreeCow` edits onto the fresh continuation worktree
-            // AFTER `pre_run` snapshot so the resulting continuation patch captures the combined diff.
-            let seed_result =
-                seed_owned
-                    .filter(|bytes| !bytes.is_empty())
-                    .map_or(Ok(()), |bytes| {
-                        crate::execution::isolation::patch_apply::enforce_diff_policy(
-                            &store, &thread_id, &run_id, &exec_dir, &bytes,
-                        )?;
-                        apply_raw_diff_elastic("handoff_seed", &bytes, &exec_dir).map(|_| ())
-                    });
-            (exec_dir, lease, manifest, seed_result)
+        let root = ctx.cwd.clone();
+        let run = run.clone();
+        let nodes = nodes.to_vec();
+        let seed = ctx.seed_diff_bytes.clone();
+        let resuming = ctx.resuming;
+        let prepared = tokio::task::spawn_blocking(move || {
+            workspace::prepare(&store, &home, &root, &run, &nodes, resuming, seed.as_deref())
         })
         .await
-        .unwrap_or_else(|err| {
-            (
-                cwd.to_path_buf(),
-                None,
-                None,
-                Err(RpcError::new(ErrorCode::InternalError, err.to_string())),
-            )
-        })
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))
+        .and_then(|result| result);
+        match prepared {
+            Ok(ws) => (ws.cwd, ws.lease, ws.before, Ok(())),
+            Err(error) => (ctx.cwd.clone(), None, None, Err(error)),
+        }
     }
 
-    async fn execute_parallel_nodes(
+    pub(super) async fn execute_parallel_nodes(
         self: &Arc<Self>,
         run: &Run,
         nodes: &[RunNode],
         ctx: &super::RunExecutionContext,
         pre_snapshot: Option<&SnapshotManifest>,
     ) -> Result<String, RpcError> {
-        let isolate_each = run.shape == RunShape::Compare
-            && run.isolation_mode == IsolationMode::WorktreeCow
-            && ctx.cwd.is_dir();
-
+        let isolate_each = run.isolation_mode == IsolationMode::WorktreeCow;
         let mut handles = Vec::with_capacity(nodes.len());
         for node in nodes {
             let engine = Arc::clone(self);
@@ -570,141 +553,76 @@ impl RunEngine {
             let mut slot_ctx = ctx.clone();
             let shared_snap = pre_snapshot.cloned();
             handles.push(tokio::spawn(async move {
-                let mut exec_dir = slot_ctx.cwd.clone();
+                // Keep result ordering and persisted output even when only one candidate needs work.
+                if let Some(output) = resumed_output(&node_c, slot_ctx.resuming) {
+                    let output = output?;
+                    if isolate_each && node_c.status == NodeStatus::Succeeded {
+                        let home = engine.home_dir.clone();
+                        let store = engine.store.clone();
+                        if let Some(patch) = tokio::task::spawn_blocking(move || {
+                            workspace::recover_candidate_patch(&store, &home, &slot_ctx.cwd, &run_c, &node_c)
+                        })
+                        .await
+                        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??
+                        {
+                            engine.emit(PushEvent::PatchUpdated(patch));
+                        }
+                    }
+                    return Ok(output);
+                }
                 let mut slot_lease = None;
                 let mut before_manifest = None;
-
-                let mut lease_id_opt: Option<String> = None;
-                let mut lease_repo_root = slot_ctx.cwd.clone();
+                let lease_repo_root = slot_ctx.cwd.clone();
                 if isolate_each {
-                    let slot_id = format!("{}_{}", run_c.id, node_c.node_key);
                     let home = engine.home_dir.clone();
                     let root = slot_ctx.cwd.clone();
                     let store = engine.store.clone();
-                    let thread_id = run_c.thread_id.clone();
-                    let run_id = run_c.id.clone();
-                    let prepared = tokio::task::spawn_blocking(move || {
-                        let lease = prepare_isolated_slot(&home, &root, &slot_id).ok()?;
-                        let (_snap, manifest) = capture_snapshot(
-                            &store,
-                            &lease.worktree_path,
-                            &thread_id,
-                            Some(&run_id),
-                            "pre_candidate",
-                        )
-                        .ok()?;
-                        Some((lease, manifest))
+                    let run = run_c.clone();
+                    let node = node_c.clone();
+                    let resuming = slot_ctx.resuming;
+                    let slot = tokio::task::spawn_blocking(move || {
+                        workspace::candidate(&store, &home, &root, &run, &node, resuming)
                     })
                     .await
-                    .ok()
-                    .flatten();
-
-                    if let Some((lease, manifest)) = prepared {
-                        exec_dir = lease.worktree_path.clone();
-                        lease_repo_root = lease.repo_root.clone();
-                        let nid_wt = node_c.id.clone();
-                        let wt_path_str = exec_dir.display().to_string();
-                        let tid_l = run_c.thread_id.clone();
-                        let rid_l = run_c.id.clone();
-                        let repo_str = lease.repo_root.display().to_string();
-                        let base_ref_l = lease.base_ref.clone();
-                        let base_snap_l = run_c.base_snapshot_id.clone();
-                        if let Ok((updated_node, wt_rec)) = engine
-                            .store
-                            .run_write(move |s| {
-                                let updated = s.update_run_node_worktree(&nid_wt, &wt_path_str)?;
-                                let rec = s.create_worktree_lease(
-                                    &tid_l,
-                                    &rid_l,
-                                    Some(&updated.id),
-                                    &repo_str,
-                                    &wt_path_str,
-                                    base_ref_l.as_deref(),
-                                    base_snap_l.as_deref(),
-                                )?;
-                                Ok((updated, rec))
-                            })
-                            .await
-                        {
-                            lease_id_opt = Some(wt_rec.id.clone());
-                            engine.emit(PushEvent::RunNodeUpdated(updated_node));
-                            engine.emit(PushEvent::WorktreeLeaseUpdated(wt_rec));
-                        }
-                        slot_lease = Some(lease);
-                        before_manifest = Some(manifest);
-                    }
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    slot_ctx.cwd = PathBuf::from(&slot.record.worktree_path);
+                    engine.emit(PushEvent::RunNodeUpdated(slot.node));
+                    engine.emit(PushEvent::WorktreeLeaseUpdated(slot.record.clone()));
+                    slot_lease = Some(slot.record);
+                    before_manifest = Some(slot.before);
                 }
-
-                slot_ctx.cwd = exec_dir.clone();
+                let exec_dir = slot_ctx.cwd.clone();
                 let eff_snap = before_manifest.as_ref().or(shared_snap.as_ref());
                 let output = engine
                     .execute_agent_node(&run_c, &node_c, &slot_ctx, eff_snap, &node_c.label)
                     .await?;
 
-                // Persist per-candidate Patch if this candidate modified files in its isolated slot.
-                let mut saved_patch_id: Option<String> = None;
-                let mut saved_diff_text = String::new();
-                if let Some(before) = before_manifest {
-                    let store_diff = engine.store.clone();
-                    let dir_diff = exec_dir.clone();
-                    let computed_opt = tokio::task::spawn_blocking(move || {
-                        diff_workspace_against_manifest(&store_diff, &dir_diff, &before).ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(computed) = computed_opt
-                        && !computed.files_changed.is_empty()
-                    {
-                        saved_diff_text = computed.diff_text.clone();
-                        let wt_str = slot_lease
-                            .as_ref()
-                            .map(|l| l.worktree_path.display().to_string());
-                        let base_ref = slot_lease.as_ref().and_then(|l| l.base_ref.clone());
-                        let summary = format!(
-                            "{} · {} file(s) changed",
-                            node_c.label,
-                            computed.files_changed.len()
-                        );
-                        let rid = run_c.id.clone();
-                        let nid = node_c.id.clone();
-                        let tid = run_c.thread_id.clone();
-                        let label = node_c.label.clone();
-                        let diff_text = computed.diff_text;
-                        let files_changed = computed.files_changed;
-                        if let Ok(patch) = engine
-                            .store
-                            .run_write(move |s| {
-                                s.create_patch(
-                                    &rid,
-                                    Some(&nid),
-                                    &tid,
-                                    &label,
-                                    &summary,
-                                    base_ref.as_deref(),
-                                    None,
-                                    wt_str.as_deref(),
-                                    &diff_text,
-                                    &files_changed,
-                                )
-                            })
-                            .await
-                        {
-                            saved_patch_id = Some(patch.id.clone());
-                            engine.emit(PushEvent::PatchUpdated(patch));
-                        }
-                    }
+                if engine.is_interrupting() {
+                    return Err(Self::draining_error());
                 }
 
-                // D8 Auto-verify candidate slot (<= 30s) + generate 1-line strategy summary,
-                // then mark lease as awaiting_decision (keeps worktree alive for G2 / D12).
-                if let Some(ref lid) = lease_id_opt {
-                    let lid_chk = lid.clone();
-                    let captured_epoch = engine
-                        .store
-                        .run_read(move |s| s.get_worktree_lease(&lid_chk).map(|l| l.lease_epoch))
-                        .await
-                        .unwrap_or(1);
+                // Persist per-candidate Patch if this candidate modified files in its isolated slot.
+                if let (Some(lease), Some(before)) = (slot_lease, before_manifest) {
+                    let store = engine.store.clone();
+                    let record = lease.clone();
+                    let node = node_c.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        workspace::save_candidate_patch(&store, &run_c, &node, &record, &before)
+                    })
+                    .await
+                    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+                    let (saved_patch_id, saved_diff_text) = match saved {
+                        Some((patch, text)) => {
+                            let id = patch.id.clone();
+                            engine.emit(PushEvent::PatchUpdated(patch));
+                            (Some(id), text)
+                        }
+                        None => (None, String::new()),
+                    };
+
+                    // Verify with the epoch captured before execution, never a later owner's epoch.
+                    let lid = &lease.id;
+                    let captured_epoch = lease.lease_epoch;
                     engine
                         .finalize_candidate_verification(
                             lid,
@@ -719,6 +637,9 @@ impl RunEngine {
                             &saved_diff_text,
                         )
                         .await;
+                    if engine.is_interrupting() {
+                        return Err(Self::draining_error());
+                    }
                     let lid_u = lid.clone();
                     if let Ok(legato_db::CasOutcome::Applied(updated_lease)) = engine
                         .store
@@ -741,9 +662,9 @@ impl RunEngine {
         }
 
         let mut sections = Vec::new();
-        for handle in handles {
-            let text = handle
-                .await
+        // A failed candidate must not detach its siblings while they can still write.
+        for result in futures_util::future::join_all(handles).await {
+            let text = result
                 .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
             sections.push(text);
         }

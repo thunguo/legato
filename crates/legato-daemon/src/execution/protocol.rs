@@ -669,6 +669,50 @@ pub async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+impl BridgeAttentionContext {
+    /// Commit before sending a prompt or forwarding output. A crash may prevent the
+    /// adapter from ever returning an AdapterRunOutput to the engine.
+    pub async fn checkpoint_native_session(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+    ) -> Result<(), RpcError> {
+        if session_id.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::AgentExecutionFailed,
+                "adapter returned an empty native session ID",
+            ));
+        }
+        self.set_native_session(cwd, Some(session_id)).await
+    }
+
+    async fn set_native_session(
+        &self,
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let Some(epoch) = self.native_session_epoch else {
+            return Ok(());
+        };
+        let slot = self.slot_key.clone().ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                "native session missing execution slot",
+            )
+        })?;
+        let node_id = self.node_id.clone();
+        let cwd = cwd.display().to_string();
+        let sid = session_id.map(str::to_owned);
+        self.attention
+            .store()
+            .run_write(move |store| {
+                store.set_run_node_native_session(&node_id, epoch, &slot, &cwd, sid.as_deref())
+            })
+            .await?;
+        Ok(())
+    }
+}
+
 /// Dispatch an interactive run through the exact bidirectional protocol bridge for `req.agent_id`.
 pub async fn run_bidirectional(
     binary_path: &Path,

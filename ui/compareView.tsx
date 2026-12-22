@@ -119,7 +119,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
       });
       c.flowRevision.update((n) => n + 1);
     } catch (e) {
-      c.error.set((e as Error).message);
+      c.handleMergeError(e, { patchId: patch?.id, adoptCandidate: true });
     } finally {
       busy.set(false);
     }
@@ -214,8 +214,9 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             const vStatus = (): VerificationStatus =>
               lease()?.verify_status ?? patch()?.verification_status ?? "pending";
             const isPicked = () => activeNodeId() === node().id;
+            const interrupted = () => node().status === "interrupted";
             const statusColor = () =>
-              vStatus() === "passed"
+              interrupted() ? t().warning : vStatus() === "passed"
                 ? t().success
                 : vStatus() === "failed"
                   ? t().danger
@@ -257,7 +258,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
                   </Text>
                   <View style={{ ...row, gap: 5, alignItems: "center" }}>
                     <If
-                      when={vStatus() === "running"}
+                      when={!interrupted() && vStatus() === "running"}
                       else={
                         <View
                           style={{
@@ -272,7 +273,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
                       <Spinner size="sm" />
                     </If>
                     <Text style={text(11.5, 500, statusColor())}>
-                      {verifyStatusText(vStatus())}
+                      {interrupted() ? tr("已中断", "Interrupted") : verifyStatusText(vStatus())}
                     </Text>
                   </View>
                   <If when={stats().files > 0}>
@@ -615,7 +616,7 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
       statusMsg.set(tr("Hunk 混选已验证并合入主工作区", "Hunk mix verified and applied"));
       c.flowRevision.update((n) => n + 1);
     } catch (e) {
-      c.error.set((e as Error).message);
+      c.handleMergeError(e, {});
     } finally {
       busy.set(false);
     }
@@ -647,7 +648,7 @@ export function CompareDetailPanel(p: { c: Client; runId: string }) {
       );
       c.flowRevision.update((n) => n + 1);
     } catch (e) {
-      c.error.set((e as Error).message);
+      c.handleMergeError(e, {});
     } finally {
       busy.set(false);
     }

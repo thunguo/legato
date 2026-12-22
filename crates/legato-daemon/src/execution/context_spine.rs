@@ -166,6 +166,20 @@ pub fn prepare_agent_context(
     store: &Store,
     input: ContextSpineInput<'_>,
 ) -> Result<PreparedContext, RpcError> {
+    prepare_agent_attempt_context(store, input, NativeSessionSource::Scoped)
+}
+
+pub(crate) enum NativeSessionSource<'a> {
+    Scoped,
+    InterruptedNode(&'a str),
+    Fresh,
+}
+
+pub(crate) fn prepare_agent_attempt_context(
+    store: &Store,
+    input: ContextSpineInput<'_>,
+    source: NativeSessionSource<'_>,
+) -> Result<PreparedContext, RpcError> {
     let ContextSpineInput {
         run_id,
         thread_id,
@@ -182,14 +196,23 @@ pub fn prepare_agent_context(
     let from_agent_id = store
         .last_assistant_agent(thread_id)
         .map_err(RpcError::from)?;
-    let binding_row = store
-        .get_scoped_native_binding(
+    // A main binding may now refer to a different turn. Recovery and failover
+    // must not read its session, clone its files, or assume its memory revisions.
+    let binding_row = match source {
+        NativeSessionSource::Scoped => store.get_scoped_native_binding(
             thread_id,
             binding_scope_kind,
             binding_scope_id,
             target_agent_id,
-        )
-        .map_err(RpcError::from)?;
+        )?,
+        NativeSessionSource::InterruptedNode(_) | NativeSessionSource::Fresh => None,
+    };
+    let checkpoint_session = match (source, target_slot_key) {
+        (NativeSessionSource::InterruptedNode(node_id), Some(slot)) => {
+            store.run_node_native_session_for_slot(node_id, slot, &cwd.display().to_string())?
+        }
+        _ => None,
+    };
     let (stored_session_id, stored_slot_key, stored_memory_rev, stored_cwd, stored_ledger_rev) =
         match binding_row {
             Some((sid, meta_json, ledger_rev)) => {
@@ -423,7 +446,11 @@ pub fn prepare_agent_context(
         .as_deref()
         .is_some_and(|prev| prev != target_agent_id);
     let is_handoff = is_cross_agent || source_switched;
-    let mode = if is_handoff {
+    // Interrupted turns have no completed injection receipt. Supply the full
+    // packet even when restoring their exact native session.
+    let mode = if checkpoint_session.is_some() {
+        HandoffMode::HotResume
+    } else if is_handoff {
         HandoffMode::CrossAgentPacket
     } else {
         HandoffMode::Fresh
@@ -630,7 +657,9 @@ pub fn prepare_agent_context(
     let _ = store.record_memory_usage(&active_memory_ids);
 
     let total_count = active_memory_ids.len();
-    let summary_preview = if source_switched {
+    let summary_preview = if checkpoint_session.is_some() {
+        format!("Resuming interrupted native {target_agent_id} session")
+    } else if source_switched {
         format!(
             "Switched compute source for {target_agent_id} -> fresh session ({total_count} memory items, {diff_files_count} diff files)"
         )
@@ -659,7 +688,7 @@ pub fn prepare_agent_context(
     };
 
     Ok(PreparedContext {
-        resume_session_id: None,
+        resume_session_id: checkpoint_session,
         system_context: Some(packet),
         receipt,
         injected_memory_rev: current_memory_rev,

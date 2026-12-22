@@ -333,6 +333,8 @@ const fn default_mcp_timeout_ms() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct McpAuditLogEntry {
     pub id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub server_id: String,
     pub server_name: String,
     pub tool_name: String,

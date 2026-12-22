@@ -56,6 +56,8 @@ function nodeStatusLabel(status: RunNode["status"]): string {
       return tr("待审批", "Awaiting Approval");
     case "skipped":
       return tr("已跳过", "Skipped");
+    case "interrupted":
+      return tr("已中断", "Interrupted");
     case "cancelled":
       return tr("已取消", "Cancelled");
     default:
@@ -587,7 +589,7 @@ export function WorkflowCompactProgress(p: { c: Client; runId: string }) {
                           name={
                             node().status === "succeeded"
                               ? "check"
-                              : node().status === "failed"
+                              : node().status === "failed" || node().status === "interrupted"
                                 ? "circle_alert"
                                 : node().status === "waiting_approval"
                                   ? "inbox"
@@ -597,7 +599,7 @@ export function WorkflowCompactProgress(p: { c: Client; runId: string }) {
                           color={
                             node().status === "succeeded"
                               ? t().success
-                              : node().status === "failed"
+                              : node().status === "failed" || node().status === "interrupted"
                                 ? t().warning
                                 : t().muted
                           }
@@ -607,7 +609,7 @@ export function WorkflowCompactProgress(p: { c: Client; runId: string }) {
                       <Spinner size="sm" />
                     </If>
                     <Text style={text(12, focusedStep() ? 600 : 480, focusedStep() ? t().primary : t().copy)}>
-                      {node().label}
+                      {node().label}{node().status === "interrupted" ? ` · ${nodeStatusLabel(node().status)}` : ""}
                     </Text>
                   </ActionButton>
                 </View>

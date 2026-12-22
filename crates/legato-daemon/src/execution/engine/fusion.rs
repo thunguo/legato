@@ -20,8 +20,8 @@ use tokio::sync::{mpsc, watch};
 use super::RunEngine;
 use crate::execution::diff_hunks::parse_unified_diff;
 use crate::execution::isolation::{
-    SnapshotManifest, apply_patch_elastic, capture_snapshot, cleanup_worktree_path,
-    diff_workspace_against_manifest, prepare_isolated_slot, prepare_worktree_from_snapshot,
+    apply_patch_elastic, capture_snapshot, cleanup_worktree_path,
+    diff_workspace_against_manifest, prepare_isolated_slot,
     shared_worktree_env_for_slot,
 };
 use crate::execution::ledger::commit_compare_outcome_to_ledger;
@@ -30,6 +30,105 @@ use crate::execution::types::AdapterRunRequest;
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 30;
 const MAX_VERIFY_LOG_CHARS: usize = 8_000;
 const MAX_FUSION_SELF_FIX_ROUNDS: usize = 2;
+
+struct FusionJob {
+    params: RunFuseParams,
+    chef: AgentSelection,
+    source_run: Run,
+    nodes: Vec<RunNode>,
+    patches: Vec<Patch>,
+    leases: Vec<WorktreeLeaseRecord>,
+    parked_room: Option<legato_protocol::DiscussionRoom>,
+    thread: legato_protocol::Thread,
+    ws_root: PathBuf,
+}
+
+fn claim_compare_worker(
+    store: &legato_db::Store,
+    run: &Run,
+) -> legato_db::DbResult<legato_protocol::Thread> {
+    if let Some(owner) = store
+        .claim_thread_active_run(&run.thread_id, &run.id)?
+        .into_applied()
+    {
+        return Ok(owner);
+    }
+    let detail = "thread already has an active run";
+    store.transition_run_status_cas(
+        &run.id,
+        &[RunStatus::Queued],
+        RunStatus::Cancelled,
+        None,
+        Some("CONFLICT"),
+        Some(detail),
+    )?;
+    store.cancel_non_terminal_nodes_for_run(&run.id)?;
+    Err(legato_db::DbError::Conflict(detail.into()))
+}
+
+pub(super) fn reserve_fusion(
+    store: &legato_db::Store,
+    thread_id: &str,
+    chef_agent_id: &str,
+    chef_model: Option<&str>,
+    prompt_title: &str,
+) -> legato_db::DbResult<(Run, RunNode, legato_protocol::Thread)> {
+    let run = store.create_run(
+        thread_id,
+        RunShape::Single,
+        IsolationMode::WorktreeCow,
+        prompt_title,
+        Some(chef_agent_id),
+        None,
+    )?;
+    let node = store.create_run_node(
+        &run.id,
+        "fusion_chef",
+        NodeKind::Agent,
+        &format!("Fusion Chef ({chef_agent_id})"),
+        Some(chef_agent_id),
+        chef_model,
+        &[],
+        Some(prompt_title),
+    )?;
+    let owner = claim_compare_worker(store, &run)?;
+    Ok((run, node, owner))
+}
+
+fn compare_context(
+    workspace: &legato_protocol::Workspace,
+    selections: &[AgentSelection],
+    cancel_rx: watch::Receiver<bool>,
+    auto_verify: bool,
+    verify_command: Option<String>,
+) -> super::RunExecutionContext {
+    super::RunExecutionContext {
+        resuming: false,
+        cwd: PathBuf::from(&workspace.root_path),
+        workspace_label: workspace.name.clone(),
+        workspace_id: workspace.id.clone(),
+        references: Vec::new(),
+        excluded_memory_ids: Vec::new(),
+        reasoning_map: selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.reasoning_effort.clone()))
+            .collect(),
+        binding_map: selections
+            .iter()
+            .map(|s| (s.agent_id.clone(), s.binding_override.clone()))
+            .collect(),
+        native_permission_map: HashMap::new(),
+        smart_risk_assist_map: HashMap::new(),
+        default_native_permission: None,
+        default_smart_risk_assist: None,
+        explicit_legacy_permission: false,
+        auto_verify,
+        verify_command,
+        dag_def: None,
+        cancel_rx,
+        seed_diff_bytes: None,
+    }
+}
 
 /// Detect the fastest project-appropriate verification command (D8).
 /// Priority: explicit override > `.legato/worktree.json` `verify_command` > Cargo / Node / Python / Go / Make.
@@ -97,42 +196,90 @@ pub async fn run_verify_in_dir(
     command: &str,
     timeout_secs: u64,
 ) -> (VerificationStatus, String) {
-    let clamped_secs = timeout_secs.clamp(5, DEFAULT_VERIFY_TIMEOUT_SECS);
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(cwd)
-        .kill_on_drop(true);
-    let slot_key = cwd
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("verify");
-    for (k, v) in shared_worktree_env_for_slot(repo_root, slot_key) {
-        cmd.env(k, v);
+    let cwd = cwd.to_owned();
+    let repo_root = repo_root.to_owned();
+    let command = command.to_owned();
+    tokio::task::spawn_blocking(move || {
+        verify_in_dir_blocking(&cwd, &repo_root, &command, timeout_secs)
+    })
+    .await
+    .unwrap_or_else(|e| (VerificationStatus::Failed, e.to_string()))
+}
+
+/// Share command detection, log bounds and the process-group deadline with staged merges.
+pub(crate) fn verify_in_dir_blocking(
+    cwd: &Path,
+    repo_root: &Path,
+    command: &str,
+    timeout_secs: u64,
+) -> (VerificationStatus, String) {
+    use process_wrap::std::{CommandWrap, KillOnDrop};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    fn tail(mut file: std::fs::File) -> std::io::Result<String> {
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(32_000)))?;
+        let mut bytes = Vec::new();
+        file.take(32_000).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    match tokio::time::timeout(Duration::from_secs(clamped_secs), cmd.output()).await {
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = format_verify_log(command, &stdout, &stderr, out.status.code());
-            if out.status.success() {
-                (VerificationStatus::Passed, combined)
-            } else {
-                (VerificationStatus::Failed, combined)
-            }
+    let seconds = timeout_secs.clamp(1, DEFAULT_VERIFY_TIMEOUT_SECS);
+    let execute = || -> std::io::Result<(VerificationStatus, String)> {
+        // Files avoid unbounded pipe buffers and a hung join on inherited descendant FDs.
+        let stdout = tempfile::tempfile()?;
+        let stderr = tempfile::tempfile()?;
+        let mut cmd = Command::new("sh");
+        let slot = cwd.file_name().and_then(|s| s.to_str()).unwrap_or("verify");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(cwd)
+            .envs(shared_worktree_env_for_slot(repo_root, slot))
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?);
+        if cwd != repo_root {
+            cmd.env("CARGO_TARGET_DIR", cwd.join("target"));
         }
-        Ok(Err(err)) => (
-            VerificationStatus::Failed,
-            format!("$ {command}\nFailed to spawn verification command: {err}"),
-        ),
-        Err(_) => (
-            VerificationStatus::Failed,
-            format!(
-                "$ {command}\nVerification timed out after {clamped_secs}s (D8 hard timeout protection)."
-            ),
-        ),
-    }
+        let mut wrap = CommandWrap::from(cmd);
+        #[cfg(unix)]
+        wrap.wrap(process_wrap::std::ProcessGroup::leader());
+        #[cfg(windows)]
+        wrap.wrap(process_wrap::std::JobObject);
+        wrap.wrap(KillOnDrop);
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut child = wrap.spawn()?;
+        let exit = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(15)));
+        };
+        let mut log = format_verify_log(
+            command,
+            &tail(stdout)?,
+            &tail(stderr)?,
+            exit.and_then(|s| s.code()),
+        );
+        if exit.is_none() {
+            log.push_str(&format!("\nVerification timed out after {seconds}s"));
+        }
+        let status = if exit.is_some_and(|s| s.success()) {
+            VerificationStatus::Passed
+        } else {
+            VerificationStatus::Failed
+        };
+        Ok((status, log))
+    };
+    execute().unwrap_or_else(|err| (VerificationStatus::Failed, format!("$ {command}\n{err}")))
 }
 
 fn format_verify_log(command: &str, stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
@@ -208,6 +355,9 @@ impl RunEngine {
         output_md: &str,
         diff_text: &str,
     ) {
+        if self.is_interrupting() {
+            return;
+        }
         // 1. Compute 1-line strategy summary (SmallModel with crisp deterministic fallback).
         let strategy = self
             .summarize_candidate_strategy(node_label, output_md, diff_text)
@@ -232,7 +382,7 @@ impl RunEngine {
         }
 
         // 2. Run lightweight auto-verification (<= 30s timeout) if enabled.
-        if !auto_verify {
+        if !auto_verify || self.is_interrupting() {
             return;
         }
         let Some(cmd) = detect_fastest_verify_command(worktree_dir, override_cmd) else {
@@ -278,6 +428,9 @@ impl RunEngine {
         let (status, log) =
             run_verify_in_dir(worktree_dir, repo_root, &cmd, DEFAULT_VERIFY_TIMEOUT_SECS).await;
 
+        if self.is_interrupting() {
+            return;
+        }
         let lid_f = lease_id.to_owned();
         let cmd_f = cmd.clone();
         let log_f = log.clone();
@@ -491,6 +644,7 @@ impl RunEngine {
         self: &Arc<Self>,
         params: RunEscalateCompareParams,
     ) -> Result<RunStartResult, RpcError> {
+        let _admission = self.admission().await?;
         if params.challenger_agents.is_empty() {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
@@ -511,6 +665,9 @@ impl RunEngine {
             .await
             .map_err(RpcError::from)?;
 
+        if thread.active_run_id.is_some() {
+            return Err(RpcError::new(ErrorCode::Conflict, "thread already has an active run"));
+        }
         let primary_src_node = source_nodes.first().cloned().ok_or_else(|| {
             RpcError::new(ErrorCode::NotFound, "source run has no execution node")
         })?;
@@ -536,6 +693,15 @@ impl RunEngine {
             .clone()
             .or_else(|| source_run.primary_agent_id.clone());
         let challengers = params.challenger_agents.clone();
+        let context = legato_protocol::RunStartParams {
+            thread_id: tid.clone(),
+            shape: RunShape::Compare,
+            isolation_mode: IsolationMode::WorktreeCow,
+            agents: challengers.clone(),
+            auto_verify: Some(auto_verify),
+            verify_command: verify_command.clone(),
+            ..Default::default()
+        };
         let src_output = primary_src_node.output_md.clone();
         let src_model = primary_src_node.model.clone();
         let src_label = format!(
@@ -545,7 +711,7 @@ impl RunEngine {
         let ws_root_str = workspace.root_path.clone();
 
         let primary_src_diff_for_write = primary_src_diff.clone();
-        let (compare_run, all_nodes, cand_a_node, cand_a_patch_opt) = self
+        let (compare_run, all_nodes, cand_a_node, cand_a_patch_opt, owner) = self
             .store
             .run_write(move |s| {
                 let mut run = s.create_run(
@@ -556,8 +722,9 @@ impl RunEngine {
                     primary_agent.as_deref(),
                     None,
                 )?;
+                s.save_run_context(&run.id, &context)?;
                 if let Some(ref snap) = base_snap {
-                    let _ = s.update_run_base_snapshot(&run.id, snap);
+                    s.update_run_base_snapshot(&run.id, snap)?;
                     run.base_snapshot_id = Some(snap.clone());
                 }
 
@@ -642,12 +809,19 @@ impl RunEngine {
                     nodes.push(n);
                 }
 
-                s.set_thread_active_run(&tid, Some(&run.id))?;
-                Ok((run, nodes, cand_a, cloned_patch))
+                let owner = claim_compare_worker(s, &run)?;
+                Ok((run, nodes, cand_a, cloned_patch, owner))
             })
             .await
             .map_err(RpcError::from)?;
 
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .await
+            .insert(compare_run.id.clone(), cancel_tx);
+
+        self.emit(PushEvent::ThreadUpdated(owner));
         self.emit(PushEvent::RunUpdated(compare_run.clone()));
         for n in &all_nodes {
             self.emit(PushEvent::RunNodeUpdated(n.clone()));
@@ -656,26 +830,12 @@ impl RunEngine {
             self.emit(PushEvent::PatchUpdated(p.clone()));
         }
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_cancels
-            .lock()
-            .await
-            .insert(compare_run.id.clone(), cancel_tx);
-
-        let mut reasoning_map = HashMap::new();
-        let mut binding_map = HashMap::new();
-        for sel in &params.challenger_agents {
-            reasoning_map.insert(sel.agent_id.clone(), sel.reasoning_effort.clone());
-            binding_map.insert(sel.agent_id.clone(), sel.binding_override.clone());
-        }
-
+        let admission_ctx = compare_context(
+            &workspace, &params.challenger_agents, cancel_rx, auto_verify, verify_command,
+        );
         let engine = Arc::clone(self);
         let run_bg = compare_run.clone();
         let challenger_nodes: Vec<RunNode> = all_nodes.iter().skip(1).cloned().collect();
-        let ws_root = PathBuf::from(&workspace.root_path);
-        let ws_label = workspace.name.clone();
-        let ws_id = workspace.id.clone();
-        let base_snapshot_id = source_run.base_snapshot_id.clone();
         let cand_a_id = cand_a_node.id.clone();
         let cand_a_label = cand_a_node.label.clone();
         let cand_a_out = cand_a_node.output_md.clone();
@@ -683,16 +843,12 @@ impl RunEngine {
 
         let total_cands = all_nodes.len();
         tokio::spawn(async move {
-            let rid_r = run_bg.id.clone();
-            if let Ok(running) = engine
-                .store
-                .run_write(move |s| {
-                    s.update_run_status(&rid_r, RunStatus::Running, None, None, None)
-                })
+            let Some(_permits) = engine
+                .start_queued_worker(&run_bg, &challenger_nodes, &admission_ctx)
                 .await
-            {
-                engine.emit(PushEvent::RunUpdated(running));
-            }
+            else {
+                return;
+            };
 
             // Summarize Candidate A's strategy so Matrix row A is equally informative.
             let rid_la = run_bg.id.clone();
@@ -717,213 +873,17 @@ impl RunEngine {
                 }
             }
 
-            let mut handles = Vec::with_capacity(challenger_nodes.len());
-            for node in challenger_nodes {
-                let eng = Arc::clone(&engine);
-                let run_c = run_bg.clone();
-                let ws_c = ws_root.clone();
-                let base_snap_c = base_snapshot_id.clone();
-                let vcmd_c = verify_command.clone();
-                let ctx = super::RunExecutionContext {
-                    cwd: ws_root.clone(),
-                    workspace_label: ws_label.clone(),
-                    workspace_id: ws_id.clone(),
-                    references: Vec::new(),
-                    excluded_memory_ids: Vec::new(),
-                    reasoning_map: reasoning_map.clone(),
-                    binding_map: binding_map.clone(),
-                    native_permission_map: HashMap::new(),
-                    smart_risk_assist_map: HashMap::new(),
-                    default_native_permission: None,
-                    default_smart_risk_assist: None,
-                    explicit_legacy_permission: false,
-                    auto_verify,
-                    verify_command: verify_command.clone(),
-                    dag_def: None,
-                    cancel_rx: cancel_rx.clone(),
-                    seed_diff_bytes: None,
-                };
-                handles.push(tokio::spawn(async move {
-                    let slot_id = format!("{}_{}", run_c.id, node.node_key);
-                    let home = eng.home_dir.clone();
-                    let store_c = eng.store.clone();
-                    let root_c = ws_c.clone();
-                    let tid_c = run_c.thread_id.clone();
-                    let rid_c = run_c.id.clone();
-                    let prepared = tokio::task::spawn_blocking(move || {
-                        // G1 CRITICAL: restore byte-for-byte to pre-Single base snapshot so Candidate B
-                        // NEVER sees Candidate A's edits!
-                        let lease = if let Some(ref snap_id) = base_snap_c {
-                            prepare_worktree_from_snapshot(&home, &root_c, &store_c, snap_id, &slot_id)
-                                .or_else(|_| prepare_isolated_slot(&home, &root_c, &slot_id))
-                                .ok()?
-                        } else {
-                            prepare_isolated_slot(&home, &root_c, &slot_id).ok()?
-                        };
-                        let (_snap, manifest) = capture_snapshot(
-                            &store_c,
-                            &lease.worktree_path,
-                            &tid_c,
-                            Some(&rid_c),
-                            "pre_challenger",
-                        )
-                        .ok()?;
-                        Some((lease, manifest))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+            // Share candidate allocation, snapshot publication and epoch fencing with resume.
+            let failed_err = engine
+                .execute_parallel_nodes(&run_bg, &challenger_nodes, &admission_ctx, None)
+                .await
+                .err()
+                .map(|err| err.detail);
 
-                    let mut slot_ctx = ctx;
-                    let mut lease_id_opt = None;
-                    let mut before_manifest: Option<SnapshotManifest> = None;
-                    let mut lease_base_ref = None;
-
-                    if let Some((lease, manifest)) = prepared {
-                        slot_ctx.cwd = lease.worktree_path.clone();
-                        lease_base_ref = lease.base_ref.clone();
-                        let nid_wt = node.id.clone();
-                        let wt_str = lease.worktree_path.display().to_string();
-                        let tid_l = run_c.thread_id.clone();
-                        let rid_l = run_c.id.clone();
-                        let repo_str = lease.repo_root.display().to_string();
-                        let bref_l = lease.base_ref.clone();
-                        let bsnap_l = run_c.base_snapshot_id.clone();
-                        if let Ok((unode, rec)) = eng
-                            .store
-                            .run_write(move |s| {
-                                let u = s.update_run_node_worktree(&nid_wt, &wt_str)?;
-                                let r = s.create_worktree_lease(
-                                    &tid_l,
-                                    &rid_l,
-                                    Some(&u.id),
-                                    &repo_str,
-                                    &wt_str,
-                                    bref_l.as_deref(),
-                                    bsnap_l.as_deref(),
-                                )?;
-                                Ok((u, r))
-                            })
-                            .await
-                        {
-                            lease_id_opt = Some(rec.id.clone());
-                            eng.emit(PushEvent::RunNodeUpdated(unode));
-                            eng.emit(PushEvent::WorktreeLeaseUpdated(rec));
-                        }
-                        before_manifest = Some(manifest);
-                    }
-
-                    let out = eng
-                        .execute_agent_node(
-                            &run_c,
-                            &node,
-                            &slot_ctx,
-                            before_manifest.as_ref(),
-                            &node.label,
-                        )
-                        .await?;
-
-                    let mut diff_text_saved = String::new();
-                    let mut patch_id_saved = None;
-                    if let Some(before) = before_manifest {
-                        let s_diff = eng.store.clone();
-                        let dir_diff = slot_ctx.cwd.clone();
-                        if let Some(computed) = tokio::task::spawn_blocking(move || {
-                            diff_workspace_against_manifest(&s_diff, &dir_diff, &before).ok()
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                            && !computed.files_changed.is_empty()
-                        {
-                            diff_text_saved = computed.diff_text.clone();
-                            let rid = run_c.id.clone();
-                            let nid = node.id.clone();
-                            let tid = run_c.thread_id.clone();
-                            let label = node.label.clone();
-                            let summary = format!(
-                                "{} · {} file(s) changed",
-                                node.label,
-                                computed.files_changed.len()
-                            );
-                            let wt_s = slot_ctx.cwd.display().to_string();
-                            let bref = lease_base_ref.clone();
-                            let dtxt = computed.diff_text;
-                            let fchg = computed.files_changed;
-                            if let Ok(patch) = eng
-                                .store
-                                .run_write(move |s| {
-                                    s.create_patch(
-                                        &rid,
-                                        Some(&nid),
-                                        &tid,
-                                        &label,
-                                        &summary,
-                                        bref.as_deref(),
-                                        None,
-                                        Some(&wt_s),
-                                        &dtxt,
-                                        &fchg,
-                                    )
-                                })
-                                .await
-                            {
-                                patch_id_saved = Some(patch.id.clone());
-                                eng.emit(PushEvent::PatchUpdated(patch));
-                            }
-                        }
-                    }
-
-                    if let Some(ref lid) = lease_id_opt {
-                        let lid_chk = lid.clone();
-                        let captured_epoch = eng
-                            .store
-                            .run_read(move |s| s.get_worktree_lease(&lid_chk).map(|l| l.lease_epoch))
-                            .await
-                            .unwrap_or(1);
-                        eng.finalize_candidate_verification(
-                            lid,
-                            captured_epoch,
-                            patch_id_saved.as_deref(),
-                            &slot_ctx.cwd,
-                            &ws_c,
-                            auto_verify,
-                            vcmd_c.as_deref(),
-                            &node.label,
-                            &out,
-                            &diff_text_saved,
-                        )
-                        .await;
-                        let lid_u = lid.clone();
-                        if let Ok(legato_db::CasOutcome::Applied(rec)) = eng
-                            .store
-                            .run_write(move |s| {
-                                s.transition_worktree_lease_cas(
-                                    &lid_u,
-                                    Some(captured_epoch),
-                                    &[WorktreeLeaseStatus::Running],
-                                    WorktreeLeaseStatus::AwaitingDecision,
-                                )
-                            })
-                            .await
-                        {
-                            eng.emit(PushEvent::WorktreeLeaseUpdated(rec));
-                        }
-                    }
-
-                    Ok::<_, RpcError>(out)
-                }));
+            if engine.is_interrupting() {
+                engine.unregister_worker(&run_bg.id).await;
+                return;
             }
-
-            let mut failed_err: Option<String> = None;
-            for h in handles {
-                match h.await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => failed_err = Some(e.detail),
-                    Err(e) => failed_err = Some(e.to_string()),
-                }
-            }
-
             let rid_f = run_bg.id.clone();
             let tid_f = run_bg.thread_id.clone();
             if let Some(err_detail) = failed_err {
@@ -991,7 +951,7 @@ impl RunEngine {
             {
                 engine.emit(PushEvent::ThreadUpdated(t));
             }
-            engine.active_cancels.lock().await.remove(&run_bg.id);
+            engine.unregister_worker(&run_bg.id).await;
         });
 
         Ok(RunStartResult {
@@ -1011,6 +971,7 @@ impl RunEngine {
         self: &Arc<Self>,
         params: RunFuseParams,
     ) -> Result<RunFuseResult, RpcError> {
+        let admission = self.admission().await?;
         let src_id = params.source_run_id.clone();
         let (source_run, nodes, patches, leases, parked_room, thread, workspace) = self
             .store
@@ -1044,6 +1005,159 @@ impl RunEngine {
             })?
         };
 
+        // Reserve and register before creating the worktree. A queued fusion consumes
+        // no disk resources and remains cancellable if its caller disconnects.
+        if thread.active_run_id.is_some() {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "thread already has an active run",
+            ));
+        }
+        let chef_agent_id = chef.agent_id.clone();
+        let chef_model = chef.model.clone();
+        let tid_w = thread.id.clone();
+        let prompt_title = format!(
+            "Semantic Fusion ({})",
+            source_run.prompt.chars().take(60).collect::<String>()
+        );
+        let (run, node, owner) = self
+            .store
+            .run_write(move |s| {
+                reserve_fusion(
+                    s,
+                    &tid_w,
+                    &chef_agent_id,
+                    chef_model.as_deref(),
+                    &prompt_title,
+                )
+            })
+            .await?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .await
+            .insert(run.id.clone(), cancel_tx);
+        let interrupt = self.inline_worker(&admission);
+        drop(admission);
+        self.emit(PushEvent::ThreadUpdated(owner));
+        self.emit(PushEvent::RunUpdated(run.clone()));
+        self.emit(PushEvent::RunNodeUpdated(node.clone()));
+        let ctx = compare_context(
+            &workspace,
+            std::slice::from_ref(&chef),
+            cancel_rx.clone(),
+            true,
+            None,
+        );
+        let job = FusionJob {
+            params,
+            chef,
+            source_run,
+            nodes,
+            patches,
+            leases,
+            parked_room,
+            thread,
+            ws_root,
+        };
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let Some(_permits) = engine
+                .start_queued_worker(&run, std::slice::from_ref(&node), &ctx)
+                .await
+            else {
+                return Err(if engine.is_draining() {
+                    Self::draining_error()
+                } else {
+                    RpcError::new(
+                        ErrorCode::Conflict,
+                        "fusion cancelled or declined before execution",
+                    )
+                });
+            };
+            let node_id = node.id.clone();
+            let node_epoch = node.attempt_epoch;
+            let result = engine
+                .run_fusion(job, &run, node, interrupt, cancel_rx)
+                .await;
+            if !engine.is_interrupting() {
+                if let Err(err) = &result {
+                    let detail = err.detail.clone();
+                    let rid = run.id.clone();
+                    if let Ok(Some((failed, failed_node))) = engine
+                        .store
+                        .run_write(move |s| {
+                            let Some(failed) = s
+                                .transition_run_status_cas(
+                                    &rid,
+                                    &[RunStatus::Running],
+                                    RunStatus::Failed,
+                                    None,
+                                    Some("FUSION_FAILED"),
+                                    Some(&detail),
+                                )?
+                                .into_applied()
+                            else {
+                                return Ok(None);
+                            };
+                            let failed_node = s
+                                .update_run_node_if_epoch(
+                                    &node_id,
+                                    node_epoch,
+                                    NodeStatus::Failed,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some("FUSION_FAILED"),
+                                )?
+                                .into_applied();
+                            Ok(Some((failed, failed_node)))
+                        })
+                        .await
+                    {
+                        if let Some(node) = failed_node {
+                            engine.emit(PushEvent::RunNodeUpdated(node));
+                        }
+                        engine.emit(PushEvent::RunUpdated(failed));
+                    }
+                }
+                let tid = run.thread_id.clone();
+                let rid = run.id.clone();
+                if let Ok(legato_db::CasOutcome::Applied(thread)) = engine
+                    .store
+                    .run_write(move |s| s.clear_thread_active_run_if(&tid, &rid))
+                    .await
+                {
+                    engine.emit(PushEvent::ThreadUpdated(thread));
+                }
+            }
+            engine.unregister_worker(&run.id).await;
+            result
+        })
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    }
+
+    async fn run_fusion(
+        self: &Arc<Self>,
+        job: FusionJob,
+        fusion_run: &Run,
+        node: RunNode,
+        mut interrupt: watch::Receiver<bool>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<RunFuseResult, RpcError> {
+        let FusionJob {
+            params,
+            chef,
+            source_run,
+            nodes,
+            patches,
+            leases,
+            parked_room,
+            thread,
+            ws_root,
+        } = job;
         // 2. Load ZERO-TRUNCATION full unified diffs for every candidate patch.
         let mut candidate_full_diffs: Vec<(String, Patch, String)> = Vec::new();
         for patch in &patches {
@@ -1063,8 +1177,36 @@ impl RunEngine {
             .collect();
         let (consensus_files, diverging_files) = analyze_candidate_consensus(&consensus_inputs);
 
+        if self.is_interrupting() {
+            return Err(Self::draining_error());
+        }
+        if *cancel.borrow() {
+            return Err(RpcError::new(ErrorCode::Conflict, "fusion cancelled"));
+        }
+        let node = self
+            .store
+            .run_write(move |s| {
+                s.update_run_node_if_epoch(
+                    &node.id,
+                    node.attempt_epoch,
+                    NodeStatus::Running,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+                .into_applied()
+                .ok_or_else(|| legato_db::DbError::Conflict("stale fusion node".into()))
+            })
+            .await?;
+        self.emit(PushEvent::RunNodeUpdated(node.clone()));
         // 3. Prepare independent Fusion Worktree.
-        let fusion_slot_id = format!("fusion_{}_{}", source_run.id, chrono::Utc::now().timestamp_millis());
+        let fusion_slot_id = format!(
+            "fusion_{}_{}",
+            source_run.id,
+            chrono::Utc::now().timestamp_millis()
+        );
         let home_c = self.home_dir.clone();
         let ws_c = ws_root.clone();
         let store_c = self.store.clone();
@@ -1086,39 +1228,18 @@ impl RunEngine {
 
         let fusion_dir = fusion_lease.worktree_path.clone();
 
-        // Create Fusion run + node + lease record.
-        let chef_agent_id = chef.agent_id.clone();
-        let chef_model = chef.model.clone();
         let tid_w = thread.id.clone();
-        let prompt_title = format!("Semantic Fusion ({})", source_run.prompt.chars().take(60).collect::<String>());
+        let rid = fusion_run.id.clone();
         let ws_root_str = ws_root.display().to_string();
         let fusion_dir_str = fusion_dir.display().to_string();
         let base_ref_opt = fusion_lease.base_ref.clone();
-        let (fusion_run, fusion_node, fusion_lease_rec) = self
+        let (fusion_node, fusion_lease_rec) = self
             .store
             .run_write(move |s| {
-                let r = s.create_run(
-                    &tid_w,
-                    RunShape::Single,
-                    IsolationMode::WorktreeCow,
-                    &prompt_title,
-                    Some(&chef_agent_id),
-                    None,
-                )?;
-                let n = s.create_run_node(
-                    &r.id,
-                    "fusion_chef",
-                    NodeKind::Agent,
-                    &format!("Fusion Chef ({chef_agent_id})"),
-                    Some(&chef_agent_id),
-                    chef_model.as_deref(),
-                    &[],
-                    Some(&prompt_title),
-                )?;
-                let n = s.update_run_node_worktree(&n.id, &fusion_dir_str)?;
+                let n = s.update_run_node_worktree(&node.id, &fusion_dir_str)?;
                 let l = s.create_worktree_lease(
                     &tid_w,
-                    &r.id,
+                    &rid,
                     Some(&n.id),
                     &ws_root_str,
                     &fusion_dir_str,
@@ -1126,12 +1247,9 @@ impl RunEngine {
                     None,
                 )?;
                 let l = s.update_worktree_lease_status(&l.id, WorktreeLeaseStatus::Fusing)?;
-                Ok((r, n, l))
+                Ok((n, l))
             })
-            .await
-            .map_err(RpcError::from)?;
-
-        self.emit(PushEvent::RunUpdated(fusion_run.clone()));
+            .await?;
         self.emit(PushEvent::RunNodeUpdated(fusion_node.clone()));
         self.emit(PushEvent::WorktreeLeaseUpdated(fusion_lease_rec.clone()));
 
@@ -1211,8 +1329,14 @@ impl RunEngine {
                 disable_claude_auto_memory: false,
             };
 
-            let out = adapter.run_streaming(req, tx).await?;
+            let result = tokio::select! {
+                biased;
+                _ = interrupt.wait_for(|v| *v) => Err(Self::draining_error()),
+                _ = cancel.wait_for(|v| *v) => Err(RpcError::new(ErrorCode::Conflict, "fusion cancelled")),
+                result = adapter.run_streaming(req, tx) => result,
+            };
             let _ = collector.await;
+            let out = result?;
             total_output.push_str(&out.full_text);
             if let Some(sid) = out.native_session_id {
                 chef_session_id = Some(sid.clone());
@@ -1299,6 +1423,12 @@ impl RunEngine {
             );
         }
 
+        if self.is_interrupting() {
+            return Err(Self::draining_error());
+        }
+        if *cancel.borrow() {
+            return Err(RpcError::new(ErrorCode::Conflict, "fusion cancelled"));
+        }
         // 6. Capture Verified Fused Patch from the Fusion Worktree!
         let store_diff = self.store.clone();
         let dir_diff = fusion_dir.clone();
@@ -1358,26 +1488,37 @@ impl RunEngine {
         let (final_run, final_node) = self
             .store
             .run_write(move |s| {
-                let n = s.update_run_node(
-                    &f_node_id,
-                    NodeStatus::Succeeded,
-                    Some(&f_out),
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
-                let r = s.update_run_status(
-                    &f_run_id,
-                    RunStatus::Succeeded,
-                    Some(&format!("Fusion complete ({vstatus_p:?})")),
-                    None,
-                    None,
-                )?;
+                let n = s
+                    .update_run_node_if_epoch(
+                        &f_node_id,
+                        fusion_node.attempt_epoch,
+                        NodeStatus::Succeeded,
+                        Some(&f_out),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?
+                    .into_applied()
+                    .ok_or_else(|| legato_db::DbError::Conflict("stale fusion node".into()))?;
+                let r = s
+                    .transition_run_status_cas(
+                        &f_run_id,
+                        &[RunStatus::Running],
+                        RunStatus::Succeeded,
+                        Some(&format!("Fusion complete ({vstatus_p:?})")),
+                        None,
+                        None,
+                    )?
+                    .into_applied()
+                    .ok_or_else(|| legato_db::DbError::Conflict("stale fusion run".into()))?;
                 Ok((r, n))
             })
             .await
             .map_err(RpcError::from)?;
+        if self.is_interrupting() || final_run.status != RunStatus::Succeeded {
+            return Err(Self::draining_error());
+        }
         self.emit(PushEvent::RunNodeUpdated(final_node.clone()));
         self.emit(PushEvent::RunUpdated(final_run.clone()));
 
@@ -1732,6 +1873,7 @@ mod fusion_eval_tests {
                 shape: RunShape::Compare,
                 status: RunStatus::Succeeded,
                 run_epoch: 1,
+                waiting_reason: None,
                 isolation_mode: IsolationMode::WorktreeCow,
                 prompt: "Combine A logic with B tests".to_owned(),
                 primary_agent_id: Some("claude".to_owned()),
@@ -1753,6 +1895,9 @@ mod fusion_eval_tests {
                 label: "Claude".to_owned(),
                 status: NodeStatus::Succeeded,
                 attempt_epoch: 1,
+                retry_count: 0,
+                attempt_count: 0,
+                last_retry_feedback: None,
                 agent_id: Some("claude".to_owned()),
                 model: None,
                 deps: Vec::new(),

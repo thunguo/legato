@@ -116,6 +116,8 @@ async fn m4_1_mixed_signal_extraction_precision_recall_and_secret_redaction()
         rev: 1,
         parent_rev: None,
         goal_md: "Winner adopted".to_owned(),
+        acceptance_criteria: Vec::new(),
+        blocked_reason: None,
         decisions: vec![legato_protocol::LedgerDecision {
             id: "dec_w".to_owned(),
             title: "采用方案 A 的显式锁边界，放弃方案 B 的全局大锁".to_owned(),

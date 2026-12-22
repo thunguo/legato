@@ -16,6 +16,7 @@ import { actionLayout, radii } from "./design";
 import { AgentMark } from "./agentMark";
 import { Empty, Icon, muted, row, tabular, text, theme as t } from "./common";
 import { MetricPill } from "./surfaces";
+import { LedgerDetails } from "./threadLedger";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
 import {
@@ -342,6 +343,8 @@ export function SessionOverviewPanel(p: { c: Client }) {
   const hasContent = computed(
     () =>
       !!goalText() ||
+      !!ledger()?.blocked_reason?.trim() ||
+      !!ledger()?.acceptance_criteria?.some((s) => s.trim()) ||
       !!sessionGoal() ||
       subruns().length > 0 ||
       rooms().length > 0 ||
@@ -398,6 +401,7 @@ export function SessionOverviewPanel(p: { c: Client }) {
           <Text style={{ ...text(13.5, 520, t().ink), lineHeight: 21 }}>
             {goalText()}
           </Text>
+          <LedgerDetails ledger={ledger()} id="overview-ledger" />
         </View>
 
         {/* 1b. Session Goal Patrol & Bounded Autonomy */}

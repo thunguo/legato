@@ -49,6 +49,10 @@ pub struct WorktreeRecipe {
     pub shared_env: Vec<(String, String)>,
     #[serde(default)]
     pub setup_command: Option<String>,
+    #[serde(default)]
+    pub merge_verify_enabled: Option<bool>,
+    #[serde(default)]
+    pub merge_verify_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -392,7 +396,7 @@ pub(super) fn hydrate_worktree_dependencies(
 /// Clone a dependency directory into an isolated worktree without sharing mutable inodes:
 /// - macOS APFS: `cp -cR` (instant zero-copy Copy-on-Write clone!)
 /// - Other platforms / non-APFS fallback: safe recursive copy (skipping broken/escaping symlinks)
-fn clone_or_copy_dir_isolated(src: &Path, dst: &Path) {
+pub(super) fn clone_or_copy_dir_isolated(src: &Path, dst: &Path) {
     #[cfg(target_os = "macos")]
     {
         let cloned = Command::new("cp")

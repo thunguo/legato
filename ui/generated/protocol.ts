@@ -103,6 +103,7 @@ export type RunStatus =
   | "queued"
   | "running"
   | "waiting_approval"
+  | "interrupted"
   | "succeeded"
   | "failed"
   | "cancelled"
@@ -120,6 +121,7 @@ export type NodeStatus =
   | "pending"
   | "running"
   | "waiting_approval"
+  | "interrupted"
   | "succeeded"
   | "failed"
   | "skipped"
@@ -149,6 +151,7 @@ export type AttentionKind =
   | "mcp_tool_approval"
   | "mcp_elicitation"
   | "mcp_sampling"
+  | "run_interrupted"
   | "run_completed"
   | "run_failed"
   | "handoff_done"
@@ -340,12 +343,18 @@ export interface Thread {
   updated_at: number;
 }
 
+export type RunWaitingReason =
+  | { kind: "waiting_concurrency_slot"; position: number; limit: number }
+  | { kind: "waiting_cooldown"; slot_key: string; reset_at_ms: number }
+;
+
 export interface Run {
   id: string;
   thread_id: string;
   shape: RunShape;
   status: RunStatus;
   run_epoch: number;
+  waiting_reason?: RunWaitingReason | null;
   isolation_mode: IsolationMode;
   prompt: string;
   primary_agent_id: string | null;
@@ -370,6 +379,9 @@ export interface RunNode {
   model: string | null;
   status: NodeStatus;
   attempt_epoch: number;
+  retry_count: number;
+  attempt_count: number;
+  last_retry_feedback?: string | null;
   deps: string[];
   worktree_path: string | null;
   input_text: string | null;
@@ -764,6 +776,8 @@ export interface ThreadLedger {
   source_run_id?: string | null;
   source_shape?: RunShape | null;
   goal_md: string;
+  acceptance_criteria: string[];
+  blocked_reason?: string | null;
   decisions: LedgerDecision[];
   constraints: LedgerConstraint[];
   verified_anchors: LedgerAnchor[];
@@ -1604,6 +1618,11 @@ export interface RateLimitHold {
   held_run_ids: string[];
 }
 
+export interface ConcurrencyLimits {
+  global_limit: number;
+  workspace_limit: number;
+}
+
 export interface ResourceGuardSnapshot {
   global_running: number;
   global_limit: number;
@@ -1776,6 +1795,7 @@ export interface McpServerView {
 
 export interface McpAuditLogEntry {
   id: string;
+  idempotency_key?: string | null;
   server_id: string;
   server_name: string;
   tool_name: string;
@@ -2256,6 +2276,27 @@ export interface RunStartResult {
   nodes: RunNode[];
 }
 
+export interface RunResumeParams {
+  run_id: string;
+}
+
+export interface NodeResumeCheckpoint {
+  node_key: string;
+  worktree_path: string | null;
+  partial_diff_blob_hash: string | null;
+  native_session_id: string | null;
+}
+
+export interface RunResumeCheckpoint {
+  run_id: string;
+  run_epoch: number;
+  worktree_path: string | null;
+  partial_diff_blob_hash: string | null;
+  native_session_id: string | null;
+  interrupted_node_keys: string[];
+  nodes: NodeResumeCheckpoint[];
+}
+
 export interface RunCancelParams {
   run_id: string;
 }
@@ -2337,10 +2378,32 @@ export interface ThreadQueueDeleteResult {
   thread_id: string;
 }
 
+export type ExternalSideEffectStatus = "pending" | "completed" | "failed" | "unknown";
+
+export interface ExternalSideEffect {
+  idempotency_key: string;
+  run_id: string | null;
+  node_id: string | null;
+  attempt_epoch: number;
+  op: string;
+  call_seq: number;
+  summary: string;
+  status: ExternalSideEffectStatus;
+  created_at: number;
+  finished_at: number | null;
+}
+
 export interface ThreadRollbackParams {
   thread_id: string;
   target_run_id: string;
   mode: RollbackMode;
+}
+
+export interface ThreadRollbackPreviewResult {
+  thread_id: string;
+  target_run_id: string;
+  mode: RollbackMode;
+  irreversible_side_effects: ExternalSideEffect[];
 }
 
 export interface ThreadRollbackResult {
@@ -2351,6 +2414,7 @@ export interface ThreadRollbackResult {
   removed_files: number;
   invalidated_bindings: number;
   ledger_rev?: number | null;
+  irreversible_side_effects: ExternalSideEffect[];
 }
 
 export interface ThreadLedgerGetParams {
@@ -2614,6 +2678,7 @@ export interface WorkflowRpiTemplateResult {
 export interface ThreadGoalSetParams {
   thread_id: string;
   goal_md: string;
+  acceptance_criteria?: string[];
   max_turns?: number;
   max_tokens?: number;
   silence_check_secs?: number;
@@ -3011,6 +3076,30 @@ export interface PatchApplyHunksParams {
 export interface PatchVerifyParams {
   patch_id: string;
   command: string;
+}
+
+export interface MergeSettingsParams {
+  workspace_id: string;
+  enabled?: boolean | null;
+}
+
+export interface MergeSettingsResult {
+  workspace_id: string;
+  enabled: boolean;
+}
+
+export interface ForceMergeParams {
+  patch_id: string;
+  token: string;
+  hunk_ids?: string[];
+  adopt_candidate?: boolean;
+}
+
+export interface RepairMergeParams {
+  patch_id: string;
+  token: string;
+  agent: AgentSelection;
+  hunk_ids?: string[];
 }
 
 export interface PatchApplyParams {
@@ -3710,6 +3799,7 @@ export interface RpcMethodMap {
   "thread.rename": { params: ThreadRenameParams; result: Thread };
   "thread.get": { params: ThreadGetParams; result: ThreadSnapshot };
   "thread.search": { params: ThreadSearchParams; result: ThreadSearchResult };
+  "thread.rollback_preview": { params: ThreadRollbackParams; result: ThreadRollbackPreviewResult };
   "thread.rollback": { params: ThreadRollbackParams; result: ThreadRollbackResult };
   "thread.queue_message": { params: ThreadQueueMessageParams; result: QueuedThreadMessage };
   "thread.queue_update": { params: ThreadQueueUpdateParams; result: QueuedThreadMessage };
@@ -3722,6 +3812,7 @@ export interface RpcMethodMap {
   "thread.goal_stop": { params: ThreadGoalStopParams; result: ThreadGoalStopResult };
   "thread.ledger_get": { params: ThreadLedgerGetParams; result: ThreadLedgerGetResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
+  "run.resume": { params: RunResumeParams; result: RunStartResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
   "run.steer": { params: RunSteerParams; result: RunSteerResult };
   "run.handoff_continue": { params: RunHandoffContinueParams; result: RunStartResult };
@@ -3822,6 +3913,7 @@ export interface RpcMethodMap {
   "orchestration.budget_delete": { params: BudgetDeleteParams; result: BudgetDeleteResult };
   "orchestration.budget_override": { params: BudgetOverrideParams; result: BudgetOverrideResult };
   "orchestration.resource_status": { params: Record<string, never>; result: ResourceGuardSnapshot };
+  "orchestration.set_concurrency_limits": { params: ConcurrencyLimits; result: ResourceGuardSnapshot };
   "orchestration.rate_limit_holds": { params: Record<string, never>; result: RateLimitHoldsResult };
   "orchestration.doctor": { params: DoctorParams; result: DoctorReport };
   "provider.presets": { params: Record<string, never>; result: ProviderPresetsResult };
@@ -3840,6 +3932,9 @@ export interface RpcMethodMap {
   "patch.get_diff": { params: PatchGetDiffParams; result: PatchGetDiffResult };
   "patch.apply_hunks": { params: PatchApplyHunksParams; result: Patch };
   "patch.verify": { params: PatchVerifyParams; result: Patch };
+  "patch.merge_settings": { params: MergeSettingsParams; result: MergeSettingsResult };
+  "patch.force_merge": { params: ForceMergeParams; result: Patch };
+  "patch.repair_merge": { params: RepairMergeParams; result: RunStartResult };
   "patch.apply": { params: PatchApplyParams; result: Patch };
   "patch.revert": { params: PatchRevertParams; result: Patch };
   "patch.comment": { params: PatchCommentParams; result: ReviewComment };

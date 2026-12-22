@@ -1,10 +1,15 @@
 mod agent_node;
 mod dag_gate;
+mod merge_join;
 mod discussion;
 mod dispatch;
+mod drain;
 mod followup;
+mod recovery;
+pub(crate) use recovery::capture_interrupted_runs;
 mod fusion;
 pub use fusion::detect_fastest_verify_command;
+pub(crate) use fusion::verify_in_dir_blocking;
 pub mod planner;
 pub mod resource_guard;
 pub mod subrun;
@@ -14,7 +19,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use legato_db::Store;
 use legato_protocol::{
@@ -40,6 +44,7 @@ pub(super) struct QueuedSupplementaryNote {
 /// Shared execution-time context threaded through Single / Compare / Discuss / DAG execution.
 #[derive(Debug, Clone)]
 pub(super) struct RunExecutionContext {
+    pub resuming: bool,
     pub cwd: PathBuf,
     pub workspace_label: String,
     pub workspace_id: String,
@@ -80,6 +85,7 @@ pub struct RunEngine {
     pub(super) budget_guard: Arc<BudgetGuard>,
     pub(super) mcp_hub: Arc<dyn RunCapabilityBridge>,
     pub(super) resources: Arc<resource_guard::ResourceGuardState>,
+    drain: drain::DrainState,
     pub(super) active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(super) active_steers: Mutex<HashMap<String, LiveSteerHandle>>,
     subrun_handles: Mutex<HashMap<String, subrun::SubRunLiveHandle>>,
@@ -103,6 +109,7 @@ impl RunEngine {
         budget_guard: Arc<BudgetGuard>,
         mcp_hub: Arc<dyn RunCapabilityBridge>,
     ) -> Self {
+        let limits = agents.orchestration().and_then(|o| o.concurrency_limits());
         Self {
             store,
             agents,
@@ -113,7 +120,8 @@ impl RunEngine {
             attention,
             budget_guard,
             mcp_hub,
-            resources: Arc::new(resource_guard::ResourceGuardState::new()),
+            resources: Arc::new(resource_guard::ResourceGuardState::with_limits(limits)),
+            drain: drain::DrainState::default(),
             active_cancels: Mutex::new(HashMap::new()),
             active_steers: Mutex::new(HashMap::new()),
             subrun_handles: Mutex::new(HashMap::new()),
@@ -130,8 +138,7 @@ impl RunEngine {
     }
 
     pub async fn resource_guard_snapshot(&self) -> legato_protocol::ResourceGuardSnapshot {
-        let active = self.active_run_count().await;
-        self.resources.snapshot(active).await
+        self.resources.snapshot().await
     }
 
     #[must_use]
@@ -444,7 +451,7 @@ impl RunEngine {
     pub async fn cancel_run(&self, run_id: &str) -> Result<RunStatus, RpcError> {
         let cancel_tx = self.active_cancels.lock().await.get(run_id).cloned();
         if let Some(tx) = cancel_tx {
-            let _ = tx.send(true);
+            let _admission = self.admission().await?;
             let rid = run_id.to_owned();
             let outcome = self
                 .store
@@ -479,6 +486,7 @@ impl RunEngine {
                 .map_err(RpcError::from)?;
             let (updated, cancelled_nodes, cleared_thread, applied) = outcome;
             if applied {
+                let _ = tx.send(true);
                 self.emit(PushEvent::RunUpdated(updated.clone()));
                 for n in cancelled_nodes {
                     self.emit(PushEvent::RunNodeUpdated(n));
@@ -496,43 +504,6 @@ impl RunEngine {
             .await
             .map_err(RpcError::from)?;
         Ok(existing.status)
-    }
-
-    /// Wait up to `grace` for all running tasks to settle (used by `daemon.shutdown_for_upgrade`).
-    pub async fn drain(&self, grace: Duration) -> usize {
-        let initial = self.active_run_count().await;
-        let deadline = tokio::time::Instant::now() + grace;
-        while self.active_run_count().await > 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        initial
-    }
-
-    /// Cancel actively executing runs (`Queued` / `Running`) during daemon shutdown while
-    /// preserving `WaitingApproval` DAG gates so they survive restart / hot-upgrade cleanly.
-    /// Returns the number of actively running tasks signalled.
-    pub async fn cancel_running_for_shutdown(&self) -> usize {
-        let active_ids: Vec<(String, watch::Sender<bool>)> = self
-            .active_cancels
-            .lock()
-            .await
-            .iter()
-            .map(|(id, tx)| (id.clone(), tx.clone()))
-            .collect();
-        let mut signalled = 0usize;
-        for (run_id, tx) in active_ids {
-            let rid = run_id.clone();
-            let is_waiting = self
-                .store
-                .run_read(move |s| s.get_run(&rid))
-                .await
-                .is_ok_and(|r| r.status == RunStatus::WaitingApproval);
-            if !is_waiting {
-                let _ = tx.send(true);
-                signalled += 1;
-            }
-        }
-        signalled
     }
 
     /// Start a polymorphic Run (`single | discuss | compare | dag`) and stream real-time push events.
@@ -554,11 +525,12 @@ impl RunEngine {
         self.start_with_first_message_and_seed(params, None).await
     }
 
-    async fn start_with_first_message_and_seed(
+    pub(crate) async fn start_with_first_message_and_seed(
         self: &Arc<Self>,
         params: RunStartParams,
         seed_diff_bytes: Option<Vec<u8>>,
     ) -> Result<(RunStartResult, bool), RpcError> {
+        let _admission = self.admission().await?;
         let tid_lookup = params.thread_id.clone();
         let (thread, workspace) = self
             .store
@@ -619,8 +591,17 @@ impl RunEngine {
         let shape_for_db = params.shape;
         let isolation_for_db = params.isolation_mode;
         let workflow_def_id_for_db = params.workflow_def_id.clone();
-        let selections_for_db = selections.clone();
-        let dag_def = parsed_dag.as_ref().map(|(def, _)| def.clone());
+        let mut params = params;
+        params.agents = selections;
+        let resolved = params.clone();
+        let mut dag_def = parsed_dag.as_ref().map(|(def, _)| def.clone());
+        let snapshot = if let Some(def) = &mut dag_def {
+            let fp = def.compute_fingerprint();
+            def.frozen_fingerprint = Some(fp.clone());
+            Some((def.to_yaml()?, fp))
+        } else {
+            None
+        };
         let (user_msg, first_user, run, updated_thread, nodes) = self
             .store
             .run_write(move |s| {
@@ -636,7 +617,7 @@ impl RunEngine {
                         let _ = s.clear_thread_active_run_if(&thread_id_for_db, existing_rid);
                     }
                 }
-                let primary_agent = selections_for_db.first().map(|sel| sel.agent_id.as_str());
+                let primary_agent = resolved.agents.first().map(|sel| sel.agent_id.as_str());
                 let run = s.create_run(
                     &thread_id_for_db,
                     shape_for_db,
@@ -661,13 +642,17 @@ impl RunEngine {
                         )));
                     }
                 };
+                s.save_run_context(&run.id, &resolved)?;
+                if let Some((yaml, fingerprint)) = snapshot {
+                    s.save_workflow_frozen_def(&run.id, &yaml, &fingerprint)?;
+                }
                 let (user_msg, first_user) =
                     s.append_user_prompt(&thread_id_for_db, &prompt_for_db)?;
                 let nodes = materialize_nodes(
                     s,
                     &run,
                     &prompt_for_db,
-                    &selections_for_db,
+                    &resolved.agents,
                     parsed_dag.as_ref(),
                 )?;
                 Ok((user_msg, first_user, run, updated_thread, nodes))
@@ -675,17 +660,48 @@ impl RunEngine {
             .await
             .map_err(RpcError::from)?;
         self.emit(PushEvent::MessageCreated(user_msg));
-        self.emit(PushEvent::ThreadUpdated(updated_thread));
-        self.emit(PushEvent::RunUpdated(run.clone()));
-        for node in &nodes {
-            self.emit(PushEvent::RunNodeUpdated(node.clone()));
-        }
+        let result = RunStartResult { run, nodes };
+        self.launch_execution(
+            &result,
+            updated_thread,
+            workspace,
+            params,
+            dag_def,
+            seed_diff_bytes,
+            false,
+        )
+        .await;
+        Ok((result, first_user))
+    }
 
+    /// Fresh starts and recovery use the same resolved native selections, billing and guardrails.
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_execution(
+        self: &Arc<Self>,
+        result: &RunStartResult,
+        updated_thread: legato_protocol::Thread,
+        workspace: legato_protocol::Workspace,
+        params: RunStartParams,
+        dag_def: Option<WorkflowDef>,
+        seed_diff_bytes: Option<Vec<u8>>,
+        resuming: bool,
+    ) {
+        let run = &result.run;
+        let nodes = &result.nodes;
+        let selections = &params.agents;
+        let cwd = PathBuf::from(&workspace.root_path);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active_cancels
             .lock()
             .await
             .insert(run.id.clone(), cancel_tx);
+
+        self.emit(PushEvent::ThreadUpdated(updated_thread));
+        self.emit(PushEvent::RunUpdated(run.clone()));
+        for node in nodes {
+            self.emit(PushEvent::RunNodeUpdated(node.clone()));
+        }
+
         let explicit_legacy_permission = params.permission_mode.is_some();
         let eff_perm = if run.isolation_mode == IsolationMode::ReadOnly {
             PermissionMode::ReadOnly
@@ -701,7 +717,7 @@ impl RunEngine {
         let run_clone = run.clone();
         let nodes_clone = nodes.clone();
         let workspace_label = workspace.name.clone();
-        let workspace_id = thread.workspace_id.clone();
+        let workspace_id = workspace.id;
         let references = params.references;
         let excluded_memory_ids = params.excluded_memory_ids;
         let reasoning_map: HashMap<String, Option<String>> = selections
@@ -722,24 +738,14 @@ impl RunEngine {
             .collect();
 
         if let Some(ref def) = dag_def {
-            let mut frozen = def.clone();
-            // The planning draft may have been edited after its fingerprint was issued.
-            let fp = frozen.compute_fingerprint();
-            frozen.frozen_fingerprint = Some(fp.clone());
-            if let Ok(yaml_src) = frozen.to_yaml() {
-                let rid_f = run.id.clone();
-                let _ = self
-                    .store
-                    .run_write(move |s| s.save_workflow_frozen_def(&rid_f, &yaml_src, &fp))
-                    .await;
-            }
             self.dag_defs
                 .lock()
                 .await
-                .insert(run.id.clone(), frozen);
+                .insert(run.id.clone(), def.clone());
         }
 
         let ctx = RunExecutionContext {
+            resuming,
             cwd,
             workspace_label,
             workspace_id,
@@ -761,8 +767,6 @@ impl RunEngine {
         tokio::spawn(async move {
             engine.execute_run_task(run_clone, nodes_clone, ctx).await;
         });
-
-        Ok((RunStartResult { run, nodes }, first_user))
     }
 
     /// Execute a 1-click mid-write failover continuation from a previously failed run onto

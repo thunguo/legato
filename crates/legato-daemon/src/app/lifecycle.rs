@@ -91,6 +91,7 @@ pub struct DaemonHandle {
     pub db_path: PathBuf,
     pub state: Arc<DaemonState>,
     shutdown_tx: watch::Sender<bool>,
+    signal: (watch::Sender<bool>, watch::Receiver<bool>),
     gateway: Option<GatewayHandle>,
     tasks: TaskTracker,
 }
@@ -100,12 +101,11 @@ impl DaemonHandle {
     /// can trigger graceful shutdown while awaiting `wait()`.
     #[must_use]
     pub fn shutdown_handle(&self) -> watch::Sender<bool> {
-        self.shutdown_tx.clone()
+        self.signal.0.clone()
     }
 
     /// Signal graceful shutdown and run unified idempotent teardown.
     pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
         self.teardown_once().await;
     }
 
@@ -113,18 +113,21 @@ impl DaemonHandle {
     /// then execute the exact same unified teardown sequence.
     pub async fn wait(mut self) {
         let mut rx = self.shutdown_tx.subscribe();
-        if !*rx.borrow() {
-            let _ = rx.wait_for(|v| *v).await;
+        let signal = &mut self.signal.1;
+        tokio::select! {
+            _ = rx.wait_for(|v| *v) => {},
+            _ = signal.wait_for(|v| *v) => {},
         }
         self.teardown_once().await;
     }
 
     /// Single deterministic teardown path shared by `shutdown()` and `wait()`.
     async fn teardown_once(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if self.state.run_engine.cancel_running_for_shutdown().await > 0 {
-            let _ = self.state.run_engine.drain(Duration::from_millis(1200)).await;
+        // Keep transports and their in-flight workers alive until checkpoint capture.
+        if let Err(err) = self.state.run_engine.drain(Duration::from_secs(15)).await {
+            tracing::error!("shutdown checkpoint failed, recovery will retry at startup: {err}");
         }
+        self.shutdown_tx.send_replace(true);
         self.state.auth_flow.cancel_all();
         self.state.setup_pty.shutdown_all();
         self.state.run_service.stop_title_tasks().await;
@@ -251,8 +254,8 @@ pub async fn start_server_with_dispatcher(
         state.publisher.clone(),
         shutdown_rx.clone(),
     ));
-    tasks.track_cooperative(spawn_rate_limit_hold_resumer(
-        Arc::clone(&state.run_engine),
+    tasks.track_cooperative(super::reconciler::spawn(
+        Arc::clone(&state.run_service),
         state.publisher.clone(),
         shutdown_rx.clone(),
     ));
@@ -293,6 +296,7 @@ pub async fn start_server_with_dispatcher(
         db_path: config.db_path,
         state,
         shutdown_tx,
+        signal: watch::channel(false),
         gateway: Some(gateway),
         tasks,
     })
@@ -484,34 +488,6 @@ fn spawn_session_goals_patrol_worker(
                         &publisher,
                     )
                     .await;
-                }
-            }
-        }
-    })
-}
-
-/// L4 cooperative 5s worker releasing expired account-level rate-limit holds once `now >= reset_at_ms`.
-fn spawn_rate_limit_hold_resumer(
-    run_engine: Arc<crate::execution::engine::RunEngine>,
-    publisher: crate::infra::EventPublisher,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = interval.tick() => {
-                    let now = chrono::Utc::now().timestamp_millis();
-                    let _ = run_engine
-                        .resources()
-                        .release_expired_holds(now, &publisher)
-                        .await;
                 }
             }
         }

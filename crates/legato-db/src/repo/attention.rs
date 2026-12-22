@@ -856,6 +856,6 @@ fn derive_initial_axis_state(input: &NewAttentionItem) -> Option<AttentionAxisSt
         | AttentionKind::McpElicitation
         | AttentionKind::McpSampling => Some(AttentionAxisState::InputRequired),
         AttentionKind::RunCompleted => Some(AttentionAxisState::AwaitingReview),
-        AttentionKind::RunFailed | AttentionKind::HandoffDone => Some(AttentionAxisState::Unknown),
+        AttentionKind::RunInterrupted | AttentionKind::RunFailed | AttentionKind::HandoffDone => Some(AttentionAxisState::Unknown),
     }
 }

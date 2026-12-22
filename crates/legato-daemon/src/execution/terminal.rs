@@ -59,6 +59,7 @@ impl TerminalManager {
     /// and finalizing the OSC-133 `TerminalBlock` with exit code and duration.
     pub async fn run_command(
         self: &Arc<Self>,
+        store: legato_db::Store,
         workspace_id: String,
         cwd: PathBuf,
         command: String,
@@ -70,6 +71,18 @@ impl TerminalManager {
             ));
         }
 
+        let mut cmd_str = command.clone();
+        let ws_scope = workspace_id.clone();
+        let (effects, cmd_str) = store
+            .run_write(move |db| {
+                let effects = super::external_effects::CommandEffects::reserve(
+                    db,
+                    legato_db::EffectScope::Workspace(&ws_scope),
+                    &mut cmd_str,
+                )?;
+                Ok((effects, cmd_str))
+            })
+            .await?;
         let block_id = format!("term_{}", Uuid::new_v4().simple());
         let initial = TerminalBlock {
             id: block_id.clone(),
@@ -92,7 +105,6 @@ impl TerminalManager {
         let mgr = Arc::clone(self);
         let ws_id = workspace_id.clone();
         let bid = block_id.clone();
-        let cmd_str = command.clone();
 
         tokio::spawn(async move {
             let mgr_exec = Arc::clone(&mgr);
@@ -163,6 +175,14 @@ impl TerminalManager {
             })
             .await;
 
+            let success = match &result {
+                Ok(Ok((_, code))) => Some(*code == 0),
+                Ok(Err(_)) => None,
+                Err(_) => Some(false),
+            };
+            if let Err(err) = store.run_write(move |db| effects.finish(db, success)).await {
+                tracing::warn!(%err, "could not finalize terminal operation audit");
+            }
             let (output_raw, exit_code) = match result {
                 Ok(Ok((out, code))) => (out, code),
                 Ok(Err(err)) => (format!("terminal spawn failed: {err}\n"), -1),

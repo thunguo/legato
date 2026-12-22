@@ -94,6 +94,7 @@ async fn make_bridge_env(
 
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let ctx = BridgeAttentionContext {
+        native_session_epoch: None,
         attention: Arc::clone(&handle.state.attention),
         workspace_id: ws.id,
         workspace_name: ws.name,

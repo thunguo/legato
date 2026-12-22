@@ -105,6 +105,20 @@ impl OrchestrationService {
         self.run_engine.resource_guard_snapshot().await
     }
 
+    pub async fn set_concurrency_limits(
+        &self,
+        limits: legato_protocol::ConcurrencyLimits,
+    ) -> Result<ResourceGuardSnapshot, RpcError> {
+        let guard = Arc::clone(self.run_engine.resources());
+        let config = Arc::clone(&self.orchestration);
+        tokio::task::spawn_blocking(move || guard.persist_limits(&config, limits))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))??;
+        let snapshot = self.resource_status().await;
+        self.publisher.emit(PushEvent::ResourceGuardUpdated(snapshot.clone()));
+        Ok(snapshot)
+    }
+
     pub async fn rate_limit_holds(&self) -> RateLimitHoldsResult {
         let holds = self.run_engine.resources().active_holds().await;
         RateLimitHoldsResult { holds }
@@ -498,13 +512,18 @@ impl OrchestrationService {
         )
     }
 
-    pub fn auto_routing_reset_cooldown(
+    pub async fn auto_routing_reset_cooldown(
         &self,
         params: AutoRoutingResetCooldownParams,
     ) -> AutoRoutingGetResult {
         self.orchestration
             .slot_cooldowns
             .reset(params.slot_key.as_deref());
+        let guard = self.run_engine.resources();
+        guard.release_holds(&self.publisher, |hold| {
+            params.slot_key.as_ref().is_none_or(|key| key == &hold.slot_key)
+        }).await;
+        guard.notify_change();
         let config = self.orchestration.get_auto_routing();
         let cooldowns = self.orchestration.slot_cooldowns.snapshot_all();
         self.emit_gateway_updated();

@@ -20,6 +20,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// permission requests and questions flow straight into the global Attention Bus / Inbox.
 #[derive(Debug, Clone)]
 pub struct BridgeAttentionContext {
+    /// Set only by the agent node which owns this native session attempt.
+    pub native_session_epoch: Option<i64>,
     pub attention: Arc<AttentionBus>,
     pub workspace_id: String,
     pub workspace_name: String,

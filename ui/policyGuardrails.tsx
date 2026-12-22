@@ -20,6 +20,8 @@ import { InsetGroup, PageHeading, SectionEyebrow } from "./surfaces";
 import { Icon, IconButton, muted, row, text, theme as t } from "./common";
 import { tr } from "./i18n/index.ts";
 import type { Client } from "./client";
+import { ConcurrencySettings } from "./concurrency";
+import { MergeVerificationSetting } from "./mergeVerification";
 import {
   v2ActiveWorkspaceId,
   v2PolicyDelete,
@@ -630,10 +632,12 @@ export function PolicyGuardrailsPanel(p: { c: Client }) {
         </View>
       </If>
 
+      <ConcurrencySettings />
+
       {/* Workspace Workflow Safety Gate Toggle */}
       <If when={activeWsId()}>
         <View style={{ gap: 8 }}>
-          <SectionEyebrow title={tr("工作流静态安全门禁", "Workflow Static Safety Gate")} />
+          <SectionEyebrow title={tr("工作区安全检查", "Workspace Safety Checks")} />
           <InsetGroup>
             <View
               style={{
@@ -663,6 +667,9 @@ export function PolicyGuardrailsPanel(p: { c: Client }) {
                 onChange={(e) => void toggleStrictWorkflow(e.checked)}
               />
             </View>
+            <Each of={activeWsId() ? [activeWsId()!] : []} key={id => id}>
+              {id => <MergeVerificationSetting workspaceId={id()} />}
+            </Each>
           </InsetGroup>
         </View>
       </If>

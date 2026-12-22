@@ -8,11 +8,9 @@ use legato_protocol::{
     GitGenerateCommitResult, GitPushResult, GitStatusSummary, GitWorktreeEntry, RpcError,
 };
 
-pub use coordinator::{
-    read_git_object, shutdown_git_batch_readers, with_repo_git_write_lock,
-};
 use crate::execution::isolation::git_head_sha;
 use crate::infra::sandbox::is_safe_workspace_rel_path;
+pub use coordinator::{read_git_object, shutdown_git_batch_readers, with_repo_git_write_lock};
 
 /// Inspect minimal Git state: branch, HEAD, safe staged/unstaged files, and active worktrees.
 pub fn git_status(root: &Path) -> Result<GitStatusSummary, RpcError> {
@@ -348,10 +346,13 @@ pub fn git_push(
     root: &Path,
     remote: Option<&str>,
     branch: Option<&str>,
+    key: &str,
 ) -> Result<GitPushResult, RpcError> {
     with_repo_git_write_lock(root, || {
         let mut cmd = Command::new("git");
-        cmd.arg("push");
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader=Idempotency-Key: {key}"))
+            .arg("push");
         if let Some(r) = remote {
             cmd.arg(r);
             if let Some(b) = branch {

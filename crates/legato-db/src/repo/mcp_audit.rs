@@ -21,6 +21,7 @@ pub struct NewMcpAuditLog<'a> {
     pub approval_outcome: &'a str,
     pub attention_item_id: Option<&'a str>,
     pub arguments_json: &'a str,
+    pub idempotency_key: Option<&'a str>,
     pub is_error: bool,
     pub error_message: Option<&'a str>,
     pub duration_ms: u64,
@@ -42,6 +43,7 @@ impl Store {
             approval_outcome,
             attention_item_id,
             arguments_json,
+            idempotency_key,
             is_error,
             error_message,
             duration_ms,
@@ -55,8 +57,8 @@ impl Store {
                     id, server_id, server_name, tool_name, namespaced_name,
                     workspace_id, thread_id, run_id, node_id, agent_id,
                     approval_policy, approval_outcome, attention_item_id,
-                    arguments_json, is_error, error_message, duration_ms, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    arguments_json, is_error, error_message, duration_ms, created_at, idempotency_key
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     id,
                     server_id,
@@ -75,7 +77,8 @@ impl Store {
                     i64::from(is_error),
                     error_message,
                     i64::try_from(duration_ms).unwrap_or(i64::MAX),
-                    created_at
+                    created_at,
+                    idempotency_key
                 ],
             )?;
             Ok(McpAuditLogEntry {
@@ -93,6 +96,7 @@ impl Store {
                 approval_outcome: approval_outcome.to_owned(),
                 attention_item_id: attention_item_id.map(str::to_owned),
                 arguments_json: arguments_json.to_owned(),
+                idempotency_key: idempotency_key.map(str::to_owned),
                 is_error,
                 error_message: error_message.map(str::to_owned),
                 duration_ms,
@@ -114,7 +118,7 @@ impl Store {
                 "SELECT id, server_id, server_name, tool_name, namespaced_name,
                         workspace_id, thread_id, run_id, node_id, agent_id,
                         approval_policy, approval_outcome, attention_item_id,
-                        arguments_json, is_error, error_message, duration_ms, created_at
+                        arguments_json, is_error, error_message, duration_ms, created_at, idempotency_key
                  FROM mcp_audit_logs
                  WHERE (?1 IS NULL OR server_id = ?1)
                    AND (?2 IS NULL OR workspace_id = ?2)
@@ -146,6 +150,7 @@ impl Store {
                         error_message: row.get(15)?,
                         duration_ms: u64::try_from(dur.max(0)).unwrap_or(0),
                         created_at: row.get(17)?,
+                        idempotency_key: row.get(18)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

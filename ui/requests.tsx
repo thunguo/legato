@@ -8,6 +8,9 @@ import { actionLayout, radii } from "./design";
 import { RiskBadge, reveal } from "./surfaces";
 import { AttentionDetail, attentionRiskTier, kindAccentColor, kindLabel } from "./attentionCard";
 import { Segments } from "./controls";
+import { ThreadLedgerSummary } from "./threadLedger";
+import { mergeGate } from "./mergeLogic.ts";
+import { mergeTitle } from "./mergeVerification";
 import { pendingLabel } from "./interaction";
 import { type Client, jobDestination, jobName, states, letter } from "./client";
 import { tr } from "./i18n/index.ts";
@@ -23,6 +26,7 @@ import {
   v2AttentionMarkSeen,
   v2AttentionResolve,
   v2Workspaces,
+  v2ThreadUuidForSession,
 } from "./v2Bridge";
 import { menuTrigger, NavigationMenu } from "./navigationMenu";
 import { Button, Empty, Icon, IconButton, column, row, theme as t, muted, text } from "./common";
@@ -152,6 +156,8 @@ export function Inbox(p: Props) {
     if (!grp || lane() !== "actionable") return;
     const target =
       grp.items.find((it) => it.id === groupTabId()) ?? grp.primary;
+    // Merge gates require an explicit option and a separate force confirmation.
+    if (mergeGate(target)) return;
     if (
       target.kind !== "permission" &&
       target.kind !== "human_gate" &&
@@ -192,6 +198,7 @@ export function Inbox(p: Props) {
     try {
       let resolved = 0;
       for (const item of grp.items) {
+        if (mergeGate(item)) continue;
         if (
           item.status !== "pending" &&
           item.status !== "asking" &&
@@ -562,6 +569,7 @@ export function Inbox(p: Props) {
                     head().messages.some((m) => m.status === "running" || m.status === "queued");
                   const rowTitle = () => {
                     const it = head();
+                    if (it.kind === "run_interrupted") return it.original_input || it.thread_title || kindLabel(it.kind);
                     if (!it.blocking && it.summary_state === "ready" && it.summary?.headline) {
                       return it.summary.headline;
                     }
@@ -571,7 +579,7 @@ export function Inbox(p: Props) {
                         `Summary failed · ${it.thread_title}`,
                       );
                     }
-                    return it.title;
+                    return mergeGate(it) ? mergeTitle() : it.title;
                   };
                   const statusNote = () => {
                     const it = head();
@@ -646,6 +654,7 @@ export function Inbox(p: Props) {
                           >
                             {rowTitle()}
                           </Text>
+                          <ThreadLedgerSummary c={c} threadId={head().thread_id} id={"inbox-ledger-" + entry().key} compact />
                           <View style={{ ...row, gap: 6, alignItems: "center", paddingTop: 1 }}>
                             <If
                               when={head().blocking}
@@ -864,6 +873,7 @@ export function Running(p: Props) {
                   <Text style={muted()}>
                     {tr("工作流", "Workflow")} · {status(w().flow, w().paused)}
                   </Text>
+                  <ThreadLedgerSummary c={c} threadId={v2ThreadUuidForSession(w().session)} id={"flow-ledger-" + w().flow} compact />
                 </View>
                 <If when={c.data().inbox.some((q) => q.flow === w().flow)}>
                   <Button
@@ -909,6 +919,7 @@ export function Running(p: Props) {
                         ? pendingLabel(c.data().inbox, j().turn).state
                         : states[j().state]}
                   </Text>
+                  <ThreadLedgerSummary c={c} threadId={v2ThreadUuidForSession(j().session)} id={"job-ledger-" + j().turn} compact />
                 </ActionButton>
                 <If
                   when={c.data().inbox.some((q) => q.turn === j().turn)}

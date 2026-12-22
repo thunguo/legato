@@ -59,7 +59,7 @@ pub struct WorkspaceFingerprint {
 }
 
 /// Layer 1: Git-style versioned working memory ledger scoped strictly to a single thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct ThreadLedger {
     pub thread_id: String,
     pub rev: i64,
@@ -70,6 +70,10 @@ pub struct ThreadLedger {
     #[serde(default)]
     pub source_shape: Option<RunShape>,
     pub goal_md: String,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
     #[serde(default)]
     pub decisions: Vec<LedgerDecision>,
     #[serde(default)]

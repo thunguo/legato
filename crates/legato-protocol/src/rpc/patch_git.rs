@@ -128,6 +128,38 @@ pub struct PatchVerifyParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct MergeSettingsParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct MergeSettingsResult {
+    pub workspace_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ForceMergeParams {
+    pub patch_id: String,
+    pub token: String,
+    #[serde(default)]
+    pub hunk_ids: Vec<String>,
+    #[serde(default)]
+    pub adopt_candidate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RepairMergeParams {
+    pub patch_id: String,
+    pub token: String,
+    pub agent: AgentSelection,
+    #[serde(default)]
+    pub hunk_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct PatchApplyParams {
     pub patch_id: String,
 }

@@ -1,5 +1,6 @@
 import {type Policy,type Coordination,needsAction} from "./coordination";
 import {composeMessage} from "./composerText";
+import {mergeFailureFromError, type MergeFailure} from "./mergeLogic.ts";
 import {executionIndex} from "./execution";
 import {fadeOut,reflow} from "./common";
 import {conversationOrder,runningTotal,revisionPrefs,draftAccess,mergeMaterials,modelFor,requestKey,flowKey,activeAdvice,groupTune,pushTrail,resolveMentions,seatIntent,type Place,type ChangeRef} from "./workbench";
@@ -15,6 +16,9 @@ import {
   v2DiscussionGet,
   v2Request,
   v2RunSteer,
+  v2LatestRun,
+  v2RunResume,
+  v2CheckInterruption,
   v2RunUuidForTurn,
   v2SessionNumForThread,
   v2ThreadQueueMessage,
@@ -37,9 +41,12 @@ import type {
   NativePermissionSelection,
   PermissionContextKind,
   PermissionRiskTier,
+  RunWaitingReason,
+  ThreadRollbackParams,
   WorkspaceHarnessPermission,
 } from "./generated/protocol.ts";
-import { tr } from "./i18n/index.ts";
+import { errorMessage, tr } from "./i18n/index.ts";
+import { DaemonRpcError } from "./transport/daemon.ts";
 
 export type Harness = string;
 export type Citation={kind:"session"|"file"|"node"|"answer"|"diff"|"result";session:number;id?:number;root?:string;path?:string;node?:string;run?:number};
@@ -109,11 +116,11 @@ export type MemoryData = {
 };
 export type Receipt = { sent: InputItem[]; compressed: boolean; resumed: boolean; turn: number; state: string; prompt: string; target: Harness; excluded: string[] };
 const blank: MemoryData = { root: "", entries: [], materials: [], native: [], flows: [], bytes: 0, compressed: false };
-export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
+export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked" | "interrupted";
 export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
 export type Instance={harness:Harness;model:string;effort:string;access:Access;nativePermission?:NativePermissionSelection;smartRiskAssist?:boolean};
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
-export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{flow?:number;mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
+export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed"|"interrupted";problem?:string;picked?:number;prompt:string;meta:{flow?:number;mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
 export const letter=(i:number)=>String.fromCharCode(65+i);
 export type Job = {task?:number;outcome?:string;preview?:string;staged?:boolean;review?:number; extract?:boolean;flow?:number;run?:number;node?:string;slot?:number;anchor?:number; turn: number; session: number; state: State; harness: Harness };
 export type CodexStatus = {
@@ -125,6 +132,8 @@ export type Todo={id:string;step:string;status:string;source:string;turn?:number
 export type QueueItem={mission?:number;turn:number;prompt:string;harness:string;state:State;pos:number;plan:number;options:Turn["options"]};
 export type Rescue={session:number;turn:number;prompt:string;title:string;harness:string;target:string;state:State;reason:string;access?:Access;model?:string};
 export type Turn = Omit<Job, "session"> & {
+  waitingReason?: RunWaitingReason | null;
+  interruptedEpoch?: number;
   deliveryResult?:{ok:number;empty:number;skipped:number};
   assessment?:number;criteria?:number;dispatchOrder?:number;recovery?:{target:string;resolved:number;successor?:number};steps?:{status:string;step:string}[];streamCursor?:number;written?:number;checks?:number;passed?:number;steer?:boolean;round?:Group;codex?:CodexStatus|null;
   elapsed?:number; usage?:number; cuts?:{id:number;at:number}[]; deltaChars?:number; streamText?:string; options:{policy?:Policy;mission?:number;terminal?:string;staged?:boolean;moved?:boolean;exclude?:string[];submitted?:string;images?:string[];refs?:{id:number;live:boolean}[];route?:Route;access?:Access;model?:string;effort?:string};prompt: string; error: string | null; partial?: string; cancel_requested: number; plan_mode: number;
@@ -185,8 +194,10 @@ export const jobDestination=(j:Job)=>j.task&&(j.outcome==="review"||j.outcome===
   j.task&&(j.outcome==="extract"||j.outcome==="check")?"验收":"会话";
 export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 export const states: Record<State, string> = {
-  queued:"排队中", running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
+  get queued() { return tr("排队中", "Queued"); },
+  running:"正在执行", waiting:"等待回答", done:"已完成", failed:"执行失败",
   unknown:"结果待核实", blocked:"队列已暂停", cancelled:"已停止",
+  get interrupted() { return tr("已中断", "Interrupted"); },
 };
 const initial: Snapshot = {rescues:[],reviews:[],desk:{id:"",places:[],projects:[],points:[],links:[],branches:[],advice:[]},hub:[], automation:{rules:[],notes:[],login:false,notify:0,paused:0}, pendingMemory:[],work:emptyWork,decisions:[], sessions: [], active: [], current: null, inbox: [], worker: false, draining: false,
   tools:{codex:false,claude:false,node:false,sdk:false,runtime:false} };
@@ -199,6 +210,12 @@ export const epoch=signal(0);
 let landing:Page="chat";
 export function client() {
   const data = signal(initial), ready = signal(false), error = signal(""), pending = signal(false);
+  const mergeFailure = signal<MergeFailure>();
+  function handleMergeError(e: unknown, scope: Parameters<typeof mergeFailureFromError>[1]) {
+    const failure = mergeFailureFromError(e, scope);
+    if (failure) mergeFailure.set(failure);
+    else error.set((e instanceof Error ? e.message : String(e)).replace(/token=[a-f0-9]{64}/g, "token=…"));
+  }
   const coordination=computed<Coordination>(()=>data().coordination||{runs:[],records:[],pending:[]});
   const attention=computed(()=>coordination().runs.filter(needsAction));
   const missionOpen=signal(false),policy=signal<Policy|null>(null);
@@ -280,6 +297,56 @@ export function client() {
   const sandboxAutoAllow = signal<boolean>(true);
   const steerBanner = signal<string>("");
   const flowRevision = signal<number>(0);
+  const resumeRequests = signal<Record<string, { epoch: number; pending: boolean; error?: string }>>({});
+
+  async function resumeRun(runId: string, epoch: number, fromInbox: boolean) {
+    const run = v2LatestRun(runId);
+    if (!run || run.status !== "interrupted" || run.shape === "discuss" ||
+        run.run_epoch !== epoch || resumeRequests()[runId]?.pending) return;
+    resumeRequests.update((all) => ({ ...all, [runId]: { epoch, pending: true } }));
+    let error: string | undefined;
+    try {
+      await v2RunResume(runId);
+      if (fromInbox && page() === "inbox") inboxResult.set(tr("任务已续跑", "Run resumed"));
+    } catch (err) {
+      if (err instanceof DaemonRpcError) {
+        const { code, detail } = err.rpcError;
+        switch (detail) {
+          case "thread busy or no saved attempts":
+            error = tr("会话正忙或没有保存的执行记录。", "This session is busy or has no saved attempts.");
+            break;
+          case "return the borrowed workflow from chat before resuming":
+            error = tr("请先从对话中归还工作流。", "Return the workflow from chat first.");
+            break;
+          case "missing or obsolete checkpoint":
+            error = tr("断点已失效或丢失，请刷新会话。", "The checkpoint is missing or outdated. Refresh the session.");
+            break;
+          case "workspace directory missing":
+          case "missing or unmanaged execution directory":
+            error = tr("找不到原工作区或受管工作树，请检查目录。", "Check that the original workspace and managed worktree are available.");
+            break;
+          case "frozen workflow changed":
+          case "missing frozen workflow":
+            error = tr("原工作流定义已更改或丢失。", "The saved workflow definition has changed or is missing.");
+            break;
+          default:
+            error = errorMessage(code);
+        }
+      } else {
+        error = err instanceof Error ? err.message : String(err);
+      }
+      // A second window may have claimed this checkpoint while the request was in flight.
+      await v2CheckInterruption(run.thread_id, runId).catch(() => {});
+    } finally {
+      resumeRequests.update((all) => {
+        const next = { ...all };
+        if (error) next[runId] = { epoch, pending: false, error };
+        else delete next[runId];
+        return next;
+      });
+    }
+  }
+  const rollbackRequest = signal<ThreadRollbackParams | null>(null);
 
   function openOverviewPanel() {
     show("overview");
@@ -1554,7 +1621,9 @@ export function client() {
       const result=await request<unknown>(op,{_space:desk().id||undefined,...args});
       if (!stopped) done?.(result);
     } catch(e) {
-      error.set((e as Error).message);
+      if (op === "round" && "action" in args && args.action === "adopt") {
+        handleMergeError(e, { adoptCandidate: true });
+      } else error.set((e as Error).message);
     } finally {
       pending.set(false);
       void refresh(true);
@@ -1993,14 +2062,14 @@ export function client() {
     if (oldest) inboxKey.set(oldest.id);
     go("inbox");
   }
-  return {policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
+  return {mergeFailure,handleMergeError,policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,schemaFor,capabilitiesFor,riskTierOf,permissionContextKind,nativePermissionFor,smartRiskAssistFor,setNativePermission,setSmartRiskAssist,rememberNativePermission,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,enterCollab,toggleStageMember,toggleWorkflowPlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
-    attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,jumpToOldestBlocking,
+    resumeRequests,resumeRun,attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,jumpToOldestBlocking,
     memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
-    activeRoomId,activeCompareRunId,activeCompareSubTab,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
+    activeRoomId,activeCompareRunId,activeCompareSubTab,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,rollbackRequest,
     openOverviewPanel,openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};
 }
 export type Client = ReturnType<typeof client>;

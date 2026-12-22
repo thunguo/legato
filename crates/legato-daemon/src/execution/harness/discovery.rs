@@ -220,7 +220,11 @@ fn build_one_discovered_adapter(
     gateway: Option<Arc<GatewayRuntime>>,
     orchestration: Option<Arc<OrchestrationStore>>,
 ) -> Arc<dyn AgentAdapter> {
-    let binary_path = binary_in_path(spec.binary_name);
+    // Even `--version` can initialize CLI profiles. Mock discovery must use only
+    // the built-in catalog, independent of the developer's PATH and credentials.
+    let binary_path = live_cli_execution
+        .then(|| binary_in_path(spec.binary_name))
+        .flatten();
     let (
         availability,
         auth_source,
@@ -277,23 +281,28 @@ fn build_one_discovered_adapter(
                 } else {
                     AgentAvailability::NeedsAuth
                 };
-                let catalog = if live_cli_execution {
-                    Vec::new()
-                } else {
-                    static_catalog(spec)
-                };
                 (
                     avail,
                     auth,
                     ver,
                     None,
-                    catalog,
+                    Vec::new(),
                     default_auth_methods_for_agent(spec.id),
                     Vec::<DiscoveredAcpMode>::new(),
                     None::<String>,
                 )
             }
         }
+        None if !live_cli_execution => (
+            AgentAvailability::Ready,
+            None,
+            None,
+            None,
+            static_catalog(spec),
+            default_auth_methods_for_agent(spec.id),
+            Vec::new(),
+            None,
+        ),
         None => (
             AgentAvailability::MissingCli,
             None,
@@ -488,7 +497,8 @@ fn detect_local_auth(agent_id: &str) -> Option<String> {
 fn probe_binary_version(path: &Path) -> Option<String> {
     let mut cmd = Command::new(path);
     cmd.arg("--version").stdin(Stdio::null());
-    let out = super::process_group::run_std_command_with_timeout(cmd, Duration::from_secs(3)).ok()?;
+    let out =
+        super::process_group::run_std_command_with_timeout(cmd, Duration::from_secs(3)).ok()?;
     if !out.success {
         return None;
     }
@@ -551,4 +561,18 @@ pub(super) fn binary_in_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[test]
+fn offline_discovery_and_refresh_use_the_static_catalog_without_cli_metadata() {
+    for refresh in [false, true] {
+        for spec in ALL_HARNESSES {
+            let info =
+                build_one_discovered_adapter(spec, false, Duration::ZERO, refresh, None, None)
+                    .info();
+            assert_eq!(info.availability, AgentAvailability::Ready);
+            assert!(info.auth_source.is_none() && info.version.is_none());
+            assert_eq!(info.model_catalog, static_catalog(spec));
+        }
+    }
 }

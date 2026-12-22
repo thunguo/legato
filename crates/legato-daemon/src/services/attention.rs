@@ -208,6 +208,23 @@ impl AttentionService {
         self: &Arc<Self>,
         mut params: AttentionResolveParams,
     ) -> Result<AttentionResolveResult, RpcError> {
+        // A draining gate no longer has a live waiter. Keep it pending for reattachment
+        // instead of consuming its decision in the delivery outbox during shutdown.
+        if self.run_engine.is_draining() {
+            let id = params.item_id.clone();
+            if self
+                .store
+                .run_read(move |s| s.get_attention_item(&id))
+                .await?
+                .kind
+                == AttentionKind::HumanGate
+            {
+                return Err(
+                    RpcError::new(ErrorCode::DaemonUpgrading, "retry approval after upgrade")
+                        .retryable(true),
+                );
+            }
+        }
         // An edited approval is specific to this request. Never apply it to pending
         // siblings of the original command or persist it as a session grant.
         if params.action == AttentionDecisionAction::AllowSimilar
@@ -407,7 +424,10 @@ impl AttentionService {
             | AttentionKind::McpSampling => Err(
                 "target execution process is no longer active; cannot deliver decision".to_owned(),
             ),
-            AttentionKind::RunCompleted | AttentionKind::RunFailed | AttentionKind::HandoffDone => {
+            AttentionKind::RunInterrupted
+            | AttentionKind::RunCompleted
+            | AttentionKind::RunFailed
+            | AttentionKind::HandoffDone => {
                 Err("activity notification does not accept an approval decision".to_owned())
             }
         }

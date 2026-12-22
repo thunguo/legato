@@ -340,7 +340,10 @@ pub async fn run(
                 }
             } else if id_num == 2 {
                 if msg.get("error").is_some() {
-                    // Fallback from thread/resume failure to fresh thread/start.
+                    // Do not recapture a rejected ID if interrupted during fallback.
+                    if req.resume_session_id.is_some() {
+                        ctx.set_native_session(&req.cwd, None).await?;
+                    }
                     send_thread_start(
                         &mut stdin,
                         3,
@@ -352,6 +355,7 @@ pub async fn run(
                     )
                     .await?;
                 } else if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
+                    ctx.checkpoint_native_session(&req.cwd, tid).await?;
                     thread_id = Some(tid.to_owned());
                     send_turn_start(
                         &mut stdin,
@@ -373,6 +377,7 @@ pub async fn run(
                     ));
                 }
                 if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
+                    ctx.checkpoint_native_session(&req.cwd, tid).await?;
                     thread_id = Some(tid.to_owned());
                     send_turn_start(
                         &mut stdin,

@@ -18,6 +18,7 @@ pub enum AttentionKind {
     /// Reserved for MCP Hub (server-initiated sampling confirmation).
     McpSampling,
     // --- Activity feed (non-blocking, separate unread counter) ---
+    RunInterrupted,
     RunCompleted,
     RunFailed,
     HandoffDone,
@@ -28,7 +29,7 @@ impl AttentionKind {
     pub const fn is_blocking(self) -> bool {
         !matches!(
             self,
-            Self::RunCompleted | Self::RunFailed | Self::HandoffDone
+            Self::RunInterrupted | Self::RunCompleted | Self::RunFailed | Self::HandoffDone
         )
     }
 }

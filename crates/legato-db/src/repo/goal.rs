@@ -34,6 +34,10 @@ impl Store {
                     now,
                 ],
             )?;
+            super::ledger::sync_goal_ledger(
+                conn, &params.thread_id, Some((&params.goal_md, params.acceptance_criteria.as_deref())),
+                SessionGoalStatus::Active, None, now,
+            )?;
             Ok(SessionGoalConfig {
                 id,
                 thread_id: params.thread_id.clone(),
@@ -59,7 +63,7 @@ impl Store {
                         silence_check_secs, status, last_verdict, last_checked_at, created_at, updated_at
                  FROM session_goals
                  WHERE thread_id = ?1
-                 ORDER BY updated_at DESC
+                 ORDER BY updated_at DESC, rowid DESC
                  LIMIT 1",
                 params![thread_id],
                 row_to_goal,
@@ -94,11 +98,14 @@ impl Store {
         let now = now_ms();
         let status_str = enum_to_str(&status)?;
         self.with_write_tx(|conn| {
-            conn.execute(
+            // A delayed patrol verdict must never overwrite a stopped or superseded goal.
+            let changed = conn.execute(
                 "UPDATE session_goals
                  SET status = ?1, turns_used = ?2, tokens_used = ?3,
                      last_verdict = ?4, last_checked_at = ?5, updated_at = ?5
-                 WHERE id = ?6",
+                 WHERE id = ?6 AND status NOT IN ('cancelled', 'done')
+                   AND rowid = (SELECT MAX(g.rowid) FROM session_goals g
+                                WHERE g.thread_id = session_goals.thread_id)",
                 params![
                     status_str,
                     i64::from(turns_used),
@@ -108,15 +115,18 @@ impl Store {
                     goal_id,
                 ],
             )?;
-            conn.query_row(
+            if changed == 0 {
+                return Ok(None);
+            }
+            let goal = conn.query_row(
                 "SELECT id, thread_id, goal_md, max_turns, turns_used, max_tokens, tokens_used,
                         silence_check_secs, status, last_verdict, last_checked_at, created_at, updated_at
                  FROM session_goals WHERE id = ?1",
                 params![goal_id],
                 row_to_goal,
-            )
-            .optional()
-            .map_err(Into::into)
+            )?;
+            super::ledger::sync_goal_ledger(conn, &goal.thread_id, None, status, last_verdict, now)?;
+            Ok(Some(goal))
         })
     }
 
@@ -125,9 +135,20 @@ impl Store {
         self.with_write_tx(|conn| {
             let updated = conn.execute(
                 "UPDATE session_goals SET status = 'cancelled', updated_at = ?1
-                 WHERE thread_id = ?2 AND status = 'active'",
+                 WHERE thread_id = ?2 AND status IN ('active', 'blocked', 'paused')
+                   AND rowid = (SELECT MAX(rowid) FROM session_goals WHERE thread_id = ?2)",
                 params![now, thread_id],
             )?;
+            if updated > 0 {
+                super::ledger::sync_goal_ledger(
+                    conn,
+                    thread_id,
+                    None,
+                    SessionGoalStatus::Cancelled,
+                    None,
+                    now,
+                )?;
+            }
             Ok(updated > 0)
         })
     }

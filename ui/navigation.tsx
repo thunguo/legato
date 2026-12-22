@@ -171,7 +171,14 @@ export function Sidebar(p:Props) {
   const readyAgentsCount = computed(() => c.agents().filter(h => !c.unavailable(h)).length);
   const status = () => {
     if (c.data().draining) return tr("停止中", "Stopping");
-    if (c.data().worker && c.data().active.length > 0) return tr(`${c.data().active.length} 运行中`, `${c.data().active.length} running`);
+    if (c.data().worker && c.data().active.length > 0) {
+      const active = c.data().active;
+      const queued = active.filter(job => job.state === "queued").length;
+      const running = active.length - queued;
+      if (!running) return tr(`${queued} 排队中`, `${queued} queued`);
+      if (queued) return tr(`${running} 运行中 · ${queued} 排队中`, `${running} running · ${queued} queued`);
+      return tr(`${running} 运行中`, `${running} running`);
+    }
     const ready = readyAgentsCount();
     const total = c.agents().length;
     if (total > 0) return tr(`${ready}/${total} 就绪`, `${ready}/${total} ready`);

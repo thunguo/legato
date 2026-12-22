@@ -7,6 +7,8 @@ import { Button, Icon, IconButton, Empty, row, theme as t, text, muted, tabular 
 import { barHeight, controlsInset } from "./windowBar";
 import { DiscussionRoomPanel } from "./discussionRoom";
 import { CompareDetailPanel } from "./compareView";
+import { SessionPatchPreview } from "./mergeVerification";
+import { v2PatchesForThread, v2RunsForThread, v2ThreadUuidForSession } from "./v2Bridge";
 import { GraphCanvasV2 } from "./graphCanvasV2";
 import { SessionOverviewPanel } from "./sessionOverview";
 import { Inspector } from "./memory";
@@ -41,6 +43,15 @@ function Changes(props: Props) {
     checked = signal<number[]>([]),
     split = signal(false);
   const current = computed(() => c.changes().find((a) => a.id === focus()) ?? c.changes().at(-1));
+  const patch = computed(() => {
+    const key = current()?.data.key;
+    const thread = v2ThreadUuidForSession(c.sid());
+    if (!key || !thread) return;
+    const selected = v2PatchesForThread(thread).find(pt => pt.id === key);
+    const run = v2RunsForThread(thread).find(r => r.id === selected?.run_id);
+    // Candidate adoption and workflow joins have their own approval and cleanup paths.
+    if (run?.shape === "single" && run.isolation_mode === "worktree_cow" && run.status === "succeeded") return selected;
+  });
   const chosen = computed(() => (checked().length ? c.changes().filter((a) => checked().includes(a.id)) : current() ? [current()!] : []));
   const other = computed(() => (c.stream().find((x) => x.turn === current()?.turn)?.harness === "codex" ? "claude" : "codex"));
   function review() {
@@ -85,7 +96,7 @@ function Changes(props: Props) {
             </ActionButton>
           </View>
           <Scroll style={{ maxHeight: 142, flexShrink: 0 }} contentStyle={{ paddingHorizontal: 9, paddingBottom: 10 }}>
-            <Each of={c.changes()} key={(a) => a.id}>
+            <Each of={c.changes()} key={(a) => `${a.id}:${a.data.path}`}>
               {(a) => {
                 const counts = () => diffCounts(patchOf(a()));
                 return (
@@ -111,10 +122,16 @@ function Changes(props: Props) {
             </Each>
           </Scroll>
           <View style={{ height: 1, backgroundColor: t().line }} />
-          <DiffView {...codeMetrics} styles={diffStyles()} testID="patch" patch={patchOf(file())} language={file().data.path} layout={split() ? "split" : "unified"} lineNumbers softWrap style={{ flex: 1 }} />
+          <If when={patch()} else={
+            <DiffView {...codeMetrics} styles={diffStyles()} testID="patch" patch={patchOf(file())} language={file().data.path} layout={split() ? "split" : "unified"} lineNumbers softWrap style={{ flex: 1 }} />
+          }>
+            <Each of={patch() ? [patch()!] : []} key={pt => `${pt.id}:${pt.diff_blob_hash}:${pt.apply_status}`}>
+              {pt => <SessionPatchPreview c={c} patch={pt()} split={split()} />}
+            </Each>
+          </If>
           <View style={{ ...row, padding: 12, borderTopWidth: 1, borderColor: t().line, gap: 8 }}>
             <Text style={{ ...muted(12), flex: 1 }}>
-              {tr(`${chosen().length} 份补丁 · 只读`, `${chosen().length} patch(es) · read-only`)}
+              {patch() ? tr(`审查所选 ${chosen().length} 项`, `Review ${chosen().length} selected`) : tr(`${chosen().length} 份补丁 · 只读`, `${chosen().length} patch(es) · read-only`)}
             </Text>
             <IconButton label={tr("打开对应文件", "Open File")} icon="square_pen" action={() => c.locate(file().data.root || c.cwd()!, file().data.path)} />
             <Button icon={other()} label={tr("交给 " + nameOf(other()) + " 审查", "Review with " + nameOf(other()))} id="review" action={review} disabled={c.busy() || c.pending()} />

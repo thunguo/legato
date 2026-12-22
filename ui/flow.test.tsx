@@ -2,6 +2,7 @@ import { open, test, expect } from "nsh/test";
 import { serializeWorkflowYaml, workflowDraft } from "./canvasLogic";
 import type {
   DiscussionRoom,
+  ExternalSideEffect,
   NodeArtifact,
   Patch,
   QueuedThreadMessage,
@@ -12,7 +13,7 @@ import type {
   WorktreeLeaseRecord,
 } from "./generated/protocol.ts";
 
-function createFourShapeMockDaemon() {
+function createFourShapeMockDaemon(previewFailure?: "stale" | "offline") {
   const ws: Workspace = {
     id: "ws_flow",
     name: "legato-flow",
@@ -212,6 +213,16 @@ function createFourShapeMockDaemon() {
   const artifacts: NodeArtifact[] = [];
   const plans = new Map<string, WorkflowDef>();
 
+  function externalAction(op: string, summary: string, status: ExternalSideEffect["status"]): ExternalSideEffect {
+    return {
+      idempotency_key: `run_single:node_single:e1:${op}:1`,
+      run_id: "run_single", node_id: "node_single", attempt_epoch: 1, op, call_seq: 1,
+      summary, status, created_at: now - 500, finished_at: status === "completed" ? now : null,
+    };
+  }
+  const pushed = externalAction("git.push", "git push origin review", "completed");
+  const pending = externalAction("forge.create_pr", "Create PR #8", "pending");
+  const uncertain = externalAction("mcp.write", "Update issue #12", "unknown");
   const ok = (data: unknown) => JSON.stringify({ ok: true, data });
   let pushedSeq = 0;
 
@@ -642,11 +653,22 @@ function createFourShapeMockDaemon() {
               apply_mode: "clean",
               verify_log: "ok",
             });
+          case "thread.rollback_preview": {
+            const failure = previewFailure;
+            previewFailure = undefined;
+            if (failure === "offline") return JSON.stringify({ ok: false, error: { code: "INTERNAL_ERROR", detail: "preview offline" } });
+            return ok({
+              ...params,
+              target_run_id: failure === "stale" ? "another_run" : params.target_run_id,
+              irreversible_side_effects: params.mode === "fork_thread" ? [] : [pushed, pending, uncertain],
+            });
+          }
           case "thread.rollback":
             return ok({
               mode: params.mode,
               thread_id: params.thread_id,
-              forked_thread_id: null,
+              forked_thread_id: params.mode === "fork_thread" ? "thr_fork" : null,
+              irreversible_side_effects: [pushed, uncertain, externalAction("forge.create_pr", "Created PR #8", "completed")],
               restored_files: 1,
               removed_files: 0,
               invalidated_bindings: 1,
@@ -841,6 +863,18 @@ test("M3 Four-Shape Natural-Flow UI: Discuss 2A Room, Compare Matrix/Fusion, Liv
   await app.press("id:rollback-menu-1");
   await app.waitFor("id:rollback-options-1");
   await app.press("id:rollback-code-only-1");
+  await app.waitFor("id:rollback-confirm");
+  expect(mock.calls.some((c) => c.method === "thread.rollback")).toBe(false);
+  expect(app.shows("git push origin review")).toBe(true);
+  expect(app.shows("Create PR #8")).toBe(true);
+  expect(app.shows("Update issue #12")).toBe(true);
+  expect(app.texts().filter((text) => text === "结果未确认" || text === "Outcome uncertain").length).toBe(2);
+  await app.press("id:rollback-confirm");
+  await app.waitFor("id:rollback-done");
+  expect(app.shows("Created PR #8")).toBe(true);
+  expect(app.shows("Create PR #8")).toBe(false);
+  expect(app.shows("Update issue #12")).toBe(true);
+  await app.press("id:rollback-done");
   await app.waitUntil(() =>
     mock.calls.some(
       (c) =>
@@ -945,3 +979,40 @@ test("M3 Four-Shape Natural-Flow UI: Discuss 2A Room, Compare Matrix/Fusion, Liv
   await app.press("id:memory-run-dreaming");
   await app.waitUntil(() => mock.calls.some((c) => c.method === "memory.run_dreaming"));
 }, 30000);
+
+for (const [button, mode, failure] of [
+  ["rollback-code-chat-1", "code_and_chat", "stale"],
+  ["rollback-fork-1", "fork_thread", "offline"],
+] as const) {
+  test(`Rollback ${mode} rejects ${failure} preview, allows retry and cancellation, then shows the receipt`, async () => {
+    const mock = createFourShapeMockDaemon(failure);
+    const app = await open("../App.tsx", { width: 1120, height: 760, platform: "macos", modules: mock.modules });
+    const applied = () => mock.calls.filter((call) => call.method === "thread.rollback");
+    await app.waitFor("id:session-1");
+    await app.press("id:session-1");
+    await app.waitFor("id:rollback-menu-1");
+    await app.press("id:rollback-menu-1");
+    await app.press(`id:${button}`);
+    await app.waitFor("id:rollback-retry");
+    expect(app.shows("id:rollback-confirm")).toBe(false);
+    await app.press("id:rollback-retry");
+    await app.waitFor("id:rollback-confirm");
+    expect(app.shows("id:rollback-empty")).toBe(mode === "fork_thread");
+    await app.press("id:rollback-cancel");
+    await app.waitUntil(() => !app.shows("id:rollback-confirm"));
+    expect(applied().length).toBe(0);
+    await app.press("id:rollback-menu-1");
+    await app.press(`id:${button}`);
+    await app.waitFor("id:rollback-confirm");
+    await app.press("id:rollback-confirm");
+    await app.waitFor("id:rollback-done");
+    expect(app.shows("Created PR #8")).toBe(true);
+    expect(app.shows("id:rollback-empty")).toBe(false);
+    expect(applied().length).toBe(1);
+    const params = applied()[0]!.params;
+    expect(params.mode).toBe(mode);
+    expect(params.thread_id).toBe("thr_flow");
+    expect(params.target_run_id).toBe("run_single");
+    await app.press("id:rollback-done");
+  });
+}

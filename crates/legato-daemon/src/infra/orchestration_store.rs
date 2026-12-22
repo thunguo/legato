@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use legato_protocol::{
-    AgentBinding, AutoRoutingConfig, ErrorCode, ExecutionFailureKind, ExecutionSlot,
+    AgentBinding, AutoRoutingConfig, ConcurrencyLimits, ErrorCode, ExecutionFailureKind, ExecutionSlot,
     ProviderHealthState, RpcError, SlotCooldownInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,7 @@ struct SlotCooldownRecord {
     state: ProviderHealthState,
     failure_kind: Option<ExecutionFailureKind>,
     cooldown_until: Option<Instant>,
+    reset_at_ms: i64,
     consecutive_failures: u32,
     last_error: Option<String>,
 }
@@ -168,6 +171,7 @@ impl SlotCooldownTracker {
                     state: ProviderHealthState::Healthy,
                     failure_kind: None,
                     cooldown_until: None,
+                    reset_at_ms: 0,
                     consecutive_failures: 0,
                     last_error: None,
                 });
@@ -198,8 +202,16 @@ impl SlotCooldownTracker {
             };
             if secs > 0 {
                 entry.cooldown_until = Some(now + Duration::from_secs(secs));
+                entry.reset_at_ms = chrono::Utc::now().timestamp_millis() + (secs as i64) * 1000;
             }
         }
+    }
+
+    #[must_use]
+    pub fn cooldown_reset_at_ms(&self, slot_key: &str) -> Option<i64> {
+        let slots = self.slots.read().ok()?;
+        let rec = slots.get(slot_key)?;
+        (rec.cooldown_until? > Instant::now()).then_some(rec.reset_at_ms)
     }
 
     #[must_use]
@@ -269,6 +281,8 @@ struct PersistedOrchestration {
     agent_bindings: HashMap<String, AgentBinding>,
     #[serde(default)]
     auto_routing: AutoRoutingConfig,
+    #[serde(default)]
+    concurrency_limits: Option<ConcurrencyLimits>,
 }
 
 /// Daemon-owned orchestration state rooted at `<home_dir>/orchestration.json`:
@@ -343,6 +357,27 @@ impl OrchestrationStore {
             .read()
             .map(|d| d.auto_routing.clone())
             .unwrap_or_default()
+    }
+
+    pub fn concurrency_limits(&self) -> Option<ConcurrencyLimits> {
+        self.data.read().ok()?.concurrency_limits
+    }
+
+    pub fn set_concurrency_limits(&self, limits: ConcurrencyLimits) -> Result<(), OrchestrationError> {
+        if limits.workspace_limit == 0 || limits.workspace_limit > limits.global_limit {
+            return Err(OrchestrationError::Invalid(
+                "expected 1 <= workspace_limit <= global_limit".to_owned(),
+            ));
+        }
+        let mut guard = self
+            .data
+            .write()
+            .map_err(|_| OrchestrationError::Invalid("orchestration lock poisoned".to_owned()))?;
+        let mut updated = guard.clone();
+        updated.concurrency_limits = Some(limits);
+        save_atomic(&self.config_path, &updated)?;
+        *guard = updated;
+        Ok(())
     }
 
     pub fn set_auto_routing(

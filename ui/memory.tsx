@@ -21,6 +21,7 @@ import { Budget } from "./budget";
 import { Settings } from "./settings";
 import { ReviewSettings } from "./review";
 import { ProjectRules } from "./dispatch";
+import { ThreadLedgerSummary } from "./threadLedger";
 import { MemoryKindDot, MemorySuggestionBar } from "./memoryCapture";
 import { type Client, type Scope, nameOf, folderName } from "./client";
 import { tr } from "./i18n/index.ts";
@@ -1931,7 +1932,10 @@ export function MemoryPage(p: Props) {
                     style={[actionLayout.row, { ...row, padding: 9, gap: 9 }]}
                   >
                     <Icon name="corner_down_right" size={14} />
-                    <Text style={{ ...text(14, 500), flex: 1, numberOfLines: 1 }}>{s().title}</Text>
+                    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                      <Text style={{ ...text(14, 500), numberOfLines: 1 }}>{s().title}</Text>
+                      <ThreadLedgerSummary c={c} threadId={v2ThreadUuidForSession(s().session)} id={"project-ledger-" + s().session} compact />
+                    </View>
                     <Icon name="chevron_right" size={13} />
                   </ActionButton>
                 )}

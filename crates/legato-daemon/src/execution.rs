@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod context_spine;
 pub mod diff_hunks;
 pub mod engine;
+pub(crate) mod external_effects;
 pub mod git_ops;
 pub mod harness;
 pub mod isolation;

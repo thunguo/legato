@@ -217,8 +217,15 @@ pub async fn advance_thread_ledger(
             new_decisions (string[], max 2 concrete decisions made), \
             new_constraints (string[], max 2 hard constraints or pitfalls to avoid), \
             open_questions (string[], max 2 unresolved questions). Omit fluff.";
-        if let Ok(delta) = sm.generate_json::<SmallModelLedgerDelta>(instruction, &sm_input).await {
-            if let Some(g) = delta.goal_md.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if let Ok(delta) = sm
+            .generate_json::<SmallModelLedgerDelta>(instruction, &sm_input)
+            .await
+        {
+            if let Some(g) = delta
+                .goal_md
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
                 goal_md = truncate_one_line(&g, 180);
             }
             for d in delta.new_decisions.into_iter().take(2) {
@@ -274,6 +281,9 @@ pub async fn advance_thread_ledger(
         source_run_id: Some(run_id.to_owned()),
         source_shape: Some(shape),
         goal_md,
+        // commit_thread_turn inherits the latest criteria and blocker under the writer lock.
+        acceptance_criteria: Vec::new(),
+        blocked_reason: None,
         decisions,
         constraints,
         verified_anchors,
@@ -284,7 +294,7 @@ pub async fn advance_thread_ledger(
     };
 
     store
-        .run_write(move |s| s.insert_thread_ledger(&next_ledger))
+        .run_write(move |s| s.commit_thread_turn(next_ledger))
         .await
         .ok()
 }
@@ -308,7 +318,7 @@ pub async fn enrich_thread_ledger_in_place(
         .await
         .ok()
         .flatten()?;
-    if current.rev != expected_rev {
+    if current.rev != expected_rev || current.source_run_id.as_deref() != Some(run_id) {
         return None;
     }
 
@@ -329,16 +339,8 @@ pub async fn enrich_thread_ledger_in_place(
         .await
         .ok()?;
 
-    // Re-read to confirm no newer revision arrived while waiting for the SmallModel HTTP response.
-    let tid_check = thread_id.to_owned();
-    let mut latest = store
-        .run_read(move |s| s.get_latest_thread_ledger(&tid_check))
-        .await
-        .ok()
-        .flatten()?;
-    if latest.rev != expected_rev {
-        return None;
-    }
+    // The writer compares the entire original revision before applying enrichment.
+    let mut latest = current.clone();
 
     let now = Utc::now().timestamp_millis();
     let mut changed = false;
@@ -387,7 +389,7 @@ pub async fn enrich_thread_ledger_in_place(
     trim_tail(&mut latest.decisions, MAX_DECISIONS);
     trim_tail(&mut latest.constraints, MAX_CONSTRAINTS);
     store
-        .run_write(move |s| s.insert_thread_ledger(&latest))
+        .run_write(move |s| s.enrich_thread_turn(&current, &latest))
         .await
         .ok()
 }
@@ -471,6 +473,9 @@ pub async fn commit_decision_packet_to_ledger(
         source_run_id: Some(run_id.to_owned()),
         source_shape: Some(RunShape::Discuss),
         goal_md,
+        // commit_thread_turn inherits the latest criteria and blocker under the writer lock.
+        acceptance_criteria: Vec::new(),
+        blocked_reason: None,
         decisions,
         constraints,
         verified_anchors,
@@ -481,7 +486,7 @@ pub async fn commit_decision_packet_to_ledger(
     };
 
     store
-        .run_write(move |s| s.insert_thread_ledger(&next_ledger))
+        .run_write(move |s| s.commit_thread_turn(next_ledger))
         .await
         .ok()
 }
@@ -552,6 +557,9 @@ pub async fn commit_compare_outcome_to_ledger(
         source_run_id: Some(run_id.to_owned()),
         source_shape: Some(RunShape::Compare),
         goal_md,
+        // commit_thread_turn inherits the latest criteria and blocker under the writer lock.
+        acceptance_criteria: Vec::new(),
+        blocked_reason: None,
         decisions,
         constraints,
         verified_anchors,
@@ -562,7 +570,7 @@ pub async fn commit_compare_outcome_to_ledger(
     };
 
     store
-        .run_write(move |s| s.insert_thread_ledger(&next_ledger))
+        .run_write(move |s| s.commit_thread_turn(next_ledger))
         .await
         .ok()
 }
@@ -590,10 +598,7 @@ pub async fn append_negative_lesson_to_ledger(
 
     let now = Utc::now().timestamp_millis();
     let parent_rev = prev.as_ref().map(|l| l.rev);
-    let goal_md = prev
-        .as_ref()
-        .map(|l| l.goal_md.clone())
-        .unwrap_or_default();
+    let goal_md = prev.as_ref().map(|l| l.goal_md.clone()).unwrap_or_default();
     let decisions = prev
         .as_ref()
         .map(|l| l.decisions.clone())
@@ -625,6 +630,9 @@ pub async fn append_negative_lesson_to_ledger(
         source_run_id: Some(run_id.to_owned()),
         source_shape: None,
         goal_md,
+        // commit_thread_turn inherits the latest criteria and blocker under the writer lock.
+        acceptance_criteria: Vec::new(),
+        blocked_reason: None,
         decisions,
         constraints,
         verified_anchors,
@@ -635,7 +643,7 @@ pub async fn append_negative_lesson_to_ledger(
     };
 
     store
-        .run_write(move |s| s.insert_thread_ledger(&next_ledger))
+        .run_write(move |s| s.commit_thread_turn(next_ledger))
         .await
         .ok()
 }
@@ -646,6 +654,15 @@ pub fn format_ledger_markdown(ledger: &ThreadLedger) -> String {
     let mut out = format!("## Thread Ledger (rev {})\n", ledger.rev);
     if !ledger.goal_md.trim().is_empty() {
         out.push_str(&format!("- **Goal**: {}\n", ledger.goal_md.trim()));
+    }
+    if !ledger.acceptance_criteria.is_empty() {
+        out.push_str("- **Acceptance Criteria**:\n");
+        for criterion in &ledger.acceptance_criteria {
+            out.push_str(&format!("  - {criterion}\n"));
+        }
+    }
+    if let Some(reason) = &ledger.blocked_reason {
+        out.push_str(&format!("- **Blocked**: {reason}\n"));
     }
     if !ledger.decisions.is_empty() {
         out.push_str("- **Decisions**:\n");
@@ -711,7 +728,10 @@ pub fn format_away_delta_markdown(
         return None;
     }
     let prev = if from_rev > 0 {
-        store.get_thread_ledger_at_rev(thread_id, from_rev).ok().flatten()
+        store
+            .get_thread_ledger_at_rev(thread_id, from_rev)
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -772,7 +792,16 @@ pub fn format_away_delta_markdown(
         .filter(|q| !prev_questions.contains(q.as_str()))
         .collect();
 
+    let criteria_changed = prev
+        .as_ref()
+        .map(|p| p.acceptance_criteria.as_slice())
+        .unwrap_or_default()
+        != current.acceptance_criteria;
+    let blocker_changed =
+        prev.as_ref().and_then(|p| p.blocked_reason.as_ref()) != current.blocked_reason.as_ref();
     if !goal_changed
+        && !criteria_changed
+        && !blocker_changed
         && new_decisions.is_empty()
         && new_constraints.is_empty()
         && new_changes.is_empty()
@@ -788,6 +817,22 @@ pub fn format_away_delta_markdown(
     );
     if goal_changed {
         out.push_str(&format!("## Updated Goal\n- {}\n", current.goal_md.trim()));
+    }
+    if criteria_changed {
+        out.push_str("## Updated Acceptance Criteria\n");
+        if current.acceptance_criteria.is_empty() {
+            out.push_str("- Criteria cleared\n");
+        }
+        for criterion in &current.acceptance_criteria {
+            out.push_str(&format!("- {criterion}\n"));
+        }
+    }
+    if blocker_changed {
+        let reason = current
+            .blocked_reason
+            .as_deref()
+            .unwrap_or("Blocker cleared");
+        out.push_str(&format!("## Blocking Status\n- {reason}\n"));
     }
     if !new_decisions.is_empty() {
         out.push_str("## New Decisions\n");
@@ -827,12 +872,7 @@ pub fn format_away_delta_markdown(
     Some(out)
 }
 
-fn push_unique_decision(
-    list: &mut Vec<LedgerDecision>,
-    text: &str,
-    run_id: &str,
-    now: i64,
-) {
+fn push_unique_decision(list: &mut Vec<LedgerDecision>, text: &str, run_id: &str, now: i64) {
     let clean = truncate_one_line(text, 180);
     if clean.is_empty() {
         return;
@@ -894,7 +934,11 @@ fn truncate_one_line(raw: &str, max_chars: usize) -> String {
 
 fn first_meaningful_sentence(raw: &str, max_chars: usize) -> String {
     for line in raw.lines() {
-        let trimmed = line.trim().trim_start_matches('#').trim_start_matches('-').trim();
+        let trimmed = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim();
         if trimmed.chars().count() >= 8 && !trimmed.starts_with("```") {
             return truncate_one_line(trimmed, max_chars);
         }
@@ -908,7 +952,10 @@ pub fn extract_file_line_anchors(text: &str, cwd: &Path) -> Vec<LedgerAnchor> {
     let mut anchors = Vec::new();
     for raw_token in text.split_whitespace() {
         let token = raw_token.trim_matches(|c: char| {
-            matches!(c, '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | '.')
+            matches!(
+                c,
+                '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
+            )
         });
         if let Some(anchor) = parse_single_anchor(token) {
             let rel = Path::new(&anchor.path);
