@@ -233,6 +233,14 @@ pub async fn start_server_with_dispatcher(
     tasks.track_cooperative(tokio::spawn(
         Arc::clone(&state.small_model).monitor(provider_changes, shutdown_rx.clone()),
     ));
+    tasks.track_cooperative(tokio::spawn(crate::services::stage_summary::run(
+        Arc::clone(&state.thread_service),
+        Arc::clone(&state.small_model),
+        state.publisher.clone(),
+        state.preview_demand.subscribe(),
+        shutdown_rx.clone(),
+        crate::services::stage_summary::cooldown(&config.home_dir),
+    )));
     tasks.track_cooperative(spawn_memory_background_worker(
         Arc::clone(&state.memory_service),
         state.publisher.subscribe_durable(),

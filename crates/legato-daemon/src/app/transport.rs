@@ -16,10 +16,47 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 
 use super::context::DaemonState;
 
+/// The registration belongs to the socket, even if the client disappears without
+/// sending watch(false). Serialize both the flag and count under the watch lock.
+pub struct PreviewWatch {
+    demand: watch::Sender<usize>,
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+impl PreviewWatch {
+    pub fn set(&self, enabled: bool) {
+        self.demand.send_if_modified(|total| {
+            if self
+                .enabled
+                .swap(enabled, std::sync::atomic::Ordering::Relaxed)
+                == enabled
+            {
+                return false;
+            }
+            if enabled {
+                *total += 1;
+            } else {
+                *total -= 1;
+            }
+            true
+        });
+    }
+}
+
+impl Drop for PreviewWatch {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// Transport-level RPC dispatcher callback supplied by the crate composition root (`lib.rs`)
 /// so `app` remains strictly below `rpc` with zero cyclic dependency.
 pub type RpcDispatcher = Arc<
-    dyn Fn(Arc<DaemonState>, RpcRequest) -> Pin<Box<dyn Future<Output = RpcResponse> + Send>>
+    dyn Fn(
+            Arc<DaemonState>,
+            Arc<PreviewWatch>,
+            RpcRequest,
+        ) -> Pin<Box<dyn Future<Output = RpcResponse> + Send>>
         + Send
         + Sync,
 >;
@@ -366,6 +403,10 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
         }
     });
 
+    let preview = Arc::new(PreviewWatch {
+        demand: state.preview_demand.clone(),
+        enabled: false.into(),
+    });
     let mut inflight = JoinSet::new();
     loop {
         tokio::select! {
@@ -380,9 +421,10 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
                         let st = Arc::clone(&state);
                         let disp = Arc::clone(&dispatcher);
                         let tx = out_tx.clone();
+                        let watch=Arc::clone(&preview);
                         inflight.spawn(async move {
                             let response = match serde_json::from_str::<RpcRequest>(&raw) {
-                                Ok(req) => disp(st, req).await,
+                                Ok(req) => disp(st, watch, req).await,
                                 Err(err) => RpcResponse::err(
                                     "",
                                     RpcError::new(ErrorCode::InvalidParams, err.to_string()),
@@ -402,6 +444,7 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
 
     inflight.abort_all();
     while inflight.join_next().await.is_some() {}
+    drop(preview);
     push_task.abort();
     drop(out_tx);
     let _ = writer_task.await;

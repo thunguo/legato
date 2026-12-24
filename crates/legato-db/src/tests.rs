@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 45, "tables: {tables:?}");
+    assert_eq!(tables.len(), 46, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -54,6 +54,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "sub_runs",
             "thread_ledgers",
             "thread_message_queue",
+            "thread_stage_summaries",
             "threads",
             "workflow_defs",
             "workflow_frozen_defs",
@@ -448,6 +449,44 @@ fn crud_fts_blob_dedup_attention_bus_and_event_replay() -> DbResult<()> {
     assert!(store.list_threads(None, true)?.is_empty());
     assert_eq!(store.count_actionable_attention()?, 0);
 
+    Ok(())
+}
+
+#[test]
+fn preview_migration_keeps_legacy_prompts_out_of_preview_and_model_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("previews.db");
+    let thread_id = {
+        let db = Store::open(&db_path)?;
+        let ws = db.create_workspace("ws", "/tmp", WorkspaceMode::Calm, IsolationMode::ReadOnly)?;
+        let chat = db.create_thread(&ws.id, None, "old chat", ws.mode)?;
+        db.append_user_prompt(&chat.id, "assembled prompt with attachments")?;
+        db.enqueue_thread_message(&chat.id, "queued prompt", &[], &[])?;
+        chat.id
+    };
+    rusqlite::Connection::open(&db_path)?.execute_batch(
+        "DROP TABLE thread_stage_summaries;
+         ALTER TABLE messages DROP COLUMN preview_run_id;
+         ALTER TABLE messages DROP COLUMN user_input;
+         ALTER TABLE thread_message_queue DROP COLUMN user_input;",
+    )?;
+    for _ in 0..2 {
+        let db = Store::open(&db_path)?;
+        let rows = db.thread_previews(Some(std::slice::from_ref(&thread_id)))?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].last_user_message.is_none());
+        assert!(rows[0].stage_summary.is_none());
+        assert_eq!(
+            db.list_messages(&thread_id)?[0].content_md,
+            "assembled prompt with attachments"
+        );
+        assert!(
+            db.list_queued_thread_messages(&thread_id)?[0]
+                .user_input
+                .is_none()
+        );
+    }
     Ok(())
 }
 

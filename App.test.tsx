@@ -36,8 +36,8 @@ test("agent list keeps each connection status next to its navigation target",asy
   }
   expect(app.shows("状态与模型")).toBe(false);
   expect(app.shows("配置")).toBe(false);
-  await app.press("id:add-acp");
-  expect(app.shows("id:acp-path")).toBe(true);
+  await app.press("id:custom-acp-add-toggle");
+  expect(app.shows("id:custom-acp-bin")).toBe(true);
 },15000);
 
 test("unified settings opens the requested section without duplicate tabs or pages",async()=>{
@@ -166,9 +166,9 @@ test("blank messages stay disabled and navigation restores the composer",async()
   await app.type("id:query","查询");
   await app.press("结束搜索");
   await app.waitUntil(()=>!app.shows("id:query"));
-  await app.press("活动");
-  await app.waitFor("id:activity-notifications");await app.press("id:activity-notifications");
-  await app.waitFor("id:activity-running");await app.press("id:activity-running");
+  await app.press("id:nav-inbox");
+  await app.waitFor("id:inbox-tab-activity");await app.press("id:inbox-tab-activity");
+  await app.waitFor("id:inbox-tab-actionable");await app.press("id:inbox-tab-actionable");
   await app.press("新会话");
   expect(app.shows("id:composer")).toBe(true);
 },15000);
@@ -306,7 +306,7 @@ test("navigation menus stay anchored, dismiss cleanly and keep the draft",async(
   expect(app.shows("id:local-service")).toBe(false);
   await id("more-options");
   await app.waitFor("id:more-commands");
-  await app.keyboard.press("down");await app.keyboard.press("down");await app.keyboard.press("enter");
+  await app.keyboard.press("down");await app.keyboard.press("enter");
   await app.waitFor("id:palette-query");
   expect(app.shows("id:more-commands")).toBe(false);
   await app.keyboard.press("escape");

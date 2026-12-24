@@ -1,4 +1,6 @@
-use legato_protocol::{Message, MessageRole, MessageSearchHit, Thread, TitleSource, WorkspaceMode};
+use legato_protocol::{
+    Message, MessageRole, MessageSearchHit, Thread, ThreadPreview, TitleSource, WorkspaceMode,
+};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::codec::{enum_to_str, new_id, now_ms, str_to_enum};
@@ -289,13 +291,43 @@ impl Store {
         content_md: &str,
         tag: Option<&str>,
     ) -> DbResult<Message> {
-        self.insert_message(thread_id, run_id, node_id, role, agent_id, content_md, tag)
-            .map(|(message, _)| message)
+        self.insert_message(
+            thread_id, run_id, node_id, role, agent_id, content_md, tag, None,
+        )
+        .map(|(message, _)| message)
     }
 
     /// Only the first committed user message may trigger background title generation.
     pub fn append_user_prompt(&self, thread_id: &str, prompt: &str) -> DbResult<(Message, bool)> {
-        self.insert_message(thread_id, None, None, MessageRole::User, None, prompt, None)
+        self.insert_message(
+            thread_id,
+            None,
+            None,
+            MessageRole::User,
+            None,
+            prompt,
+            None,
+            None,
+        )
+    }
+
+    pub fn append_run_prompt(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        prompt: &str,
+        input: Option<&str>,
+    ) -> DbResult<(Message, bool)> {
+        self.insert_message(
+            thread_id,
+            None,
+            None,
+            MessageRole::User,
+            None,
+            prompt,
+            None,
+            Some((run_id, input)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -308,7 +340,13 @@ impl Store {
         agent_id: Option<&str>,
         content_md: &str,
         tag: Option<&str>,
+        preview: Option<(&str, Option<&str>)>,
     ) -> DbResult<(Message, bool)> {
+        // The user's prompt belongs to the thread. messages.run_id is reserved for
+        // the execution's own messages (notably the single compare_pending entry).
+        let (preview_run_id, user_input) = preview
+            .map(|(id, input)| (Some(id), input))
+            .unwrap_or_default();
         self.with_write_tx(|conn| {
             let first_user = role == MessageRole::User && conn.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND role = 'user')",
@@ -328,8 +366,8 @@ impl Store {
                 created_at: now,
             };
             conn.execute(
-                "INSERT INTO messages (id, thread_id, run_id, node_id, role, agent_id, content_md, tag, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO messages (id, thread_id, run_id, node_id, role, agent_id, content_md, tag, created_at, user_input, preview_run_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     msg.id,
                     msg.thread_id,
@@ -340,6 +378,8 @@ impl Store {
                     msg.content_md,
                     msg.tag,
                     msg.created_at,
+                    user_input,
+                    preview_run_id,
                 ],
             )?;
             conn.execute(
@@ -348,6 +388,121 @@ impl Store {
             )?;
             Ok((msg, first_user))
         })
+    }
+
+    /// A live steer is already effective. Keep the transcript intact and change only
+    /// the preview input. Queued commands take this path only when actually dispatched.
+    pub fn record_live_input(&self, run_id: &str, input: &str) -> DbResult<Option<String>> {
+        self.with_write_tx(|conn| {
+            let id: Option<String> = conn
+                .query_row(
+                    "UPDATE messages SET user_input=?2 WHERE rowid=(
+                    SELECT m.rowid FROM threads t JOIN messages m ON t.id=m.thread_id
+                    WHERE t.active_run_id=?1 AND m.preview_run_id=?1 AND m.role='user' AND m.tag IS NULL
+                    ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1
+                ) RETURNING thread_id",
+                    params![run_id, input],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(tid) = &id {
+                conn.execute(
+                    "UPDATE threads SET updated_at=?1 WHERE id=?2",
+                    params![now_ms(), tid],
+                )?;
+            }
+            Ok(id)
+        })
+    }
+
+    /// A missing filter is for the daemon's active-run bootstrap only. Never hydrate
+    /// transcript content, assembled prompts or complete run snapshots here.
+    pub fn thread_previews(&self, ids: Option<&[String]>) -> DbResult<Vec<ThreadPreview>> {
+        let filter = ids.map(serde_json::to_string).transpose()?;
+        self.with_read(|conn|{
+            let mut stmt=conn.prepare(
+                "SELECT t.id, r.id, COALESCE(r.run_epoch,0), m.user_input,
+                        CASE WHEN r.status NOT IN ('succeeded','failed') OR s.is_final THEN s.summary END,
+                        COALESCE(r.status,'succeeded'), COALESCE(json_extract(e.payload_json,'$.data.agent_id'),r.primary_agent_id),
+                        json_extract(e.payload_json,'$.data.label'), a.question, a.created_at,
+                        COALESCE(r.started_at,r.created_at), r.finished_at, t.updated_at,
+                        json_extract(e.payload_json,'$.data.path'), json_extract(e.payload_json,'$.data.command')
+                 FROM threads t
+                 JOIN messages m ON m.rowid=(
+                     SELECT rowid FROM messages WHERE thread_id=t.id AND role='user' AND tag IS NULL
+                     ORDER BY created_at DESC,rowid DESC LIMIT 1)
+                 LEFT JOIN runs r ON r.thread_id=t.id AND r.id=COALESCE(t.active_run_id, m.preview_run_id, m.run_id, (
+                     SELECT id FROM runs WHERE thread_id=t.id AND created_at<=m.created_at
+                     ORDER BY created_at DESC,rowid DESC LIMIT 1))
+                 LEFT JOIN thread_stage_summaries s ON s.thread_id=t.id AND s.run_id=r.id
+                 LEFT JOIN attention_items a ON a.id=(
+                     SELECT id FROM attention_items WHERE thread_id=t.id AND (run_id=r.id OR run_id IS NULL)
+                     AND blocking=1 AND status IN ('pending','asking','needs_redo')
+                     ORDER BY created_at LIMIT 1)
+                 LEFT JOIN events e ON e.seq=CASE WHEN r.status='running' THEN (
+                     SELECT seq FROM events WHERE run_id=r.id AND event_type='push_event'
+                     AND json_extract(payload_json,'$.event')='run_activity'
+                     AND json_extract(payload_json,'$.data.kind') IN ('tool_started','file_changed','plan_updated','tool_finished')
+                     ORDER BY seq DESC LIMIT 1) END
+                 WHERE t.id IN (
+                     SELECT value FROM json_each(?1)
+                     UNION ALL SELECT id FROM threads
+                         WHERE ?1 IS NULL AND active_run_id IS NOT NULL AND archived=0)"
+            )?;
+            let rows = stmt.query_map([filter], |row| {
+                let action: Option<String> = row.get(7)?;
+                let path: Option<String> = row.get(13)?;
+                let command: Option<String> = row.get(14)?;
+                let target = path.as_deref().and_then(|v|v.rsplit(['/', '\\']).next())
+                    .or_else(||command.as_deref()?.split_whitespace().next()
+                        .filter(|name| name.chars().all(|c|c.is_ascii_alphanumeric() || "-_.".contains(c))));
+                let current_action = action.map(|label|match target {
+                    Some(name) if !label.contains(name) => format!("{label} · {name}"),
+                    _ => label,
+                });
+                Ok(ThreadPreview {
+                    thread_id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    run_epoch: row.get(2)?,
+                    last_user_message: row.get(3)?,
+                    stage_summary: row.get(4)?,
+                    status: str_to_enum(&row.get::<_, String>(5)?)?,
+                    agent_id: row.get(6)?,
+                    current_action,
+                    waiting_question: row.get(8)?,
+                    waiting_since: row.get(9)?,
+                    started_at: row.get(10)?,
+                    finished_at: row.get(11)?,
+                    updated_at: row.get(12)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        })
+    }
+
+    /// Compare against the latest effective turn in the same statement as the write.
+    /// A finished run normally no longer owns threads.active_run_id.
+    pub fn update_stage_summary(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        epoch: i64,
+        summary: &str,
+        is_final: bool,
+    ) -> DbResult<bool> {
+        self.with_write(|conn|Ok(conn.execute(
+            "INSERT INTO thread_stage_summaries (thread_id,run_id,summary,is_final,updated_at)
+             SELECT t.id,r.id,?4,?5,?6 FROM threads t JOIN runs r ON r.thread_id=t.id
+             WHERE t.id=?1 AND r.id=?2 AND r.run_epoch=?3 AND (t.active_run_id IS NULL OR t.active_run_id=r.id)
+               AND r.id=(SELECT preview_run_id FROM messages WHERE thread_id=t.id AND role='user' AND tag IS NULL
+                         ORDER BY created_at DESC,rowid DESC LIMIT 1)
+               AND ((?5 AND r.status IN ('succeeded','failed')) OR (NOT ?5 AND r.status='running'))
+             ON CONFLICT(thread_id) DO UPDATE SET run_id=excluded.run_id,summary=excluded.summary,
+                 is_final=excluded.is_final,updated_at=excluded.updated_at
+             WHERE thread_stage_summaries.run_id<>excluded.run_id OR
+                  ((NOT thread_stage_summaries.is_final OR excluded.is_final) AND
+                  (thread_stage_summaries.summary<>excluded.summary OR thread_stage_summaries.is_final<>excluded.is_final))",
+            params![thread_id,run_id,epoch,summary,is_final,now_ms()])?==1))
     }
 
     pub fn list_messages(&self, thread_id: &str) -> DbResult<Vec<Message>> {

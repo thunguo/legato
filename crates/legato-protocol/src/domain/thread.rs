@@ -85,6 +85,12 @@ pub enum TitleSource {
     Manual,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadStageSummaryChanged {
+    pub thread_id: String,
+    pub run_id: String,
+}
+
 /// Core Concept 2: Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct Thread {

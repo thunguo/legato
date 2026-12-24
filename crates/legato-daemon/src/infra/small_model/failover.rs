@@ -5,7 +5,7 @@ use legato_gateway::server::CompletionError;
 use tokio::time::{Instant, timeout};
 
 use super::config::{ATTEMPT_TIMEOUT, Candidate, MODEL_COOLDOWN};
-use super::{SmallModel, SmallModelError, inference};
+use super::{SmallModel, SmallModelError, codex, config, inference};
 
 #[derive(Debug, Default)]
 pub(super) struct Cooldowns(HashMap<Candidate, Instant>);
@@ -49,6 +49,18 @@ impl SmallModel {
             .await
             .map_err(|_| Error::Unavailable)?;
         let catalog = self.snapshot()?;
+        // Only an empty provider registry authorizes use of the signed-in CLI.
+        // Disabled, unconfigured, cooling or failed providers never opt into it.
+        if catalog.candidates.is_empty()
+            && self.gateway.vault.has_no_providers()
+            && let Some(binary) = self.codex.as_deref()
+        {
+            let request = codex::complete(binary, &self.gateway.vault, instruction, input);
+            let text = timeout(config::CODEX_TIMEOUT, request)
+                .await
+                .map_err(|_| Error::InferenceFailed)??;
+            return parse(text).ok_or(Error::InvalidResponse);
+        }
         let mut failure = Error::Unavailable;
         for candidate in &catalog.candidates {
             if self.cooldowns.lock().await.active(candidate) {

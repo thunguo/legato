@@ -336,6 +336,21 @@ impl RunEngine {
                     "claude" | "codex" | "pi" | "legato-demo"
                 );
                 if supports_live && handle.tx.send(trimmed.to_owned()).is_ok() {
+                    // Never enqueue a duplicate if storing the preview fails after delivery.
+                    let rid = run_id.to_owned();
+                    let input = trimmed.to_owned();
+                    if let Ok(Some(thread_id)) = self
+                        .store
+                        .run_write(move |s| s.record_live_input(&rid, &input))
+                        .await
+                    {
+                        self.emit(PushEvent::ThreadStageSummaryChanged(
+                            legato_protocol::ThreadStageSummaryChanged {
+                                thread_id,
+                                run_id: run_id.to_owned(),
+                            },
+                        ));
+                    }
                     return Ok(RunSteerResult {
                         run_id: run_id.to_owned(),
                         delivered_live: true,
@@ -357,7 +372,9 @@ impl RunEngine {
         let prompt_q = trimmed.to_owned();
         let _ = self
             .store
-            .run_write(move |s| s.enqueue_thread_message(&tid, &prompt_q, &[], &[]))
+            .run_write(move |s| {
+                s.enqueue_composer_message(&tid, &prompt_q, Some(&prompt_q), &[], &[])
+            })
             .await;
         let tid_list = run.thread_id.clone();
         if let Ok(items) = self
@@ -408,6 +425,7 @@ impl RunEngine {
                 .start_run(RunStartParams {
                     thread_id,
                     prompt: next_msg.prompt,
+                    title_input: next_msg.user_input,
                     shape: RunShape::Single,
                     agents: next_msg.agents,
                     isolation_mode: IsolationMode::DirectSnapshot,
@@ -593,6 +611,7 @@ impl RunEngine {
         let workflow_def_id_for_db = params.workflow_def_id.clone();
         let mut params = params;
         params.agents = selections;
+        let user_input = params.title_input.take();
         let resolved = params.clone();
         let mut dag_def = parsed_dag.as_ref().map(|(def, _)| def.clone());
         let snapshot = if let Some(def) = &mut dag_def {
@@ -646,8 +665,12 @@ impl RunEngine {
                 if let Some((yaml, fingerprint)) = snapshot {
                     s.save_workflow_frozen_def(&run.id, &yaml, &fingerprint)?;
                 }
-                let (user_msg, first_user) =
-                    s.append_user_prompt(&thread_id_for_db, &prompt_for_db)?;
+                let (user_msg, first_user) = s.append_run_prompt(
+                    &thread_id_for_db,
+                    &run.id,
+                    &prompt_for_db,
+                    user_input.as_deref(),
+                )?;
                 let nodes = materialize_nodes(
                     s,
                     &run,

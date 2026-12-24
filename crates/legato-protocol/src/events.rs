@@ -18,6 +18,7 @@ use crate::domain::{
 pub enum PushEvent {
     DaemonStatus(DaemonStatus),
     ThreadUpdated(Thread),
+    ThreadStageSummaryChanged(crate::domain::ThreadStageSummaryChanged),
     MessageCreated(Message),
     RunUpdated(Run),
     RunNodeUpdated(RunNode),

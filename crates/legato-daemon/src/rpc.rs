@@ -16,11 +16,16 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use crate::app::context::DaemonState;
+use crate::app::transport::PreviewWatch;
 
 /// Top-level JSON-RPC 2.0 dispatcher routing strictly by method domain prefix.
-pub async fn dispatch(state: &Arc<DaemonState>, req: RpcRequest) -> RpcResponse {
+pub async fn dispatch(
+    state: &Arc<DaemonState>,
+    watch: &PreviewWatch,
+    req: RpcRequest,
+) -> RpcResponse {
     let id = req.id.clone();
-    match dispatch_inner(state, &req.method, req.params).await {
+    match dispatch_inner(state, watch, &req.method, req.params).await {
         Ok(result) => RpcResponse::ok(id, result),
         Err(err) => RpcResponse::err(id, err),
     }
@@ -29,13 +34,15 @@ pub async fn dispatch(state: &Arc<DaemonState>, req: RpcRequest) -> RpcResponse 
 /// Boxed dispatcher entry point supplied to `app::lifecycle::start_server_with_dispatcher`.
 pub fn dispatch_boxed(
     state: Arc<DaemonState>,
+    watch: Arc<PreviewWatch>,
     req: RpcRequest,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RpcResponse> + Send>> {
-    Box::pin(async move { dispatch(&state, req).await })
+    Box::pin(async move { dispatch(&state, &watch, req).await })
 }
 
 async fn dispatch_inner(
     state: &Arc<DaemonState>,
+    watch: &PreviewWatch,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -43,7 +50,7 @@ async fn dispatch_inner(
     match prefix {
         "daemon" | "events" => system::handle(state, method, params).await,
         "workspace" | "project" | "thread" | "snapshot" | "terminal" => {
-            thread::handle(state, method, params).await
+            thread::handle(state, watch, method, params).await
         }
         "run" | "workflow" | "discussion" => run::handle(state, method, params).await,
         "patch" | "git" | "worktree" => patch_git::handle(state, method, params).await,

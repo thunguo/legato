@@ -4,6 +4,7 @@ pub mod memory;
 pub mod orchestration;
 pub mod patch;
 pub mod run;
+pub(crate) mod stage_summary;
 pub mod thread;
 pub mod workspace;
 

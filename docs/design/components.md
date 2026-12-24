@@ -393,10 +393,10 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Sidebar](../../ui/navigation.tsx#L57) | Button | IconButton、Icon、NavigationMenu、NavItem、History | 路径、主界面 |
-| [Sidebar.NavItem](../../ui/navigation.tsx#L68) | Button、Kbd、Badge | Icon | 路径、主界面 |
-| [Sidebar.History](../../ui/navigation.tsx#L83) | ContextMenu、DropdownMenuItem | Icon | 路径、主界面 |
-| [Header](../../ui/navigation.tsx#L189) | Button、Input | IconButton、Segments、Icon、NavigationMenu、Outline | 路径、主界面 |
+| [Sidebar](../../ui/navigation.tsx#L145) | Button | IconButton、Icon、NavigationMenu、NavItem、History、Segments、ParallelSidebar | 模式切换、工作空间入口 |
+| [Sidebar.NavItem](../../ui/navigation.tsx#L192) | Button、Kbd、Badge | Icon | 路径、主界面 |
+| [Sidebar.History](../../ui/navigation.tsx#L207) | ContextMenu、DropdownMenuItem | Icon | 路径、主界面 |
+| [Header](../../ui/navigation.tsx#L489) | Button、Input | IconButton、Segments、Icon、NavigationMenu、Outline | 路径、主界面 |
 
 ## [ui/navigationMenu.tsx](../../ui/navigationMenu.tsx)
 
@@ -438,6 +438,14 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 | [Log](../../ui/panel.tsx#L73) | — | Button、ExecutionLog | 路径 |
 | [Contents](../../ui/panel.tsx#L118) | Button | Icon、NavigationMenu、IconButton、SessionOverviewPanel、DiscussionRoomPanel、LivingPlanSourcePanel、WorkflowStepPanel、Inspector、Results、Changes、ComparisonPanel、CompareDetailPanel、Empty、Button、Log、Files、Git、DiffView | 路径、主界面 |
 | [Panel](../../ui/panel.tsx#L135) | — | Contents、Window | 路径、主界面 |
+
+## [ui/parallelSidebar.tsx](../../ui/parallelSidebar.tsx)
+
+并行模式平铺会话并高亮当前会话，展示原话、阶段摘要、当前动作和耗时。悬停时暂停重排，移开后按最新顺序移动卡片。
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [ParallelSidebar](../../ui/parallelSidebar.tsx#L32) | Button | Icon、List、View、Text | 预览、切换会话、悬停排序、减少动态效果 |
 
 ## [ui/patterns.tsx](../../ui/patterns.tsx)
 

@@ -140,6 +140,12 @@ impl ProviderVault {
         self.config_changed.subscribe()
     }
 
+    /// Disabled providers count too. A lock error must not authorize native inference.
+    #[must_use]
+    pub fn has_no_providers(&self) -> bool {
+        self.registry.read().is_ok_and(|reg| reg.providers.is_empty())
+    }
+
     #[must_use]
     pub fn list_providers(&self) -> Vec<ProviderView> {
         let Ok(reg) = self.registry.read() else {

@@ -1,5 +1,8 @@
 //! Shared, one-shot text inference for internal daemon tasks. Each attempt may
 //! send the same instruction and input to a different configured provider.
+mod codex;
+#[cfg(test)]
+pub(crate) use codex::Client as TestCodex;
 mod config;
 mod failover;
 mod inference;
@@ -42,6 +45,7 @@ struct Selection {
 #[derive(Debug)]
 pub struct SmallModel {
     gateway: Arc<GatewayRuntime>,
+    codex: Option<PathBuf>,
     selection: Mutex<Selection>,
     permits: Semaphore,
     cooldowns: tokio::sync::Mutex<Cooldowns>,
@@ -49,7 +53,7 @@ pub struct SmallModel {
 }
 
 impl SmallModel {
-    pub(crate) fn new(gateway: Arc<GatewayRuntime>, home: PathBuf) -> Self {
+    pub(crate) fn new(gateway: Arc<GatewayRuntime>, home: PathBuf, codex: Option<PathBuf>) -> Self {
         let changes = gateway.vault.subscribe_config_changes();
         let previous = Catalog::load(&home).unwrap_or_default();
         let catalog = Arc::new(selector::rank(gateway.vault.list_providers(), &previous));
@@ -58,6 +62,7 @@ impl SmallModel {
         }
         Self {
             gateway,
+            codex,
             selection: Mutex::new(Selection { catalog, changes }),
             permits: Semaphore::new(config::CONCURRENCY),
             cooldowns: tokio::sync::Mutex::new(Cooldowns::default()),
@@ -107,7 +112,7 @@ impl SmallModel {
         }
     }
 
-    /// Return the first non-empty text response, without a chat session or tools.
+    /// Return the first non-empty text response without creating a persistent chat.
     pub async fn generate(
         &self,
         instruction: &str,

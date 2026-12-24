@@ -44,6 +44,39 @@ pub struct ThreadListResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadPreviewWatchParams {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadPreviewListParams {
+    pub thread_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadPreviewListResult {
+    pub previews: Vec<ThreadPreview>,
+}
+
+/// One lightweight row per nonempty thread. No assembled prompt or transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct ThreadPreview {
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub run_epoch: i64,
+    pub last_user_message: Option<String>,
+    pub stage_summary: Option<String>,
+    pub status: RunStatus,
+    pub agent_id: Option<String>,
+    pub current_action: Option<String>,
+    pub waiting_question: Option<String>,
+    pub waiting_since: Option<i64>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct ThreadGetParams {
     pub thread_id: String,
 }
@@ -84,7 +117,7 @@ pub struct ThreadSearchResult {
 pub struct RunStartParams {
     pub thread_id: String,
     pub prompt: String,
-    /// Original composer text before attachments, references or execution context.
+    /// Clean composer text for each turn (legacy field name). Only the first can generate a title.
     /// An absent value must never be replaced with the assembled prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_input: Option<String>,
@@ -307,6 +340,8 @@ pub struct RunSteerResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct ThreadQueueMessageParams {
     pub thread_id: String,
+    #[serde(default)]
+    pub user_input: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub agents: Vec<AgentSelection>,

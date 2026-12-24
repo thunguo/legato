@@ -59,12 +59,22 @@ function parseNativeEnvelope<T>(raw: string): T {
  */
 export class NativeDaemonTransport implements DaemonTransport {
   readonly mode = "native" as const;
+  private subscriptionId: string | null = null;
+  private previewEnabled = false;
 
   async call<M extends RpcMethod>(
     method: M,
     params: RpcMethodMap[M]["params"],
   ): Promise<RpcMethodMap[M]["result"]> {
-    const raw = await Daemon.call(method, JSON.stringify(params ?? {}));
+    // Multiple desktop windows share one UDS connection. The native bridge
+    // combines the interest of the windows using their existing push subscriptions.
+    let payload: unknown = params;
+    if (method === "thread.preview.watch") {
+      this.previewEnabled = (params as RpcMethodMap["thread.preview.watch"]["params"]).enabled;
+      if (!this.subscriptionId) return params as RpcMethodMap[M]["result"];
+      payload = { ...params, subscription_id:this.subscriptionId };
+    }
+    const raw = await Daemon.call(method, JSON.stringify(payload ?? {}));
     return parseNativeEnvelope<RpcMethodMap[M]["result"]>(raw);
   }
 
@@ -79,7 +89,10 @@ export class NativeDaemonTransport implements DaemonTransport {
         try {
           const subRaw = await Daemon.subscribe();
           const { subscription_id } = parseNativeEnvelope<{ subscription_id: string }>(subRaw);
-          subscriptionId = subscription_id;
+          this.subscriptionId = subscriptionId = subscription_id;
+          if (!connectedOnce && this.previewEnabled) {
+            await this.call("thread.preview.watch", { enabled:true });
+          }
           backoffMs = 300;
           if (connectedOnce) {
             try {
@@ -108,7 +121,7 @@ export class NativeDaemonTransport implements DaemonTransport {
         } finally {
           if (subscriptionId) {
             const old = subscriptionId;
-            subscriptionId = null;
+            this.subscriptionId = subscriptionId = null;
             void Daemon.unsubscribe(old).catch(() => {});
           }
         }
@@ -122,7 +135,7 @@ export class NativeDaemonTransport implements DaemonTransport {
       active = false;
       if (subscriptionId) {
         void Daemon.unsubscribe(subscriptionId);
-        subscriptionId = null;
+        this.subscriptionId = subscriptionId = null;
       }
     };
   }
@@ -148,6 +161,10 @@ export class WebSocketDaemonTransport implements DaemonTransport {
   >();
   private listeners = new Set<PushHandler>();
   private readonly endpointUrl: string;
+  private connecting: Promise<WebSocket> | null = null;
+  private reconnects = new Set<() => void>();
+  private opened = false;
+  private backoff = 300;
 
   constructor(wsUrl: string, token: string) {
     const sep = wsUrl.includes("?") ? "&" : "?";
@@ -158,11 +175,15 @@ export class WebSocketDaemonTransport implements DaemonTransport {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       return Promise.resolve(this.socket);
     }
-    return new Promise((resolve, reject) => {
+    if (this.connecting) return this.connecting;
+    this.connecting = new Promise<WebSocket>((resolve, reject) => {
       const ws = new WebSocket(this.endpointUrl);
       ws.onopen = () => {
         this.socket = ws;
+        this.backoff = 300;
         resolve(ws);
+        if (this.opened) for (const onReconnect of this.reconnects) onReconnect();
+        this.opened = true;
       };
       ws.onerror = () => {
         reject(
@@ -197,6 +218,13 @@ export class WebSocketDaemonTransport implements DaemonTransport {
       };
       ws.onclose = () => {
         this.socket = null;
+        reject(new Error("WebSocket closed"));
+        if (this.listeners.size) {
+          setTimeout(() => {
+            if (this.listeners.size) void this.ensureSocket().catch(() => {});
+          },this.backoff);
+          this.backoff = Math.min(this.backoff * 2,3000);
+        }
         for (const [id, waiter] of this.pending.entries()) {
           this.pending.delete(id);
           waiter.reject(
@@ -209,7 +237,8 @@ export class WebSocketDaemonTransport implements DaemonTransport {
           );
         }
       };
-    });
+    }).finally(() => { this.connecting = null; });
+    return this.connecting;
   }
 
   async call<M extends RpcMethod>(
@@ -233,11 +262,13 @@ export class WebSocketDaemonTransport implements DaemonTransport {
     });
   }
 
-  subscribe(handler: PushHandler, _onReconnect?: () => void): () => void {
+  subscribe(handler: PushHandler, onReconnect?: () => void): () => void {
     this.listeners.add(handler);
+    if (onReconnect) this.reconnects.add(onReconnect);
     void this.ensureSocket().catch(() => {});
     return () => {
       this.listeners.delete(handler);
+      if (onReconnect) this.reconnects.delete(onReconnect);
     };
   }
 

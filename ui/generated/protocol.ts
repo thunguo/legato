@@ -821,6 +821,7 @@ export type QueuedMessageStatus = "queued" | "promoted_to_steer" | "dispatched" 
 
 export interface QueuedThreadMessage {
   id: string;
+  user_input?: string | null;
   thread_id: string;
   prompt: string;
   agents: AgentSelection[];
@@ -1999,6 +2000,7 @@ export interface RunDeltaEvent {
 export type PushEvent =
   | { event: "daemon_status"; data: DaemonStatus }
   | { event: "thread_updated"; data: Thread }
+  | { event: "thread_stage_summary_changed"; data: ThreadStageSummaryChanged }
   | { event: "message_created"; data: Message }
   | { event: "run_updated"; data: Run }
   | { event: "run_node_updated"; data: RunNode }
@@ -2227,6 +2229,39 @@ export interface ThreadListResult {
   threads: Thread[];
 }
 
+export interface ThreadPreviewWatchParams {
+  enabled: boolean;
+}
+
+export interface ThreadPreviewListParams {
+  thread_ids: string[];
+}
+
+export interface ThreadPreviewListResult {
+  previews: ThreadPreview[];
+}
+
+export interface ThreadPreview {
+  thread_id: string;
+  run_id: string | null;
+  run_epoch: number;
+  last_user_message: string | null;
+  stage_summary: string | null;
+  status: RunStatus;
+  agent_id: string | null;
+  current_action: string | null;
+  waiting_question: string | null;
+  waiting_since: number | null;
+  started_at: number | null;
+  finished_at: number | null;
+  updated_at: number;
+}
+
+export interface ThreadStageSummaryChanged {
+  thread_id: string;
+  run_id: string;
+}
+
 export interface ThreadGetParams {
   thread_id: string;
 }
@@ -2360,6 +2395,7 @@ export interface RunSteerResult {
 
 export interface ThreadQueueMessageParams {
   thread_id: string;
+  user_input?: string | null;
   prompt: string;
   agents?: AgentSelection[];
   references?: EntityReference[];
@@ -3796,6 +3832,8 @@ export interface RpcMethodMap {
   "workspace.get_harness_permissions": { params: WorkspaceGetHarnessPermissionsParams; result: WorkspaceGetHarnessPermissionsResult };
   "workspace.set_harness_permission": { params: WorkspaceSetHarnessPermissionParams; result: WorkspaceSetHarnessPermissionResult };
   "project.create": { params: ProjectCreateParams; result: Project };
+  "thread.preview.watch": { params: ThreadPreviewWatchParams; result: ThreadPreviewWatchParams };
+  "thread.preview.list": { params: ThreadPreviewListParams; result: ThreadPreviewListResult };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };
   "thread.create": { params: ThreadCreateParams; result: Thread };
   "thread.rename": { params: ThreadRenameParams; result: Thread };

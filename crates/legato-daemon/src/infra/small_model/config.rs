@@ -1,5 +1,5 @@
 //! All SmallModel policy and persistence. This file is a cache of ordering
-//! preferences only. Provider eligibility and credentials always come from Gateway.
+//! preferences only. Native CLI credentials and model availability stay with Codex.
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -10,6 +10,9 @@ use tempfile::NamedTempFile;
 pub(super) const FILE: &str = "small-model.json";
 pub(super) const CONCURRENCY: usize = 3;
 pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+// The cold CLI path includes process startup, account and catalog discovery.
+pub(super) const CODEX_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CODEX_MODEL: &str = "gpt-5.6-luna";
 pub(super) const MODEL_COOLDOWN: Duration = Duration::from_secs(30);
 pub(super) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const JSON_INSTRUCTION: &str =

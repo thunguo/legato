@@ -7,6 +7,7 @@ pub mod harness_specs;
 pub mod memory_support;
 pub mod orchestration_store;
 pub mod policy;
+pub mod process_group;
 pub mod risk;
 pub mod runtime_contracts;
 pub mod sandbox;

@@ -134,7 +134,7 @@ Transport limits apply before handing decoded data to the worker. A response is 
 
 ## SmallModel
 
-Each daemon shares one `state.small_model` across workspaces. Callers pass a task instruction and just the input required for that task. The daemon creates no thread, run, tool session or CLI process for these calls. Features choose their own fallback when inference fails.
+Each daemon shares one `state.small_model` across workspaces. Callers pass a task instruction and just the input required for that task. Calls do not add Legato threads, runs or messages. Features choose their own fallback when inference fails.
 
 ```rust
 let summary = state.small_model.generate("Summarize in one sentence", text).await?;
@@ -151,9 +151,11 @@ let intent = state.small_model
 
 The service subscribes to `ProviderVault` before reading the initial catalog. Successful provider saves and deletions signal a private `watch<()>` channel. The existing client broadcast continues independently. The first reader after a change rebuilds the ordered list. A background task persists it atomically to `small-model.json` in the daemon home. Only provider IDs, model IDs and tiers are cached. Startup reconstructs the list from Gateway, using any valid cache to preserve same-tier order.
 
-The ranking rules and runtime limits live in `crates/legato-daemon/src/infra/small_model/config.rs`. Exact IDs take precedence over name tokens. Unknown models come last. Each request holds one of three permits through the entire chain. Every attempt targets a single configured provider and model through Gateway, with five seconds for the upstream response including its body. The request ends on success, invalid input, cancellation or exhaustion. A typed JSON call advances when a response fails deserialization. Gateway manages provider health. Model cooldowns expire in memory without changing the saved order.
+When the Gateway provider registry is empty and live CLI execution is enabled, both text and JSON calls can use the local Codex CLI. This applies across all harnesses and to background jobs. The daemon passes the discovered binary path to SmallModel. Each native call checks the ChatGPT login and model list via the app server. It prefers `gpt-5.6-luna` and otherwise uses the Codex default. The native path uses an ephemeral read-only thread in a temporary directory, checks the registry again before sending input and never writes credentials or native candidates into the Gateway cache. A disabled, misconfigured, unhealthy or exhausted provider still counts as configured.
 
-Run `cargo test -p legato-daemon --lib small_model` to exercise the service against local HTTP fixtures.
+The ranking rules and runtime limits live in `crates/legato-daemon/src/infra/small_model/config.rs`. Exact IDs take precedence over name tokens. Unknown models come last. Each request holds one of three permits through the entire chain. Gateway attempts have five seconds for the upstream response including its body. The native path shares the same three permits and five-second inference deadline, with a 15-second overall limit including CLI startup. The request ends on success, invalid input, cancellation or exhaustion. A typed JSON call advances when a response fails deserialization. Gateway manages provider health. Model cooldowns expire in memory without changing the saved order.
+
+Run `cargo test -p legato-daemon --lib small_model` to exercise the service against local HTTP and CLI fixtures. Run `cargo test -p legato-daemon --lib live_codex_without_gateway -- --ignored --nocapture` to test title updates from a non-Codex foreground and JSON inference using a real signed-in Codex account. This opt-in test consumes quota.
 
 ## Automatic thread titles
 

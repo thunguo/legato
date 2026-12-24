@@ -113,7 +113,18 @@ BEGIN
 END;
 
 -- 6. Messages + FTS5 full-text search index
+-- Only the latest generated stage is retained. Never bump the sidebar sort key.
+CREATE TABLE IF NOT EXISTS thread_stage_summaries (
+    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL,
+    is_final INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS messages (
+    preview_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    user_input TEXT,
     id         TEXT PRIMARY KEY NOT NULL,
     thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     run_id     TEXT REFERENCES runs(id) ON DELETE SET NULL,
@@ -603,6 +614,7 @@ CREATE INDEX IF NOT EXISTS idx_node_artifacts_run ON node_artifacts(run_id, crea
 
 -- 25. Thread Message Queue (Enter silent queue while Single is running, D7)
 CREATE TABLE IF NOT EXISTS thread_message_queue (
+    user_input TEXT,
     id              TEXT PRIMARY KEY NOT NULL,
     thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     prompt          TEXT NOT NULL,

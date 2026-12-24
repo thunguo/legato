@@ -127,6 +127,9 @@ fn is_ephemeral_stream_event(event: &PushEvent) -> bool {
 
 fn extract_event_scope(event: &PushEvent) -> (Option<String>, Option<String>, Option<String>) {
     match event {
+        PushEvent::ThreadStageSummaryChanged(e) => {
+            (Some(e.run_id.clone()), None, Some(e.thread_id.clone()))
+        }
         PushEvent::ThreadUpdated(t) => (None, None, Some(t.id.clone())),
         PushEvent::MessageCreated(m) => (
             m.run_id.clone(),

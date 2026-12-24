@@ -587,3 +587,98 @@ async fn provider_rpc_refreshes_catalog_and_preserves_client_broadcast() -> Test
     handle.shutdown().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_codex_only_when_no_provider_is_registered() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir()?;
+    let handle = daemon(dir.path()).await?;
+    let vault = &handle.state.gateway.vault;
+    let executable = dir.path().join("codex");
+    let requests = dir.path().join("codex.requests");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+receive() { IFS= read -r row; printf '%s\n' "$row" >> "$0.requests"; }
+receive
+echo '{"id":1,"result":{}}'
+receive
+receive
+if [ -f "$0.offline" ]; then
+  echo '{"id":2,"result":{"account":null}}'
+  exit 0
+fi
+echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+receive
+echo '{"id":3,"result":{"data":[{"model":"default-model","isDefault":true},{"model":"gpt-5.6-luna"}]}}'
+receive
+echo '{"id":4,"result":{"modelProvider":"openai","model":"gpt-5.6-luna","thread":{"ephemeral":true,"id":"t"}}}'
+receive
+echo '{"id":5,"result":{"turn":{"id":"r"}}}'
+echo '{"method":"item/completed","params":{"threadId":"unrelated","turnId":"r","item":{"type":"agentMessage","text":"wrong"}}}'
+echo '{"method":"item/completed","params":{"threadId":"t","turnId":"r","item":{"type":"agentMessage","text":"{\"label\":\"native\"}"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"r","status":"completed"}}}'
+"#,
+    )?;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+    let service = Arc::new(SmallModel::new(
+        handle.state.gateway.clone(),
+        dir.path().to_owned(),
+        Some(executable.clone()),
+    ));
+    let native: serde_json::Value = service.generate_json("classify", "synthetic").await?;
+    assert_eq!(native["label"], "native");
+    let log = std::fs::read_to_string(&requests)?;
+    let calls = log
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(calls[4]["params"]["model"], config::CODEX_MODEL);
+    assert_eq!(calls[4]["params"]["ephemeral"], true);
+    assert_eq!(calls[4]["params"]["sandbox"], "read-only");
+    assert_eq!(calls[4]["params"]["approvalPolicy"], "never");
+    assert_eq!(calls[5]["params"]["input"][0]["text"], "synthetic");
+    assert!(
+        calls[4]["params"]["baseInstructions"]
+            .as_str()
+            .is_some_and(|s| s.contains(config::JSON_INSTRUCTION))
+    );
+    std::fs::remove_file(&requests)?;
+
+    let mock = Upstream::bind().await?;
+    let mut record = provider("local", &mock.url()?, &["nano"]);
+    record.enabled = false;
+    vault.upsert_provider(record.clone(), None)?;
+    assert_eq!(
+        service.generate("task", "disabled").await,
+        Err(Error::Unavailable)
+    );
+    record.enabled = true;
+    vault.upsert_provider(record, None)?;
+    let task = generate(&service);
+    mock.next().await?.text("gateway").await?;
+    assert_eq!(task.await??, "gateway");
+    let task = generate(&service);
+    mock.next().await?.respond(404, json!({})).await?;
+    assert_eq!(task.await?, Err(Error::InferenceFailed));
+    assert!(
+        !requests.exists(),
+        "registered providers must prevent native calls"
+    );
+
+    vault.delete_provider("local")?;
+    assert!(service.generate("task", "again").await?.contains("native"));
+    std::fs::remove_file(&requests)?;
+    std::fs::write(executable.with_extension("offline"), "")?;
+    assert_eq!(
+        service.generate("task", "DO_NOT_SEND").await,
+        Err(Error::Unavailable)
+    );
+    let log = std::fs::read_to_string(requests)?;
+    assert!(!log.contains("DO_NOT_SEND") && !log.contains("thread/start"));
+    handle.shutdown().await;
+    Ok(())
+}

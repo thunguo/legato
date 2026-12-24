@@ -39,6 +39,18 @@ nsh dev
 bash scripts/release-macos.sh
 ```
 
+## SmallModel
+
+SmallModel 默认使用 Gateway 配置的供应商。仅当供应商列表为空时，所有 SmallModel 任务都可以使用本机已登录 ChatGPT 的 Codex CLI。这包括非 Codex 会话的小标题、阶段摘要和记忆提取等后台任务，相关输入会发送给 Codex 并可能消耗账号额度。已配置的供应商即使全部停用或调用失败，也不会触发这个切换。
+
+## Parallel sidebar / 并行模式
+
+在侧栏顶部选择「并行」，即可按等待确认、失败、执行中或排队、已结束的顺序查看会话。发送首条消息后，新会话的卡片就会显示，当前会话会高亮。鼠标悬停时卡片内容继续更新，移开后重新排序。点击卡片切换主会话。旧会话缺少单独保存的用户原话时，气泡显示「—」。
+
+有客户端处于并行模式时，后台通过 SmallModel 生成阶段摘要。它会接收截短的用户输入、最近动作和可见进度，可能使用与主会话不同的模型供应商。无可用摘要时展示会话标题。退出并行模式后，最后一个客户端的订阅解除，后台停止发起新的摘要请求。
+
+同一会话的阶段摘要默认冷却 15 秒。仅在进度变化后更新，成功或失败时立即尝试生成最终摘要。可在 `$LEGATO_HOME/stage-summary.json`（默认 `~/.legato-v2/stage-summary.json`）中设置 `{"stage_summary_cooldown_secs": 30}`，重启守护进程后生效。
+
 ## Authoritative Documentation / 权威文档
 
 1. [Architecture](docs/ARCHITECTURE.md) — Crates, 15-table SQLite schema, UDS/WS push, Live Context Spine, MCP, and 6 UI domain stores.

@@ -2,7 +2,9 @@
 // Bridges `request(op, args)` directly to `crates/legato-daemon` (`legatod`)
 // over UDS JSON-RPC 2.0 + zero-polling 32ms-coalesced PushEvent stream.
 
-import { Storage } from "nsh";
+import { Storage, signal } from "nsh";
+import { createPreviews } from "./stores/previews.ts";
+import type { ThreadPreview } from "./generated/protocol.ts";
 import { currentInterruption, latestRun } from "./stores/runResume.ts";
 import type { MergeFailure } from "./mergeLogic.ts";
 import { emptyWork, type Flow, type Graph, type Node as FlowNode, type StepKind, type Work } from "./flow";
@@ -255,6 +257,8 @@ import { createDefaultTransport, DaemonRpcError } from "./transport/daemon.ts";
 import { errorMessage, tr } from "./i18n/index.ts";
 
 const transport = createDefaultTransport();
+export const previewRows = signal<ReadonlyMap<string,ThreadPreview>>(new Map());
+export const v2Previews = createPreviews(transport, rows => previewRows.set(rows));
 
 // Stable bidirectional numeric <-> UUID registries for `main` UI numeric IDs.
 let nextSessionNum = 1;
@@ -461,6 +465,7 @@ function upsertAttentionItemCache(item: AttentionItem): void {
 }
 
 function applyDurableEvent(ev: PushEvent): V2PushKind {
+  v2Previews.observe(ev);
   let kind: V2PushKind = "delta";
   if (ev.event === "run_delta") {
     streamByNode.set(ev.data.node_id, (streamByNode.get(ev.data.node_id) ?? "") + ev.data.chunk);
@@ -850,6 +855,11 @@ function ensureSubscribed(): void {
           lastDurableSeq = seq;
         }
       }
+      // A new label never requires a full workspace or conversation refresh.
+      if (ev.event === "thread_stage_summary_changed") {
+        v2Previews.observe(ev);
+        return;
+      }
       // Deliver interactive mini-PTY chunks with zero batching latency.
       if (ev.event === "setup_pty_output") {
         const listeners = ptyListenersBySession.get(ev.data.session_id);
@@ -908,6 +918,7 @@ function ensureSubscribed(): void {
       batcher.enqueue(ev);
     },
     () => {
+      v2Previews.reconnect();
       void replayMissedEventsAfterReconnect();
     },
   );
@@ -4324,10 +4335,12 @@ export async function v2ThreadQueueMessage(
   threadId: string,
   prompt: string,
   agents: AgentSelection[] = [],
+  userInput?: string,
 ): Promise<QueuedThreadMessage> {
   await ensureBootstrapped();
   const res = await transport.call("thread.queue_message", {
     thread_id: threadId,
+    user_input: userInput,
     prompt,
     agents,
   });

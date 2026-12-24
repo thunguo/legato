@@ -143,6 +143,8 @@ pub enum QueuedMessageStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct QueuedThreadMessage {
     pub id: String,
+    #[serde(default)]
+    pub user_input: Option<String>,
     pub thread_id: String,
     pub prompt: String,
     #[serde(default)]

@@ -74,6 +74,10 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "daemon_status":
       return { ...state, daemonStatus: push.data };
 
+    case "thread_stage_summary_changed":
+      // Handled by the lightweight preview store. No transcript changes.
+      return state;
+
     case "thread_updated": {
       // A run can publish an older thread snapshot after a title update.
       // Keep its run state without reverting a generated or manual title.

@@ -461,6 +461,21 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             "lease_epoch",
             "ALTER TABLE worktree_leases ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 1",
         ),
+        (
+            "messages",
+            "preview_run_id",
+            "ALTER TABLE messages ADD COLUMN preview_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
+        ),
+        (
+            "messages",
+            "user_input",
+            "ALTER TABLE messages ADD COLUMN user_input TEXT",
+        ),
+        (
+            "thread_message_queue",
+            "user_input",
+            "ALTER TABLE thread_message_queue ADD COLUMN user_input TEXT",
+        ),
     ];
     for (table, col, alter_sql) in column_alters {
         let exists: bool = conn

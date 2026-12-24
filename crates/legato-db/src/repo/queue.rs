@@ -15,6 +15,17 @@ impl Store {
         agents: &[AgentSelection],
         references: &[EntityReference],
     ) -> DbResult<QueuedThreadMessage> {
+        self.enqueue_composer_message(thread_id, prompt, None, agents, references)
+    }
+
+    pub fn enqueue_composer_message(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+        user_input: Option<&str>,
+        agents: &[AgentSelection],
+        references: &[EntityReference],
+    ) -> DbResult<QueuedThreadMessage> {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
             return Err(DbError::Invalid("queued message cannot be empty".into()));
@@ -22,6 +33,7 @@ impl Store {
         let now = now_ms();
         let item = QueuedThreadMessage {
             id: new_id("qmsg"),
+            user_input: user_input.map(str::to_owned),
             thread_id: thread_id.to_owned(),
             prompt: trimmed.to_owned(),
             agents: agents.to_vec(),
@@ -42,8 +54,8 @@ impl Store {
                 .unwrap_or(1);
             conn.execute(
                 "INSERT INTO thread_message_queue (
-                    id, thread_id, prompt, agents_json, references_json, status, sort_order, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    id, thread_id, prompt, agents_json, references_json, status, sort_order, created_at, updated_at, user_input
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
                 params![
                     item.id,
                     item.thread_id,
@@ -53,6 +65,7 @@ impl Store {
                     enum_to_str(&item.status)?,
                     next_order,
                     item.created_at,
+                    item.user_input,
                 ],
             )?;
             Ok(item)
@@ -62,7 +75,7 @@ impl Store {
     pub fn get_queued_thread_message(&self, id: &str) -> DbResult<QueuedThreadMessage> {
         self.with_read(|conn| {
             conn.query_row(
-                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input
                  FROM thread_message_queue WHERE id = ?1",
                 params![id],
                 map_queued_message,
@@ -78,7 +91,7 @@ impl Store {
     ) -> DbResult<Vec<QueuedThreadMessage>> {
         self.with_read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input
                  FROM thread_message_queue
                  WHERE thread_id = ?1 AND status = 'queued'
                  ORDER BY sort_order ASC, created_at ASC",
@@ -103,6 +116,9 @@ impl Store {
             let changed = conn.execute(
                 "UPDATE thread_message_queue
                  SET prompt = COALESCE(?1, prompt),
+                     user_input = CASE WHEN ?1 IS NULL OR ?1 = prompt THEN user_input
+                                       WHEN user_input IS NOT NULL AND prompt = user_input THEN ?1
+                                       ELSE NULL END,
                      status = COALESCE(?2, status),
                      updated_at = ?3
                  WHERE id = ?4",
@@ -162,7 +178,7 @@ impl Store {
         self.with_write(|conn| {
             let next = conn
                 .query_row(
-                    "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at
+                    "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input
                      FROM thread_message_queue
                      WHERE thread_id = ?1 AND status = 'queued'
                      ORDER BY sort_order ASC, created_at ASC
@@ -202,5 +218,6 @@ fn map_queued_message(row: &Row<'_>) -> rusqlite::Result<QueuedThreadMessage> {
         status: str_to_enum(&status_str)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        user_input: row.get(8)?,
     })
 }

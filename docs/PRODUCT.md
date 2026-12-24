@@ -30,6 +30,10 @@ Internal text and JSON tasks can use enabled Gateway models across workspaces. A
 
 内部文本和 JSON 任务共用已启用的 Gateway 模型。任务会优先尝试轻量模型。遇到失败或结果无效时，同一份指令和输入可能发往多家供应商，包括当前对话以外的供应商。每次尝试都可能消耗额度或产生费用，也可能使用价格更高的大模型。保存供应商配置只会更新本地候选列表，不会触发推理。
 
-New chats can receive a short title in the background. The first message's text, limited to 1,000 characters after filtering common credential patterns, may go to multiple configured providers. File attachments and reference bodies are excluded. Manual names are saved and take precedence over generated titles.
+With no Gateway providers registered, SmallModel can use the local Codex CLI signed in to ChatGPT for any task, including titles, stage summaries and memory extraction. This can send input from other harnesses and background jobs to Codex and consume account quota. Registering even a disabled provider prevents this fallback.
 
-新会话会在后台尝试生成一次标题。系统会过滤常见密钥格式，最多将首条消息的 1,000 个字符发送给已配置的模型供应商。降级时可能调用多家供应商。附件和引用的正文不会用于生成标题。手动设置的标题会保存，并始终优先。
+Gateway 的供应商列表为空时，SmallModel 可通过本机已登录 ChatGPT 的 Codex CLI 处理所有任务，包括会话小标题、阶段摘要和记忆提取。其他执行器的会话内容和后台任务输入也可能发送给 Codex，消耗该账号额度。只要列表里有供应商，即使全部停用或不可用，SmallModel 也不会改用 Codex。
+
+New chats can receive a short title in the background. The first message's text, limited to 1,000 characters after filtering common credential patterns, may go to the selected Codex account or to multiple configured providers. File attachments and reference bodies are excluded. Manual names are saved and take precedence over generated titles.
+
+新会话会在后台尝试生成一次标题。系统会过滤常见密钥格式，最多将首条消息的 1,000 个字符发送给上述 Codex 账号或已配置的模型供应商。降级时可能调用多家供应商。附件和引用的正文不会用于生成标题。手动设置的标题会保存，并始终优先。

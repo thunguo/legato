@@ -832,6 +832,115 @@ function createFourShapeMockDaemon(previewFailure?: "stale" | "offline") {
   return { modules, calls };
 }
 
+test("parallel sidebar restores the preference and keeps workspace switching above settings", async () => {
+  const mock = createFourShapeMockDaemon();
+  const native = mock.modules["legato-native"];
+  const call = native["Daemon.call"];
+  native["Daemon.call"] = (...args:unknown[]) => {
+    const response = JSON.parse(call(...args));
+    if (args[0] === "workspace.list") {
+      const [ws] = response.data.workspaces;
+      response.data.workspaces.push({...ws,id:"ws_second",name:"第二个工作空间",root_path:"/tmp/second"});
+    }
+    if (args[0] === "thread.list") response.data.threads = [];
+    if (args[0] === "thread.preview.list") response.data.previews = [];
+    return JSON.stringify(response);
+  };
+  const app = await open("../App.tsx",{width:1280,height:820,platform:"macos",modules:mock.modules,
+    storage:{"legato.sidebar.mode":"parallel"}});
+  await app.waitFor("id:parallel-cards");
+  await app.waitFor("id:switch-space");
+  const workspace = app.layout("id:switch-space")!;
+  expect(app.layout("id:sidebar-mode-1")!.y < workspace.y).toBe(true);
+  expect(workspace.y+workspace.height <= app.layout("id:settings")!.y).toBe(true);
+  await app.press("id:switch-space");
+  await app.waitFor("id:space-option-ws_second");
+  const option = app.layout("id:space-option-ws_second")!;
+  expect(option.y+option.height <= workspace.y).toBe(true);
+  await app.keyboard.press("escape");
+  await app.press("id:sidebar-mode-0");
+  expect(app.shows("id:switch-space")).toBe(true);
+},15000);
+
+test("parallel sidebar shows the active new chat immediately after its first send", async () => {
+  const mock = createFourShapeMockDaemon();
+  const native = mock.modules["legato-native"];
+  const call = native["Daemon.call"];
+  const ok = (data:unknown) => JSON.stringify({ok:true,data});
+  const input = "检查登录状态";
+  let created = false;
+  let started = false;
+  native["Daemon.call"] = (...args:unknown[]) => {
+    const response = JSON.parse(call(...args));
+    const params = JSON.parse(String(args[1] ?? "{}"));
+    switch (args[0]) {
+      case "thread.create":
+        created = true;
+        return ok({id:"thr_flow",workspace_id:"ws_flow",title:params.title});
+      case "run.start":
+        started = true;
+        break;
+      case "thread.list":
+        if (!created) return ok({threads:[]});
+        break;
+      case "thread.preview.list":
+        return ok({previews:started && params.thread_ids.includes("thr_flow") ? [{
+          thread_id:"thr_flow",run_id:"run_wf_new",run_epoch:1,last_user_message:input,
+          stage_summary:null,status:"running",agent_id:"claude",current_action:null,
+          waiting_question:null,waiting_since:null,started_at:Date.now(),finished_at:null,updated_at:Date.now()
+        }] : []});
+    }
+    return JSON.stringify(response);
+  };
+  const app = await open("../App.tsx",{width:1280,height:820,platform:"macos",modules:mock.modules,
+    storage:{"legato.sidebar.mode":"parallel"}});
+  await app.waitFor("id:parallel-cards");
+  await app.waitFor("id:composer");
+  expect(app.shows("id:parallel-1")).toBe(false);
+  await app.type("id:composer",input);
+  await app.press("id:send");
+  await app.waitFor("id:history");
+  expect(mock.calls.some(c=>c.method==="run.start" && c.params.title_input===input)).toBe(true);
+  await app.waitFor("id:parallel-1");
+  const card = app.accessibility("id:parallel-1")!;
+  expect(card.label?.includes(input)).toBe(true);
+  expect(card.selected).toBe(true);
+},15000);
+
+test("parallel sidebar switches modes and opens a preview without changing the transcript", async () => {
+  const mock = createFourShapeMockDaemon();
+  const native = mock.modules["legato-native"];
+  const call = native["Daemon.call"];
+  native["Daemon.call"] = (...args:unknown[]) => {
+    if (args[0] === "thread.preview.list") return JSON.stringify({ok:true,data:{previews:[{
+      thread_id:"thr_flow",run_id:"run_single",run_epoch:1,last_user_message:"继续",
+      stage_summary:"核对锁的边界",status:"running",agent_id:"codex",current_action:"读取 auth.rs",
+      waiting_question:null,waiting_since:null,started_at:Date.now()-3000,finished_at:null,updated_at:Date.now()
+    }]}});
+    return call(...args);
+  };
+  const app = await open("../App.tsx",{width:1280,height:820,platform:"macos",modules:mock.modules});
+  await app.waitFor("id:session-1");
+  await app.type("id:composer","还没发出的消息");
+  await app.press("id:sidebar-mode-1");
+  await app.waitFor("id:parallel-1");
+  expect(app.storage()["legato.sidebar.mode"]).toBe("parallel");
+  expect(app.value("id:composer")).toBe("还没发出的消息");
+  expect(app.shows("核对锁的边界")).toBe(true);
+  expect(app.shows("Codex · 读取 auth.rs")).toBe(true);
+  expect(app.shows("继续")).toBe(true);
+  expect(app.shows("id:session-1")).toBe(false);
+  await app.press("id:parallel-1");
+  await app.waitFor("id:silent-queue-bar");
+  expect(app.shows("id:parallel-1")).toBe(true);
+  expect(app.accessibility("id:parallel-1")?.selected).toBe(true);
+  await app.press("id:sidebar-mode-0");
+  await app.waitFor("id:session-1");
+  expect(app.shows("id:parallel-cards")).toBe(false);
+  expect(app.storage()["legato.sidebar.mode"]).toBe("normal");
+  expect(app.shows("id:silent-queue-bar")).toBe(true);
+},15000);
+
 test("M3 Four-Shape Natural-Flow UI: Discuss 2A Room, Compare Matrix/Fusion, Living Plan, Silent Queue & 3-State Rollback", async () => {
   const mock = createFourShapeMockDaemon();
   const app = await open("../App.tsx", {

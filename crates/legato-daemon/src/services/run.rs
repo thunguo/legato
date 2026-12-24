@@ -64,8 +64,8 @@ impl RunService {
         }
     }
 
-    pub async fn start(&self, mut params: RunStartParams) -> Result<RunStartResult, RpcError> {
-        let input = params.title_input.take();
+    pub async fn start(&self, params: RunStartParams) -> Result<RunStartResult, RpcError> {
+        let input = params.title_input.clone();
         let (result, first_user) = self.run_engine.start_with_first_message(params).await?;
         if first_user
             && result.run.shape != RunShape::Dag

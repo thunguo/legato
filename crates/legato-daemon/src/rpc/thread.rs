@@ -17,6 +17,7 @@ use super::{DaemonState, decode_params, decode_params_or_default, encode_result}
 
 pub(super) async fn handle(
     state: &Arc<DaemonState>,
+    watch: &crate::app::transport::PreviewWatch,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -57,6 +58,19 @@ pub(super) async fn handle(
         "project.create" => {
             let p: ProjectCreateParams = decode_params(params)?;
             encode_result(state.workspace_service.create_project(p).await?)
+        }
+        "thread.preview.watch" => {
+            let p: legato_protocol::ThreadPreviewWatchParams = decode_params(params)?;
+            watch.set(p.enabled);
+            encode_result(p)
+        }
+        "thread.preview.list" => {
+            let p: legato_protocol::ThreadPreviewListParams = decode_params(params)?;
+            let previews = state
+                .thread_service
+                .list_previews(Some(p.thread_ids))
+                .await?;
+            encode_result(legato_protocol::ThreadPreviewListResult { previews })
         }
         "thread.list" => {
             let p: ThreadListParams = decode_params_or_default(params)?;

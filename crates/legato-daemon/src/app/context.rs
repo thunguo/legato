@@ -37,6 +37,7 @@ pub struct DaemonState {
     pub gateway: Arc<GatewayRuntime>,
     pub orchestration: Arc<OrchestrationStore>,
     pub publisher: EventPublisher,
+    pub(crate) preview_demand: watch::Sender<usize>,
     pub attention: Arc<AttentionBus>,
     pub budget_guard: Arc<BudgetGuard>,
     pub skill_hub: Arc<SkillHub>,
@@ -120,6 +121,11 @@ impl DaemonState {
         let small_model = Arc::new(SmallModel::new(
             Arc::clone(&gateway),
             runtime_info.home_dir.clone(),
+            if agents.is_live_cli_enabled() {
+                agents.binary_path_for("codex")
+            } else {
+                None
+            },
         ));
 
         // Construct core domain services first so McpHub's built-in tools reuse the exact same
@@ -242,6 +248,7 @@ impl DaemonState {
             run_engine,
             terminals,
             events_tx,
+            preview_demand: watch::channel(0).0,
             shutdown_tx,
             runtime_info,
             started_at: Instant::now(),

@@ -33,7 +33,7 @@ fn encode_err(err: RpcError) -> String {
 
 #[cfg(unix)]
 mod desktop {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, OnceLock};
 
     use futures_channel::oneshot;
@@ -69,6 +69,7 @@ mod desktop {
         runtime: Runtime,
         conn: ConnectionSlot,
         subscriptions: Mutex<HashMap<String, PushReceiver>>,
+        preview_windows: Mutex<HashSet<String>>,
     }
 
     static BRIDGE: OnceLock<Result<Arc<BridgeState>, String>> = OnceLock::new();
@@ -84,6 +85,7 @@ mod desktop {
                         runtime,
                         conn: ConnectionSlot::new(),
                         subscriptions: Mutex::new(HashMap::new()),
+                        preview_windows: Mutex::new(HashSet::new()),
                     })
                 })
                 .map_err(|err| err.to_string())
@@ -181,6 +183,23 @@ mod desktop {
             async move {
                 let res = async {
                     let client = ensure_client(&st).await?;
+                    if method == "thread.preview.watch"
+                        && let Some(id) = params["subscription_id"].as_str()
+                    {
+                        let enabled = params["enabled"].as_bool().ok_or_else(|| {
+                            RpcError::new(ErrorCode::InvalidParams, "missing enabled")
+                        })?;
+                        let mut windows = st.preview_windows.lock().await;
+                        if enabled && st.subscriptions.lock().await.contains_key(id) {
+                            windows.insert(id.to_owned());
+                        } else {
+                            windows.remove(id);
+                        }
+                        client
+                            .raw_call(&method, json!({"enabled":!windows.is_empty()}))
+                            .await?;
+                        return Ok(json!({"enabled":enabled}));
+                    }
                     client.raw_call(&method, params).await
                 }
                 .await;
@@ -290,6 +309,15 @@ mod desktop {
                     .await
                     .remove(&subscription_id)
                     .is_some();
+                let mut windows = st.preview_windows.lock().await;
+                if windows.remove(&subscription_id)
+                    && windows.is_empty()
+                    && let Some(client) = st.conn.client.lock().await.clone()
+                {
+                    let _ = client
+                        .raw_call("thread.preview.watch", json!({"enabled":false}))
+                        .await;
+                }
                 let _ = tx.send(encode_ok(json!({ "removed": removed })));
             }
         });
@@ -307,6 +335,7 @@ mod desktop {
             async move {
                 *st.conn.client.lock().await = None;
                 st.subscriptions.lock().await.clear();
+                st.preview_windows.lock().await.clear();
                 let handle = st.conn.embedded.lock().await.take();
                 let did = if let Some(h) = handle {
                     h.shutdown().await;

@@ -3,7 +3,7 @@ pub mod command_compiler;
 mod discovery;
 pub mod injection;
 pub mod prewarm;
-pub mod process_group;
+pub use crate::infra::process_group;
 pub mod registry;
 pub mod subprocess;
 

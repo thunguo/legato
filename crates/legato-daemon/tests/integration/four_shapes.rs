@@ -146,6 +146,7 @@ async fn m2_1_activity_stream_live_steer_and_silent_queue_drain()
         .call(
             "thread.queue_message",
             &ThreadQueueMessageParams {
+                user_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Second turn from silent queue".to_owned(),
                 agents: vec![AgentSelection {

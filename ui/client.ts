@@ -9,6 +9,7 @@ import {flowState,emptyWork,plannerText,explicitFlow,type Work} from "./flow";
 import type { AutomationData } from "./automation";
 import {
   onV2Push,
+  v2Previews,
   v2AgentInfoForUi,
   v2AttentionForThread,
   v2AttentionSnapshot,
@@ -1056,6 +1057,27 @@ export function client() {
   const sessions = computed(() => {
     return data().sessions.filter(s => !s.hidden && !!s.archived===archives());
   });
+  const parallel = signal(false);
+  const modeKey = "legato.sidebar.mode";
+  let modeChosen = false;
+  void Storage.getItem(modeKey).then(value => {
+    if (!modeChosen && value === "parallel") parallel.set(true);
+  }).catch(() => {});
+  function setParallel(enabled:boolean) {
+    modeChosen = true;
+    parallel.set(enabled);
+    void Storage.setItem(modeKey,enabled ? "parallel" : "normal").catch(e => console.warn(e));
+  }
+  effect(() => {
+    if (!ready()) return;
+    const ids = parallel() ? data().sessions.filter(s => !s.hidden && !s.archived)
+      .map(s => v2ThreadUuidForSession(s.session)).filter((id): id is string => !!id) : null;
+    // Release the current reactive pass before publishing a reduced set of rows.
+    let alive = true;
+    void Promise.resolve().then(() => { if (alive) v2Previews.scope(ids); });
+    return () => { alive = false; };
+  });
+  cleanup(() => v2Previews.scope(null));
   const projects = computed(() => {
     const shown=sessions(),ids=new Set(shown.map(s=>s.session));
     const links=desk().links.filter(l=>ids.has(l.session));
@@ -1882,7 +1904,8 @@ export function client() {
       // D7: Silent queue on plain Enter while running (zero 5-button modal banner!).
       const threadUuid = v2ThreadUuidForSession(sid());
       if (threadUuid && !multi()) {
-        const queuedText = composePrompt().text.trim();
+        const queued = composePrompt();
+        const queuedText = queued.text.trim();
         if (queuedText) {
           draft.set("");
           materials.set([]);
@@ -1892,7 +1915,7 @@ export function client() {
               model: config().model || undefined,
               reasoning_effort: config().effort || undefined,
             },
-          ])
+          ], queued.titleInput)
             .then(() => {
               flowRevision.update((n) => n + 1);
             })
@@ -1924,7 +1947,7 @@ export function client() {
     const prefs=only?{model:only.model,effort:only.effort}:config();
     const message=composePrompt();
     const text=message.text;
-    const titleInput=current()?.turns.length?undefined:message.titleInput;
+    const titleInput=message.titleInput;
     const previous=key();
     queue.set(false);
     const previousGroup=latest();
@@ -2062,7 +2085,7 @@ export function client() {
     if (oldest) inboxKey.set(oldest.id);
     go("inbox");
   }
-  return {mergeFailure,handleMergeError,policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
+  return {parallel,setParallel,mergeFailure,handleMergeError,policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,schemaFor,capabilitiesFor,riskTierOf,permissionContextKind,nativePermissionFor,smartRiskAssistFor,setNativePermission,setSmartRiskAssist,rememberNativePermission,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
     materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,

@@ -1,6 +1,7 @@
 import { radii, actionLayout, applyThemePreference, design, toggleThemePreference } from "./design";
 import { Button as ActionButton, Badge, Kbd, ContextMenu, DropdownMenuItem, Input, type InputRef } from "nsh-longbridge";
 
+import {ParallelSidebar} from "./parallelSidebar";
 import {Segments} from "./controls";
 import { linkedSignal, Text, View, Scroll, signal, computed, effect, platform, keymap } from "nsh";
 import {Outline} from "./outline";
@@ -355,29 +356,18 @@ export function Sidebar(p:Props) {
     </View>
     <If when={c.page()==="personal"} else={
     <View style={{flex:1,minHeight:0}}>
-    <If when={c.desk().places.length>1}>
-      <ActionButton variant="ghost" size="sm" testID="switch-space" accessibilityLabel={tr("切换工作空间 · ","Switch Workspace · ")+c.here()} ref={spaces.ref} onPress={spaces.toggle} expanded={spaces.open()}
-        style={[actionLayout.row, {...row,height:34,paddingHorizontal:11,gap:9,backgroundColor:spaces.open()?t().hover:"transparent"}]}>
-        <Icon name="layers" size={15} color={t().copy}/>
-        <Text style={{...text(13.5,560),flex:1,numberOfLines:1}}>{c.here()}</Text>
-        <Icon name="chevron_down" size={12} color={t().muted}/>
-      </ActionButton>
-      <If when={spaces.open()}>
-        <NavigationMenu trigger={spaces} width={221} title={tr("工作空间","Workspaces")}
-          items={c.desk().places.map(space=>({
-            id:"space-option-"+space.id,label:space.name,icon:"layers",tooltip:space.name,
-            selected:space.id===c.desk().id,hint:space.waiting?tr(`${space.waiting} 项待处理`,`${space.waiting} pending`):undefined,
-            action:()=>{if(space.id!==c.desk().id)void c.switchSpace(space.id)}
-          }))}
-          footer={{id:"manage-spaces",label:tr("管理工作空间","Manage Workspaces"),icon:"settings_2",action:()=>c.manage("空间")}}/>
-      </If>
-    </If>
+    <Segments tabs id="sidebar-mode" label={tr("侧栏模式","Sidebar Mode")} options={[tr("普通","Normal"),tr("并行","Parallel")]}
+      hint={i=>i===1?tr("阶段摘要可能使用其他 Gateway 供应商","Stage summaries may use another Gateway provider"):tr("按项目查看会话","Browse by project")}
+      selected={c.parallel()?1:0} change={i=>c.setParallel(i===1)}/>
     <View style={{marginTop:4}}>
       <NavItem label={tr("新会话","New Chat")} icon="square_pen" active={c.page()==="chat"&&!c.sid()} keyHint={shortcutKbd("new_chat")||undefined} action={()=>nav.newChat()}/>
+      <If when={!c.parallel()}>
       <NavItem id="search" label={tr("搜索","Search")} icon="search" active={false} keyHint={shortcutKbd("search_chats")||undefined} action={nav.search}/>
       <NavItem id="nav-inbox" label={tr("收件箱","Inbox")} icon="inbox" active={c.page()==="inbox"} count={c.badge()} dot={!c.badge()&&c.unreadActivity()>0} keyHint={c.badge()?undefined:shortcutKbd("inbox")||undefined} action={()=>c.go("inbox")}/>
       <NavItem id="rules-memory" label={tr("规则与记忆","Rules & Memory")} icon="book_open" active={c.page()==="memory"} count={pendingMem()||undefined} keyHint={pendingMem()?undefined:shortcutKbd("memory")||undefined} action={()=>c.go("memory")}/>
+      </If>
     </View>
+    <If when={c.parallel()} else={
     <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
       <View style={group}><Text style={muted(12,500)}>{tr("项目","Projects")}</Text>
         <IconButton icon="plus" label={tr("选择项目","Select Project")+shortcutTipSuffix("open_project")} action={nav.project} size={14}/>
@@ -416,8 +406,27 @@ export function Sidebar(p:Props) {
         </View>
         <History items={recent()}/>
       </If>
-    </Scroll>
+    </Scroll>}>
+      <ParallelSidebar c={c}/>
+    </If>
     <View style={{height:1,marginVertical:6,backgroundColor:t().line}}/>
+    <If when={c.desk().places.length>1}>
+      <ActionButton variant="ghost" size="sm" testID="switch-space" accessibilityLabel={tr("切换工作空间 · ","Switch Workspace · ")+c.here()} ref={spaces.ref} onPress={spaces.toggle} expanded={spaces.open()}
+        style={[actionLayout.row, {...row,height:34,paddingHorizontal:11,gap:9,backgroundColor:spaces.open()?t().hover:"transparent"}]}>
+        <Icon name="layers" size={15} color={t().copy}/>
+        <Text style={{...text(13.5,560),flex:1,numberOfLines:1}}>{c.here()}</Text>
+        <Icon name="chevron_up" size={12} color={t().muted}/>
+      </ActionButton>
+      <If when={spaces.open()}>
+        <NavigationMenu trigger={spaces} placement="top" width={221} title={tr("工作空间","Workspaces")}
+          items={c.desk().places.map(space=>({
+            id:"space-option-"+space.id,label:space.name,icon:"layers",tooltip:space.name,
+            selected:space.id===c.desk().id,hint:space.waiting?tr(`${space.waiting} 项待处理`,`${space.waiting} pending`):undefined,
+            action:()=>{if(space.id!==c.desk().id)void c.switchSpace(space.id)}
+          }))}
+          footer={{id:"manage-spaces",label:tr("管理工作空间","Manage Workspaces"),icon:"settings_2",action:()=>c.manage("空间")}}/>
+      </If>
+    </If>
     <View style={{...row,marginBottom:12,height:36,gap:6}}>
       <ActionButton variant="ghost" size="sm" testID="device" ref={device.ref} onPress={device.toggle} expanded={device.open()}
       style={[actionLayout.row, {...row,flex:1,gap:8,paddingHorizontal:10,height:32}]}>

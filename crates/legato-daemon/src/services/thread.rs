@@ -58,6 +58,39 @@ impl ThreadService {
         Ok(ThreadListResult { threads })
     }
 
+    /// None is reserved for the stage worker catching up to currently active threads.
+    pub(crate) async fn list_previews(
+        &self,
+        ids: Option<Vec<String>>,
+    ) -> Result<Vec<legato_protocol::ThreadPreview>, RpcError> {
+        Ok(self
+            .store
+            .run_read(move |store| store.thread_previews(ids.as_deref()))
+            .await?)
+    }
+
+    pub(crate) async fn update_stage_summary(
+        &self,
+        thread_id: String,
+        run_id: String,
+        epoch: i64,
+        summary: String,
+        is_final: bool,
+    ) -> Result<bool, RpcError> {
+        let tid = thread_id.clone();
+        let rid = run_id.clone();
+        let saved = self
+            .store
+            .run_write(move |s| s.update_stage_summary(&tid, &rid, epoch, &summary, is_final))
+            .await?;
+        if saved {
+            self.publisher.emit(PushEvent::ThreadStageSummaryChanged(
+                legato_protocol::ThreadStageSummaryChanged { thread_id, run_id },
+            ));
+        }
+        Ok(saved)
+    }
+
     pub async fn create(&self, params: ThreadCreateParams) -> Result<Thread, RpcError> {
         let thread = self
             .store
@@ -208,9 +241,10 @@ impl ThreadService {
         let item = self
             .store
             .run_write(move |s| {
-                s.enqueue_thread_message(
+                s.enqueue_composer_message(
                     &params.thread_id,
                     &params.prompt,
+                    params.user_input.as_deref(),
                     &params.agents,
                     &params.references,
                 )
