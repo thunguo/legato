@@ -5,7 +5,7 @@ import {colorScheme, computed, token, type Tokens} from "nsh";
 export const design={
   reading:760, control:30,
   space:{inline:4,tight:6,row:8,block:12,panel:16,section:24},
-  radius:{mark:2,small:4,round:999,button:8,field:8,inner:6,sheet:10,composer:16,tag:6},
+  radius:{mark:2,small:4,round:999,button:9,field:8,inner:6,sheet:10,composer:18,tag:6},
   type:{micro:11,caption:11,meta:12,detail:12,ui:13,body:13,article:14.5,message:14.5,title:16,input:15,display:22,heading:22},
   motion:{micro:90,press:75,hover:90,surface:150,reveal:150,sheet:150,spatial:220,ease:"cubic-bezier(0.16,1,0.3,1)"}
 } as const;
@@ -48,8 +48,24 @@ export const theme=computed(()=>{
     brandAntigravity:extra("brand-antigravity",primary),
     brandDsh:extra("brand-dsh",primary),
     brandKimi:extra("brand-kimi",primary),
-    shadow:dark()?`0 4px 18px ${shadow("24")}`:`0 1px 4px ${shadow("0a")}, 0 8px 21px ${shadow("09")}`,
-    focusShadow:dark()?`0 0 0 2px ${color("ring").slice(0,7)}24, 0 6px 22px ${shadow("28")}`:`0 0 0 2px ${color("ring").slice(0,7)}22, 0 8px 26px ${shadow("10")}`,
+    focusBorder:extra("focus-border",primary.slice(0,7)+(dark()?"3d":"30")),
+    focusBorderNeutral:extra("focus-border-neutral",color("input")),
+    toastBgStart:extra("toast-bg-start",ink),
+    toastBgEnd:extra("toast-bg-end",ink),
+    toastBorder:extra("toast-border",color("border")),
+    toastRim:extra("toast-rim",color("border")),
+    toastFg:extra("toast-fg",color("primary-foreground")),
+    toastMuted:extra("toast-muted",color("muted-foreground")),
+    toastBtnBg:extra("toast-btn-bg",fill),
+    toastBtnHover:extra("toast-btn-hover",accent),
+    toastDotWarn:extra("toast-dot-warn",warning),
+    toastDotOk:extra("toast-dot-ok",success),
+    toastDotInfo:extra("toast-dot-info",primary),
+    plusKbdBg:extra("plus-kbd-bg",fill),
+    shadow:dark()?`0 4px 18px ${shadow("2c")}`:`0 1px 2px ${shadow("09")}, 0 5px 16px ${shadow("0c")}`,
+    focusShadow:dark()?`0 0 0 3px ${primary.slice(0,7)}11, 0 10px 30px ${shadow("48")}`:`0 0 0 3px ${primary.slice(0,7)}0c, 0 2px 6px ${shadow("0b")}, 0 12px 30px ${shadow("14")}`,
+    focusRibbonShadow:dark()?`0 10px 30px ${shadow("48")}`:`0 2px 6px ${shadow("0b")}, 0 12px 30px ${shadow("14")}`,
+    toastShadow:dark()?`0 16px 40px ${shadow("5c")}, 0 4px 12px ${shadow("36")}`:`0 14px 36px ${shadow("38")}, 0 3px 10px ${shadow("1a")}`,
     floatShadow:dark()?`0 9px 32px ${shadow("40")}, 0 2px 6px ${shadow("22")}`:`0 7px 30px ${shadow("1c")}, 0 2px 5px ${shadow("0c")}`,
     popoverShadow:dark()?`0 18px 46px ${shadow("66")}, 0 4px 14px ${shadow("38")}`:`0 14px 40px ${shadow("20")}, 0 2px 10px ${shadow("0f")}`
   }
