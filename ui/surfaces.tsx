@@ -1,7 +1,7 @@
-import {radii} from "./design";
-import {Spinner} from "nsh-longbridge";
+import {radii,actionLayout} from "./design";
+import {Button as ActionButton,Spinner} from "nsh-longbridge";
 import {View,Text,Overlay,Canvas,Scroll,signal,cleanup,windowSize,type JSX,type MouseEvent,type ViewRef} from "nsh";
-import {row,Icon,text,muted,theme as t,dark,flyout,motion,quiet} from "./common";
+import {row,center,Icon,text,muted,theme as t,dark,flyout,motion,quiet} from "./common";
 
 // Capture the outside press before it reaches the composer, including its Send button.
 export function SheetShield(p:{close:()=>void;onMouseMove?:(e:MouseEvent)=>void}){
@@ -201,6 +201,74 @@ export function TokenBudgetBar(p:{used:number;limit:number;label:string;meta?:st
     </View>
     <View style={{height:4,borderRadius:radii.round,backgroundColor:t().fill,overflow:"hidden"}}>
       <View style={{height:4,borderRadius:radii.round,backgroundColor:barColor(),width:`${Math.max(ratio()>0?3:0,Math.round(ratio()*100))}%`}}/>
+    </View>
+  </View>;
+}
+
+export type ToastAction={id?:string;label:string;onPress:()=>void};
+export type ToastTone="warn"|"ok"|"info";
+
+export function StudioToast(p:{
+  id?:string;
+  tone?:ToastTone;
+  title:string;
+  detail?:string;
+  actions?:ToastAction[];
+  onDismiss?:()=>void;
+}){
+  const appear=reveal(170,-6);
+  const dotColor=()=>p.tone==="ok"?t().toastDotOk:p.tone==="info"?t().toastDotInfo:t().toastDotWarn;
+  const maxWidth=()=>Math.min(352,Math.max(248,windowSize().width-36));
+  return <View testID={p.id||"studio-toast"} role="status"
+    style={{
+      minWidth:268,maxWidth:maxWidth(),
+      borderRadius:14,borderWidth:1,borderColor:t().toastBorder,
+      backgroundColor:t().toastBgEnd,
+      boxShadow:t().toastShadow,
+      ...appear()
+    }}>
+    <View style={{width:"100%",borderRadius:13,overflow:"hidden",position:"relative"}}>
+      <Canvas style={{position:"absolute",top:0,left:0,right:0,bottom:0,pointerEvents:"none"}} draw={(g,{width:w,height:h})=>{
+        if(w<=0||h<=0)return;
+        const grad=g.createLinearGradient(0,0,w,h);
+        grad.addColorStop(0,t().toastBgStart);
+        grad.addColorStop(1,t().toastBgEnd);
+        g.fillStyle=grad;
+        g.fillRect(0,0,w,h);
+        g.fillStyle=t().toastRim;
+        g.fillRect(0,0,w,1);
+      }}/>
+      <View style={{...row,paddingLeft:14,paddingRight:10,paddingVertical:11,gap:10,alignItems:"center"}}>
+        <View style={{
+          width:6,height:6,borderRadius:radii.round,flexShrink:0,
+          backgroundColor:dotColor(),
+          boxShadow:`0 0 0 3px ${dotColor().slice(0,7)}33`
+        }}/>
+        <View style={{flex:1,minWidth:0,gap:2}}>
+          <Text style={{fontSize:13,fontWeight:540,color:t().toastFg,lineHeight:17.5,numberOfLines:1}} tooltip={p.title}>{p.title}</Text>
+          <If when={p.detail}>
+            <Text style={{fontSize:12,fontWeight:420,color:t().toastMuted,lineHeight:16.5,numberOfLines:2}} tooltip={p.detail}>{p.detail}</Text>
+          </If>
+        </View>
+        <If when={p.actions?.length}>
+          <View style={{...row,gap:5,flexShrink:0}}>
+            <Each of={p.actions||[]} key={a=>a.id||a.label}>{a=>
+              <ActionButton variant="ghost" size="sm" testID={a().id} onPress={a().onPress}
+                style={[actionLayout.row,{...center,minHeight:0,height:27,paddingHorizontal:10,borderRadius:7.5,backgroundColor:t().toastBtnBg,...motion(100)}]}
+                hoverStyle={{backgroundColor:t().toastBtnHover}}>
+                <Text style={{fontSize:12,fontWeight:520,color:t().toastFg,lineHeight:15}}>{a().label}</Text>
+              </ActionButton>
+            }</Each>
+          </View>
+        </If>
+        <If when={p.onDismiss}>
+          <ActionButton variant="ghost" size="sm" iconOnly testID="toast-dismiss" accessibilityLabel="关闭提示" onPress={()=>p.onDismiss?.()}
+            style={[actionLayout.square,{...center,minHeight:0,width:22,height:22,borderRadius:6,...motion(100)}]}
+            hoverStyle={{backgroundColor:t().toastBtnBg}}>
+            <Icon name="x" size={12} color={t().toastMuted}/>
+          </ActionButton>
+        </If>
+      </View>
     </View>
   </View>;
 }

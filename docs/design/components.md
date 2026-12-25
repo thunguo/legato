@@ -124,7 +124,8 @@
 | [ScrollEdgeFade](../../ui/chat.tsx#L78) | — | Canvas | 主界面 · 输入框上方 24px 透明渐隐柔化滚动边缘 |
 | [ShapeTransitionDivider](../../ui/chat.tsx#L92) | — | 主题排版与布局 | 主界面 · 四态跨形态切换极轻发丝线章节标尺 |
 | [ComposerModeRibbon](../../ui/chat.tsx#L108) | Button | Icon、WhisperTip | 路径、主界面 |
-| [ComposerStatus](../../ui/chat.tsx#L152) | — | Button、IconButton、QuietButton | 路径、主界面 |
+| [ChatToastOverlay](../../ui/chat.tsx#L204) | — | StudioToast | 主界面 · 右上角暗墨微渐变警示与轻量通知层 |
+| [ComposerStatus](../../ui/chat.tsx#L276) | — | Button、IconButton、QuietButton | 路径、主界面 |
 | [Composer](../../ui/chat.tsx#L220) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、WorkspaceDock、ContextButton、ComposerModeRibbon、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
 | [UserBody](../../ui/chat.tsx#L331) | — | Body | 路径 |
 | [Copy](../../ui/chat.tsx#L337) | — | IconButton | 路径 |
@@ -603,6 +604,7 @@ v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排�
 | [MetricPill](../../ui/surfaces.tsx#L160) | — | — | 等宽数字状态与指标微胶囊 |
 | [RiskBadge](../../ui/surfaces.tsx#L173) | — | Icon | 收件箱四级风险影响指示灯 |
 | [TokenBudgetBar](../../ui/surfaces.tsx#L185) | — | — | 规则与记忆上下文 Token 预算进度条 |
+| [StudioToast](../../ui/surfaces.tsx#L208) | Button | Canvas、Icon | 主界面 · 右上角曜石冷靛暗墨微渐变轻提示卡 |
 
 ## [ui/team.tsx](../../ui/team.tsx)
 

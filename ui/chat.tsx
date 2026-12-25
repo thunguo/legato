@@ -5,7 +5,7 @@ import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
 import {Segments} from "./controls";
 import {type Operation, burstIcon, burstSummary, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
-import {MetricPill, StateLine, WhisperTip} from "./surfaces";
+import {MetricPill, StateLine, StudioToast, WhisperTip, type ToastAction, type ToastTone} from "./surfaces";
 import { AgentMark } from "./agentMark";
 import { LegatoSlur, MiniLevels } from "./agentScore";
 import { Request, pendingLabel } from "./interaction";
@@ -17,7 +17,7 @@ import {receiveFiles} from "./attachments";
 import {ResultSummary} from "./results";
 import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
-import { List, type ListRef, View, Text, Image, Scroll, Canvas, Clipboard, signal, computed, effect, cleanup } from "nsh";
+import { List, type ListRef, View, Text, Image, Scroll, Canvas, Clipboard, signal, computed, effect, cleanup, type ViewRef } from "nsh";
 import {ContextButton} from "./budget";
 import {composerPicker} from "./recipients";
 import {handoffSentence,modelLine,terminalReply} from "./workbench";
@@ -205,14 +205,82 @@ function ComposerModeRibbon(p:{c:Client;focus:()=>void}){
 }
 
 
-function ComposerStatus(p:{c:Client;focus:()=>void}){
-  const {c,focus}=p;
+function ChatToastOverlay(p:{c:Client}){
+  const {c}=p;
+  const dismissed=signal("");
   const noToolPermissions=computed(()=>!c.multi()&&c.access()==="ask"&&c.target()!=="auto"&&!v2AgentSupportsToolPermissions(c.target()));
+  const notice=computed(():{key:string;id?:string;tone:ToastTone;title:string;detail?:string;actions?:ToastAction[];dismiss?:()=>void}|null=>{
+    if(c.missing()){
+      const title=(c.multi()?"":nameOf(c.target())+" · ")+c.missing();
+      return {
+        key:"missing:"+c.target()+":"+c.missing(),
+        tone:"warn",
+        title,
+        detail:tr("可切换已连接执行者，或前往配置","Switch to a connected agent or configure"),
+        actions:[
+          {id:"toast-retry-agent",label:tr("重检","Retry"),onPress:()=>void c.refresh(true)},
+          {id:"toast-open-agents",label:tr("去配置","Configure"),onPress:()=>c.openSettings("执行者")}
+        ]
+      };
+    }
+    if(c.imageWarning()){
+      return {
+        key:"img:"+c.imageWarning(),
+        tone:"warn",
+        title:c.imageWarning()
+      };
+    }
+    if(noToolPermissions()){
+      return {
+        key:"perm:"+c.target()+":"+c.access(),
+        tone:"warn",
+        title:tr(`${nameOf(c.target())} 不支持单步审批`,`${nameOf(c.target())} skips per-step approval`),
+        detail:tr("询问模式下内置工具将直接执行（只读模式仅限只读工具）","Built-in tools run directly in Ask mode (Read-only restricts tools)")
+      };
+    }
+    if(c.importing()){
+      return {
+        key:"importing",
+        tone:"info",
+        title:tr("正在读取本机附件…","Importing local attachments…")
+      };
+    }
+    if(c.memoryToast()){
+      return {
+        key:"memory:"+c.memoryToast(),
+        id:"memory-saved-toast",
+        tone:"ok",
+        title:c.memoryToast(),
+        actions:[{label:tr("查看","View"),onPress:()=>c.openMemoryItem()}],
+        dismiss:()=>c.memoryToast.set("")
+      };
+    }
+    return null;
+  });
+  const active=computed(()=>{
+    const n=notice();
+    if(!n)return null;
+    if(n.key!=="importing"&&!n.dismiss&&dismissed()===n.key)return null;
+    return n;
+  });
+  return <If when={active()}>{n=>
+    <View style={{position:"absolute",top:6,right:16,zIndex:40,pointerEvents:"box-none"}}>
+      <StudioToast
+        id={n().id}
+        tone={n().tone}
+        title={n().title}
+        detail={n().detail}
+        actions={n().actions}
+        onDismiss={n().key==="importing"?undefined:()=>(n().dismiss?n().dismiss!():dismissed.set(n().key))}
+      />
+    </View>
+  }</If>;
+}
+
+function ComposerStatus(p:{c:Client;focus:()=>void}){
+  const {c}=p;
   const parts=computed(()=>{
     const items:string[]=[];
-    if(c.importing())items.push("读取本机附件");
-    else if(c.imageWarning())items.push(c.imageWarning());
-    if(noToolPermissions())items.push(tr(`${nameOf(c.target())} 内置工具不支持单步审批，询问模式下工具将直接执行（只读模式会限制为只读工具）`, `${nameOf(c.target())} built-in tools do not support per-step approval; tools run directly in Ask mode (Read-only restricts tools)`));
     if(c.multi()&&c.mode()==="talk")items.push(c.nextSpeaker()?"下一位 "+letter(c.nextSpeaker()!.slot)+" · "+nameOf(c.nextSpeaker()!.prefs.harness):nameOf(c.team()[0]?.harness)+" 主持");
     if(c.lineDraft())items.push("行级请求 · 已保留原草稿");
     if(c.sid()&&c.budgetTargets().some(a=>!["codex","claude","auto"].includes(a.harness)))items.push("不能回读历史，可手动引用");
@@ -221,32 +289,29 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
       const route=c.route();
       items.push(route?nameOf(route.id)+(route.by?" · "+nameOf(route.by)+" 推荐":"")+" · "+route.reason:"正在匹配本机规则");
     }
-    if(c.missing())items.push((c.multi()?"":nameOf(c.target())+" · ")+c.missing());
     if(c.excluded().length)items.push("本轮已排除 "+c.excluded().length+" 项");
     if(c.desk().projects.length>1)items.push("执行于 "+folderName(c.desk().projects[0]||"")+" · 参考 "+c.desk().projects.slice(1).map(folderName).join("、"));
     if(c.intentChoice())items.push("要一起讨论，还是各自做一版？");
     return items;
   });
-  const tone=computed(()=>c.intentChoice()?"accent":c.missing()||c.imageWarning()||noToolPermissions()?"warning":"neutral");
-  const iconName=()=>c.missing()||c.imageWarning()||noToolPermissions()?"circle_alert":c.planning()?"workflow":c.target()==="auto"?"git_branch":"layers";
+  const tone=computed(()=>c.intentChoice()?"accent":"neutral");
+  const iconName=()=>c.planning()?"workflow":c.target()==="auto"?"git_branch":"layers";
   const barStyle=()=>({
-    ...row,gap:8,minWidth:0,minHeight:36,flexWrap:"wrap" as const,
-    paddingHorizontal:12,paddingVertical:6,borderRadius:design.radius.sheet,borderWidth:1,
-    backgroundColor:tone()==="warning"?t().warning+"12":tone()==="accent"?t().faint:t().fill,
-    borderColor:tone()==="warning"?t().warning+"38":tone()==="accent"?t().primary+"33":t().line
+    ...row,gap:8,minWidth:0,minHeight:34,flexWrap:"wrap" as const,
+    paddingHorizontal:12,paddingVertical:5,borderRadius:design.radius.sheet,borderWidth:1,
+    backgroundColor:tone()==="accent"?t().faint:t().fill,
+    borderColor:tone()==="accent"?t().primary+"33":t().line
   });
-  const toneColor=()=>tone()==="warning"?t().warning:tone()==="accent"?t().primary:t().muted;
+  const toneColor=()=>tone()==="accent"?t().primary:t().muted;
   return <If when={parts().length}>
       <View style={barStyle()}>
         <Icon name={iconName()} size={14} color={toneColor()}/>
-        <Text style={{...text(12.5,tone()==="warning"?500:460,tone()==="warning"?t().ink:t().copy),flex:1,minWidth:72,numberOfLines:1}} tooltip={parts().join("\n")}>{parts().join(" · ")}</Text>
+        <Text style={{...text(12.5,460,t().copy),flex:1,minWidth:72,numberOfLines:1}} tooltip={parts().join("\n")}>{parts().join(" · ")}</Text>
         <View style={{...row,gap:6,flexWrap:"wrap"}}>
           <If when={c.lineDraft()}><QuietButton compact accent label="返回草稿" action={c.restoreLine}/></If>
           <If when={c.multi()&&c.mode()==="talk"&&c.index()>0&&!c.inDiscussion()}><QuietButton compact accent label={"由 "+letter(c.index())+" 主持"} action={c.host}/></If>
           <If when={c.target()==="auto"&&!!c.route()?.classifier}><QuietButton compact accent id="smart-route" disabled={c.classifying()} label={c.classifying()?"分类中":"请分类"} action={()=>void c.classify()}/></If>
           <If when={c.target()==="auto"&&!!c.route()}><QuietButton compact label="固定本次选择" action={()=>c.select(c.route()!.id)}/></If>
-          <If when={c.missing()}><QuietButton compact label="重新检测" action={()=>void c.refresh(true)}/></If>
-          <If when={c.missing()}><QuietButton compact accent label="执行者设置" action={()=>c.openSettings("执行者")}/></If>
           <If when={c.desk().projects.length>1}><QuietButton compact accent id="composer-projects" label="项目" action={()=>c.manage()}/></If>
           <If when={c.excluded().length}><QuietButton compact accent label="查看排除" action={c.inspector}/></If>
           <If when={c.intentChoice()}>
@@ -261,9 +326,12 @@ function ComposerStatus(p:{c:Client;focus:()=>void}){
 function Composer(p:Props) {
   const {c}=p;
   let input:ComposerApi|undefined;
+  let boxRef:ViewRef|undefined;
+  const boxWidth=signal(0);
   const token=signal<ComposerWord|null>(null);
   const focused=signal(false);
   const focus=()=>input?.focus();
+  const hasRibbon=()=>!!(c.choice().plan||c.planning()||c.policy()||c.staging());
   // The run sheet owns the next click. Do not re-focus the composer behind it.
   effect(()=>{if(c.missionOpen())input?.blur()});
   const Picker=composerPicker(c,focus);
@@ -321,13 +389,6 @@ function Composer(p:Props) {
   });
   return <View style={{...column,maxWidth:c.visiblePanel()||c.chatWidth()<540?undefined:design.reading,gap:8}}>
     <Choices/>
-    <If when={c.memoryToast()}>
-      <View testID="memory-saved-toast" style={{...row,gap:8,paddingHorizontal:12,paddingVertical:7,borderRadius:radii.field,borderWidth:1,borderColor:t().line,backgroundColor:t().fill,alignItems:"center"}}>
-        <Icon name="check" size={14} color={t().success}/>
-        <Text style={{...text(12,500,t().ink),flex:1}}>{c.memoryToast()}</Text>
-        <ActionButton variant="ghost" size="xs" onPress={()=>c.openMemoryItem()}>{tr("查看","View")}</ActionButton>
-      </View>
-    </If>
     <If when={c.memoryCapture()?null:correctionPrompt()}>
       {prompt=>
         <View testID="correction-sediment-bar" style={{...row,gap:8,paddingHorizontal:12,paddingVertical:8,borderRadius:radii.field,borderWidth:1,borderColor:t().line,backgroundColor:t().fill,alignItems:"center",flexWrap:"wrap"}}>
@@ -359,17 +420,18 @@ function Composer(p:Props) {
     <MemoryCaptureSheet c={c} onDone={focus}/>
     <If when={!c.sid()}><LivingPlanCard c={c}/></If>
     <ComposerStatus c={c} focus={focus}/>
-    <View testID="composer-box" ref={c.composerBox} onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
+    <View testID="composer-box" ref={v=>{boxRef=v;c.composerBox(v)}} onLayout={e=>boxWidth.set(Math.round(e.bounds.size.width))}
+      onFileDragEnter={()=>c.into.set(true)} onFileDragLeave={()=>c.into.set(false)}
       onFileDrop={e=>{c.into.set(false);receiveFiles(c,e.files.flatMap(p=>p.file?[p.file]:[]),e.uris,e.files.some(f=>!f.file))}}
       style={{
         width:"100%",
         borderRadius:design.radius.composer,
         backgroundColor:t().raised,
         borderWidth:1,
-        borderColor:c.into()?t().primary:focused()?t().ring+"88":t().border,
-        boxShadow:c.into()||focused()?t().focusShadow:t().shadow,
+        borderColor:c.into()?t().primary:focused()?(hasRibbon()?t().focusBorderNeutral:t().focusBorder):t().border,
+        boxShadow:c.into()?t().focusShadow:focused()?(hasRibbon()?t().focusRibbonShadow:t().focusShadow):t().shadow,
         overflow:"hidden",
-        ...motion(120,"borderColor")
+        ...motion(160,"borderColor, boxShadow")
       }}>
       <ComposerAttachedTray c={c}/>
       <InputGroup style={{
@@ -405,7 +467,7 @@ function Composer(p:Props) {
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onComposition={v=>suggest.composing.set(v)}/>
         <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
-          <References c={c} focus={focus} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
+          <References c={c} focus={focus} anchorRef={()=>boxRef} sheetWidth={()=>boxWidth()} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
           <Picker/>
           <View style={{flex:1}}/>
           <If when={c.sid()||c.draft()||c.materials().length||c.planning()}><ContextButton c={c}/></If>
@@ -1129,7 +1191,7 @@ export function Chat(p:Props) {
     {id:"starter-compare",icon:"file_diff",label:tr("并行方案对比","Parallel Compare"),seed:tr("请两个执行者并行各做一版方案并自动验货：","Compare parallel implementations with verification for: ")},
     {id:"starter-plan",icon:"workflow",label:tr("规划多步工作流","Plan a Workflow"),seed:tr("帮我规划一个多步工作流（含实现、测试与自愈）：","Plan a multi-step workflow with implementation and verification for: ")},
   ]);
-  return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
+  return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center",position:"relative"}}>
     <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
     <View style={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
       <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:c.focusMode()?24:26,...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:design.reading,alignSelf:"center"})}}>
@@ -1214,6 +1276,7 @@ export function Chat(p:Props) {
       </View>
       <If when={guide()}><HarnessCallout width={form().width} open={()=>c.openSettings("执行者")} dismiss={c.dismissHarnessCallout}/></If>
     </View>
+    <ChatToastOverlay c={c}/>
   </View>;
 }
 

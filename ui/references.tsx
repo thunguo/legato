@@ -1,17 +1,18 @@
-import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
+import { design, radii, actionLayout, codeMetrics, diffStyles } from "./design";
 import { Button as ActionButton, Input } from "nsh-longbridge";
 import { searchText } from "./formControls";
 import {menuTrigger,NavigationMenu} from "./navigationMenu";
-import {Sheet,reveal} from "./surfaces";
+import {Sheet,SheetShield,reveal} from "./surfaces";
 import {ImageViewer, type ViewerImage} from "./imageViewer";
 import {chooseFiles} from "./attachments";
-import { Image, View, Text, Scroll, computed, signal, PanResponder, effect, untracked, linkedSignal, windowSize, type ViewRef } from "nsh";
+import { Image, Overlay, View, Text, Scroll, computed, signal, PanResponder, effect, untracked, linkedSignal, windowSize, cleanup, type ViewRef } from "nsh";
 import { DiffView } from "nsh/base";
 import {type Citation,type Client,type Material,request} from "./client";
 import {inferMemoryKind} from "./memoryCapture";
+import {barHeight} from "./windowBar";
 import {tr} from "./i18n/index.ts";
 import type {TriggerSigil} from "./composerInput";
-import { fadeOut, reflow, theme as t, Hint, Icon, IconButton, Button, motion, ring, text, muted, row, center, singleLine } from "./common";
+import { fadeOut, quiet, reflow, theme as t, Hint, Icon, IconButton, Button, motion, ring, text, muted, row, center, singleLine } from "./common";
 
 export function dragReference(c:Client,source:()=>Citation){
   return PanResponder.create({
@@ -54,93 +55,254 @@ function references(c:Client,query:string){
   return (needle?items.filter(m=>m.label.toLowerCase().includes(needle)):items).slice(0,60);
 }
 
-export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void;onTrigger?:(sigil:TriggerSigil)=>void;strategies?:boolean}){
+export function References(p:{c:Client;query?:string;clear?:()=>void;focus?:()=>void;anchorRef?:()=>ViewRef|undefined;sheetWidth?:()=>number;onTrigger?:(sigil:TriggerSigil)=>void;strategies?:boolean}){
   const {c}=p,open=signal(false),filter=signal("");
-  let anchor!:ViewRef;
+  const shown=signal(false),above=signal(true),availH=signal(windowSize().height);
+  const boxTop=signal(0),measuredW=signal(0);
+  let anchor!:ViewRef,frame=0;
+  cleanup(()=>cancelAnimationFrame(frame));
   const allItems=computed(()=>open()?references(c,p.query||""):[]);
   const items=computed(()=>filter().trim()?references(c,p.query||filter()):allItems());
-  const close=()=>{fadeOut();open.set(false);filter.set("");p.focus?.()};
+  const close=()=>{cancelAnimationFrame(frame);fadeOut();open.set(false);shown.set(false);filter.set("");p.focus?.()};
   const pickTrigger=(sigil:TriggerSigil)=>{
-    fadeOut();open.set(false);filter.set("");
+    cancelAnimationFrame(frame);fadeOut();open.set(false);shown.set(false);filter.set("");
     requestAnimationFrame(()=>p.onTrigger?.(sigil));
   };
-  const toggle=()=>open()?close():open.set(true);
-  const itemStyle=()=>({...row,height:28,paddingHorizontal:8,borderRadius:radii.inner,gap:8,...motion(85)});
-  const keycapStyle=()=>({...center,minWidth:20,height:18,paddingHorizontal:4.5,borderRadius:4.5,backgroundColor:t().fill,borderWidth:1,borderColor:t().line,flexShrink:0});
-  const keycapText=()=>({fontFamily:"Menlo",fontSize:10.5,fontWeight:500,color:t().muted,lineHeight:13});
-  const sectionLabel=()=>({...muted(10.5,500),paddingHorizontal:8,paddingTop:4,paddingBottom:3});
-  const triggerItems:{id:string;sigil:TriggerSigil;icon:string;label:string}[]=[
-    {id:"trigger-at",sigil:"@",icon:"sparkles",label:tr("调用执行者或 MCP","Agents & MCP")},
-    {id:"trigger-hash",sigil:"#",icon:"files",label:tr("引用文件与上下文","Files & Context")},
-    {id:"trigger-skill",sigil:"$",icon:"layers",label:tr("调用技能","Skills")},
-    {id:"trigger-slash",sigil:"/",icon:"terminal",label:tr("快捷命令","Slash Commands")},
-    {id:"trigger-amp",sigil:"&",icon:"book_open",label:tr("随手记住规则","Quick Remember")}
+  async function openSheet(){
+    const host=p.anchorRef?.()||anchor;
+    try{
+      const m=await host?.measure();
+      if(m){
+        boxTop.set(Math.round(m.pagePosition.y));
+        if(m.bounds.size.width>0)measuredW.set(Math.round(m.bounds.size.width));
+      }
+    }catch{}
+    shown.set(false);
+    open.set(true);
+    cancelAnimationFrame(frame);
+    frame=requestAnimationFrame(()=>shown.set(true));
+  }
+  const toggle=()=>open()?close():void openSheet();
+  const ready=()=>shown()||quiet();
+  const companion=()=>!p.clear;
+  const sheetW=()=>Math.min(Math.max(p.sheetWidth?.()||measuredW()||design.reading,280),windowSize().width-24);
+  const sheetMaxH=()=>{
+    const y=boxTop();
+    const room=y>0
+      ? Math.max(140,y-barHeight-16)
+      : Math.max(140,Math.min(availH()-16,windowSize().height-barHeight-160));
+    return Math.min(344,room);
+  };
+  const airyRow=()=>({...row,height:34,paddingHorizontal:10,borderRadius:9,gap:10,alignItems:"center" as const,...motion(85)});
+  const compactRow=()=>({...row,height:30,paddingHorizontal:8,borderRadius:radii.inner,gap:8,alignItems:"center" as const,...motion(85)});
+  const itemStyle=()=>companion()?airyRow():compactRow();
+  const rowHover=()=>({backgroundColor:companion()?t().fill:t().hover});
+  const secLabel=(first=false)=>companion()
+    ? {...muted(12,450),paddingHorizontal:10,paddingTop:first?2:10,paddingBottom:4}
+    : {...muted(10.5,500),paddingHorizontal:8,paddingTop:first?4:8,paddingBottom:3};
+  const titleStyle=(active=false)=>companion()
+    ? {...text(13.5,active?520:440,t().ink),flexShrink:0}
+    : {...text(12.5,active?520:450,t().ink),flexShrink:0};
+  const descStyle=()=>companion()
+    ? {...muted(13,400),opacity:0.66,flexShrink:1,minWidth:0,numberOfLines:1 as const}
+    : {...muted(11.5,400),opacity:0.8,flexShrink:1,minWidth:0,numberOfLines:1 as const};
+  const iconSize=()=>companion()?15.5:14;
+  const iconWrap=()=>companion()?{...center,width:17,height:17,flexShrink:0 as const}:{...center,width:15,height:15,flexShrink:0 as const};
+  const showStrategies=()=>!p.clear&&!!p.strategies;
+  const hasPolicy=()=>!!c.policy();
+  const canContinue=()=>!c.planning()&&!c.multi()&&!c.choice().plan&&!c.staging()&&["codex","claude"].includes(c.target())&&["read","ask"].includes(c.access());
+  const modeDot=(color:string)=>({width:6,height:6,borderRadius:radii.round,backgroundColor:color,flexShrink:0} as const);
+  const triggerItems:{id:string;sigil:TriggerSigil;icon:string;label:string;desc:string}[]=[
+    {id:"trigger-at",sigil:"@",icon:"sparkles",label:tr("调用执行者或 MCP","Agents & MCP"),desc:tr("点名协作或调用连接工具","Mention agents or connected MCP tools")},
+    {id:"trigger-hash",sigil:"#",icon:"files",label:tr("引用文件与上下文","Files & Context"),desc:tr("按路径或符号定位项目代码","Reference project files or symbols")},
+    {id:"trigger-skill",sigil:"$",icon:"layers",label:tr("调用技能","Skills"),desc:tr("按需注入工作技能与检查清单","Inject specialized skills on demand")},
+    {id:"trigger-slash",sigil:"/",icon:"terminal",label:tr("快捷命令","Slash Commands"),desc:tr("输入斜杠指令快速切换模式","Run inline slash commands quickly")},
+    {id:"trigger-amp",sigil:"&",icon:"book_open",label:tr("随手记住规则","Quick Remember"),desc:tr("将约束直接沉淀为规则或记忆","Save a rule or memory directly")}
   ];
+  const sheetBody=()=><View style={{gap:2}}>
+    <Text style={secLabel(true)}>{tr("添加","Add")}</Text>
+    <ActionButton variant="ghost" size="sm" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}}
+      style={[actionLayout.row, itemStyle()]} hoverStyle={rowHover()}>
+      <View style={iconWrap()}><Icon name="paperclip" size={iconSize()} color={t().copy}/></View>
+      <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+        <Text style={titleStyle()}>{tr("图片或文件…","Image or File…")}</Text>
+      </View>
+    </ActionButton>
+    <If when={c.cwd()}>
+      <ActionButton variant="ghost" size="sm" testID="browse-references" onPress={()=>{open.set(false);shown.set(false);filter.set("");p.clear?.();c.show("files")}}
+        style={[actionLayout.row, itemStyle()]} hoverStyle={rowHover()}>
+        <View style={iconWrap()}><Icon name="folder" size={iconSize()} color={t().copy}/></View>
+        <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+          <Text style={titleStyle()}>{tr("浏览项目文件…","Browse Project Files…")}</Text>
+          <If when={companion()}><Text style={descStyle()}>{tr("在侧栏浏览并勾选源码","Browse and select files in sidebar")}</Text></If>
+        </View>
+      </ActionButton>
+    </If>
+    <If when={!p.clear&&!!p.onTrigger}>
+      <Each of={triggerItems}>{item=>
+        <ActionButton variant="ghost" size="sm" testID={item().id} onPress={()=>pickTrigger(item().sigil)}
+          style={[actionLayout.row, itemStyle()]} hoverStyle={rowHover()}>
+          <View style={iconWrap()}><Icon name={item().icon} size={iconSize()} color={t().copy}/></View>
+          <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+            <Text style={titleStyle()}>{item().label}</Text>
+            <Text style={descStyle()}>{item().desc}</Text>
+          </View>
+        </ActionButton>
+      }</Each>
+    </If>
+    <If when={showStrategies()}>
+      <Text style={secLabel()}>{tr("执行策略","Execution Strategy")}</Text>
+      <If when={!c.multi()}>
+        <ActionButton variant="ghost" size="sm" testID="plan" selected={c.choice().plan}
+          disabled={hasPolicy()||c.staging()||c.planning()}
+          onPress={()=>{close();c.togglePlan()}}
+          style={[actionLayout.row, {...itemStyle(),opacity:hasPolicy()||c.staging()||c.planning()?0.5:1,backgroundColor:c.choice().plan?t().fill:"transparent"}]}
+          hoverStyle={rowHover()}>
+          <View style={iconWrap()}><View style={modeDot(t().primary)}/></View>
+          <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+            <Text style={titleStyle(c.choice().plan)}>{c.choice().plan?"退出计划模式":c.target()==="codex"?"先做计划":"用 Codex 做计划"}</Text>
+            <Text style={descStyle()}>{c.choice().plan?"恢复默认可写":"只读分析，确认方案后再修改"}</Text>
+          </View>
+          <If when={c.choice().plan}><Icon name="check" size={14} color={t().primary}/></If>
+        </ActionButton>
+      </If>
+      <If when={!c.multi()&&!c.choice().plan&&!c.staging()&&!hasPolicy()}>
+        <ActionButton variant="ghost" size="sm" testID="strategy-workflow" selected={c.planning()}
+          onPress={()=>{close();c.wf.intent.set(c.planning()?-2:0)}}
+          style={[actionLayout.row, {...itemStyle(),backgroundColor:c.planning()?t().fill:"transparent"}]}
+          hoverStyle={rowHover()}>
+          <View style={iconWrap()}><View style={modeDot(t().success)}/></View>
+          <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+            <Text style={titleStyle(c.planning())}>{c.planning()?"退出工作流拟图":"拟定工作流"}</Text>
+            <Text style={descStyle()}>将输入编排为多节点工作流</Text>
+          </View>
+          <If when={c.planning()}><Icon name="check" size={14} color={t().success}/></If>
+        </ActionButton>
+      </If>
+      <If when={canContinue()}>
+        <ActionButton variant="ghost" size="sm" testID="mission-settings" selected={hasPolicy()}
+          onPress={()=>{close();c.missionOpen.set(true)}}
+          style={[actionLayout.row, {...itemStyle(),backgroundColor:hasPolicy()?t().fill:"transparent"}]}
+          hoverStyle={rowHover()}>
+          <View style={iconWrap()}><View style={modeDot(t().warning)}/></View>
+          <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+            <Text style={titleStyle(hasPolicy())}>{hasPolicy()?"本次运行设置…":"做到验收通过…"}</Text>
+            <Text style={descStyle()}>自动执行修改并校验验收标准</Text>
+          </View>
+          <If when={hasPolicy()}><Icon name="check" size={14} color={t().warning}/></If>
+        </ActionButton>
+      </If>
+      <If when={!c.multi()&&!c.choice().plan}>
+        <ActionButton variant="ghost" size="sm" testID="stage-message" selected={c.staging()}
+          disabled={hasPolicy()||c.planning()||c.access()==="full"||c.target()==="auto"}
+          onPress={()=>{close();if(c.staging()){c.staging.set(false)}else{c.staging.set(true);c.queue.set(false)}}}
+          style={[actionLayout.row, {...itemStyle(),opacity:hasPolicy()||c.planning()||c.access()==="full"||c.target()==="auto"?0.5:1,backgroundColor:c.staging()?t().fill:"transparent"}]}
+          hoverStyle={rowHover()}>
+          <View style={iconWrap()}><View style={modeDot(t().queue)}/></View>
+          <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+            <Text style={titleStyle(c.staging())}>{c.staging()?"退出消息队列":"安排消息队列"}</Text>
+            <Text style={descStyle()}>回车暂存队列，确认后按序发送</Text>
+          </View>
+          <If when={c.staging()}><Icon name="check" size={14} color={t().queue}/></If>
+        </ActionButton>
+      </If>
+      <If when={!c.staging()&&!hasPolicy()&&!c.choice().plan&&!c.planning()}>
+        <ActionButton variant="ghost" size="sm" testID="send-rule"
+          tooltip={<Hint label="由所选执行者拟定工作流、自动化、项目指令、审查规则或记忆"/>}
+          disabled={!c.draft().trim()||!!c.materials().length}
+          onPress={()=>{close();c.propose.update(v=>v+1)}}
+          style={[actionLayout.row, {...itemStyle(),opacity:!c.draft().trim()||!!c.materials().length?0.5:1}]}
+          hoverStyle={rowHover()}>
+          <View style={iconWrap()}><Icon name="workflow" size={iconSize()} color={t().copy}/></View>
+          <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+            <Text style={titleStyle()}>根据输入拟定…</Text>
+            <Text style={descStyle()}>只读 · 拟定工作流、规则或记忆</Text>
+          </View>
+        </ActionButton>
+      </If>
+    </If>
+    <View style={{...row,paddingHorizontal:companion()?10:8,paddingTop:companion()?10:8,paddingBottom:companion()?4:3,gap:6}}>
+      <Text style={{...muted(companion()?12:10.5,companion()?450:500),flex:1}}>{tr("引用会话或结果","Cite Chat or Result")}</Text>
+      <If when={items().length}><Text style={muted(companion()?11.5:10.5)}>{items().length}</Text></If>
+    </View>
+    <If when={!p.query&&(allItems().length>6||!!filter())}>
+      <View style={{...row,gap:7,height:companion()?30:26,marginHorizontal:companion()?10:6,marginBottom:4,paddingLeft:10,paddingRight:4,borderRadius:companion()?8:radii.inner,backgroundColor:t().fill}}>
+        <Icon name="search" size={companion()?13:12}/>
+        <Input cleanable={false} variant="unstyled" testID="reference-filter" accessibilityLabel="筛选引用" value={filter()} placeholder="筛选引用…" autoCorrect={false}
+          onChange={e=>filter.set(e.value)} style={searchText(companion()?26:24,companion()?12.5:12)}/>
+        <If when={filter()}><IconButton label="清除筛选" icon="x" size={12} action={()=>filter.set("")}/></If>
+      </View>
+    </If>
+    <If when={items().length} else={<Text style={{...muted(companion()?12.5:12),paddingHorizontal:companion()?10:8,paddingVertical:6}}>{filter().trim()?"没有匹配的引用":"暂无可引用的会话或结果"}</Text>}>
+      <If when={companion()} else={
+        <Scroll style={{height:Math.min(items().length*30,196,windowSize().height/2-120)}}>
+          <Each of={items()}>{(m,i)=>
+            <ActionButton variant="ghost" size="sm" testID={"reference-"+i()} tooltip={m().label} accessibilityLabel={m().label} onPress={()=>{const source=m().source;close();c.pin(source,p.clear)}}
+              style={[actionLayout.row, {...itemStyle(),height:30}, {overflow:"hidden"}]} hoverStyle={rowHover()}>
+              <View style={iconWrap()}><Icon name={m().source.kind==="node"?"workflow":m().source.kind==="diff"?"file_diff":m().source.kind==="session"?"clock_3":"corner_down_right"} size={13.5} color={t().muted}/></View>
+              <Text style={{...text(12.5,450),flex:1,minWidth:0,numberOfLines:1}}>{m().title}</Text>
+              <Text style={{...muted(10.5),flexShrink:0}}>{m().badge}</Text>
+            </ActionButton>
+          }</Each>
+        </Scroll>
+      }>
+        <View style={{gap:2}}>
+          <Each of={items()}>{(m,i)=>
+            <ActionButton variant="ghost" size="sm" testID={"reference-"+i()} tooltip={m().label} accessibilityLabel={m().label} onPress={()=>{const source=m().source;close();c.pin(source,p.clear)}}
+              style={[actionLayout.row, itemStyle(), {overflow:"hidden"}]} hoverStyle={rowHover()}>
+              <View style={iconWrap()}><Icon name={m().source.kind==="node"?"workflow":m().source.kind==="diff"?"file_diff":m().source.kind==="session"?"clock_3":"corner_down_right"} size={15} color={t().copy}/></View>
+              <View style={{...row,flex:1,minWidth:0,gap:9,alignItems:"center"}}>
+                <Text style={{...text(13.5,440,t().ink),flexShrink:1,minWidth:0,numberOfLines:1}}>{m().title}</Text>
+              </View>
+              <Text style={{...muted(11.5),opacity:0.75,flexShrink:0}}>{m().badge}</Text>
+            </ActionButton>
+          }</Each>
+        </View>
+      </If>
+    </If>
+  </View>;
   return <View ref={v=>anchor=v}>
     <If when={p.clear} else={
-      <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel={tr("插入附件与引用","Attach & Reference")}
-        tooltip={<Hint label={tr("插入图片、文件、技能或引用","Attach images, files, skills, or references")}/>} expanded={open()} onPress={toggle}
+      <ActionButton variant="ghost" size="sm" iconOnly testID="references" accessibilityLabel={tr("插入材料与执行策略","Attach & Execution Strategy")}
+        tooltip={<Hint label={tr("插入图片、文件、原语或切换执行策略","Attach images, files, sigils, or execution strategies")}/>} expanded={open()} onPress={toggle}
         style={[actionLayout.square, {...center,width:28,height:28,borderRadius:radii.round,backgroundColor:open()?t().hover:"transparent"}]}>
-        <Icon name="plus" size={16} color={open()?t().ink:t().muted}/>
+        <View style={{...center,transform:[{rotate:open()?"45deg":"0deg"}],...motion(160,"transform")}}>
+          <Icon name="plus" size={16} color={open()?t().ink:t().muted}/>
+        </View>
       </ActionButton>
     }>
       <Button id="cite-picker" label={tr("引用会话或结果…","Cite chat or result…")} action={toggle}/>
     </If>
     <If when={open()}>
-      <Sheet anchor={anchor} width={276} top={!!c.sid()} close={close}>
-        <View style={{padding:2,gap:1}}>
-          <Text style={sectionLabel()}>{tr("插入","Insert")}</Text>
-          <ActionButton variant="ghost" size="sm" testID="attach-files" onPress={()=>{close();p.clear?.();chooseFiles(c)}}
-            style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
-            <Icon name="paperclip" size={14} color={t().muted}/>
-            <Text style={text(12.5,450)}>{tr("图片或文件…","Image or File…")}</Text>
-          </ActionButton>
-          <If when={c.cwd()}>
-            <ActionButton variant="ghost" size="sm" testID="browse-references" onPress={()=>{open.set(false);filter.set("");p.clear?.();c.show("files")}}
-              style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
-              <Icon name="folder" size={14} color={t().muted}/>
-              <Text style={text(12.5,450)}>{tr("浏览项目文件…","Browse Project Files…")}</Text>
-            </ActionButton>
-          </If>
-          <If when={!p.clear&&!!p.onTrigger}>
-            <Each of={triggerItems}>{item=>
-              <ActionButton variant="ghost" size="sm" testID={item().id} onPress={()=>pickTrigger(item().sigil)}
-                style={[actionLayout.row, itemStyle()]} hoverStyle={{backgroundColor:t().hover}}>
-                <Icon name={item().icon} size={14} color={t().muted}/>
-                <Text style={{...text(12.5,450),flex:1}}>{item().label}</Text>
-                <View style={keycapStyle()}>
-                  <Text style={keycapText()}>{item().sigil}</Text>
-                </View>
-              </ActionButton>
-            }</Each>
-          </If>
-          <View style={{height:1,backgroundColor:t().line,marginVertical:4,marginHorizontal:6}}/>
-          <View style={{...row,paddingHorizontal:8,paddingTop:2,paddingBottom:3,gap:6}}>
-            <Text style={{...muted(10.5,500),flex:1}}>{tr("引用会话或结果","Cite Chat or Result")}</Text>
-            <If when={items().length}><Text style={muted(10.5)}>{items().length}</Text></If>
-          </View>
-          <If when={!p.query&&(allItems().length>6||!!filter())}>
-            <View style={{...row,gap:6,height:26,marginHorizontal:6,marginBottom:4,paddingLeft:8,paddingRight:4,borderRadius:radii.inner,backgroundColor:t().fill}}>
-              <Icon name="search" size={12}/>
-              <Input cleanable={false} variant="unstyled" testID="reference-filter" accessibilityLabel="筛选引用" value={filter()} placeholder="筛选引用…" autoCorrect={false}
-                onChange={e=>filter.set(e.value)} style={searchText(24,12)}/>
-              <If when={filter()}><IconButton label="清除筛选" icon="x" size={12} action={()=>filter.set("")}/></If>
+      <If when={companion()} else={
+        <Sheet anchor={anchor} width={286} top={!!c.sid()} close={close}>
+          <View style={{padding:2}}>{sheetBody()}</View>
+        </Sheet>
+      }>
+        <>
+          <SheetShield close={close}/>
+          <Overlay anchor={p.anchorRef?.()||anchor} testID="sheet-surface" placement="top" offset={6} margin={12} align="start"
+            onPosition={e=>{above.set(e.placement==="top");availH.set(e.available.height)}}
+            onCancel={close}
+            style={{
+              width:sheetW(),
+              borderRadius:design.radius.composer,
+              borderWidth:1,borderColor:t().line,
+              backgroundColor:t().raised,
+              boxShadow:t().floatShadow,
+              opacity:ready()?1:0,
+              transformOrigin:above()?"center bottom":"center top",
+              transform:[{translateY:ready()?0:above()?6:-6},{scale:ready()?1:0.99}],
+              ...motion(150,"opacity, transform")
+            }}>
+            <View style={{width:"100%",borderRadius:design.radius.composer-1,overflow:"hidden"}}>
+              <Scroll scrollbar={false} fadingEdgeLength={{end:28}} style={{maxHeight:sheetMaxH()}} contentStyle={{paddingHorizontal:10,paddingTop:10,paddingBottom:16}}>
+                {sheetBody()}
+              </Scroll>
             </View>
-          </If>
-          <If when={items().length} else={<Text style={{...muted(12),paddingHorizontal:8,paddingVertical:6}}>{filter().trim()?"没有匹配的引用":"暂无可引用的会话或结果"}</Text>}>
-            <Scroll style={{height:Math.min(items().length*28,196,windowSize().height/2-120)}}>
-              <Each of={items()}>{(m,i)=>
-                <ActionButton variant="ghost" size="sm" testID={"reference-"+i()} tooltip={m().label} accessibilityLabel={m().label} onPress={()=>{const source=m().source;close();c.pin(source,p.clear)}}
-                  style={[actionLayout.row, {...itemStyle(),height:28}, {overflow:"hidden"}]} hoverStyle={{backgroundColor:t().hover}}>
-                  <Icon name={m().source.kind==="node"?"workflow":m().source.kind==="diff"?"file_diff":m().source.kind==="session"?"clock_3":"corner_down_right"} size={13.5} color={t().muted}/>
-                  <Text style={{...text(12.5,450),flex:1,minWidth:0,numberOfLines:1}}>{m().title}</Text>
-                  <Text style={{...muted(10.5),flexShrink:0}}>{m().badge}</Text>
-                </ActionButton>
-              }</Each>
-            </Scroll>
-          </If>
-        </View>
-      </Sheet>
+          </Overlay>
+        </>
+      </If>
     </If>
   </View>
 }
