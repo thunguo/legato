@@ -136,7 +136,8 @@
 | [CodexTime](../../ui/chat.tsx#L442) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
 | [InProgress](../../ui/chat.tsx#L599) | — | Recovery、StateLine、FailureDetail、Button | 会话内任务状态 · 并发排位与上限、槽位冷却与自动重试时间、取消排队 |
 | [Conversation](../../ui/chat.tsx#L545) | Badge、Button | Icon、IconButton、FlowCards、InlineAttentionCard、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
-| [Chat](../../ui/chat.tsx#L825) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
+| [Chat](../../ui/chat.tsx#L1179) | — | Segments、ChatConversation、RunBoard | 切换对话和实时执行白板 |
+| [ChatConversation](../../ui/chat.tsx#L1198) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
 | [ActivityTrail](../../ui/chat.tsx#L849) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
 
 ## [ui/composerInput.tsx](../../ui/composerInput.tsx)
@@ -438,6 +439,15 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 | [Log](../../ui/panel.tsx#L73) | — | Button、ExecutionLog | 路径 |
 | [Contents](../../ui/panel.tsx#L118) | Button | Icon、NavigationMenu、IconButton、SessionOverviewPanel、DiscussionRoomPanel、LivingPlanSourcePanel、WorkflowStepPanel、Inspector、Results、Changes、ComparisonPanel、CompareDetailPanel、Empty、Button、Log、Files、Git、DiffView | 路径、主界面 |
 | [Panel](../../ui/panel.tsx#L135) | — | Contents、Window | 路径、主界面 |
+
+## [ui/runBoard.tsx](../../ui/runBoard.tsx)
+
+| 组件 | Longbridge | 其他组件 | 用途 |
+|---|---|---|---|
+| [RunBoard](../../ui/runBoard.tsx#L176) | Button | Icon、List、BoardDiagram | 按轮回看、折叠卡片、回到对话处理确认 |
+| [BoardDiagram](../../ui/runBoard.tsx#L120) | — | Canvas、Text、Fact | 展示执行动作和标明来源的原理示意 |
+| [Fact](../../ui/runBoard.tsx#L89) | Button | Text | 展示动作与真实状态，切换依据 |
+| [Evidence](../../ui/runBoard.tsx#L101) | — | Button、Scroll、Text | 查看依据和对应文件差异 |
 
 ## [ui/parallelSidebar.tsx](../../ui/parallelSidebar.tsx)
 

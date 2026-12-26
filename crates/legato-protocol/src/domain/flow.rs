@@ -110,6 +110,14 @@ pub struct RunActivityEvent {
     pub thread_id: String,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_count: Option<u32>,
     pub kind: RunActivityKind,
     pub label: String,
     #[serde(default)]

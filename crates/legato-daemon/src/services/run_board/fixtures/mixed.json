@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "simulated": true,
+  "frames": [
+    {
+      "event": {
+        "id": "e1",
+        "type": "tool_started",
+        "source": "t1",
+        "label": "二分查找测试",
+        "status": "running"
+      },
+      "origin": "local",
+      "decision": {
+        "step_id": "s1",
+        "action": "new",
+        "title": "验证二分查找",
+        "evidence_ids": [
+          "e1"
+        ],
+        "operations": [
+          {
+            "op": "add",
+            "id": "test",
+            "shape": "rect",
+            "source": "t1"
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "id": "e2",
+        "type": "public_note",
+        "text": "举例说明在 [1, 3, 5, 7, 9, 11, 13] 中查找 11。"
+      },
+      "origin": "model_example",
+      "decision": {
+        "step_id": "s2",
+        "action": "extend",
+        "evidence_ids": [
+          "e2"
+        ],
+        "operations": [
+          {
+            "op": "add",
+            "id": "list",
+            "shape": "group",
+            "layout": "row",
+            "role": "illustration",
+            "label": "在有序数组中查找 11",
+            "at": {
+              "below": "test"
+            }
+          },
+          {
+            "op": "add",
+            "id": "n1",
+            "shape": "rect",
+            "parent": "list",
+            "label": "1"
+          },
+          {
+            "op": "add",
+            "id": "n2",
+            "shape": "rect",
+            "parent": "list",
+            "label": "3"
+          },
+          {
+            "op": "add",
+            "id": "n3",
+            "shape": "rect",
+            "parent": "list",
+            "label": "5"
+          },
+          {
+            "op": "add",
+            "id": "n4",
+            "shape": "rect",
+            "parent": "list",
+            "label": "7"
+          },
+          {
+            "op": "add",
+            "id": "n5",
+            "shape": "rect",
+            "parent": "list",
+            "label": "9"
+          },
+          {
+            "op": "add",
+            "id": "n6",
+            "shape": "rect",
+            "parent": "list",
+            "label": "11"
+          },
+          {
+            "op": "add",
+            "id": "n7",
+            "shape": "rect",
+            "parent": "list",
+            "label": "13"
+          },
+          {
+            "op": "connect",
+            "id": "explain",
+            "from": "list",
+            "to": "test",
+            "relation": "illustrates"
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "id": "e3",
+        "type": "public_note",
+        "text": "第一轮中点是 7，目标 11 更大。"
+      },
+      "origin": "model_example",
+      "decision": {
+        "step_id": "s3",
+        "action": "extend",
+        "evidence_ids": [
+          "e3"
+        ],
+        "operations": [
+          {
+            "op": "update",
+            "ids": [
+              "n4"
+            ],
+            "tone": "accent"
+          },
+          {
+            "op": "add",
+            "id": "mid",
+            "shape": "text",
+            "label": "中点 7",
+            "at": {
+              "above": "n4"
+            },
+            "parent": "list"
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "id": "e4",
+        "type": "public_note",
+        "text": "排除前四个数，右侧区间的中点是 11，示例命中。"
+      },
+      "origin": "model_example",
+      "decision": {
+        "step_id": "s4",
+        "action": "extend",
+        "evidence_ids": [
+          "e4"
+        ],
+        "operations": [
+          {
+            "op": "update",
+            "ids": [
+              "n1",
+              "n2",
+              "n3",
+              "n4"
+            ],
+            "tone": "muted"
+          },
+          {
+            "op": "update",
+            "ids": [
+              "n6"
+            ],
+            "tone": "accent"
+          },
+          {
+            "op": "update",
+            "ids": [
+              "mid"
+            ],
+            "label": "命中 11",
+            "at": {
+              "above": "n6"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "id": "e5",
+        "type": "tool_finished",
+        "source": "t1",
+        "status": "failed",
+        "summary": "空数组用例失败"
+      },
+      "origin": "local"
+    }
+  ]
+}

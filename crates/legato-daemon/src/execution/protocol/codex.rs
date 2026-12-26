@@ -437,6 +437,30 @@ pub async fn run(
                     );
                 }
             }
+            Some("turn/plan/updated") => {
+                if let Some(steps) = msg.pointer("/params/plan").and_then(Value::as_array) {
+                    let plan = steps
+                        .iter()
+                        .filter_map(|s| s.get("step")?.as_str())
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    if !plan.is_empty() {
+                        emit_activity(
+                            ctx,
+                            RunActivityKind::PlanUpdated,
+                            "Plan",
+                            Some(plan.chars().take(360).collect()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
             Some("item/started") => {
                 let item = msg.pointer("/params/item").unwrap_or(&Value::Null);
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -446,8 +470,9 @@ pub async fn run(
                             .get("command")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
-                        emit_activity(
+                        super::emit_call(
                             ctx,
+                            item.get("id"),
                             RunActivityKind::ToolStarted,
                             "Shell",
                             None,
@@ -464,8 +489,9 @@ pub async fn run(
                             .pointer("/changes/0/path")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
-                        emit_activity(
+                        super::emit_call(
                             ctx,
+                            item.get("id"),
                             RunActivityKind::ToolStarted,
                             "Edit",
                             None,
@@ -482,8 +508,9 @@ pub async fn run(
                             .get("tool")
                             .and_then(Value::as_str)
                             .unwrap_or("mcp_tool");
-                        emit_activity(
+                        super::emit_call(
                             ctx,
+                            item.get("id"),
                             RunActivityKind::ToolStarted,
                             tool,
                             None,
@@ -504,8 +531,9 @@ pub async fn run(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    emit_activity(
+                    super::emit_call(
                         ctx,
+                        msg.pointer("/params/itemId"),
                         RunActivityKind::ToolOutputDelta,
                         "Shell output",
                         Some(delta.chars().take(240).collect()),
@@ -522,14 +550,18 @@ pub async fn run(
                 let item = msg.pointer("/params/item").unwrap_or(&Value::Null);
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
                 if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
-                    let status = item
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("ok")
-                        .to_owned();
+                    let status = match item.get("exitCode").and_then(Value::as_i64) {
+                        Some(n) if n != 0 => "failed",
+                        code => item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if code == Some(0) { "ok" } else { "unknown" }),
+                    }
+                    .to_owned();
                     let duration_ms = item.get("durationMs").and_then(Value::as_u64);
-                    emit_activity(
+                    super::emit_call(
                         ctx,
+                        item.get("id"),
                         RunActivityKind::ToolFinished,
                         kind,
                         None,
@@ -549,8 +581,9 @@ pub async fn run(
                     {
                         for ch in changes {
                             if let Some(p) = ch.get("path").and_then(Value::as_str) {
-                                emit_activity(
+                                super::emit_call(
                                     ctx,
+                                    item.get("id"),
                                     RunActivityKind::FileChanged,
                                     format!("Modified {p}"),
                                     None,

@@ -245,6 +245,8 @@ async fn phase1_bridges_native_passthrough_dsh_pi_codex_claude_and_warm_acp_mode
         let (_tx, rx) = watch::channel(false);
         BridgeAttentionContext {
             native_session_epoch: Some(node.attempt_epoch),
+            run_epoch: None,
+            attempt_count: None,
             attention: Arc::clone(&handle.state.attention),
             workspace_id: ws.id.clone(),
             workspace_name: ws.name.clone(),

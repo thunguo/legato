@@ -37,6 +37,7 @@ pub struct DaemonState {
     pub gateway: Arc<GatewayRuntime>,
     pub orchestration: Arc<OrchestrationStore>,
     pub publisher: EventPublisher,
+    pub(crate) board_tx: crate::services::run_board::Sender,
     pub(crate) preview_demand: watch::Sender<usize>,
     pub attention: Arc<AttentionBus>,
     pub budget_guard: Arc<BudgetGuard>,
@@ -64,7 +65,8 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    pub fn new(
+    pub(crate) fn new(
+        board_tx: crate::services::run_board::Sender,
         store: Store,
         agents: Arc<AgentRegistry>,
         gateway: Arc<GatewayRuntime>,
@@ -248,6 +250,7 @@ impl DaemonState {
             run_engine,
             terminals,
             events_tx,
+            board_tx,
             preview_demand: watch::channel(0).0,
             shutdown_tx,
             runtime_info,

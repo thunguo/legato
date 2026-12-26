@@ -472,6 +472,11 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
             "ALTER TABLE messages ADD COLUMN user_input TEXT",
         ),
         (
+            "messages",
+            "latest_live_input",
+            "ALTER TABLE messages ADD COLUMN latest_live_input TEXT",
+        ),
+        (
             "thread_message_queue",
             "user_input",
             "ALTER TABLE thread_message_queue ADD COLUMN user_input TEXT",

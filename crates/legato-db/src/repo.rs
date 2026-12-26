@@ -1,5 +1,6 @@
 mod artifact;
 mod attention;
+mod board;
 mod budget;
 mod code_execution;
 mod context_receipt;
@@ -25,6 +26,7 @@ mod workflow;
 mod workspace;
 mod worktree_lease;
 
+pub use board::{BoardHistory, BoardRecord};
 pub use code_execution::NewCodeExecution;
 pub use context_receipt::NewContextReceipt;
 pub use mcp_audit::NewMcpAuditLog;

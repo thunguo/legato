@@ -52,7 +52,7 @@ async fn dispatch_inner(
         "workspace" | "project" | "thread" | "snapshot" | "terminal" => {
             thread::handle(state, watch, method, params).await
         }
-        "run" | "workflow" | "discussion" => run::handle(state, method, params).await,
+        "run" | "workflow" | "discussion" => run::handle(state, watch, method, params).await,
         "patch" | "git" | "worktree" => patch_git::handle(state, method, params).await,
         "attention" => attention::handle(state, method, params).await,
         "rule" | "memory" | "intent" => memory::handle(state, method, params).await,

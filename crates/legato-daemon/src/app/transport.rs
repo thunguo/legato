@@ -19,6 +19,7 @@ use super::context::DaemonState;
 /// The registration belongs to the socket, even if the client disappears without
 /// sending watch(false). Serialize both the flag and count under the watch lock.
 pub struct PreviewWatch {
+    pub(crate) boards: crate::services::run_board::Connection,
     demand: watch::Sender<usize>,
     enabled: std::sync::atomic::AtomicBool,
 }
@@ -328,6 +329,7 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
         }
     });
 
+    let (board_tx, mut board_rx) = mpsc::unbounded_channel();
     let mut durable_rx = state.publisher.subscribe_durable();
     let mut ephemeral_rx = state.publisher.subscribe_ephemeral();
     let push_store = state.store.clone();
@@ -384,6 +386,14 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                Some(board) = board_rx.recv() => {
+                    if let Ok(encoded) = serde_json::to_string(&WireFrame::Push {
+                        seq: 0,
+                        push: Box::new(legato_protocol::PushEvent::RunBoardChanged(board)),
+                    }) && push_out.send(encoded).is_err() {
+                        break;
+                    }
+                }
                 event = ephemeral_rx.recv() => {
                     match event {
                         Ok(push) => {
@@ -404,6 +414,7 @@ async fn run_session_loop<R: FrameReader, W: FrameWriter>(
     });
 
     let preview = Arc::new(PreviewWatch {
+        boards: crate::services::run_board::Connection::new(state.board_tx.clone(), board_tx),
         demand: state.preview_demand.clone(),
         enabled: false.into(),
     });

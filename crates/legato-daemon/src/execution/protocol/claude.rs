@@ -348,8 +348,9 @@ pub async fn run(
                         .pointer("/event/content_block/name")
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
-                    emit_activity(
+                    super::emit_call(
                         ctx,
+                        val.pointer("/event/content_block/id"),
                         RunActivityKind::ToolStarted,
                         name,
                         None,
@@ -405,8 +406,9 @@ pub async fn run(
                                     .get("command")
                                     .and_then(Value::as_str)
                                     .map(str::to_owned);
-                                emit_activity(
+                                super::emit_call(
                                     ctx,
+                                    block.get("id"),
                                     RunActivityKind::ToolStarted,
                                     name,
                                     None,
@@ -420,8 +422,9 @@ pub async fn run(
                                 if matches!(name, "Edit" | "Write" | "MultiEdit")
                                     && let Some(p) = path
                                 {
-                                    emit_activity(
+                                    super::emit_call(
                                         ctx,
+                                        block.get("id"),
                                         RunActivityKind::FileChanged,
                                         format!("Modified {p}"),
                                         None,
@@ -447,8 +450,9 @@ pub async fn run(
                                 .get("is_error")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
-                            emit_activity(
+                            super::emit_call(
                                 ctx,
+                                block.get("tool_use_id"),
                                 RunActivityKind::ToolFinished,
                                 "Tool completed",
                                 None,

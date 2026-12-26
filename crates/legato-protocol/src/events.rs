@@ -20,6 +20,7 @@ pub enum PushEvent {
     ThreadUpdated(Thread),
     ThreadStageSummaryChanged(crate::domain::ThreadStageSummaryChanged),
     MessageCreated(Message),
+    RunBoardChanged(crate::BoardView),
     RunUpdated(Run),
     RunNodeUpdated(RunNode),
     RunDelta(RunDeltaEvent),

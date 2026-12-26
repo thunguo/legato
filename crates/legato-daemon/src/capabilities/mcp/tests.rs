@@ -3044,6 +3044,8 @@ async fn live_all_seven_clis_mcp_hub_injection_probe() -> Result<(), Box<dyn std
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let ctx = crate::execution::protocol::BridgeAttentionContext {
             native_session_epoch: None,
+            run_epoch: None,
+            attempt_count: None,
             attention: Arc::clone(&daemon.state.attention),
             workspace_id: ws.id.clone(),
             workspace_name: ws.name.clone(),

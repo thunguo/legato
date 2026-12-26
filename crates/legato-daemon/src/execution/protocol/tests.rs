@@ -90,6 +90,8 @@ impl TestBridgeHarness {
         (
             BridgeAttentionContext {
                 native_session_epoch: None,
+                run_epoch: None,
+                attempt_count: None,
                 attention: Arc::clone(&self.attention),
                 workspace_id: self.ws_id.clone(),
                 workspace_name: "BridgeWS".to_owned(),

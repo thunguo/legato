@@ -469,6 +469,8 @@ impl RunEngine {
                         binding_override: Some(current_slot.binding.clone()),
                         attention_ctx: Some(BridgeAttentionContext {
                             native_session_epoch: Some(attempt_epoch),
+                            run_epoch: Some(run.run_epoch),
+                            attempt_count: Some(node.attempt_count),
                             attention: Arc::clone(&self.attention),
                             workspace_id: ws_id,
                             workspace_name: ws_name,
@@ -963,6 +965,8 @@ impl RunEngine {
             let (_, _, thread_title) = self.thread_context_meta(&run.thread_id);
             let bridge = BridgeAttentionContext {
                 native_session_epoch: None,
+                run_epoch: Some(run.run_epoch),
+                attempt_count: Some(node.attempt_count),
                 attention: self.attention.clone(),
                 workspace_id: ctx.workspace_id.clone(),
                 workspace_name: ctx.workspace_label.clone(),

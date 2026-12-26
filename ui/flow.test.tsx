@@ -341,6 +341,12 @@ function createFourShapeMockDaemon(previewFailure?: "stale" | "offline") {
                 },
               ],
             });
+          case "run.board.watch":
+            return ok({ board: params.enabled ? {
+              run_id: params.run_id, run_status: "succeeded", revision: 1, partial_history: false,
+              cards: [{ id: "c1", title: "执行记录 " + params.run_id, objects: [], facts: [], edges: [] }],
+              pending: [],
+            } : null });
           case "thread.get":
             return ok({
               thread: {
@@ -906,6 +912,26 @@ test("parallel sidebar shows the active new chat immediately after its first sen
   expect(card.label?.includes(input)).toBe(true);
   expect(card.selected).toBe(true);
 },15000);
+
+test("whiteboard selects the latest round and opens older runs only on demand", async () => {
+  const mock = createFourShapeMockDaemon();
+  const watched = () => mock.calls.filter(c => c.method === "run.board.watch" && c.params.enabled);
+  const app = await open("../App.tsx", { width: 1280, height: 820, platform: "macos", modules: mock.modules });
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.waitFor("id:silent-queue-bar");
+  expect(watched().length).toBe(0);
+  await app.press("id:chat-view-1");
+  await app.waitFor("id:board-round-run_cmp");
+  await app.waitFor("执行记录 run_cmp");
+  expect(watched().every(c=>c.params.run_id==="run_cmp")).toBe(true);
+  await app.press("id:board-round-run_disc");
+  await app.waitFor("执行记录 run_disc");
+  expect(app.shows("执行记录 run_cmp")).toBe(true);
+  await app.press("id:chat-view-0");
+  await app.waitFor("id:silent-queue-bar");
+  expect(app.shows("id:run-board")).toBe(false);
+}, 15000);
 
 test("parallel sidebar switches modes and opens a preview without changing the transcript", async () => {
   const mock = createFourShapeMockDaemon();

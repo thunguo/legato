@@ -248,6 +248,7 @@ export function applyPushEvent(state: ThreadRuntimeView, push: PushEvent): Threa
     case "memory_auto_saved":
     case "memory_updated":
     case "memory_dreaming_completed":
+    case "run_board_changed":
     case "run_activity":
     case "thread_ledger_updated":
     case "discussion_updated":

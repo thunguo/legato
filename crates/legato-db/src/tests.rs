@@ -12,7 +12,7 @@ use super::*;
 fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult<()> {
     let store = Store::open_in_memory()?;
     let tables = store.list_core_tables()?;
-    assert_eq!(tables.len(), 46, "tables: {tables:?}");
+    assert_eq!(tables.len(), 47, "tables: {tables:?}");
     assert_eq!(
         tables,
         vec![
@@ -47,6 +47,7 @@ fn schema_creates_core_tables_including_memory_items_and_revisions() -> DbResult
             "projects",
             "review_comments",
             "room_messages",
+            "run_boards",
             "run_nodes",
             "runs",
             "session_goals",

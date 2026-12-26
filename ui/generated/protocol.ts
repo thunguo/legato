@@ -789,6 +789,69 @@ export interface ThreadLedger {
   created_at: number;
 }
 
+export interface BoardFact {
+  id: string;
+  label: string;
+  status: string;
+  detail: string;
+  patch_id: string | null;
+}
+
+export interface BoardObject {
+  id: string;
+  shape: string;
+  label: string;
+  source: string | null;
+  parent: string | null;
+  illustration: boolean;
+  layout: string;
+  tone: string;
+  hidden: boolean;
+  at: Record<string, string>;
+  x: number | null;
+  y: number | null;
+  aspect: number[];
+  segments: BoardSegment[];
+}
+
+export interface BoardSegment {
+  op: string;
+  points: number[];
+}
+
+export interface BoardEdge {
+  id: string;
+  from: string;
+  to: string;
+  relation: string;
+}
+
+export interface BoardCard {
+  id: string;
+  title: string;
+  objects: BoardObject[];
+  edges: BoardEdge[];
+  facts: BoardFact[];
+}
+
+export interface BoardView {
+  run_id: string;
+  revision: number;
+  run_status: RunStatus;
+  partial_history: boolean;
+  cards: BoardCard[];
+  pending: BoardFact[];
+}
+
+export interface RunBoardWatchParams {
+  run_id: string;
+  enabled: boolean;
+}
+
+export interface RunBoardWatchResult {
+  board: BoardView | null;
+}
+
 export type RunActivityKind =
   | "thinking_delta"
   | "tool_started"
@@ -805,6 +868,10 @@ export interface RunActivityEvent {
   node_id: string;
   thread_id: string;
   agent_id?: string | null;
+  tool_call_id?: string;
+  run_epoch?: number;
+  attempt_epoch?: number;
+  attempt_count?: number;
   kind: RunActivityKind;
   label: string;
   detail?: string | null;
@@ -2002,6 +2069,7 @@ export type PushEvent =
   | { event: "thread_updated"; data: Thread }
   | { event: "thread_stage_summary_changed"; data: ThreadStageSummaryChanged }
   | { event: "message_created"; data: Message }
+  | { event: "run_board_changed"; data: BoardView }
   | { event: "run_updated"; data: Run }
   | { event: "run_node_updated"; data: RunNode }
   | { event: "run_delta"; data: RunDeltaEvent }
@@ -3832,6 +3900,7 @@ export interface RpcMethodMap {
   "workspace.get_harness_permissions": { params: WorkspaceGetHarnessPermissionsParams; result: WorkspaceGetHarnessPermissionsResult };
   "workspace.set_harness_permission": { params: WorkspaceSetHarnessPermissionParams; result: WorkspaceSetHarnessPermissionResult };
   "project.create": { params: ProjectCreateParams; result: Project };
+  "run.board.watch": { params: RunBoardWatchParams; result: RunBoardWatchResult };
   "thread.preview.watch": { params: ThreadPreviewWatchParams; result: ThreadPreviewWatchParams };
   "thread.preview.list": { params: ThreadPreviewListParams; result: ThreadPreviewListResult };
   "thread.list": { params: ThreadListParams; result: ThreadListResult };

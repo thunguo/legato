@@ -597,8 +597,9 @@ pub async fn run(
                         .get("rawInput")
                         .filter(|v| !v.is_null())
                         .map(|v| truncate_chars(&v.to_string(), 240));
-                    emit_activity(
+                    super::emit_call(
                         ctx,
+                        update.get("toolCallId"),
                         RunActivityKind::ToolStarted,
                         title,
                         detail,
@@ -623,8 +624,9 @@ pub async fn run(
                         .map(str::to_owned);
                     let output_detail = extract_acp_tool_observation(update);
                     if matches!(status, "completed" | "failed" | "cancelled") {
-                        emit_activity(
+                        super::emit_call(
                             ctx,
+                            update.get("toolCallId"),
                             RunActivityKind::ToolFinished,
                             title,
                             output_detail.clone(),
@@ -640,8 +642,9 @@ pub async fn run(
                             && let Some(changed_path) = extract_acp_diff_path(update).or(path)
                             && has_acp_diff_content(update)
                         {
-                            emit_activity(
+                            super::emit_call(
                                 ctx,
+                                update.get("toolCallId"),
                                 RunActivityKind::FileChanged,
                                 changed_path.clone(),
                                 output_detail,
@@ -654,8 +657,9 @@ pub async fn run(
                             );
                         }
                     } else if let Some(delta) = output_detail {
-                        emit_activity(
+                        super::emit_call(
                             ctx,
+                            update.get("toolCallId"),
                             RunActivityKind::ToolOutputDelta,
                             title,
                             Some(delta),

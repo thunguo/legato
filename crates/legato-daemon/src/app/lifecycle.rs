@@ -197,7 +197,9 @@ pub async fn start_server_with_dispatcher(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let provider_changes = gateway_rt.vault.subscribe_config_changes();
+    let (board_tx, board_rx) = tokio::sync::mpsc::unbounded_channel();
     let state = DaemonState::new(
+        board_tx,
         store,
         Arc::clone(&agents),
         gateway_rt,
@@ -233,6 +235,13 @@ pub async fn start_server_with_dispatcher(
     tasks.track_cooperative(tokio::spawn(
         Arc::clone(&state.small_model).monitor(provider_changes, shutdown_rx.clone()),
     ));
+    tasks.track_cooperative(tokio::spawn(crate::services::run_board::run(
+        state.store.clone(),
+        state.publisher.clone(),
+        Arc::clone(&state.small_model),
+        board_rx,
+        shutdown_rx.clone(),
+    )));
     tasks.track_cooperative(tokio::spawn(crate::services::stage_summary::run(
         Arc::clone(&state.thread_service),
         Arc::clone(&state.small_model),

@@ -48,10 +48,9 @@ pub(super) async fn complete(
     if !vault.has_no_providers() {
         return Err(Error::Unavailable);
     }
-    let text = tokio::time::timeout(config::ATTEMPT_TIMEOUT, client.turn(&thread, input))
-        .await
-        .map_err(|_| Error::InferenceFailed)?
-        .map_err(failed)?;
+    // failover::run bounds this entire CLI call, including discovery, with CODEX_TIMEOUT.
+    // Complex structured responses can need more than the Gateway's per-provider timeout.
+    let text = client.turn(&thread, input).await.map_err(failed)?;
     if text.trim().is_empty() {
         return Err(Error::InvalidResponse);
     }

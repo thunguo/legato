@@ -3,6 +3,8 @@
 // over UDS JSON-RPC 2.0 + zero-polling 32ms-coalesced PushEvent stream.
 
 import { Storage, signal } from "nsh";
+import { createRunBoards } from "./stores/runBoard.ts";
+import type { BoardView } from "./generated/protocol.ts";
 import { createPreviews } from "./stores/previews.ts";
 import type { ThreadPreview } from "./generated/protocol.ts";
 import { currentInterruption, latestRun } from "./stores/runResume.ts";
@@ -257,6 +259,13 @@ import { createDefaultTransport, DaemonRpcError } from "./transport/daemon.ts";
 import { errorMessage, tr } from "./i18n/index.ts";
 
 const transport = createDefaultTransport();
+export const runBoardViews = signal<ReadonlyMap<string,BoardView>>(new Map());
+export const runBoardErrors = signal<ReadonlySet<string>>(new Set());
+export const runBoards=createRunBoards(transport,(views,failed)=>{runBoardViews.set(views);runBoardErrors.set(failed);});
+export function watchRunBoards(ids:string[]) {
+  if(ids.length)ensureSubscribed();
+  runBoards.scope(ids);
+}
 export const previewRows = signal<ReadonlyMap<string,ThreadPreview>>(new Map());
 export const v2Previews = createPreviews(transport, rows => previewRows.set(rows));
 
@@ -855,6 +864,7 @@ function ensureSubscribed(): void {
           lastDurableSeq = seq;
         }
       }
+      if(ev.event==="run_board_changed"){runBoards.observe(ev.data);return;}
       // A new label never requires a full workspace or conversation refresh.
       if (ev.event === "thread_stage_summary_changed") {
         v2Previews.observe(ev);
@@ -918,6 +928,7 @@ function ensureSubscribed(): void {
       batcher.enqueue(ev);
     },
     () => {
+      runBoards.reconnect();
       v2Previews.reconnect();
       void replayMissedEventsAfterReconnect();
     },

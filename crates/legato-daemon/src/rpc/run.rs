@@ -18,10 +18,12 @@ use super::{DaemonState, decode_params, decode_params_or_default, encode_result}
 
 pub(super) async fn handle(
     state: &Arc<DaemonState>,
+    watch: &crate::app::transport::PreviewWatch,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
     match method {
+        "run.board.watch" => encode_result(watch.boards.watch(decode_params(params)?).await?),
         "run.start" => {
             let p: RunStartParams = decode_params(params)?;
             encode_result(state.run_service.start(p).await?)

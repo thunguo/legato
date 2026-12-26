@@ -20,6 +20,7 @@ use legato_protocol::{
     IsolationMode, NodeStatus, NoteDeliveryMode, PermissionMode, PushEvent, RpcError,
     RunActivityEvent, RunActivityKind, RunStatus,
 };
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
@@ -622,10 +623,46 @@ pub(crate) fn emit_activity(
     additions: Option<u32>,
     deletions: Option<u32>,
 ) {
+    emit_call(
+        ctx,
+        None,
+        kind,
+        label,
+        detail,
+        path,
+        command,
+        status,
+        duration_ms,
+        additions,
+        deletions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call(
+    ctx: &BridgeAttentionContext,
+    call: Option<&Value>,
+    kind: RunActivityKind,
+    label: impl Into<String>,
+    detail: Option<String>,
+    path: Option<String>,
+    command: Option<String>,
+    status: Option<String>,
+    duration_ms: Option<u64>,
+    additions: Option<u32>,
+    deletions: Option<u32>,
+) {
     ctx.attention
         .publisher()
         .emit(PushEvent::RunActivity(RunActivityEvent {
             id: format!("act_{}", Uuid::new_v4().simple()),
+            tool_call_id: call
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+                .map(str::to_owned),
+            run_epoch: ctx.run_epoch,
+            attempt_epoch: ctx.native_session_epoch,
+            attempt_count: ctx.attempt_count,
             run_id: ctx.run_id.clone(),
             node_id: ctx.node_id.clone(),
             thread_id: ctx.thread_id.clone(),

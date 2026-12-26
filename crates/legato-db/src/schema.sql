@@ -114,6 +114,13 @@ END;
 
 -- 6. Messages + FTS5 full-text search index
 -- Only the latest generated stage is retained. Never bump the sidebar sort key.
+CREATE TABLE IF NOT EXISTS run_boards (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    last_event_seq INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS thread_stage_summaries (
     thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -123,6 +130,7 @@ CREATE TABLE IF NOT EXISTS thread_stage_summaries (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
+    latest_live_input TEXT,
     preview_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
     user_input TEXT,
     id         TEXT PRIMARY KEY NOT NULL,

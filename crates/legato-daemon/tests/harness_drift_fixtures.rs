@@ -95,6 +95,8 @@ async fn make_bridge_env(
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let ctx = BridgeAttentionContext {
         native_session_epoch: None,
+        run_epoch: Some(run.run_epoch),
+        attempt_count: Some(node.attempt_count),
         attention: Arc::clone(&handle.state.attention),
         workspace_id: ws.id,
         workspace_name: ws.name,
@@ -118,6 +120,21 @@ async fn make_bridge_env(
     Ok((tmp, handle, ctx, ws_dir))
 }
 
+fn assert_call_identity(mut rx: tokio::sync::broadcast::Receiver<(u64, PushEvent)>, id: &str) {
+    let mut start = false;
+    let mut end = false;
+    while let Ok((_, event)) = rx.try_recv() {
+        if let PushEvent::RunActivity(a) = event
+            && a.tool_call_id.as_deref() == Some(id)
+        {
+            assert!(a.attempt_count.is_some() && a.run_epoch.is_some());
+            start |= a.kind == RunActivityKind::ToolStarted;
+            end |= a.kind == RunActivityKind::ToolFinished;
+        }
+    }
+    assert!(start && end, "unpaired activity for {id}");
+}
+
 #[tokio::test]
 async fn golden_claude_stream_json_compacting_and_command_override()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -133,6 +150,9 @@ printf '%s\n' '{{"type":"system","subtype":"compact_boundary","session_id":"cl_d
 printf '%s\n' '{{"type":"stream_event","session_id":"cl_drift_1","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Hello "}}}}}}'
 printf '%s\n' '{{"type":"control_request","request_id":"req_bash_1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"rm -rf build"}}}}}}'
 read -r ctrl_resp
+printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_start","content_block":{{"type":"tool_use","id":"cl-call","name":"Bash","input":{{"command":"echo hello"}}}}}}}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"cl-call","name":"Bash","input":{{"command":"echo hello"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"cl-call","is_error":true}}]}}}}'
 printf '%s' "$ctrl_resp" > "{seen}"
 printf '%s\n' '{{"type":"stream_event","session_id":"cl_drift_1","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"World!"}}}}}}'
 printf '%s\n' '{{"type":"result","subtype":"success","session_id":"cl_drift_1","usage":{{"input_tokens":11,"output_tokens":7}}}}'
@@ -141,6 +161,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"cl_drift_1","
     );
     let bin = write_executable(tmp.path(), "mock-claude-drift", &script)?;
 
+    let calls = handle.state.publisher.subscribe_durable();
     let mut sub = handle.state.publisher.subscribe_durable();
     let attn_clone = Arc::clone(&handle.state.attention);
     let resolver = tokio::spawn(async move {
@@ -201,6 +222,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"cl_drift_1","
     .await?;
     let _ = resolver.await;
 
+    assert_call_identity(calls, "cl-call");
     assert_eq!(out.full_text, "Hello World!");
     assert_eq!(out.native_session_id.as_deref(), Some("cl_drift_1"));
     assert_eq!(out.tokens_in, 11);
@@ -233,6 +255,8 @@ while IFS= read -r line; do
       ;;
     *'"method":"turn/start"'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"turn":{"id":"turn_9"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"cx-call","type":"commandExecution","command":"echo hello"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"cx-call","type":"commandExecution","command":"echo hello","exitCode":1}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Codex OK"}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":20,"outputTokens":10}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn_9","status":"completed"}}}'
@@ -259,7 +283,9 @@ done
             disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
+        let calls = handle.state.publisher.subscribe_durable();
         let out = run_bidirectional(&bin, CliDialect::Codex, None, &req, &ctx, &tx, None).await?;
+        assert_call_identity(calls, "cx-call");
         assert_eq!(out.full_text, "Codex OK");
         assert_eq!(out.native_session_id.as_deref(), Some("codex_thr_9"));
         assert_eq!(out.tokens_in, 20);
@@ -272,6 +298,8 @@ done
         let (tmp, handle, ctx, ws_dir) = make_bridge_env("pi", PermissionMode::Auto, None).await?;
         let script = r#"#!/bin/sh
 read -r _prompt
+printf '%s\n' '{"type":"tool_execution_start","toolCallId":"pi-call","toolName":"bash","isError":false}'
+printf '%s\n' '{"type":"tool_execution_end","toolCallId":"pi-call","toolName":"bash","isError":false}'
 printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Pi RPC OK"}}'
 printf '%s\n' '{"type":"message_end","message":{"stopReason":"stop","usage":{"input":14,"output":6}}}'
 printf '%s\n' '{"type":"agent_end"}'
@@ -294,7 +322,9 @@ printf '%s\n' '{"type":"agent_end"}'
             disable_claude_auto_memory: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
+        let calls = handle.state.publisher.subscribe_durable();
         let out = run_bidirectional(&bin, CliDialect::GenericAcp, None, &req, &ctx, &tx, None).await?;
+        assert_call_identity(calls, "pi-call");
         assert_eq!(out.full_text, "Pi RPC OK");
         assert_eq!(out.tokens_in, 14);
         assert_eq!(out.tokens_out, 6);
@@ -370,8 +400,8 @@ while IFS= read -r line; do
       printf '%s\n%s\n%s\n' "$fs_ok" "$fs_missing" "$term_out" > "{probe}"
       # 3. Emit plan + tool_call + tool_call_update + agent_message_chunk
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"plan","entries":[{{"content":"Read repo","status":"completed"}},{{"content":"Verify tests","status":"in_progress"}}]}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","title":"ReadFile","rawInput":{{"path":"hello.txt"}}}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","title":"ReadFile","status":"completed","rawOutput":"ok"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"acp-call","title":"ReadFile","rawInput":{{"path":"hello.txt"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"acp-call","title":"ReadFile","status":"completed","rawOutput":"ok"}}}}}}'
       printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ACP-{aid}-OK"}}}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"usage":{{"inputTokens":15,"outputTokens":9}}}}}}\n' "$req_id"
       ;;
@@ -384,6 +414,7 @@ done
         );
         let bin = write_executable(tmp.path(), &format!("mock-{agent_id}"), &script)?;
 
+        let calls = handle.state.publisher.subscribe_durable();
         let mut act_sub = handle.state.publisher.subscribe_durable();
         let req1 = AdapterRunRequest {
             agent_id: agent_id.to_owned(),
@@ -411,6 +442,7 @@ done
         assert!(probe_text.contains("-32002"), "{agent_id} ENOENT must map to -32002: {probe_text}");
         assert!(probe_text.contains("acp-term-ok"), "{agent_id} sandbox terminal failed: {probe_text}");
 
+        assert_call_identity(calls, "acp-call");
         let mut saw_plan = false;
         while let Ok((_seq, ev)) = act_sub.try_recv() {
             if let PushEvent::RunActivity(a) = ev

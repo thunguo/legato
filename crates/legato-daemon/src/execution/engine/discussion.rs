@@ -1130,6 +1130,8 @@ impl RunEngine {
             binding_override: Some(slot.binding.clone()),
             attention_ctx: Some(BridgeAttentionContext {
                 native_session_epoch: None,
+                run_epoch: Some(run.run_epoch),
+                attempt_count: None,
                 attention: Arc::clone(&self.attention),
                 workspace_id: ws_id,
                 workspace_name: ws_name,

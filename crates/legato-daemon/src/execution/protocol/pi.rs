@@ -326,8 +326,9 @@ pub async fn run(
                     .pointer("/args/command")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                emit_activity(
+                super::emit_call(
                     ctx,
+                    val.get("toolCallId"),
                     RunActivityKind::ToolStarted,
                     tool,
                     None,
@@ -345,8 +346,9 @@ pub async fn run(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    emit_activity(
+                    super::emit_call(
                         ctx,
+                        val.get("toolCallId"),
                         RunActivityKind::ToolOutputDelta,
                         val.get("toolName")
                             .and_then(Value::as_str)
@@ -367,8 +369,9 @@ pub async fn run(
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
                 let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                emit_activity(
+                super::emit_call(
                     ctx,
+                    val.get("toolCallId"),
                     RunActivityKind::ToolFinished,
                     tool,
                     None,

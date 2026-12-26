@@ -396,7 +396,7 @@ impl Store {
         self.with_write_tx(|conn| {
             let id: Option<String> = conn
                 .query_row(
-                    "UPDATE messages SET user_input=?2 WHERE rowid=(
+                    "UPDATE messages SET latest_live_input=?2 WHERE rowid=(
                     SELECT m.rowid FROM threads t JOIN messages m ON t.id=m.thread_id
                     WHERE t.active_run_id=?1 AND m.preview_run_id=?1 AND m.role='user' AND m.tag IS NULL
                     ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1
@@ -421,7 +421,7 @@ impl Store {
         let filter = ids.map(serde_json::to_string).transpose()?;
         self.with_read(|conn|{
             let mut stmt=conn.prepare(
-                "SELECT t.id, r.id, COALESCE(r.run_epoch,0), m.user_input,
+                "SELECT t.id, r.id, COALESCE(r.run_epoch,0), COALESCE(m.latest_live_input,m.user_input),
                         CASE WHEN r.status NOT IN ('succeeded','failed') OR s.is_final THEN s.summary END,
                         COALESCE(r.status,'succeeded'), COALESCE(json_extract(e.payload_json,'$.data.agent_id'),r.primary_agent_id),
                         json_extract(e.payload_json,'$.data.label'), a.question, a.created_at,

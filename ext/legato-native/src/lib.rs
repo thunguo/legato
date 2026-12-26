@@ -70,6 +70,7 @@ mod desktop {
         conn: ConnectionSlot,
         subscriptions: Mutex<HashMap<String, PushReceiver>>,
         preview_windows: Mutex<HashSet<String>>,
+        board_windows: Mutex<HashMap<String, HashSet<String>>>,
     }
 
     static BRIDGE: OnceLock<Result<Arc<BridgeState>, String>> = OnceLock::new();
@@ -86,6 +87,7 @@ mod desktop {
                         conn: ConnectionSlot::new(),
                         subscriptions: Mutex::new(HashMap::new()),
                         preview_windows: Mutex::new(HashSet::new()),
+                        board_windows: Mutex::new(HashMap::new()),
                     })
                 })
                 .map_err(|err| err.to_string())
@@ -183,6 +185,41 @@ mod desktop {
             async move {
                 let res = async {
                     let client = ensure_client(&st).await?;
+                    if method == "run.board.watch"
+                        && let Some(id) = params["subscription_id"].as_str()
+                    {
+                        let run = params["run_id"].as_str().ok_or_else(|| {
+                            RpcError::new(ErrorCode::InvalidParams, "missing run")
+                        })?;
+                        let enabled = params["enabled"].as_bool().ok_or_else(|| {
+                            RpcError::new(ErrorCode::InvalidParams, "missing enabled")
+                        })?;
+                        // All desktop windows share the socket. Serialize changes to its run set.
+                        let mut boards = st.board_windows.lock().await;
+                        if enabled {
+                            if !st.subscriptions.lock().await.contains_key(id) {
+                                return Ok(json!({"board":null}));
+                            }
+                            let result = client
+                                .raw_call(&method, json!({"run_id":run,"enabled":true}))
+                                .await?;
+                            boards
+                                .entry(run.to_owned())
+                                .or_default()
+                                .insert(id.to_owned());
+                            return Ok(result);
+                        }
+                        if let Some(windows) = boards.get_mut(run)
+                            && windows.remove(id)
+                            && windows.is_empty()
+                        {
+                            boards.remove(run);
+                            client
+                                .raw_call(&method, json!({"run_id":run,"enabled":false}))
+                                .await?;
+                        }
+                        return Ok(json!({"board":null}));
+                    }
                     if method == "thread.preview.watch"
                         && let Some(id) = params["subscription_id"].as_str()
                     {
@@ -273,18 +310,18 @@ mod desktop {
                     return;
                 };
                 let mut guard = receiver.lock().await;
-                let payload = loop {
-                    match guard.recv().await {
-                        Ok((seq, push)) => {
-                            break encode_ok(json!({ "closed": false, "seq": seq, "push": push }));
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => {
-                            st.subscriptions.lock().await.remove(&subscription_id);
-                            // Clear stale client slot so the next RPC/subscribe immediately reconnects.
-                            *st.conn.client.lock().await = None;
-                            break encode_ok(json!({ "closed": true }));
-                        }
+                let payload = match guard.recv().await {
+                    Ok((seq, push)) => {
+                        encode_ok(json!({ "closed": false, "seq": seq, "push": push }))
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        encode_ok(json!({"closed":false,"resync":true}))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        st.subscriptions.lock().await.remove(&subscription_id);
+                        // Clear stale client slot so the next RPC/subscribe immediately reconnects.
+                        *st.conn.client.lock().await = None;
+                        encode_ok(json!({ "closed": true }))
                     }
                 };
                 let _ = tx.send(payload);
@@ -309,6 +346,27 @@ mod desktop {
                     .await
                     .remove(&subscription_id)
                     .is_some();
+                {
+                    let mut boards = st.board_windows.lock().await;
+                    let mut releases = Vec::new();
+                    boards.retain(|run, windows| {
+                        windows.remove(&subscription_id);
+                        if windows.is_empty() {
+                            releases.push(run.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let client = st.conn.client.lock().await.clone();
+                    if let Some(client) = client {
+                        for run in releases {
+                            let _ = client
+                                .raw_call("run.board.watch", json!({"run_id":run,"enabled":false}))
+                                .await;
+                        }
+                    }
+                }
                 let mut windows = st.preview_windows.lock().await;
                 if windows.remove(&subscription_id)
                     && windows.is_empty()
@@ -336,6 +394,7 @@ mod desktop {
                 *st.conn.client.lock().await = None;
                 st.subscriptions.lock().await.clear();
                 st.preview_windows.lock().await.clear();
+                st.board_windows.lock().await.clear();
                 let handle = st.conn.embedded.lock().await.take();
                 let did = if let Some(h) = handle {
                     h.shutdown().await;

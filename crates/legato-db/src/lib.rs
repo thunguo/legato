@@ -10,8 +10,8 @@ pub use error::{DbError, DbResult};
 pub use pool::Store;
 pub use repo::external_effects::{EffectScope, ExternalOperation};
 pub use repo::{
-    McpToolSchemaRecord, NewCodeExecution, NewContextReceipt, NewMcpAuditLog,
-    WorkflowFrozenDefRecord,
+    BoardHistory, BoardRecord, McpToolSchemaRecord, NewCodeExecution, NewContextReceipt,
+    NewMcpAuditLog, WorkflowFrozenDefRecord,
 };
 pub use types::{
     AttentionOutboxEntry, BeginResolveOutcome, CasOutcome, CreateAskOutcome, NewAttentionItem,

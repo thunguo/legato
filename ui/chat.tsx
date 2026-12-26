@@ -3,6 +3,7 @@ import { Badge, Button as ActionButton, InputGroup, InputGroupAddon, Kbd } from 
 
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
 import {Segments} from "./controls";
+import {RunBoard,type BoardPosition} from "./runBoard";
 import {type Operation, burstIcon, burstSummary, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
 import {MetricPill, StateLine, WhisperTip} from "./surfaces";
 import { AgentMark } from "./agentMark";
@@ -1176,6 +1177,25 @@ function Conversation(p:Props) {
 }
 
 export function Chat(p:Props) {
+  const c=p.c,tab=signal(0);
+  const positions=new Map<number,BoardPosition>();
+  return <View style={{flex:1,minHeight:0}}>
+    <View style={{...row,paddingHorizontal:18,paddingVertical:5,borderBottomWidth:1,borderBottomColor:t().line}}>
+      <View style={{width:200,maxWidth:"100%"}}>
+        <Segments compact tabs id="chat-view" label={tr("会话视图","Conversation view")}
+          options={[tr("对话","Chat"),tr("白板","Whiteboard")]} selected={tab()} change={i=>tab.set(i)}/>
+      </View>
+    </View>
+    <If when={tab()===0}><ChatConversation c={c}/></If>
+    <If when={tab()===1}>
+      <Each of={[c.sid()]} key={sid=>sid}>{sid=>
+        <RunBoard c={c} chat={()=>tab.set(0)} positions={positions}/>
+      }</Each>
+    </If>
+  </View>;
+}
+
+function ChatConversation(p:Props) {
   const {c}=p;
   const height=signal(0), form=signal({width:0,height:0});
   const remaining=()=>height()-form().height;

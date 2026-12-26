@@ -1,4 +1,6 @@
 mod attention;
+mod board;
+pub use board::*;
 mod capabilities;
 mod flow;
 mod memory;

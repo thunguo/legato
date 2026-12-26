@@ -61,6 +61,7 @@ export class NativeDaemonTransport implements DaemonTransport {
   readonly mode = "native" as const;
   private subscriptionId: string | null = null;
   private previewEnabled = false;
+  private boardWaiting = false;
 
   async call<M extends RpcMethod>(
     method: M,
@@ -69,6 +70,13 @@ export class NativeDaemonTransport implements DaemonTransport {
     // Multiple desktop windows share one UDS connection. The native bridge
     // combines the interest of the windows using their existing push subscriptions.
     let payload: unknown = params;
+    if (method === "run.board.watch") {
+      if (!this.subscriptionId) {
+        this.boardWaiting = true;
+        return {board:null} as RpcMethodMap[M]["result"];
+      }
+      payload={...params,subscription_id:this.subscriptionId};
+    }
     if (method === "thread.preview.watch") {
       this.previewEnabled = (params as RpcMethodMap["thread.preview.watch"]["params"]).enabled;
       if (!this.subscriptionId) return params as RpcMethodMap[M]["result"];
@@ -94,7 +102,8 @@ export class NativeDaemonTransport implements DaemonTransport {
             await this.call("thread.preview.watch", { enabled:true });
           }
           backoffMs = 300;
-          if (connectedOnce) {
+          if (connectedOnce || this.boardWaiting) {
+            this.boardWaiting=false;
             try {
               onReconnect?.();
             } catch {
@@ -108,10 +117,12 @@ export class NativeDaemonTransport implements DaemonTransport {
             if (!active) break;
             const payload = parseNativeEnvelope<{
               closed: boolean;
+              resync?: boolean;
               seq?: number;
               push?: PushEvent;
             }>(nextRaw);
             if (payload.closed) break;
+            if (payload.resync) { onReconnect?.(); continue; }
             if (typeof payload.seq === "number" && payload.push) {
               handler(payload.seq, payload.push);
             }
