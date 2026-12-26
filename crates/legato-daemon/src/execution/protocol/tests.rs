@@ -474,6 +474,85 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn codex_mcp_titles_follow_the_call_and_survive_preview_refresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = TestBridgeHarness::new("codex")?;
+    h.store
+        .append_run_prompt(&h.thread_id, &h.run_id, "scan", Some("scan"))?;
+    h.store
+        .set_thread_active_run(&h.thread_id, Some(&h.run_id))?;
+    h.store
+        .update_run_status(&h.run_id, RunStatus::Running, None, None, None)?;
+    let mock = h.write_mock_script("mock_mcp.py", r#"#!/usr/bin/env python3
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def event(method, id, **fields):
+    item = dict(type="mcpToolCall", id=id, server="probe", tool="js", **fields)
+    send({"method":"item/"+method, "params":{"item":item}})
+for line in sys.stdin:
+    msg=json.loads(line)
+    if msg["method"]=="initialize":
+        send({"id":msg["id"],"result":{"userAgent":"mock"}})
+    elif msg["method"]=="thread/start":
+        send({"id":msg["id"],"result":{"thread":{"id":"probe"}}})
+    elif msg["method"]=="turn/start":
+        send({"id":msg["id"],"result":{"turn":{"id":"turn"}}})
+        event("started", "a", arguments={"title":"  读取主卷容量\n 和可用空间  ", "code":"PRIVATE_SCRIPT"})
+        event("started", "b", arguments={"title":"    "})
+        event("completed", "b", status="failed", error={"message":"PRIVATE_ERROR"})
+        event("started", "c", arguments={"title":"TOKEN=PRIVATE_TOKEN"})
+        event("completed", "c", status="completed", arguments={"title":42})
+        event("completed", "a", status="completed", durationMs=24, result={"content":[{"type":"text","text":"PRIVATE_OUTPUT"}]})
+        send({"method":"turn/completed","params":{"turn":{"id":"turn","status":"completed"}}})
+        break
+"#)?;
+    let (ctx, _cancel) = h.ctx("codex", PermissionMode::Ask);
+    let req = AdapterRunRequest {
+        agent_id: "codex".into(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "scan".into(),
+        system_context: None,
+        resume_session_id: None,
+        isolation_mode: IsolationMode::DirectSnapshot,
+        cwd: h.cwd.clone(),
+        role_label: "test".into(),
+        binding_override: None,
+        attention_ctx: None,
+        mcp_injection: None,
+        native_permission: None,
+        disable_claude_auto_memory: false,
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut updates = h.events_tx.subscribe();
+    run_bidirectional(&mock, CliDialect::Codex, None, &req, &ctx, &tx, None).await?;
+    let mut events = Vec::new();
+    while let Ok((_, event)) = updates.try_recv() {
+        if let PushEvent::RunActivity(a) = event {
+            events.push(a);
+        }
+    }
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().all(|e| e.label == "js"));
+    assert!(!serde_json::to_string(&events)?.contains("PRIVATE"));
+    let title = Some("读取主卷容量 和可用空间");
+    assert_eq!(events[0].tool_title.as_deref(), title);
+    assert_eq!(events[1].tool_title, None);
+    assert_eq!(events[2].status.as_deref(), Some("failed"));
+    assert_eq!(events[2].tool_title, None);
+    assert_eq!(events[5].tool_call_id.as_deref(), Some("a"));
+    assert_eq!(events[5].tool_title.as_deref(), title);
+    assert_eq!(events[5].duration_ms, Some(24));
+    let rows = h.store.thread_previews(Some(&[h.thread_id]))?;
+    assert_eq!(rows[0].current_action.as_deref(), title);
+    assert_eq!(
+        h.store.thread_previews(None)?[0].current_action.as_deref(),
+        Some("js")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn acp_bridge_covers_agy_kimi_opencode_dsh_permissions_and_gateway_injection()
 -> Result<(), Box<dyn std::error::Error>> {
     let h = TestBridgeHarness::new("kimi")?;

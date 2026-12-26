@@ -110,8 +110,13 @@ pub struct RunActivityEvent {
     pub thread_id: String,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     pub kind: RunActivityKind,
     pub label: String,
+    /// Short display title supplied by the tool caller. The label retains the tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_title: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
     #[serde(default)]

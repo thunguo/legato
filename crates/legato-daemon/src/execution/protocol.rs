@@ -625,13 +625,6 @@ pub(crate) fn emit_activity(
     ctx.attention
         .publisher()
         .emit(PushEvent::RunActivity(RunActivityEvent {
-            id: format!("act_{}", Uuid::new_v4().simple()),
-            run_id: ctx.run_id.clone(),
-            node_id: ctx.node_id.clone(),
-            thread_id: ctx.thread_id.clone(),
-            agent_id: Some(ctx.agent_id.clone()),
-            kind,
-            label: label.into(),
             detail,
             path,
             command,
@@ -639,8 +632,32 @@ pub(crate) fn emit_activity(
             duration_ms,
             additions,
             deletions,
-            created_at: chrono::Utc::now().timestamp_millis(),
+            ..ctx.activity(kind, label)
         }));
+}
+
+impl BridgeAttentionContext {
+    fn activity(&self, kind: RunActivityKind, label: impl Into<String>) -> RunActivityEvent {
+        RunActivityEvent {
+            id: format!("act_{}", Uuid::new_v4().simple()),
+            run_id: self.run_id.clone(),
+            node_id: self.node_id.clone(),
+            thread_id: self.thread_id.clone(),
+            agent_id: Some(self.agent_id.clone()),
+            tool_call_id: None,
+            kind,
+            label: label.into(),
+            tool_title: None,
+            detail: None,
+            path: None,
+            command: None,
+            status: None,
+            duration_ms: None,
+            additions: None,
+            deletions: None,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        }
+    }
 }
 
 /// Wait for a mid-run live steering instruction if a steer channel is attached; otherwise pend forever.

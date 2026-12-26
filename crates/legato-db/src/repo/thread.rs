@@ -424,7 +424,9 @@ impl Store {
                 "SELECT t.id, r.id, COALESCE(r.run_epoch,0), m.user_input,
                         CASE WHEN r.status NOT IN ('succeeded','failed') OR s.is_final THEN s.summary END,
                         COALESCE(r.status,'succeeded'), COALESCE(json_extract(e.payload_json,'$.data.agent_id'),r.primary_agent_id),
-                        json_extract(e.payload_json,'$.data.label'), a.question, a.created_at,
+                        -- Daemon bootstrap feeds the stage model. Only UI previews need tool titles.
+                        COALESCE(CASE WHEN ?1 IS NOT NULL THEN json_extract(e.payload_json,'$.data.tool_title') END,
+                                 json_extract(e.payload_json,'$.data.label')), a.question, a.created_at,
                         COALESCE(r.started_at,r.created_at), r.finished_at, t.updated_at,
                         json_extract(e.payload_json,'$.data.path'), json_extract(e.payload_json,'$.data.command')
                  FROM threads t

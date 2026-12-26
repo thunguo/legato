@@ -805,8 +805,10 @@ export interface RunActivityEvent {
   node_id: string;
   thread_id: string;
   agent_id?: string | null;
+  tool_call_id?: string;
   kind: RunActivityKind;
   label: string;
+  tool_title?: string;
   detail?: string | null;
   path?: string | null;
   command?: string | null;

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { elapsed, parallelOrder, state } from "../ui/stores/parallelLogic.ts";
+import { activityLabel, activityRows } from "../ui/stores/activity.ts";
 import { createPreviews } from "../ui/stores/previews.ts";
 
 const row = (id, status="running", updated_at=0) => ({
@@ -34,6 +35,19 @@ test("one clock uses wait start, clamps skew and freezes completed durations", (
   assert.equal(elapsed({...done,finished_at:null},1000000),"—");
 });
 
+test("activity titles keep concurrent JS calls distinct and hide stale running rows", () => {
+  const a = {run_id:"r", node_id:"n", tool_call_id:"1", kind:"tool_started", label:"js", tool_title:"读取主卷容量"};
+  const b = {...a, tool_call_id:"2", tool_title:"统计缓存"};
+  const other = {...a, node_id:"other"};
+  const done = {...a, kind:"tool_finished", status:"completed"};
+  const events = [a,b,other,done];
+  assert.deepEqual(activityRows(events), [b,other,done]);
+  assert.equal(events.length, 4);
+  assert.equal(activityLabel(done), "读取主卷容量");
+  assert.equal(activityLabel({label:"js", tool_title:"  "}), "js");
+  assert.equal(activityLabel({label:"Shell", detail:"private"}), "Shell");
+});
+
 const wait = () => new Promise(resolve => setTimeout(resolve,65));
 test("one watch and batched snapshot, scoped refresh, live action, reconnect and cleanup", async () => {
   const calls = [];
@@ -51,6 +65,13 @@ test("one watch and batched snapshot, scoped refresh, live action, reconnect and
   previews.observe({event:"run_activity",data:{thread_id:"a",run_id:"a-1",kind:"tool_started",label:"读取",path:"/tmp/main.rs"}});
   previews.observe({event:"run_activity",data:{thread_id:"a",run_id:"a-1",kind:"thinking_delta",label:"private"}});
   assert.equal(latest.get("a").current_action,"读取 · main.rs");
+  const js = {thread_id:"a",run_id:"a-1",label:"js",tool_title:"读取主卷容量"};
+  for (const kind of ["tool_started","tool_finished"]) {
+    previews.observe({event:"run_activity",data:{...js,kind}});
+    assert.equal(latest.get("a").current_action, "读取主卷容量");
+  }
+  previews.observe({event:"run_activity",data:{...js,kind:"tool_started",tool_title:undefined}});
+  assert.equal(latest.get("a").current_action, "js");
   for (const id of ["b","b","elsewhere"]) previews.observe({event:"thread_stage_summary_changed",data:{thread_id:id}});
   await wait();
   assert.deepEqual(calls.slice(2),[["thread.preview.list",{thread_ids:["b"]}]]);
