@@ -11,6 +11,7 @@ import {tr} from "./i18n/index.ts";
 import {v2CachedMcpServers, v2CachedSkills} from "./v2Bridge";
 import {charBefore, chipSpans, composerSource, documentEnd, mapChipPos, slashMeta, streamingRanges, type ComposerWord, type DocNode} from "./composerText";
 import {dark, markdownStyles} from "./design";
+import {sz} from "./zoom";
 import {Icon, theme as t} from "./common";
 import {WhisperTip, type WhisperBadge} from "./surfaces";
 import {modelLine, parseSeats} from "./workbench";
@@ -333,7 +334,7 @@ export function ComposerField(p:{
     const article=markdownStyles();
     const quote={borderLeftWidth:2,borderColor:palette.border,paddingLeft:10,color:palette.muted};
     return {
-      content:{paddingLeft:14,paddingRight:14,paddingTop:10,paddingBottom:4},
+      content:{paddingLeft:sz(14),paddingRight:sz(14),paddingTop:sz(10),paddingBottom:sz(4)},
       nodes:{
         paragraph:article.paragraph,
         heading:article.heading,
@@ -350,7 +351,7 @@ export function ComposerField(p:{
   };
   return <RichEditor editor={editor} testID="composer" accessibilityLabel="消息" autoFocus autoCorrect={false}
     placeholder={placeholder()} editable={!c.pending()} pasteMaxSize={4194304}
-    styles={look()} style={{minHeight:42,maxHeight:160}}
+    styles={look()} style={{minHeight:sz(42),maxHeight:sz(160)}}
     onChange={pull} onSelectionChange={publish}
     onFocus={p.onFocus} onBlur={p.onBlur}
     onCompositionChange={e=>p.onComposition(e.composing)}

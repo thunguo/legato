@@ -66,6 +66,7 @@ import {
 import { QuietButton } from "./formControls";
 import { shortcutKbd } from "./shortcuts";
 import { Button, Hint, Icon, IconButton, motion, singleAction, column, row, center, theme as t, dark, muted, text, tabular } from "./common";
+import { sz } from "./zoom";
 import Light from "../docs/design/reference/Legato-Light.svg";
 import Dark from "../docs/design/reference/Legato-Dark.svg";
 
@@ -389,7 +390,7 @@ function Composer(p:Props) {
     const f=requestAnimationFrame(focus);
     return ()=>cancelAnimationFrame(f);
   });
-  return <View style={{...column,maxWidth:c.visiblePanel()||c.chatWidth()<540?undefined:design.reading,gap:8}}>
+  return <View style={{...column,maxWidth:c.visiblePanel()||c.chatWidth()<540?undefined:sz(design.reading),gap:sz(8)}}>
     <Choices/>
     <If when={c.memoryCapture()?null:correctionPrompt()}>
       {prompt=>
@@ -468,7 +469,7 @@ function Composer(p:Props) {
         <ComposerField c={c} token={token} keys={keys} onReady={v=>{input=v}}
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onComposition={v=>suggest.composing.set(v)}/>
-        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:36,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:3,paddingBottom:6,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
+        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:sz(36),alignItems:"center",paddingStart:sz(10),paddingEnd:sz(10),paddingLeft:sz(10),paddingRight:sz(10),paddingTop:sz(3),paddingBottom:sz(6),gap:c.chatWidth()<510?2:sz(4),flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus} anchorRef={()=>boxRef} sheetWidth={()=>boxWidth()} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
           <Picker/>
           <View style={{flex:1}}/>
@@ -477,9 +478,9 @@ function Composer(p:Props) {
             testID={stopping()?"stop":"send"} accessibilityLabel={stopping()?tr("停止任务","Stop Run"):c.staging()?tr("加入队列","Queue Message"):tr("发送","Send")}
             tooltip={c.importIssues().length&&!stopping()?tr("请重试或移除未导入的附件","Retry or remove failed attachments"):stopping()?tr("停止任务","Stop Run"):c.staging()?tr("加入队列，确认后执行","Queue until confirmed"):tr("回车发送，Shift + 回车换行","Enter to send, Shift + Enter for newline")}
             disabled={stopping()?c.pending():!canSend()} onPress={submit.onPress}
-            style={{width:27,height:27,borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:3}}>
+            style={{width:sz(27),height:sz(27),borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:sz(3)}}>
             <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={15} color={canSend()?t().contrast:t().muted}/>}>
-              <View style={{width:10,height:10,backgroundColor:t().contrast,borderRadius:radii.mark}}/>
+              <View style={{width:sz(10),height:sz(10),backgroundColor:t().contrast,borderRadius:radii.mark}}/>
             </If>
           </ActionButton>
         </InputGroupAddon>
@@ -498,7 +499,7 @@ function richPrompt(value:string){
 }
 function UserBody(p:{turn:Turn}){
   const value=promptBody(p.turn);
-  if(p.turn.options.terminal||!richPrompt(value))return <Text style={{...text(13.5,420,t().ink),lineHeight:21}}>{value}</Text>;
+  if(p.turn.options.terminal||!richPrompt(value))return <Text style={{...text(13.5,420,t().ink),lineHeight:sz(21)}}>{value}</Text>;
   return <TextView markdown={value} selectable options={markdownOptions()} styles={markdownStyles()}/>;
 }
 
@@ -518,11 +519,11 @@ function Copy(p:{value:string}) {
 function TerminalMessage(p:{value:string}){
   const item=computed(()=>terminalReply(p.value));
   return <If when={item()} else={<Body value={p.value}/>}>{v=>
-    <View selectable style={{gap:8}}>
-      <Text style={{...text(13.5,400,t().copy),lineHeight:21}}>{v().reason||(v().command?"建议在终端运行以下命令":"没有建议执行的命令")}</Text>
+    <View selectable style={{gap:sz(8)}}>
+      <Text style={{...text(13.5,400,t().copy),lineHeight:sz(21)}}>{v().reason||(v().command?"建议在终端运行以下命令":"没有建议执行的命令")}</Text>
       <If when={v().command}>
-        <View style={{backgroundColor:t().fill,borderRadius:radii.sheet,padding:12}}>
-          <Text style={{...text(13,450),fontFamily:"Menlo",lineHeight:20}}>{v().command}</Text>
+        <View style={{backgroundColor:t().fill,borderRadius:sz(radii.sheet),padding:sz(12)}}>
+          <Text style={{...text(13,450),fontFamily:"Menlo",lineHeight:sz(20)}}>{v().command}</Text>
         </View>
       </If>
     </View>
@@ -785,7 +786,7 @@ function Conversation(p:Props) {
   });
   const readingColumn=()=>c.visiblePanel()||c.chatWidth()<540
     ? {width:"100%" as const,maxWidth:undefined}
-    : {width:"100%" as const,maxWidth:design.reading,alignSelf:"center" as const};
+    : {width:"100%" as const,maxWidth:sz(design.reading),alignSelf:"center" as const};
   const hasOpenParallelFloat = computed(() => {
     c.flowRevision();
     if (
@@ -811,7 +812,7 @@ function Conversation(p:Props) {
   const listLeftPadding = () => (c.visiblePanel() || c.chatWidth() < 540 ? 18 : 32);
   return <View style={{flex:1,minHeight:0}}>
     <If when={hit()?.query}>{q=>
-      <View style={{...row,paddingHorizontal:18,gap:7,height:35}}>
+      <View style={{...row,paddingHorizontal:sz(18),gap:sz(7),minHeight:sz(35)}}>
         <Icon name="search" size={14}/><Text style={{...muted(),flex:1,numberOfLines:1}}>{q()}</Text>
         <Text style={muted()}>{(hit()?.matches.indexOf(hit()!.turn)??0)+1} / {hit()?.matches.length} 轮</Text>
         <IconButton id="match-prev" icon="chevron_left" label="上一处" action={()=>move(-1)}/>
@@ -880,17 +881,17 @@ function Conversation(p:Props) {
             style={{
             ...column,
             ...readingColumn(),
-            gap:12,
-            paddingBottom:30,
+            gap:sz(12),
+            paddingBottom:sz(30),
             ...(inboxLocated()?{
               borderWidth:1,
               borderColor:t().primary+"44",
-              borderRadius:radii.composer,
+              borderRadius:sz(radii.composer),
               backgroundColor:t().faint,
-              paddingHorizontal:16,
-              paddingTop:12,
-              paddingBottom:18,
-              marginBottom:14,
+              paddingHorizontal:sz(16),
+              paddingTop:sz(12),
+              paddingBottom:sz(18),
+              marginBottom:sz(14),
             }:{})
           }}>
             <If when={transitionShape()}>{sh=><ShapeTransitionDivider shape={sh()}/>}</If>
@@ -922,10 +923,10 @@ function Conversation(p:Props) {
               borderColor:t().line,
               borderLeftWidth:2.5,
               borderLeftColor:t().primaryBorder,
-              paddingHorizontal:15,
-              paddingVertical:11,
-              borderRadius:radii.sheet,
-              gap:5,
+              paddingHorizontal:sz(15),
+              paddingVertical:sz(11),
+              borderRadius:sz(radii.sheet),
+              gap:sz(5),
             }}>
               <If when={turn().options.images?.length}><SentImages c={c} ids={turn().options.images!}/></If>
               <UserBody turn={turn()}/>
@@ -1219,7 +1220,7 @@ export function Chat(p:Props) {
   return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center",position:"relative"}}>
     <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
     <View style={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
-      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:c.focusMode()?24:26,...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:design.reading,alignSelf:"center"})}}>
+      <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?sz(16):c.focusMode()?sz(24):sz(26),...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:sz(design.reading),alignSelf:"center"})}}>
         <If when={!c.sid()&&(!height()||height()>360)}>
           <View style={{alignItems:"center",gap:10}}>
             <Image src={dark()?Dark:Light} accessibilityLabel="Legato"

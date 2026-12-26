@@ -10,6 +10,7 @@ import {dragReference} from "./references";
 import {searchText} from "./formControls";
 import {settingsSections, type SettingsCategory} from "./settings";
 import {recordingShortcut, shortcutBinding, shortcutKbd, shortcutTipSuffix} from "./shortcuts";
+import {canZoomIn, canZoomOut, formatZoomPercent, isDefaultZoom, resetUiZoom, sz, uiZoom, zoomIn, zoomOut} from "./zoom";
 
 import { Menu, type MenuItem } from "nsh/desktop";
 import { type Client, type Session, nameOf, folderName, states } from "./client";
@@ -56,6 +57,9 @@ export function navigation(c:Client) {
     git:()=>{if(c.cwd()){c.go("chat");c.show("git")}else c.pick()},
     terminal:()=>{if(c.cwd()){c.go("chat");c.consoleOpen.update(v=>!v)}else c.pick()},
     sidebar:toggle,
+    zoom_in:()=>void zoomIn(),
+    zoom_out:()=>void zoomOut(),
+    zoom_reset:()=>void resetUiZoom(),
   };
   const lastFired=new Map<string,number>();
   function invokeAction(id:string){
@@ -72,13 +76,23 @@ export function navigation(c:Client) {
   effect(()=>{
     if(recordingShortcut())return;
     const disposers:(() => void)[]=[];
+    const boundKeys=new Set<string>();
     for(const id of Object.keys(actions)){
       const key=shortcutOf(id);
       if(!key)continue;
+      boundKeys.add(key);
       try{
         disposers.push(keymap.bind(key,()=>invokeAction(id),{when:"always",overFocused:true}));
       }catch(e){
         console.warn("无法绑定快捷键",id,key,e);
+      }
+    }
+    // On US keyboards `+` is Shift+=, so also accept `mod+shift+plus` when `zoom_in` is bound to `mod+plus`.
+    if(shortcutOf("zoom_in")==="mod+plus"&&!boundKeys.has("mod+shift+plus")){
+      try{
+        disposers.push(keymap.bind("mod+shift+plus",()=>invokeAction("zoom_in"),{when:"always",overFocused:true}));
+      }catch(e){
+        console.warn("无法绑定快捷键","zoom_in_shift","mod+shift+plus",e);
       }
     }
     return ()=>{for(const dispose of disposers)dispose()};
@@ -86,6 +100,7 @@ export function navigation(c:Client) {
   if(platform.os==="macos") {
     effect(()=>{
       locale();
+      const zoom=uiZoom();
       const recording=!!recordingShortcut();
       const menuShortcut=(id:string)=>recording?undefined:shortcutOf(id);
       const sep={type:"separator"} as const;
@@ -109,6 +124,9 @@ export function navigation(c:Client) {
           {label:tr("切换专注/工程模式","Toggle Focus / Engineering Mode"),onSelect:()=>c.setFocusMode(!c.focusMode())},
           {label:tr("切换语言 (简体中文 / English)","Switch Language (中文 / English)"),onSelect:toggleLocale},
           {label:tr("切换侧栏","Toggle Sidebar"),shortcut:menuShortcut("sidebar"),onSelect:()=>invokeAction("sidebar")},sep,
+          {label:tr("放大界面","Zoom In"),shortcut:menuShortcut("zoom_in"),disabled:!canZoomIn(zoom),onSelect:()=>invokeAction("zoom_in")},
+          {label:tr("缩小界面","Zoom Out"),shortcut:menuShortcut("zoom_out"),disabled:!canZoomOut(zoom),onSelect:()=>invokeAction("zoom_out")},
+          {label:isDefaultZoom(zoom)?tr("实际大小 (100%)","Actual Size (100%)"):tr(`实际大小 (当前 ${formatZoomPercent(zoom)})`,`Actual Size (${formatZoomPercent(zoom)})`),shortcut:menuShortcut("zoom_reset"),disabled:isDefaultZoom(zoom),onSelect:()=>invokeAction("zoom_reset")},sep,
           {label:tr("跟随系统","System Theme"),onSelect:()=>setColorScheme("system")},
           {label:tr("浅色","Light"),onSelect:()=>setColorScheme("light")},{label:tr("深色","Dark"),onSelect:()=>setColorScheme("dark")},sep,{role:"toggleFullScreen"}]},
         {label:tr("窗口","Window"),submenu:[{role:"minimize"},{role:"zoom"}]},
@@ -156,13 +174,13 @@ export function Sidebar(p:Props) {
     if (total > 0) return tr(`${ready}/${total} 就绪`, `${ready}/${total} ready`);
     return c.data().worker ? tr("运行中", "Running") : tr("待机", "Idle");
   };
-  const group={...row,height:25,marginTop:16,paddingLeft:10,paddingRight:4,justifyContent:"space-between"} as const;
+  const group=()=>({...row,minHeight:sz(25),marginTop:sz(16),paddingLeft:sz(10),paddingRight:sz(4),justifyContent:"space-between"}) as const;
   const selected=(active:boolean)=>({
     backgroundColor:active?t().selected:undefined,
   });
   function NavItem(q:{id?:string;label:string;icon:IconName;action:()=>void;active:boolean;count?:number;dot?:boolean;keyHint?:string}) {
     return <ActionButton variant="ghost" size="sm" testID={q.id} onPress={()=>q.action()} accessibilityLabel={q.label} selected={q.active}
-      style={[actionLayout.row, {...row,...selected(q.active),height:31,paddingHorizontal:10,gap:9}]}>
+      style={[actionLayout.row, {...row,...selected(q.active),minHeight:sz(31),paddingHorizontal:sz(10),paddingVertical:sz(4),gap:sz(9)}]}>
       <Icon name={q.icon} size={15} color={q.active?t().primary:t().copy}/>
       <Text style={{...text(13,q.active?600:500),flex:1}}>{q.label}</Text>
       <If when={q.dot}><View accessibilityLabel={tr("有未读动态","Unread activity")} style={{width:6,height:6,borderRadius:radii.round,backgroundColor:t().primary}}/></If>
@@ -321,8 +339,8 @@ export function Sidebar(p:Props) {
     }}</Each>;
   }
   return <View macos={{backdrop:{material:"sidebar",blending:"behindWindow"}}}
-    style={{width:228,backgroundColor:t().side,borderRightWidth:1,borderColor:t().line,paddingHorizontal:10}}>
-    <View desktop={{windowDrag:true}} style={{...row,height:barHeight,justifyContent:"flex-end",gap:5,paddingRight:2}}>
+    style={{width:Math.min(340,Math.max(196,sz(228))),backgroundColor:t().side,borderRightWidth:1,borderColor:t().line,paddingHorizontal:sz(10)}}>
+    <View desktop={{windowDrag:true}} style={{...row,height:barHeight,justifyContent:"flex-end",gap:sz(5),paddingRight:2}}>
       <IconButton id="hide-sidebar" icon="panel_left" label={tr("收起侧栏","Hide Sidebar")+shortcutTipSuffix("sidebar")} action={nav.toggle}/>
     </View>
     <If when={c.page()==="personal"} else={
@@ -333,16 +351,16 @@ export function Sidebar(p:Props) {
       <NavItem id="nav-inbox" label={tr("收件箱","Inbox")} icon="inbox" active={c.page()==="inbox"} count={c.badge()} dot={!c.badge()&&c.unreadActivity()>0} keyHint={c.badge()?undefined:shortcutKbd("inbox")||undefined} action={()=>c.go("inbox")}/>
       <NavItem id="rules-memory" label={tr("规则与记忆","Rules & Memory")} icon="book_open" active={c.page()==="memory"} count={pendingMem()||undefined} keyHint={pendingMem()?undefined:shortcutKbd("memory")||undefined} action={()=>c.go("memory")}/>
     </View>
-    <Scroll style={{flex:1}} contentStyle={{paddingBottom:18}}>
-      <View style={group}><Text style={muted(12,500)}>{tr("项目","Projects")}</Text>
+    <Scroll style={{flex:1}} contentStyle={{paddingBottom:sz(18)}}>
+      <View style={group()}><Text style={muted(12,500)}>{tr("项目","Projects")}</Text>
         <IconButton icon="plus" label={tr("选择项目","Select Project")+shortcutTipSuffix("open_project")} action={nav.project} size={14}/>
       </View>
       <Each of={c.projects()}>{folder=>{
         const toggleFolder=()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()]);
         return <View>
-          <View style={{...row,height:28,paddingLeft:10,paddingRight:4,gap:4,borderRadius:radii.field}} hoverStyle={{backgroundColor:t().hover}}>
+          <View style={{...row,minHeight:sz(28),paddingLeft:sz(10),paddingRight:sz(4),gap:sz(4),borderRadius:sz(radii.field)}} hoverStyle={{backgroundColor:t().hover}}>
             <ActionButton variant="ghost" size="sm" testID={"home-"+folderName(folder())} tooltip={folder()} onPress={toggleFolder}
-      style={[actionLayout.row, {...row,gap:7,flex:1,height:28}]}>
+      style={[actionLayout.row, {...row,gap:sz(7),flex:1,minHeight:sz(28)}]}>
               <Icon name={collapsed(folder())?"folder":"folder_open"} size={13.5}/>
               <Text style={{...text(12.5,500),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
             </ActionButton>
@@ -361,7 +379,7 @@ export function Sidebar(p:Props) {
         </ActionButton>
       </If>
       <If when={recent().length>0||c.archives()}>
-        <View style={group}><Text style={muted(12,500)}>{c.archives()?tr("已归档","Archived"):tr("最近会话","Recent")}</Text>
+        <View style={group()}><Text style={muted(12,500)}>{c.archives()?tr("已归档","Archived"):tr("最近会话","Recent")}</Text>
           <IconButton label={c.archives()?tr("返回最近会话","Back to Recent"):tr("显示已归档会话","Show Archived")} icon={c.archives()?"chevron_left":"archive"} size={14} action={()=>c.archives.update(v=>!v)}/>
         </View>
         <History items={recent()}/>
@@ -482,7 +500,7 @@ export function Header(p:Props) {
         <If when={c.desk().projects.length>1}><ActionButton variant="ghost" size="sm" onPress={()=>c.manage()}
       style={actionLayout.stack}><Text style={text(12,550,t().primary)}>+{c.desk().projects.length-1}</Text></ActionButton></If>
         <If when={naming()} else={<Text style={{...text(13.5,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
-          <Input accessibilityLabel="会话名称" cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(13.5),width:150,height:28,backgroundColor:t().fill}}/>
+          <Input accessibilityLabel="会话名称" cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(13.5),width:sz(150),height:sz(28),backgroundColor:t().fill}}/>
           <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
         </If>
         <If when={!naming()}><ParallelHeaderTrigger c={c}/></If>
@@ -510,9 +528,9 @@ export function Header(p:Props) {
           actionLayout.row,
           {
             ...row,
-            height:28,
-            paddingHorizontal:10,
-            gap:6,
+            height:sz(28),
+            paddingHorizontal:sz(10),
+            gap:sz(6),
             borderRadius:radii.round,
             borderWidth:1,
             borderColor:t().primary+"38",
@@ -531,7 +549,7 @@ export function Header(p:Props) {
       <If when={!c.focusMode()&&c.page()==="chat"&&c.sid()&&!(c.visiblePanel()&&c.tab()==="overview")}>
         <ActionButton variant="ghost" size="sm" testID="overview-panel" accessibilityLabel={tr("会话脉络","Session Overview")} tooltip={tr("会话脉络与产物索引","Session Overview & Artifacts")+shortcutTipSuffix("overview")}
           onPress={c.openOverviewPanel}
-          style={[actionLayout.row, {...row,gap:5,height:28,paddingHorizontal:8,borderRadius:radii.field}]}
+          style={[actionLayout.row, {...row,gap:sz(5),height:sz(28),paddingHorizontal:sz(8),borderRadius:sz(radii.field)}]}
           hoverStyle={{backgroundColor:t().hover}}>
           <Icon name="compass" size={14} color={t().muted}/>
           <If when={c.chatWidth()>640}><Text style={muted(12,500)}>{tr("脉络","Overview")}</Text></If>

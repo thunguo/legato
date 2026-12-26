@@ -1,4 +1,5 @@
 import {colorScheme, computed, token, type Tokens} from "nsh";
+import {fontPx, sz} from "./zoom.ts";
 
 // Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
 // in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
@@ -70,9 +71,9 @@ export const theme=computed(()=>{
     popoverShadow:dark()?`0 18px 46px ${shadow("66")}, 0 4px 14px ${shadow("38")}`:`0 14px 40px ${shadow("20")}, 0 2px 10px ${shadow("0f")}`
   }
 });
-export const inputStyle=(height=32)=>({height});
+export const inputStyle=(height=32)=>({height:sz(height)});
 export const panelStyle=()=>({
-  borderRadius:design.radius.sheet,padding:design.space.block,gap:design.space.row,
+  borderRadius:sz(design.radius.sheet),padding:sz(design.space.block),gap:sz(design.space.row),
   backgroundColor:theme().raised,borderWidth:1,borderColor:theme().line
 });
 export const menuRow={height:design.control,paddingHorizontal:8,borderRadius:design.radius.tag,gap:7};
@@ -96,13 +97,15 @@ export function markdownOptions(streaming=false){
 }
 export function markdownStyles(dense=false){
   const palette=theme();
-  const body={fontSize:dense?design.type.body:design.type.message,lineHeight:dense?19.5:22.5,color:palette.copy};
+  const baseSize=dense?design.type.body:design.type.message;
+  const baseLine=dense?19.5:22.5;
+  const body={fontSize:fontPx(baseSize),lineHeight:sz(baseLine),color:palette.copy};
   return {
     root:body,paragraph:body,
-    heading:{fontSize:body.fontSize+2,fontWeight:600,lineHeight:body.lineHeight+2,color:palette.ink},
-    code:{...codeMetrics,color:palette.primary},
-    codeBlock:{backgroundColor:palette.fill,padding:design.space.block,borderRadius:design.radius.field},
-    codeBlockCode:{...codeMetrics,color:palette.ink}
+    heading:{fontSize:fontPx(baseSize+2),fontWeight:600,lineHeight:sz(baseLine+2),color:palette.ink},
+    code:{...codeMetrics,fontSize:fontPx(codeMetrics.fontSize),lineHeight:sz(codeMetrics.lineHeight),color:palette.primary},
+    codeBlock:{backgroundColor:palette.fill,padding:sz(design.space.block),borderRadius:sz(design.radius.field)},
+    codeBlockCode:{...codeMetrics,fontSize:fontPx(codeMetrics.fontSize),lineHeight:sz(codeMetrics.lineHeight),color:palette.ink}
   };
 }
 export function diffStyles(){

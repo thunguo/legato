@@ -1,4 +1,5 @@
 import { mount, View, Text, cleanup } from "nsh";
+import { Button as ActionButton } from "nsh-longbridge";
 import {mainTitleBar} from "./ui/windowBar";
 import { Window, Application } from "nsh/desktop";
 import { Desk } from './ui/desk';
@@ -13,7 +14,8 @@ import { Chat } from "./ui/chat";
 import { Automation, Notifications } from "./ui/automation";
 import { MemoryPage } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
-import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
+import { Button, Icon, IconButton, row, theme, text, tabular } from "./ui/common";
+import { isDefaultZoom, resetUiZoom, sz, zoomHud } from "./ui/zoom";
 import { tr } from "./ui/i18n/index.ts";
 
 let saveOnClose:(()=>Promise<void>)|undefined;
@@ -59,6 +61,23 @@ function App(){
      <Dock c={c}/>
     </View>
     <If when={c.launcher()}><If when={c.launcher()==="outline"} else={<Launcher c={c}/>}><OutlinePanel c={c}/></If></If>
+    <If when={zoomHud()}>{hud=>
+      <View testID="zoom-hud" role="status" style={{
+        position:"absolute",top:14,right:16,zIndex:90,
+        ...row,gap:sz(6),paddingLeft:sz(11),paddingRight:isDefaultZoom(hud().scale)?sz(11):sz(6),paddingVertical:sz(5),
+        borderRadius:sz(10),borderWidth:1,borderColor:theme().border,
+        backgroundColor:theme().raised,boxShadow:theme().floatShadow,
+      }}>
+        <Text style={{...text(12,600,theme().ink),...tabular}}>{hud().percent}</Text>
+        <If when={!isDefaultZoom(hud().scale)}>
+          <ActionButton variant="ghost" size="xs" testID="zoom-hud-reset"
+            accessibilityLabel={tr("重置界面缩放为 100%","Reset Interface Zoom to 100%")}
+            onPress={()=>void resetUiZoom(true)}>
+            {tr("重置","Reset")}
+          </ActionButton>
+        </If>
+      </View>
+    }</If>
   </View>;
 }
 

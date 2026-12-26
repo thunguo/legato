@@ -6,6 +6,7 @@ import { toggleLocale, tr } from "./i18n/index.ts";
 import type { IconName } from "./icons";
 import { settingsSections } from "./settings";
 import { shortcutKbd } from "./shortcuts";
+import { canZoomIn, canZoomOut, formatZoomPercent, isDefaultZoom, resetUiZoom, uiZoom, zoomIn, zoomOut } from "./zoom";
 import {
   v2DiscussionsForThread,
   v2ProbeAgents,
@@ -206,6 +207,44 @@ export function Launcher(p: { c: Client }) {
       }
 
       // View & Appearance Preferences
+      add(
+        tr(`放大界面 (当前 ${formatZoomPercent(uiZoom())})`, `Zoom In (${formatZoomPercent(uiZoom())})`),
+        tr("视图", "View"),
+        () => {
+          if (canZoomIn(uiZoom())) zoomIn();
+        },
+        "cmd:zoom-in",
+        "zoom in larger scale font size 放大 缩放",
+        undefined,
+        "plus",
+        { shortcut: shortcutKbd("zoom_in") || undefined },
+      );
+      add(
+        tr(`缩小界面 (当前 ${formatZoomPercent(uiZoom())})`, `Zoom Out (${formatZoomPercent(uiZoom())})`),
+        tr("视图", "View"),
+        () => {
+          if (canZoomOut(uiZoom())) zoomOut();
+        },
+        "cmd:zoom-out",
+        "zoom out smaller scale font size 缩小 缩放",
+        undefined,
+        "sliders_horizontal",
+        { shortcut: shortcutKbd("zoom_out") || undefined },
+      );
+      if (!isDefaultZoom(uiZoom())) {
+        add(
+          tr("重置界面缩放 (100%)", "Reset Interface Zoom (100%)"),
+          tr("视图", "View"),
+          () => {
+            resetUiZoom();
+          },
+          "cmd:zoom-reset",
+          "zoom reset actual size 100% 重置 缩放",
+          undefined,
+          "rotate_ccw",
+          { shortcut: shortcutKbd("zoom_reset") || undefined },
+        );
+      }
       add(
         c.focusMode() ? tr("切换到工程模式", "Switch to Engineering Mode") : tr("切换到专注模式", "Switch to Focus Mode"),
         tr("视图", "View"),

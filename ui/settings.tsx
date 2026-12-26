@@ -29,6 +29,7 @@ import {v2DaemonStatus,v2DefaultIsolation,v2SetDefaultIsolation} from "./v2Bridg
 import {setSystemNotificationsEnabled,systemNotificationsEnabled} from "./systemNotify";
 import type {IsolationMode} from "./generated/protocol.ts";
 import { Icon, IconButton, text, muted, row, theme as t, dark, tabular } from "./common";
+import { canZoomIn, canZoomOut, formatZoomPercent, isDefaultZoom, resetUiZoom, sz, uiZoom, zoomIn, zoomOut } from "./zoom";
 import {NavigationMenu, menuTrigger} from "./navigationMenu";
 import {HubSection} from "./hub";
 import {CapabilitiesPanel} from "./capabilities";
@@ -36,7 +37,7 @@ import {ProvidersPanel} from "./providers";
 import {AutoRoutingPanel} from "./autoRouting";
 
 export const settingsSections=[
- {name:"通用",en:"General",icon:"sliders_horizontal",id:"settings-general",keywords:"外观 主题 浅色 深色 语言 English 中文 跟随系统 对话 输入框 模型 推理强度 effort 通知 专注模式 隔离 appearance theme language focus isolation"},
+ {name:"通用",en:"General",icon:"sliders_horizontal",id:"settings-general",keywords:"外观 主题 浅色 深色 缩放 字号 比例 语言 English 中文 跟随系统 对话 输入框 模型 推理强度 effort 通知 专注模式 隔离 appearance theme zoom scale font language focus isolation"},
  {name:"执行者",en:"Agents",icon:"activity",id:"open-hub",keywords:"本机连接 检测 工具 Harness 登录 agents probe install login claude codex antigravity kimi opencode deepseek pi"},
  {name:"供应商与网关",en:"Providers & Gateway",icon:"shield_check",id:"settings-providers",keywords:"第三方 API Key 中转站 网关 Coding Plan 套餐 Ollama LM Studio 本地模型 OpenRouter DeepSeek Anthropic OpenAI Gemini Kimi 智谱 火山 MiniMax 隔离 provider gateway relay vault"},
  {name:"Skills 与 MCP",en:"Skills & MCP",icon:"sparkles",id:"hub-Skills 与 MCP",keywords:"技能 扩展 插件 服务 导入 严格模式 OAuth 审批 审计 skills mcp tools capabilities hub"},
@@ -48,10 +49,10 @@ export type SettingsCategory=typeof settingsSections[number]["name"];
 type Props={c:Client};
 
 function Option(p:{id:string;label:string;hint:string;on:boolean;disabled?:boolean;first?:boolean;change:(on:boolean)=>void}){
- return <View style={{...row,gap:18,paddingHorizontal:14,paddingVertical:13,borderTopWidth:p.first?0:1,borderColor:t().line}}>
-  <View style={{flex:1,gap:3}}>
-   <Text style={{...text(13.5,500),lineHeight:19}}>{p.label}</Text>
-   <Text style={{...muted(12),lineHeight:17}}>{p.hint}</Text>
+ return <View style={{...row,gap:sz(18),paddingHorizontal:sz(14),paddingVertical:sz(13),borderTopWidth:p.first?0:1,borderColor:t().line}}>
+  <View style={{flex:1,gap:sz(3)}}>
+   <Text style={{...text(13.5,500),lineHeight:sz(19)}}>{p.label}</Text>
+   <Text style={{...muted(12),lineHeight:sz(17)}}>{p.hint}</Text>
   </View>
   <Switch testID={p.id} checked={p.on} disabled={p.disabled} accessibilityLabel={p.label} accessibilityHint={p.hint}
    onChange={e=>p.change(e.checked)}/>
@@ -619,15 +620,43 @@ function General(p:Props){
 
   {/* Grouped Language, Isolation & Composer Display */}
   <View style={{gap:10}}>
-   <SectionEyebrow title={tr("语言与执行策略","Language & Execution")}/>
+   <SectionEyebrow title={tr("界面与语言","Display & Language")}/>
    <InsetGroup>
-    <View style={{...row,paddingHorizontal:14,paddingVertical:13,gap:12}}>
-     <View style={{flex:1,gap:3}}>
+    <View testID="settings-zoom" style={{...row,paddingHorizontal:sz(14),paddingVertical:sz(13),gap:sz(12)}}>
+     <View style={{flex:1,gap:sz(3)}}>
+      <Text style={text(13.5,500)}>{tr("界面缩放","Interface Zoom")}</Text>
+      <Text style={muted(12)}>{tr("在 85%–150% 间联动缩放文字、行高、控件与图标；支持快捷键 ⌘+ / ⌘− / ⌘0。","Scale typography, line height, controls, and icons from 85% to 150%. Shortcuts: ⌘+ / ⌘− / ⌘0.")}</Text>
+     </View>
+     <View style={{...row,gap:sz(6),flexShrink:0}}>
+      <ActionButton variant="outline" size="xs" testID="settings-zoom-out" accessibilityLabel={tr("缩小界面","Zoom Out")}
+       disabled={!canZoomOut(uiZoom())} onPress={()=>void zoomOut(false)}
+       style={{minWidth:sz(28),paddingHorizontal:sz(8)}}>
+       <Text style={{...text(13,600),...tabular}}>−</Text>
+      </ActionButton>
+      <ActionButton variant="ghost" size="xs" testID="settings-zoom-value"
+       accessibilityLabel={tr("重置界面缩放为 100%","Reset Interface Zoom to 100%")}
+       tooltip={isDefaultZoom(uiZoom())?tr("当前为默认缩放","Default zoom"):tr("点击重置为 100%","Click to reset to 100%")}
+       onPress={()=>{if(!isDefaultZoom(uiZoom()))resetUiZoom(false)}}
+       style={{minWidth:sz(54),paddingHorizontal:sz(8),backgroundColor:t().fill,borderWidth:1,borderColor:t().line,borderRadius:sz(radii.field)}}>
+       <Text style={{...text(12.5,600,isDefaultZoom(uiZoom())?t().ink:t().primary),...tabular}}>{formatZoomPercent(uiZoom())}</Text>
+      </ActionButton>
+      <ActionButton variant="outline" size="xs" testID="settings-zoom-in" accessibilityLabel={tr("放大界面","Zoom In")}
+       disabled={!canZoomIn(uiZoom())} onPress={()=>void zoomIn(false)}
+       style={{minWidth:sz(28),paddingHorizontal:sz(8)}}>
+       <Text style={{...text(13,600),...tabular}}>+</Text>
+      </ActionButton>
+      <If when={!isDefaultZoom(uiZoom())}>
+       <IconButton id="settings-zoom-reset" icon="rotate_ccw" size={12} label={tr("重置为 100%","Reset to 100%")} action={()=>void resetUiZoom(false)}/>
+      </If>
+     </View>
+    </View>
+    <View style={{...row,paddingHorizontal:sz(14),paddingVertical:sz(13),gap:sz(12),borderTopWidth:1,borderColor:t().line}}>
+     <View style={{flex:1,gap:sz(3)}}>
       <Text style={text(13.5,500)}>{tr("界面语言","Language")}</Text>
       <Text style={muted(12)}>{tr("即时切换简体中文与英文界面及错误提示。","Switch immediately between Simplified Chinese and English.")}</Text>
      </View>
      <ActionButton variant="ghost" size="sm" ref={langMenu.ref} testID="settings-language" accessibilityLabel={tr("选择界面语言","Select Language")} onPress={langMenu.toggle} expanded={langMenu.open()}
-         style={[actionLayout.row, {...row,gap:8,paddingHorizontal:10,height:design.control,backgroundColor:t().fill,borderWidth:1,borderColor:t().line,borderRadius:design.radius.button}]}>
+         style={[actionLayout.row, {...row,gap:sz(8),paddingHorizontal:sz(10),height:sz(design.control),backgroundColor:t().fill,borderWidth:1,borderColor:t().line,borderRadius:sz(design.radius.button)}]}>
       <Text style={text(12.5,500)}>{locale()==="zh-CN"?"简体中文":"English"}</Text>
       <Icon name="chevron_down" size={12}/>
      </ActionButton>
@@ -638,13 +667,13 @@ function General(p:Props){
       ]}/>
      </If>
     </View>
-    <View style={{...row,paddingHorizontal:14,paddingVertical:13,gap:12,borderTopWidth:1,borderColor:t().line}}>
-     <View style={{flex:1,gap:3}}>
+    <View style={{...row,paddingHorizontal:sz(14),paddingVertical:sz(13),gap:sz(12),borderTopWidth:1,borderColor:t().line}}>
+     <View style={{flex:1,gap:sz(3)}}>
       <Text style={text(13.5,500)}>{tr("默认代码执行隔离","Default Execution Isolation")}</Text>
       <Text style={muted(12)}>{tr("决定执行者修改项目文件时的保护策略，多模型对比默认自动隔离。","Protection strategy when agents edit files. Parallel Compare always auto-isolates.")}</Text>
      </View>
      <ActionButton variant="ghost" size="sm" ref={isoMenu.ref} testID="settings-isolation" accessibilityLabel={tr("默认代码执行隔离","Default Execution Isolation")} onPress={isoMenu.toggle} expanded={isoMenu.open()}
-         style={[actionLayout.row, {...row,gap:8,paddingHorizontal:10,height:design.control,backgroundColor:t().fill,borderWidth:1,borderColor:t().line,borderRadius:design.radius.button}]}>
+         style={[actionLayout.row, {...row,gap:sz(8),paddingHorizontal:sz(10),height:sz(design.control),backgroundColor:t().fill,borderWidth:1,borderColor:t().line,borderRadius:sz(design.radius.button)}]}>
       <Icon name="shield_check" size={14} color={t().primary}/>
       <Text style={text(12.5,500)}>{isoLabel(iso())}</Text>
       <Icon name="chevron_down" size={12}/>

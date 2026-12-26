@@ -1,20 +1,21 @@
 import { LayoutAnimation, type ViewRef, View, Text, Image, context, reduceMotion, type PressEvent } from "nsh";
 import { Button as Control, Icon as Glyph, type IconName as GlyphName, Tooltip, Kbd, Empty as Blank, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "nsh-longbridge";
 import { icons, type IconName } from "./icons";
+import { fontPx, sz } from "./zoom.ts";
 
 export {dark,theme,design} from "./design";
 import { dark, theme, design } from "./design";
 export const flyout=(width=292)=>({
-  padding:design.space.tight,borderRadius:design.radius.field,width,borderColor:theme().border,borderWidth:1,backgroundColor:theme().raised,
+  padding:sz(design.space.tight),borderRadius:sz(design.radius.field),width:sz(width),borderColor:theme().border,borderWidth:1,backgroundColor:theme().raised,
   boxShadow:theme().floatShadow
 });
 export const row = {flexDirection:"row",alignItems:"center"} as const;
 export const center = {alignItems:"center",justifyContent:"center"} as const;
 export const column = {width:"100%",maxWidth:design.reading,alignSelf:"center"} as const;
 export const tabular = {fontVariant:["tabular-nums"] as ("tabular-nums")[]};
-export const text = (size:number=design.type.body,weight=400,color=theme().ink) => ({fontSize:size,fontWeight:weight,color});
+export const text = (size:number=design.type.body,weight=400,color=theme().ink) => ({fontSize:fontPx(size),fontWeight:weight,color});
 export const muted = (size=12,weight=400) => text(size,weight,theme().muted);
-export const mono = (size=12,weight=400,color=theme().ink) => ({fontFamily:"Menlo",fontSize:size,fontWeight:weight,fontVariant:["tabular-nums"] as ("tabular-nums")[],lineHeight:size<=11?16:18,color});
+export const mono = (size=12,weight=400,color=theme().ink) => ({fontFamily:"Menlo",fontSize:fontPx(size),fontWeight:weight,fontVariant:["tabular-nums"] as ("tabular-nums")[],lineHeight:sz(size<=11?16:18),color});
 
 export function singleLine(value?:string){
   return (value||"").replace(/\s+/g," ").trim();
@@ -31,6 +32,7 @@ const marks:Record<string,string>={pi:"π"};
 export function Icon(p:{name:string;size?:number;color?:string}) {
   const brand=()=>["codex","claude","deepseek","dsh","antigravity","agy"].includes(p.name);
   const size=()=>p.size??16;
+  const scaled=()=>sz(size());
   const glyph=()=>Object.prototype.hasOwnProperty.call(glyphs,p.name)?glyphs[p.name as IconName]:undefined;
   // In dark mode Longbridge's text-primary-foreground (#141926) differs from button-default-foreground (#ffffff),
   // so route contrast icons on dark primary buttons through the SVG tint path to preserve 5.66:1 AA contrast.
@@ -38,9 +40,9 @@ export function Icon(p:{name:string;size?:number;color?:string}) {
   const resolvedSrc=()=>p.name==="dsh"?icons.deepseek:p.name==="agy"?icons.antigravity:Object.prototype.hasOwnProperty.call(icons,p.name)?icons[p.name as IconName]:p.name==="auto"?icons.git_branch:icons.layers;
   return <If when={glyph()&&supported()} else={
   <If when={marks[p.name]} else={<Image src={resolvedSrc()} fadeDuration={0}
-    style={{width:p.size??16,height:p.size??16,flexShrink:0,objectFit:"contain",
+    style={{width:scaled(),height:scaled(),flexShrink:0,objectFit:"contain",
       tintColor:brand()?undefined:["kimi","opencode"].includes(p.name)?theme().ink:p.color??theme().muted}}/>}>
-    <View style={{...center,width:size(),height:size(),borderRadius:size()*0.28,borderWidth:1,borderColor:theme().border,backgroundColor:theme().fill}}>
+    <View style={{...center,width:scaled(),height:scaled(),borderRadius:scaled()*0.28,borderWidth:1,borderColor:theme().border,backgroundColor:theme().fill}}>
       <Text style={text(Math.round(size()*0.66),650,p.color??theme().copy)}>{marks[p.name]}</Text>
     </View>
   </If>}>

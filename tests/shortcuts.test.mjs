@@ -42,6 +42,36 @@ test("keyEventToBinding handles physical code on Option combos, rejects reserved
     { kind: "binding", binding: "alt+m" },
   );
 
+  // Command+Plus / Command+Minus / Command+0 (including Numpad)
+  assert.deepEqual(
+    keyEventToBinding(
+      { key: "=", code: "Equal", modifiers: { control: false, alt: false, shift: false, platform: true } },
+      true,
+    ),
+    { kind: "binding", binding: "mod+plus" },
+  );
+  assert.deepEqual(
+    keyEventToBinding(
+      { key: "+", code: "NumpadAdd", modifiers: { control: false, alt: false, shift: false, platform: true } },
+      true,
+    ),
+    { kind: "binding", binding: "mod+plus" },
+  );
+  assert.deepEqual(
+    keyEventToBinding(
+      { key: "-", code: "NumpadSubtract", modifiers: { control: false, alt: false, shift: false, platform: true } },
+      true,
+    ),
+    { kind: "binding", binding: "mod+minus" },
+  );
+  assert.deepEqual(
+    keyEventToBinding(
+      { key: "0", code: "Numpad0", modifiers: { control: false, alt: false, shift: false, platform: true } },
+      true,
+    ),
+    { kind: "binding", binding: "mod+0" },
+  );
+
   // Command+J
   assert.deepEqual(
     keyEventToBinding(
@@ -144,5 +174,8 @@ test("conflict detection, overrides, and storage sanitization work accurately", 
     }),
   );
   assert.deepEqual(sanitized, { command_palette: "mod+j", inbox: "" });
-  assert.ok(DEFAULT_SHORTCUTS.filter((s) => s.configurable).length === 15);
+  assert.equal(DEFAULT_SHORTCUTS.filter((s) => s.configurable).length, 18);
+  assert.equal(effectiveBinding("zoom_in", defaults), "mod+plus");
+  assert.equal(effectiveBinding("zoom_out", defaults), "mod+minus");
+  assert.equal(effectiveBinding("zoom_reset", defaults), "mod+0");
 });
