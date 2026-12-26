@@ -3,7 +3,7 @@ import { Badge, Button as ActionButton, InputGroup, InputGroupAddon, Kbd } from 
 
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
 import {Segments} from "./controls";
-import {RunBoard,type BoardPosition} from "./runBoard";
+import {enableDrawing,RunBoard,type BoardPosition} from "./runBoard";
 import {RenderLab} from "./boardRenderer/Host";
 import {type Operation, burstIcon, burstSummary, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
 import {MetricPill, StateLine, WhisperTip} from "./surfaces";
@@ -20,12 +20,12 @@ import {TurnActions} from "./turnActions";
 import {Versions} from "./versions";
 import { List, type ListRef, View, Text, Image, Scroll, Canvas, Clipboard, signal, linkedSignal, computed, effect, cleanup } from "nsh";
 import {ContextButton} from "./budget";
-import {composerPicker} from "./recipients";
+import {composerPicker,DrawingPicker} from "./recipients";
 import {handoffSentence,modelLine,terminalReply} from "./workbench";
 import {letter,accessName} from "./client";
 import {ReviewCard} from "./review";
 
-import { Attachments,Pin,References,SentImages } from "./references";
+import { Attachments,Pin,References,UserBody } from "./references";
 import { SeatChips } from "./seats";
 import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
@@ -421,6 +421,7 @@ function Composer(p:Props&{stageActive?:()=>boolean;multiPicking?:()=>boolean}) 
           <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
             <References c={c} focus={focus} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
             <Picker/>
+            <If when={c.chatView()===1&&!c.multi()}><DrawingPicker c={c} focus={focus}/></If>
             <If when={!!p.stageActive?.()&&!!p.multiPicking?.()&&!c.multi()}>
               <Text testID="stage-multi-hint" style={{...text(11.5,480,t().primary),paddingLeft:4}}>
                 {tr("再点选 1 位执行者开启协作","Pick 1 more agent above to collaborate")}
@@ -443,19 +444,6 @@ function Composer(p:Props&{stageActive?:()=>boolean;multiPicking?:()=>boolean}) 
       <WorkspaceDock c={c} focus={focus}/>
     </View>
   </View>;
-}
-
-function promptBody(turn:Turn){
-  const raw=turn.options.terminal?turn.prompt.replace(/^请分析以下用户选中的终端材料。[^\n]*\n要求：/,""):(turn.options.submitted||turn.prompt);
-  return raw.split("\n\n[Legato 附件 · ")[0];
-}
-function richPrompt(value:string){
-  return /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*(?!\*)[^*\n]+\*(?!\*)/.test(value);
-}
-function UserBody(p:{turn:Turn}){
-  const value=promptBody(p.turn);
-  if(p.turn.options.terminal||!richPrompt(value))return <Text style={{...text(14.5,420,t().ink),lineHeight:22.5}}>{value}</Text>;
-  return <TextView markdown={value} selectable options={markdownOptions()} styles={markdownStyles()}/>;
 }
 
 function Copy(p:{value:string}) {
@@ -904,11 +892,7 @@ function Conversation(p:Props) {
               borderRadius:radii.sheet,
               gap:5,
             }}>
-              <If when={turn().options.images?.length}><SentImages c={c} ids={turn().options.images!}/></If>
-              <UserBody turn={turn()}/>
-              <Each of={turn().prompt.split("\n\n[Legato 附件 · ").slice(1)}>{part=>
-                <Text style={{...muted(11),marginTop:4,numberOfLines:1}}>↳ {part().split("]")[0]}</Text>
-              }</Each>
+              <UserBody c={c} turn={turn()}/>
             </View>
             <Versions c={c} turn={turn()} revealed={hovered()}/>
             <Each of={c.current()?.guidance?.filter(g=>g.turn===turn().turn)||[]} key={g=>g.id}>{g=>
@@ -1178,38 +1162,38 @@ function Conversation(p:Props) {
 }
 
 export function Chat(p:Props) {
-  const c=p.c,tab=signal(0);
+  const c=p.c,tab=c.chatView;
   const positions=new Map<number,BoardPosition>();
+  function changeView(index:number) {
+    if(tab()===index)return;
+    tab.set(index);
+    if(index===1)enableDrawing(c);
+  }
   return <View style={{flex:1,minHeight:0}}>
     <View style={{...row,paddingHorizontal:18,paddingVertical:5,borderBottomWidth:1,borderBottomColor:t().line}}>
       <View style={{width:300,maxWidth:"100%"}}>
         <Segments compact tabs id="chat-view" label={tr("会话视图","Conversation view")}
-          options={[tr("对话","Chat"),tr("白板","Whiteboard"),tr("渲染测试","Render Lab")]} selected={tab()} change={i=>tab.set(i)}/>
+          options={[tr("对话","Chat"),tr("白板","Whiteboard"),tr("渲染测试","Render Lab")]} selected={tab()} change={changeView}/>
       </View>
     </View>
-    <If when={tab()===0}><ChatConversation c={c}/></If>
-    <If when={tab()===1}>
-      <Each of={[c.sid()]} key={sid=>sid}>{sid=>
-        <RunBoard c={c} chat={()=>tab.set(0)} positions={positions}/>
-      }</Each>
-    </If>
+    <If when={tab()!==2}><ChatConversation c={c} positions={positions}/></If>
     <If when={tab()===2}><RenderLab/></If>
   </View>;
 }
 
-function ChatConversation(p:Props) {
-  const {c}=p;
+function ChatConversation(p:Props & {positions:Map<number,BoardPosition>}) {
+  const {c}=p, board=()=>c.chatView()===1, launchpad=()=>!board()&&!c.sid();
   const height=signal(0), form=signal({width:0,height:0});
   const remaining=()=>height()-form().height;
   const extra=()=>calloutHeight(form().width)+calloutGap;
   const hasReadyAgent=computed(()=>c.agents().some(h=>h!=="legato-demo"&&!c.unavailable(h)));
-  const guide=computed(()=>!c.sid()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
-  const compactGuide=computed(()=>!c.sid()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&!guide());
-  const showStarters=computed(()=>!c.sid()&&c.ready()&&hasReadyAgent()&&!c.draft().trim()&&!c.activeLivingPlan()&&(!height()||height()>=440));
-  const bottom=()=>c.sid()?10:Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16));
+  const guide=computed(()=>launchpad()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
+  const compactGuide=computed(()=>launchpad()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&!guide());
+  const showStarters=computed(()=>launchpad()&&c.ready()&&hasReadyAgent()&&!c.draft().trim()&&!c.activeLivingPlan()&&(!height()||height()>=440));
+  const bottom=()=>board()||c.sid()?10:Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16));
   // Keep the composer in its original position while there is room below it.
   const top=()=>guide()?Math.min(extra()-bottom(),remaining()-extra()-16):0;
-  const stageVisible=computed(()=>!c.sid()&&!c.focusMode()&&hasReadyAgent()&&(!height()||height()>360));
+  const stageVisible=computed(()=>launchpad()&&!c.focusMode()&&hasReadyAgent()&&(!height()||height()>360));
   const multiPickMode=linkedSignal(()=>{c.sid();return false;});
   const isMultiStage=()=>c.multi()||multiPickMode();
   const autoSelected=()=>!isMultiStage()&&c.target()==="auto";
@@ -1240,11 +1224,16 @@ function ChatConversation(p:Props) {
     {id:"starter-compare",icon:"file_diff",label:tr("并行方案对比","Parallel Compare"),active:c.multi()&&c.mode()==="compare",action:()=>{if(c.multi()&&c.mode()==="compare")exitMultiToLead();else{multiPickMode.set(false);c.enterCollab("compare");}}},
     {id:"starter-plan",icon:"workflow",label:tr("规划多步工作流","Plan a Workflow"),active:c.planning(),action:()=>{multiPickMode.set(false);c.toggleWorkflowPlan();}},
   ]);
-  return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center"}}>
-    <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
+  return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:launchpad()?"center":"flex-end"}}>
+    <If when={!board()&&c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
+    <If when={board()}>
+      <Each of={[c.sid()]} key={sid=>sid}>{sid=>
+        <RunBoard c={c} chat={()=>c.chatView.set(0)} positions={p.positions}/>
+      }</Each>
+    </If>
     <View style={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
       <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:c.focusMode()?24:26,...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:design.reading,alignSelf:"center"})}}>
-        <If when={!c.sid()&&(!height()||height()>360)}>
+        <If when={launchpad()&&(!height()||height()>360)}>
           <View style={{alignItems:"center",gap:10}}>
             <Image src={dark()?Dark:Light} accessibilityLabel="Legato"
               style={{alignSelf:"center",width:168,height:61,objectFit:"contain"}}/>

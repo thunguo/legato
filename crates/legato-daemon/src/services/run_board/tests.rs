@@ -108,6 +108,13 @@ fn invalid_step_is_atomic_and_cannot_forge_a_receipt() -> TestResult {
 }
 
 fn seed(db: &Store) -> TestResult<(String, String, String)> {
+    seed_with_mode(db, None)
+}
+
+pub(super) fn seed_with_mode(
+    db: &Store,
+    mode: Option<bool>,
+) -> TestResult<(String, String, String)> {
     let ws = db.create_workspace("board", "/tmp", Default::default(), Default::default())?;
     let t = db.create_thread(&ws.id, None, "board", ws.mode)?;
     let run = db.create_run(
@@ -120,10 +127,19 @@ fn seed(db: &Store) -> TestResult<(String, String, String)> {
     )?;
     db.append_run_prompt(&t.id, &run.id, "hidden prompt", Some("演示二分查找的原理"))?;
     db.set_thread_active_run(&t.id, Some(&run.id))?;
+    if mode.is_some() {
+        db.save_run_context(
+            &run.id,
+            &legato_protocol::RunStartParams {
+                board_enabled: mode,
+                ..Default::default()
+            },
+        )?;
+    }
     db.update_run_status(&run.id, RunStatus::Running, None, None, None)?;
     let n = db.create_run_node(
         &run.id,
-        "main",
+        "answer",
         NodeKind::Agent,
         "检查二分查找",
         Some("codex"),
@@ -131,6 +147,17 @@ fn seed(db: &Store) -> TestResult<(String, String, String)> {
         &[],
         None,
     )?;
+    if mode.is_some() {
+        db.update_run_node(
+            &n.id,
+            legato_protocol::NodeStatus::Running,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+    }
     Ok((t.id, run.id, n.id))
 }
 
@@ -139,6 +166,58 @@ async fn watch(c: &DaemonClient, run: &str, enabled: bool) -> TestResult<Option<
         .call("run.board.watch", &json!({"run_id":run,"enabled":enabled}))
         .await?;
     Ok(res.board)
+}
+
+#[tokio::test]
+async fn ordinary_codex_watch_does_not_enable_drawing_and_queue_preserves_source() -> TestResult {
+    let dir = tempdir()?;
+    let h = daemon(dir.path()).await?;
+    let db = &h.state.store;
+    let (tid, id, _) = seed_with_mode(db, Some(false))?;
+    let c = DaemonClient::connect(&h.socket_path).await?;
+    let initial = watch(&c, &id, true).await?.ok_or("snapshot")?;
+    assert!(initial.native_board && !initial.board_enabled && initial.cards.is_empty());
+    let sender = h.state.board_tx.clone();
+    let key = id.clone();
+    let rejected =
+        tokio::spawn(async move { submit_drawing(&sender, &key, json!({})).await }).await?;
+    assert_eq!(rejected, Err("inactive_board".into()));
+    assert_eq!(watch(&c, &id, true).await?, Some(initial));
+    let opts = DrawingOptions {
+        model: Some("artist".into()),
+        reasoning_effort: Some("low".into()),
+        binding: None,
+    };
+    let params = json!({"run_id":id,"drawing":opts});
+    let enabled: RunBoardWatchResult = c.call("run.board.enable", &params).await?;
+    let enabled = enabled.board.ok_or("missing board")?;
+    assert_eq!(enabled.drawing_state, Some(DrawingState::Active));
+    let again: RunBoardWatchResult = c.call("run.board.enable", &json!({"run_id":id})).await?;
+    assert_eq!(again.board, Some(enabled));
+    watch(&c, &id, false).await?;
+    let resumed = Session::load(db, &id)?;
+    assert!(resumed.drawing.is_some());
+    assert_eq!(resumed.board.drawing, Some(opts.clone()));
+    let queued = db.enqueue_composer_message(
+        &tid,
+        "draw",
+        Some("draw"),
+        &[],
+        &[],
+        true,
+        Some(opts.clone()),
+    )?;
+    let entry = db.get_queued_thread_message(&queued.id)?;
+    assert!(entry.board_enabled);
+    assert_eq!(entry.drawing, Some(opts));
+    db.enqueue_thread_message(&tid, "ordinary", &[], &[])?;
+    let list = db.list_queued_thread_messages(&tid)?;
+    assert_eq!(
+        list.iter().map(|m| m.board_enabled).collect::<Vec<_>>(),
+        [true, false]
+    );
+    h.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

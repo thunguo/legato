@@ -478,6 +478,16 @@ fn migrate_before_schema(conn: &Connection) -> DbResult<()> {
         ),
         (
             "thread_message_queue",
+            "drawing_options_json",
+            "ALTER TABLE thread_message_queue ADD COLUMN drawing_options_json TEXT",
+        ),
+        (
+            "thread_message_queue",
+            "board_enabled",
+            "ALTER TABLE thread_message_queue ADD COLUMN board_enabled INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "thread_message_queue",
             "user_input",
             "ALTER TABLE thread_message_queue ADD COLUMN user_input TEXT",
         ),

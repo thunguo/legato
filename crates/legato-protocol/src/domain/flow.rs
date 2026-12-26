@@ -1,8 +1,9 @@
+use crate::domain::DrawingOptions;
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
-use super::thread::{AgentSelection, EntityReference, NodeKind, RunShape};
 use super::patch::VerificationStatus;
+use super::thread::{AgentSelection, EntityReference, NodeKind, RunShape};
 
 /// Scope isolation for `native_bindings` so discussions, compare branches, and workflow nodes
 /// NEVER overwrite the thread's `main` native CLI session binding (G6).
@@ -153,6 +154,10 @@ pub enum QueuedMessageStatus {
 /// Silent message queued via Enter while a Single run is in progress (D7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct QueuedThreadMessage {
+    #[serde(default)]
+    pub board_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<DrawingOptions>,
     pub id: String,
     #[serde(default)]
     pub user_input: Option<String>,

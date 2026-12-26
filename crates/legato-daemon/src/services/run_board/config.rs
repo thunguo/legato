@@ -1,5 +1,24 @@
 use std::time::Duration;
 
+pub(super) const DRAW_RPC_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const DRAW_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DRAW_PARALLEL: usize = 3;
+pub(super) const DRAW_RETRIES: u8 = 1;
+pub(super) const DRAW_PREVIEW: usize = 2_000;
+pub(super) const DRAW_CACHE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const DRAW_INPUTS: usize = 64;
+pub(super) const DRAW_COOLDOWN_SECS: u64 = 15;
+
+pub(super) fn draw_cooldown(home: &std::path::Path) -> Duration {
+    let seconds = std::fs::read(home.join("run-board.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| v["cooldown_secs"].as_u64())
+        .filter(|s| (1..=86400).contains(s))
+        .unwrap_or(DRAW_COOLDOWN_SECS);
+    Duration::from_secs(seconds)
+}
+
 pub(super) const MERGE: Duration = Duration::from_millis(300);
 pub(super) const COOLDOWN: Duration = Duration::from_secs(3);
 pub(super) const DEADLINE: Duration = Duration::from_secs(15);

@@ -2,12 +2,17 @@ import { Animated, createAnimatedValue, type AnimatedValue, Canvas, List, Scroll
 import { currentWindow } from "nsh/desktop";
 import { Button as Control } from "nsh-longbridge";
 import { actionLayout, radii } from "./design";
-import { Button, Icon, column, mono, motion, muted, quiet, reflow, row, text, theme as t } from "./common";
+import { Button, Icon, column, mono, motion, muted, quiet, reflow, row, tabular, text, theme as t } from "./common";
 import type { Client } from "./client";
+import { LiveBoard } from "./boardRenderer/Host";
+import { activeToolLabel } from "./stores/activity.ts";
+import { elapsedTime } from "./stores/parallelLogic.ts";
+import { canStartDrawing, singleCodex } from "./stores/runBoard.ts";
+import { UserBody } from "./references";
 import type { BoardCard, BoardFact, Run } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
 import { connector, layoutCard, type Drawing } from "./runBoardLayout";
-import { runBoards, runBoardErrors, runBoardViews, v2PatchDiff, v2RunsForThread, v2ThreadUuidForSession, v2TurnNumForRun, watchRunBoards } from "./v2Bridge";
+import { runBoards, runBoardErrors, runBoardViews, v2PatchDiff, v2RunActivitiesForRun, v2RunsForThread, v2ThreadUuidForSession, v2TurnNumForRun, watchRunBoards } from "./v2Bridge";
 
 function state(s:string) {
   switch (s) {
@@ -171,7 +176,27 @@ export function BoardDiagram(p:{card:BoardCard;c:Client}){
   </View>;
 }
 
-type Entry={key:string;run:Run;number:number;history:boolean;card?:BoardCard;pending?:BoardFact[]};
+export function enableDrawing(c:Client) {
+  const sid=c.sid(), thread=v2ThreadUuidForSession(sid);
+  const run=thread&&v2RunsForThread(thread).find(canStartDrawing);
+  if(!run)return;
+  void runBoards.enable(run,c.drawingOptions()).catch(()=>{
+    if(c.sid()===sid&&c.chatView()===1)
+      c.error.set(tr("绘图未启动，任务继续执行。可在白板中重试。","Drawing did not start. The task continues. Retry in the whiteboard."));
+  });
+}
+
+function drawingError(code:string) {
+  switch(code) {
+    case "model_unavailable":return tr("绘图模型不可用，请检查 Codex 登录状态或选择其他绘图模型。","Drawing model unavailable. Check Codex sign-in or select another model.");
+    case "drawing_timeout":return tr("本次绘图超时，主任务不受影响。","Drawing timed out. The main task is unaffected.");
+    case "empty_drawing":return tr("本次没有生成新的画面。","No new drawing was produced.");
+    default:return tr("画面更新失败，主任务不受影响。","The drawing could not be updated. The main task is unaffected.");
+  }
+}
+
+type BoardTurn=ReturnType<Client["stream"]>[number];
+type Entry={key:string;run:Run;number:number;history:boolean;turn:BoardTurn;card?:BoardCard;pending?:BoardFact[]};
 export type BoardPosition={key:string;inset:number};
 export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPosition>}){
   const c=p.c,session=c.sid(),win=currentWindow();
@@ -180,28 +205,31 @@ export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPos
   const toggle=(list:typeof folded,id:string)=>{
     const next=new Set(list());if(!next.delete(id))next.add(id);list.set(next);
   };
+  const turns=computed(()=>new Map(c.stream().map(turn=>[turn.turn,turn])));
   const runs=computed(()=>{
-    c.data();
-    const id=v2ThreadUuidForSession(session);
-    return id?[...v2RunsForThread(id)].sort((a,b)=>a.created_at-b.created_at):[];
+    const shown=turns(), id=v2ThreadUuidForSession(session);
+    return id?v2RunsForThread(id).filter(run=>shown.has(v2TurnNumForRun(run.id))).sort((a,b)=>a.created_at-b.created_at):[];
   });
   const latest=()=>runs().at(-1);
-  const prompts=computed(()=>new Map(c.stream().map(turn=>[turn.turn,turn.prompt])));
+  const inView=signal(new Set<string>()), heights=new Map<string,number>();
   const visible=()=>{
     const state=win.state();
     return c.sid()===session&&c.page()==="chat"&&!c.compactPanel()&&(!state||state.visible&&!state.minimized);
   };
-  effect(()=>watchRunBoards(visible()?runs().filter(r=>r===latest()||expanded().has(r.id)).map(r=>r.id):[]));
+  // Old Codex scenes are self-contained. Read and mount them as the user scrolls,
+  // keeping only their measured row height when they leave the viewport.
+  effect(()=>watchRunBoards(visible()?runs().filter(r=>r===latest()||expanded().has(r.id)||
+    singleCodex(r)&&inView().has(r.id)).map(r=>r.id):[]));
   cleanup(()=>watchRunBoards([]));
   const attention=()=>latest()?.status==="waiting_approval"||c.threadAttention().some(a=>a.blocking&&["pending","asking","needs_redo","awaiting_delivery"].includes(a.status))||c.data().inbox.some(q=>q.session===session);
   const rows=computed(()=>{
     const entries:Entry[]=[];
     runs().forEach((run,i)=>{
-      const history=run!==latest(),base={run,number:i+1,history};
+      const history=run!==latest(),base={run,turn:turns().get(v2TurnNumForRun(run.id))!,number:i+1,history};
       entries.push({...base,key:run.id});
       if(history&&!expanded().has(run.id))return;
       const view=runBoardViews().get(run.id);
-      if(!view)return;
+      if(!view||view.native_board)return;
       for(const card of view.cards)entries.push({...base,key:run.id+"/"+card.id,card});
       if(view.pending.length)entries.push({...base,key:run.id+"/pending",pending:view.pending});
     });
@@ -233,7 +261,11 @@ export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPos
     <List ref={v=>list=v} testID="board-list" each={rows()} keyExtractor={v=>v.key} estimatedItemSize={162}
       style={{flex:1}} contentStyle={{paddingHorizontal:18,paddingVertical:16}} initialScrollAtEnd={!saved}
       maintainVisibleContentPosition={{autoscrollToBottomThreshold:0.08,animated:false}}
-      empty={<Text style={muted(13)}>{tr("任务启动后，执行过程会显示在这里。","Execution will appear here when a task starts.")}</Text>}
+      onViewableItemsChange={({viewableItems})=>{
+        const ids=new Set(viewableItems.map(token=>token.item.run.id));
+        if(ids.size!==inView().size||[...ids].some(id=>!inView().has(id)))inView.set(ids);
+      }}
+      empty={<Text style={muted(13)}>{tr("在下方选择 Codex 并发送问题，即可开启本轮实时绘图。","Select Codex and send a message below to enable live drawing for this round.")}</Text>}
       onScroll={e=>{
         if(restoring||!e.size.height||c.sid()!==session)return;
         const token=++serial;
@@ -247,25 +279,39 @@ export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPos
         });
       }}>
       {item=>{
-        const id=()=>item().run.id,view=()=>runBoardViews().get(id());
-        const prompt=()=>prompts().get(v2TurnNumForRun(id()))||tr("执行记录","Execution history");
+        const id=()=>item().run.id,view=computed(()=>runBoardViews().get(id()));
+        const prompt=()=>item().turn.prompt||tr("执行记录","Execution history");
+        const native=()=>view()?.native_board??singleCodex(item().run);
         const opened=()=>!item().history||expanded().has(id());
         const meta=()=>state(view()?.run_status??item().run.status);
         const closed=()=>folded().has(item().key);
         const selected=signal("");
         return <View style={{...column,paddingBottom:12}}>
           <If when={!item().card&&!item().pending}>
-            <Control variant="ghost" size="sm" testID={"board-round-"+id()} expanded={opened()} disabled={!item().history}
-              accessibilityLabel={prompt()} onPress={()=>{follow.set(false);toggle(expanded,id());}}
-              style={[actionLayout.row,{...row,gap:8,paddingHorizontal:4}]}>
-              <Icon name={opened()?"chevron_down":"chevron_right"} size={14}/>
-              <Text style={muted(12,550)}>{tr("第 ","Round ")+item().number+tr(" 轮","")}</Text>
-              <Text style={{...text(13,550),flex:1,numberOfLines:1}}>{prompt()}</Text>
-              <Text style={text(12,550,meta()[1])}>{meta()[0]}</Text>
-            </Control>
-            <If when={opened()}>
+            <If when={native()} else={
+              <Control variant="ghost" size="sm" testID={"board-round-"+id()} expanded={opened()} disabled={!item().history}
+                accessibilityLabel={prompt()} onPress={()=>{follow.set(false);toggle(expanded,id());}}
+                style={[actionLayout.row,{...row,gap:8,paddingHorizontal:4}]}>
+                <Icon name={opened()?"chevron_down":"chevron_right"} size={14}/>
+                <Text style={muted(12,550)}>{tr("第 ","Round ")+item().number+tr(" 轮","")}</Text>
+                <Text style={{...text(13,550),flex:1,numberOfLines:1}}>{prompt()}</Text>
+                <Text style={text(12,550,meta()[1])}>{meta()[0]}</Text>
+              </Control>
+            }>
+              <If when={!view()&&!runBoardErrors().has(id())}>
+                <View style={{height:heights.get(id())??180,justifyContent:"center"}}>
+                  <Text style={muted()}>{tr("正在读取白板…","Loading…")}</Text>
+                </View>
+              </If>
+              <Each of={view()?[id()]:[]} key={key=>key}>{key=>
+                <View testID={"board-round-"+key()} onLayout={e=>heights.set(key(),e.bounds.size.height)}>
+                  <CodexRound c={c} run={item().run} turn={item().turn}/>
+                </View>
+              }</Each>
+            </If>
+            <If when={opened()||native()}>
               <If when={runBoardErrors().has(id())} else={
-                <If when={!view()||!view()?.cards.length&&!view()?.pending.length}>
+                <If when={!native()&&!view()?.cards.length&&!view()?.pending.length}>
                   <Text style={muted()}>{!view()?tr("正在读取白板…","Loading…"):tr("暂无执行记录","No recorded actions yet")}</Text>
                 </If>
               }><Button label={tr("重新加载白板","Reload whiteboard")} action={()=>runBoards.reconnect()}/></If>
@@ -298,5 +344,65 @@ export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPos
     <If when={!follow()}><View style={{alignSelf:"center",paddingBottom:8}}>
       <Button id="board-latest" label={tr("回到最新","Jump to latest")} action={()=>{follow.set(true);list?.scrollToEnd({animated:!quiet()});}}/>
     </View></If>
+  </View>;
+}
+
+// The worker remains the source of truth for the user message, action, time and
+// fallback answer, even when the drawing agent has not produced a scene yet.
+function CodexRound(p:{c:Client;run:Run;turn:BoardTurn}){
+  const c=p.c, session=c.sid(), id=p.run.id;
+  const view=computed(()=>runBoardViews().get(id));
+  const status=()=>view()?.run_status??p.run.status;
+  const working=()=>status()==="running";
+  const reply=()=>p.turn.messages.findLast(m=>m.role==="assistant"&&m.tag!=="followup_answer")?.body||p.run.summary_md||p.turn.partial;
+  const caption=computed(()=>{
+    if(!working())return "";
+    c.flowRevision();
+    return activeToolLabel(v2RunActivitiesForRun(id),p.run.run_epoch);
+  });
+  const clock=signal(Date.now());
+  effect(()=>{
+    if(!working())return;
+    const timer=setInterval(()=>clock.set(Date.now()),1000);
+    return ()=>clearInterval(timer);
+  });
+  const elapsed=()=>{
+    const start=p.run.started_at,end=p.run.finished_at??(working()?clock():null);
+    return start!=null&&end!=null?elapsedTime(end-start):"";
+  };
+  function suggest(prompt:string) {
+    if(c.sid()!==session)return;
+    c.draft.update(text=>text.trim()?text+"\n"+prompt:prompt);
+  }
+  return <View style={{gap:10,paddingTop:8}}>
+    <View testID={"board-user-"+id} selectable style={{alignSelf:"flex-end",maxWidth:"88%",paddingHorizontal:15,paddingVertical:11,
+      borderRadius:radii.sheet,backgroundColor:t().fill}}>
+      <UserBody c={c} turn={p.turn}/>
+    </View>
+    <If when={!!view()?.scene} else={
+      <View testID={"board-question-"+id} selectable
+        style={{gap:8,padding:18,minHeight:80,justifyContent:"center",borderRadius:radii.sheet,backgroundColor:t().raised}}>
+        <If when={reply()} else={
+          <Text style={{...muted(13),textAlign:"center"}}>{view()?.drawing_state==="active"
+            ?tr("正在准备画面…","Preparing the drawing…"):state(status())[0]}</Text>
+        }>{body=><Text style={text(14)}>{body()}</Text>}</If>
+        <If when={!view()?.board_enabled&&canStartDrawing(p.run)}>
+          <Button id={"board-enable-"+id} label={tr("开启本轮绘图","Start drawing this round")} action={()=>enableDrawing(c)}/>
+        </If>
+      </View>
+    }>
+      <LiveBoard view={view} suggest={suggest}/>
+    </If>
+    <View testID={"board-status-"+id} style={{...row,gap:8,justifyContent:"center",flexWrap:"wrap"}}>
+      <Text style={text(12,550,state(status())[1])}>{state(status())[0]}</Text>
+      <If when={elapsed()}><Text style={{...muted(12),...tabular}}>{elapsed()}</Text></If>
+      <If when={caption()}><Text style={{...muted(13,500),flexShrink:1,numberOfLines:2}}>{caption()}</Text></If>
+      <If when={view()?.drawing_state==="finalizing"}>
+        <Text style={muted(12)}>{tr("正在整理最终画面…","Finishing the drawing…")}</Text>
+      </If>
+    </View>
+    <If when={view()?.drawing_error}>{reason=>
+      <Text style={{...text(12,500,t().warning),textAlign:"center",numberOfLines:2}}>{drawingError(reason())}</Text>
+    }</If>
   </View>;
 }

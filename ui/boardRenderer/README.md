@@ -1,4 +1,14 @@
-# 白板渲染测试
+# 实时白板和渲染测试
+
+在「白板」底部选择 Codex 并发送问题，即可为本轮单 Agent 任务开启绘图。在「对话」里发起的任务默认关闭绘图，执行中可以切换到白板开启。白板和对话共享输入框与草稿。切回对话后，已开启的绘图会在后台继续，仍会消耗模型额度。
+
+「绘图」菜单可单独选择模型与推理强度，默认跟随主模型并使用低推理强度。排队消息保存发送时的选择。执行中补充说明会更新当前画面，新一轮提问则使用独立画板。历史画面由服务端按轮保存，重连或查看历史不会为已结束的任务重新生成画面。
+
+主 Agent 负责执行任务。绘图 Agent 使用独立的 Codex App Server 进程和临时会话，可读取用户问题、上一轮回答摘要、公开进度、计划、动作标题和经过过滤的工具结果。选择不同模型时，这些信息也会发送给绘图模型。绘图进程通过动态工具 `legato_board_update` 更新当轮画面，使用 `get_tool_detail` 按调用 ID 查询本轮缓存的结果。工具详情只在内存保留，无法重放。进度、耗时、审批和最终执行状态由 Legato 维护。绘图失败时保留已有画面，文字回复仍可在对话中查看。点击图中的建议只填入输入框。
+
+默认每轮两次常规绘图的启动时间至少间隔 15 秒，期间的变动合并处理。第一次有有效信息时即可绘图，任务结束时可以立即整理最终画面。可在 Legato 数据目录（`LEGATO_HOME`，默认 `~/.legato-v2`）的 `run-board.json` 中写入 `{"cooldown_secs": 10}` 并重启服务。有效范围为 1 至 86400 秒。
+
+## 本地渲染测试
 
 从会话顶部进入「渲染测试」。页面只加载本地示例，使用独立的 WebView。退出该 Tab 后，编辑内容随页面一起销毁。示例中的「建议」只填入本地预览框，不发送消息。
 
@@ -40,4 +50,15 @@
 LEGATO_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
   NODE_OPTIONS=--experimental-strip-types npm test
 nsh test RenderLab.test.tsx
+nsh test RunBoard.test.tsx
+cargo test -p legato-daemon --lib board
+cargo test -p legato-daemon --lib renderer_example_parity -- --ignored
 ```
+
+真实模型测试需要已登录的 Codex CLI，会使用账号额度。下面的命令在临时工作区运行中途启用、离开白板后后台绘图、连续两轮独立画面、中途纠正、六个自主选图案例和普通对话不开启绘图。仅需验证中途纠正时，把过滤条件换成 `codex_board_live::live_correction`。
+
+```sh
+cargo test -p legato-daemon --test integration codex_board_live -- --ignored --nocapture --test-threads=2
+```
+
+可用 `LEGATO_DRAWING_MODEL` 指定真实绘图模型。可将 `LEGATO_BOARD_CAPTURE` 指向已有目录，保存每个案例的合并画面、时间和文字回复，便于核对模型表现。默认不保存测试产物。

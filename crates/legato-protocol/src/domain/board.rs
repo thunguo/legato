@@ -1,7 +1,32 @@
-use super::RunStatus;
+use super::{AgentBinding, RunStatus};
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct DrawingOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<AgentBinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingState {
+    Active,
+    Finalizing,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
+pub struct RunBoardEnableParams {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<DrawingOptions>,
+}
 
 /// UI data only. Native tool identifiers, model input and raw operations stay in the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
@@ -58,6 +83,16 @@ pub struct BoardCard {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct BoardView {
+    #[serde(default)]
+    pub native_board: bool,
+    #[serde(default)]
+    pub board_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_state: Option<DrawingState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<serde_json::Value>,
     pub run_id: String,
     pub revision: u64,
     pub run_status: RunStatus,

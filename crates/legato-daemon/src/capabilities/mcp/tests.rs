@@ -3229,6 +3229,34 @@ fn discovery_registration(home: &Path, agent: &str, input: &str) -> RunMcpRegist
 }
 
 #[tokio::test]
+async fn working_agent_mcp_has_no_drawing_tools() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempdir()?;
+    let daemon = boot_test_daemon(home.path()).await?;
+    let hub = &daemon.state.mcp_hub;
+    let token = hub
+        .prepare_run_injection(discovery_registration(home.path(), "codex", ""))
+        .await
+        .run_token;
+    let listed = hub
+        .handle_bridge_rpc(Some(&token), &json!({"id":1, "method":"tools/list"}))
+        .await
+        .ok_or("list")?;
+    let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
+    for name in ["legato_board_update", "get_tool_detail"] {
+        assert!(tools.iter().all(|t| t["name"] != name));
+        let call = json!({"id":2,"method":"tools/call","params":{"name":name,"arguments":{}}});
+        let response = hub
+            .handle_bridge_rpc(Some(&token), &call)
+            .await
+            .ok_or("call")?;
+        assert!(response["error"].is_object(), "{response}");
+    }
+    hub.release_run_session(&token).await;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_phase3_lazy_auto_unlocks_are_run_scoped_and_match_registered_capabilities()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = tempdir()?;

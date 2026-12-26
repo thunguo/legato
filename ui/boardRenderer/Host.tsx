@@ -1,8 +1,10 @@
-import { Text, View, WebView, signal } from "nsh";
+import { Text, View, WebView, effect, signal, type WebViewRef } from "nsh";
 import { Button, muted, theme } from "../common";
 import { dark } from "../design";
 import { tr } from "../i18n/index.ts";
-import { rendererLabPage } from "./page.ts";
+import type { BoardView } from "../generated/protocol.ts";
+import { boardSuggestion } from "../stores/runBoard.ts";
+import { liveBoardPage, rendererLabPage } from "./page.ts";
 
 // Unmounted when the user leaves the lab tab. No daemon, conversation data or native message bridge.
 export function RenderLab() {
@@ -23,5 +25,43 @@ export function RenderLab() {
         <Button id="render-lab-retry" label={tr("重新加载","Reload")} action={()=>failure.set("")}/>
       </View>
     </If>
+  </View>;
+}
+
+// One WebView per expanded run. Wait for the bundled page to install its
+// message listener before sending the latest complete snapshot.
+export function LiveBoard(p:{view:()=>BoardView|undefined;suggest:(prompt:string)=>void}) {
+  const ready=signal(0), height=signal(128), invalid=signal(false), failed=signal(false);
+  let web:WebViewRef|undefined;
+  effect(()=>{
+    const board=p.view();
+    if(!ready()||failed()||!board?.scene)return;
+    web?.postMessage(JSON.stringify({revision:board.revision,scene:board.scene,dark:dark()}));
+  });
+  function receive(e:{data:string}) {
+    let m;
+    try { m=JSON.parse(e.data); } catch { return; }
+    switch(m?.kind) {
+      case "ready":ready.update(n=>n+1);break;
+      case "resize":if(Number.isSafeInteger(m.height)&&m.height>0)height.set(m.height);break;
+      case "invalid":invalid.set(true);break;
+      case "painted":invalid.set(false);break;
+      case "suggest":{
+        const prompt=boardSuggestion(p.view(),m.revision,m.prompt);
+        if(prompt)p.suggest(prompt);
+      }
+    }
+  }
+  return <View style={{gap:6}}>
+    <If when={!failed()} else={
+      <Button label={tr("重新加载画面","Reload drawing")} action={()=>{ready.set(0);failed.set(false);}}/>
+    }>
+      <WebView testID={"board-live-"+p.view()?.run_id} ref={v=>web=v} html={liveBoardPage}
+        accessibilityLabel={tr("Codex 实时绘图","Codex live drawing")}
+        incognito allowNavigation={[]} scrollable={height()>4096}
+        style={{height:Math.min(height(),4096),borderRadius:14}}
+        onMessage={receive} onError={()=>failed.set(true)}/>
+    </If>
+    <If when={invalid()}><Text style={muted(12)}>{tr("无法显示最新画面，执行不受影响。","Cannot show the latest drawing. Execution is unaffected.")}</Text></If>
   </View>;
 }

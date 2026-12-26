@@ -7,6 +7,7 @@ import type {
   Patch,
   QueuedThreadMessage,
   RoomMessage,
+  ThreadSnapshot,
   WorkflowDef,
   WorkflowValidateResult,
   Workspace,
@@ -200,6 +201,7 @@ function createFourShapeMockDaemon(previewFailure?: "stale" | "offline") {
   const queuedMessages: QueuedThreadMessage[] = [
     {
       id: "qmsg_1",
+      board_enabled: false,
       thread_id: "thr_flow",
       prompt: "顺手补一下空 token 的边界测试",
       agents: [{ agent_id: "claude" }],
@@ -341,8 +343,9 @@ function createFourShapeMockDaemon(previewFailure?: "stale" | "offline") {
                 },
               ],
             });
+          case "run.board.enable":
           case "run.board.watch":
-            return ok({ board: params.enabled ? {
+            return ok({ board: method==="run.board.enable"||params.enabled ? {
               run_id: params.run_id, run_status: "succeeded", revision: 1, partial_history: false,
               cards: [{ id: "c1", title: "执行记录 " + params.run_id, objects: [], facts: [], edges: [] }],
               pending: [],
@@ -928,10 +931,131 @@ test("whiteboard selects the latest round and opens older runs only on demand", 
   await app.press("id:board-round-run_disc");
   await app.waitFor("执行记录 run_disc");
   expect(app.shows("执行记录 run_cmp")).toBe(true);
+  expect(mock.calls.some(c=>c.method==="run.board.enable")).toBe(false);
   await app.press("id:chat-view-0");
   await app.waitFor("id:silent-queue-bar");
   expect(app.shows("id:run-board")).toBe(false);
 }, 15000);
+
+test("whiteboard restores the current drawing and queues Enter with the chosen Codex agent", async () => {
+  const mock = createFourShapeMockDaemon();
+  const native = mock.modules["legato-native"], call = native["Daemon.call"];
+  const next=native["Daemon.nextEvent"];
+  native["Daemon.nextEvent"]=()=>{
+    const result=JSON.parse(next());
+    if(result.data.push?.event==="run_activity")Object.assign(result.data.push.data,{
+      agent_id:"codex",kind:"tool_started",tool_call_id:"read-1",label:"js",tool_title:"读取主卷容量和可用空间"
+    });
+    return JSON.stringify(result);
+  };
+  let drawing = false;
+  native["Daemon.call"] = (...args:unknown[]) => {
+    const response = JSON.parse(call(...args));
+    if (args[0] === "auto_routing.preview") response.data={slot:{agent_id:"codex"},reason:"匹配白板测试规则"};
+    if (args[0] === "thread.get") {
+      const {runs,nodes,thread} = response.data;
+      thread.active_run_id = "run_single";
+      response.data.runs = [{...runs[0],primary_agent_id:"codex",status:"running",finished_at:null}];
+      response.data.nodes = [{...nodes[0],agent_id:"codex",status:"running",finished_at:null}];
+    }
+    if ((args[0] === "run.board.watch"||args[0] === "run.board.enable") && response.data.board) {
+      Object.assign(response.data.board, {native_board:true,board_enabled:true,run_status:"running",revision:drawing?2:1,
+        scene:drawing ? {layout:"summary",components:{summary:{type:"text",data:{title:"真实进度"}}}} : null});
+    }
+    return JSON.stringify(response);
+  };
+  const app = await open("../App.tsx", {width:1280,height:820,platform:"macos",modules:mock.modules});
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.waitFor("id:silent-queue-bar");
+  await app.press("id:chat-view-1");
+  await app.waitFor("id:board-question-run_single");
+  await app.waitFor("id:board-user-run_single");
+  await app.waitFor("读取主卷容量和可用空间");
+  expect(mock.calls.filter(c=>c.method==="run.board.enable").map(c=>c.params)).toEqual([
+    {run_id:"run_single",drawing:{reasoning_effort:"low"}}
+  ]);
+  expect(app.shows("id:board-live-run_single")).toBe(false);
+  expect(app.shows("执行记录 run_single")).toBe(false);
+  expect(app.shows("id:composer")).toBe(true);
+  await app.press("id:chat-view-0");
+  await app.waitFor("id:history");
+  drawing = true;
+  await app.press("id:chat-view-1");
+  await app.waitFor("id:board-live-run_single");
+  expect(app.shows("id:board-user-run_single")).toBe(true);
+  expect(app.shows("id:board-question-run_single")).toBe(false);
+  expect(app.shows("执行记录 run_single")).toBe(false);
+  const queued = () => mock.calls.filter(c=>c.method==="thread.queue_message");
+  for (const selector of ["claude","auto"]) {
+    await app.press("id:target");
+    await app.waitFor("id:pick-"+selector);
+    await app.press("id:pick-"+selector);
+    await app.type("id:composer", selector==="auto" ? "请再检查一次" : "@Codex 请再检查一次");
+    if (selector==="auto") await app.waitUntil(()=>mock.calls.some(c=>c.method==="auto_routing.preview"));
+    await app.waitUntil(() => app.enabled("id:send"));
+    const count = queued().length;
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => queued().length > count);
+    const {params} = queued()[count];
+    expect(params.board_enabled).toBe(true);
+    expect(params.drawing).toEqual({reasoning_effort:"low"});
+    expect((params.agents as {agent_id:string}[])[0].agent_id).toBe("codex");
+  }
+  expect(mock.calls.some(c=>c.method==="run.start")).toBe(false);
+}, 15000);
+
+async function openBoardHistory(count:number) {
+  const mock=createFourShapeMockDaemon();
+  const native=mock.modules["legato-native"],call=native["Daemon.call"];
+  native["Daemon.call"]=(...args:unknown[])=>{
+    const response=JSON.parse(call(...args));
+    if(args[0]==="thread.get") {
+      const {runs,nodes}=response.data as ThreadSnapshot;
+      response.data.runs=Array.from({length:count},(_,i)=>({...runs[0],id:"turn_"+i,
+        primary_agent_id:"codex",status:"succeeded",prompt:"问题 "+(i+1),created_at:runs[0].created_at+i}));
+      response.data.nodes=Array.from({length:count},(_,i)=>({...nodes[0],id:"answer_"+i,run_id:"turn_"+i,agent_id:"codex"}));
+      response.data.messages=[];
+    }
+    if(args[0]==="run.board.watch"&&response.data.board) {
+      const board=response.data.board,older=board.run_id==="turn_0";
+      Object.assign(board,{native_board:true,board_enabled:true,drawing_state:older?"finished":"finalizing",
+        drawing_error:older?"drawing_timeout":undefined,
+        scene:{layout:"main",components:{main:{type:"text",data:{title:board.run_id}}}}});
+    }
+    return JSON.stringify(response);
+  };
+  const app=await open("../App.tsx",{width:1280,height:1040,platform:"macos",modules:mock.modules});
+  await app.waitFor("id:session-1");
+  await app.press("id:session-1");
+  await app.waitFor("id:history");
+  await app.press("id:chat-view-1");
+  await app.waitFor("id:board-live-turn_"+(count-1));
+  return {app,mock};
+}
+
+test("whiteboard shows independent Codex turns with the original messages and never starts drawing on history", async () => {
+  const {app,mock}=await openBoardHistory(2);
+  await app.waitFor("id:board-live-turn_0");
+  expect(app.shows("问题 1")).toBe(true);
+  expect(app.shows("问题 2")).toBe(true);
+  expect(app.shows("正在整理最终画面…")).toBe(true);
+  expect(app.shows("本次绘图超时，主任务不受影响。")).toBe(true);
+  expect(app.layout("id:board-live-turn_0")!.y<app.layout("id:board-user-turn_1")!.y).toBe(true);
+  expect(mock.calls.some(c=>c.method==="run.board.enable")).toBe(false);
+},15000);
+
+test("whiteboard reads earlier Codex scenes when they enter the viewport",async()=>{
+  const {app,mock}=await openBoardHistory(38);
+  const opened=()=>mock.calls.filter(c=>c.method==="run.board.watch"&&c.params.enabled);
+  expect(opened().some(c=>c.params.run_id==="turn_0")).toBe(false);
+  // Wheel over the native status row. A drag would simulate every 10pt frame
+  // across 38 turns, and a wheel over the WebView goes to the WebView itself.
+  await app.wheel("id:board-status-turn_37",{y:-20000});
+  await app.waitFor("id:board-live-turn_0");
+  expect(app.shows("问题 1")).toBe(true);
+  expect(mock.calls.some(c=>c.method==="run.board.enable")).toBe(false);
+},15000);
 
 test("parallel sidebar switches modes and opens a preview without changing the transcript", async () => {
   const mock = createFourShapeMockDaemon();

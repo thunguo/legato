@@ -1,12 +1,32 @@
-import type { BoardView } from "../generated/protocol.ts";
+import type { BoardView, DrawingOptions, Run } from "../generated/protocol.ts";
 import type { DaemonTransport } from "../transport/daemon.ts";
+
+export function singleCodex(run:Run) {
+  return run.shape==="single" && run.primary_agent_id==="codex";
+}
+
+export function canStartDrawing(run:Run) {
+  return singleCodex(run) && run.status==="running";
+}
 
 export function mergeBoard(view: BoardView, delta: BoardView): BoardView | undefined {
   if (delta.run_id !== view.run_id || delta.revision <= view.revision) return view;
+  // Codex publishes the entire scene on every revision. Only card deltas need contiguous history.
+  if (delta.native_board) return delta;
   if (delta.revision !== view.revision + 1) return;
   const cards = new Map(view.cards.map(card => [card.id,card]));
   for (const card of delta.cards) cards.set(card.id,card);
   return {...delta,cards:[...cards.values()]};
+}
+
+// Only the prompt of an existing suggestion on the active revision can
+// enter the composer. A page message cannot send it or replace a draft.
+export function boardSuggestion(view:BoardView|undefined, revision:unknown, prompt:unknown): string|undefined {
+  if (!view?.scene || revision!==view.revision || typeof prompt!=="string" || !prompt.trim() || prompt.length>2000) return;
+  type Component = {type:string;data:{items?:{prompt?:string}[]}};
+  const {components} = view.scene as {components?:Record<string,Component>};
+  if (Object.values(components??{}).some(c=>c?.type==="suggestions" && Array.isArray(c.data?.items)
+      && c.data.items.some(item=>item?.prompt===prompt))) return prompt;
 }
 
 type Watch = { queued:BoardView[]; loading:boolean; overflow:boolean; generation:number };
@@ -15,6 +35,7 @@ export function createRunBoards(
   publish:(boards:ReadonlyMap<string, BoardView>,failed:ReadonlySet<string>)=>void,
 ) {
   const active=new Map<string,Watch>();
+  const enabling=new Set<string>();
   const boards=new Map<string,BoardView>();
   const failures=new Set<string>();
   const tasks=new Map<string,Promise<void>>();
@@ -52,6 +73,18 @@ export function createRunBoards(
     });
   }
   return {
+    // Explicit user action only. Watching (including reconnect and history) is read-only.
+    async enable(run:Run,drawing:DrawingOptions) {
+      const id=run.id;
+      if(!canStartDrawing(run)||boards.get(id)?.board_enabled||enabling.has(id))return;
+      enabling.add(id);
+      try {
+        const {board}=await transport.call("run.board.enable",{run_id:id,drawing});
+        if(board?.run_id===id)this.observe(board);
+      } finally {
+        enabling.delete(id);
+      }
+    },
     scope(ids:string[]){
       const wanted=new Set(ids);
       let changed=false;

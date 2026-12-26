@@ -4,12 +4,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use legato_protocol::{
-    AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
-    PermissionMode, PushEvent, RpcError, RunActivityKind,
+    AgentBinding, AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode,
+    NoteDeliveryMode, PermissionMode, PushEvent, RpcError, RunActivityKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 use std::sync::atomic::Ordering;
@@ -18,12 +18,63 @@ use crate::execution::harness::process_group::{
     graceful_terminate_tokio, spawn_tokio_process_group,
 };
 use crate::execution::types::{AdapterRunOutput, AdapterRunRequest};
+use crate::infra::event_bus::BOARD_DETAIL_MAX_BYTES;
 
 use super::watchdog::OrphanWatchdog;
 use super::{
     BridgeAttentionContext, PreparedBridgeEnv, apply_bridge_env, emit_activity, recv_steer,
     request_attention_decision, wait_for_cancel,
 };
+
+type CodexPipes = (
+    Box<dyn process_wrap::tokio::ChildWrapper>,
+    ChildStdin,
+    ChildStdout,
+);
+
+/// Working and drawing threads share transport, but have separate process environments,
+/// tool surfaces, event handlers and lifetimes.
+pub(crate) fn spawn_codex(mut cmd: Command) -> Result<CodexPipes, RpcError> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = spawn_tokio_process_group(cmd).map_err(|err| {
+        RpcError::new(
+            ErrorCode::AgentExecutionFailed,
+            format!("failed to spawn codex app-server: {err}"),
+        )
+    })?;
+
+    let stdin = child
+        .stdin()
+        .take()
+        .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "codex bridge stdin unavailable"))?;
+    let stdout = child.stdout().take().ok_or_else(|| {
+        RpcError::new(ErrorCode::InternalError, "codex bridge stdout unavailable")
+    })?;
+    Ok((child, stdin, stdout))
+}
+
+pub(crate) async fn initialize_codex(stdin: &mut ChildStdin) -> Result<(), RpcError> {
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "legato",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "experimentalApi": true
+                }
+            }
+        }),
+    )
+    .await
+}
 
 /// Bidirectional Codex `app-server` JSON-RPC bridge.
 ///
@@ -49,10 +100,7 @@ pub async fn run(
     } else {
         Path::new(".")
     })
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    .stderr(Stdio::piped());
     apply_bridge_env(&mut cmd, prepared);
 
     cmd.arg("app-server");
@@ -63,20 +111,7 @@ pub async fn run(
         cmd.args(["-c", &format!("model=\"{model}\"")]);
     }
 
-    let mut child = spawn_tokio_process_group(cmd).map_err(|err| {
-        RpcError::new(
-            ErrorCode::AgentExecutionFailed,
-            format!("failed to spawn codex app-server: {err}"),
-        )
-    })?;
-
-    let mut stdin = child
-        .stdin()
-        .take()
-        .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "codex bridge stdin unavailable"))?;
-    let stdout = child.stdout().take().ok_or_else(|| {
-        RpcError::new(ErrorCode::InternalError, "codex bridge stdout unavailable")
-    })?;
+    let (mut child, mut stdin, stdout) = spawn_codex(cmd)?;
     let stderr = child.stderr().take();
 
     let stderr_task = tokio::spawn(async move {
@@ -87,25 +122,7 @@ pub async fn run(
         buf
     });
 
-    // 1. Initialize handshake.
-    send_rpc(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "legato",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "experimentalApi": true
-                }
-            }
-        }),
-    )
-    .await?;
+    initialize_codex(&mut stdin).await?;
 
     let effective_native = req
         .native_permission
@@ -340,8 +357,8 @@ pub async fn run(
                     )
                     .await?;
                 }
-            } else if id_num == 2 {
-                if msg.get("error").is_some() {
+            } else if matches!(id_num, 2 | 3) {
+                if id_num == 2 && msg.get("error").is_some() {
                     // Do not recapture a rejected ID if interrupted during fallback.
                     if req.resume_session_id.is_some() {
                         ctx.set_native_session(&req.cwd, None).await?;
@@ -356,21 +373,8 @@ pub async fn run(
                         req.system_context.as_deref(),
                     )
                     .await?;
-                } else if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
-                    ctx.checkpoint_native_session(&req.cwd, tid).await?;
-                    thread_id = Some(tid.to_owned());
-                    send_turn_start(
-                        &mut stdin,
-                        4,
-                        tid,
-                        req,
-                        prepared.resolved_model.as_deref(),
-                        approval_policy.as_deref(),
-                        sandbox_mode.as_deref(),
-                    )
-                    .await?;
+                    continue;
                 }
-            } else if id_num == 3 {
                 if let Some(err) = msg.get("error") {
                     graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
                     return Err(RpcError::new(
@@ -380,6 +384,25 @@ pub async fn run(
                 }
                 if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
                     ctx.checkpoint_native_session(&req.cwd, tid).await?;
+                    if let Some(epoch) = ctx.native_session_epoch {
+                        // A subsequent turn/start may override a resumed thread's model.
+                        let chosen = prepared
+                            .resolved_model
+                            .as_deref()
+                            .filter(|m| !m.is_empty() && *m != "default")
+                            .or_else(|| msg.pointer("/result/model").and_then(Value::as_str));
+                        ctx.attention.publisher().board_model(
+                            &ctx.run_id,
+                            &ctx.node_id,
+                            epoch,
+                            chosen.map(str::to_owned),
+                            if prepared.using_gateway {
+                                req.binding_override.clone().unwrap_or_default()
+                            } else {
+                                AgentBinding::NativeOfficial
+                            },
+                        );
+                    }
                     thread_id = Some(tid.to_owned());
                     send_turn_start(
                         &mut stdin,
@@ -443,7 +466,16 @@ pub async fn run(
                 if let Some(steps) = msg.pointer("/params/plan").and_then(Value::as_array) {
                     let plan = steps
                         .iter()
-                        .filter_map(|s| s.get("step")?.as_str())
+                        .filter_map(|s| {
+                            let text = s.get("step")?.as_str()?;
+                            let marker = match s["status"].as_str() {
+                                Some("completed") => "✓ ",
+                                Some("inProgress" | "in_progress") => "▶ ",
+                                Some("pending") => "○ ",
+                                _ => "",
+                            };
+                            Some(format!("{marker}{text}"))
+                        })
                         .take(6)
                         .collect::<Vec<_>>()
                         .join(" · ");
@@ -534,6 +566,7 @@ pub async fn run(
             }
             Some("item/completed") => {
                 let item = msg.pointer("/params/item").unwrap_or(&Value::Null);
+                observe_board_item(ctx, item);
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
                 if kind == "mcpToolCall" {
                     emit_mcp_call(ctx, item, &mut mcp_calls, RunActivityKind::ToolFinished);
@@ -596,7 +629,8 @@ pub async fn run(
                         tokens_out = o;
                     }
                 }
-                watchdog.mark_usage_seen();
+                // Codex reports usage after each generation, including tool searches.
+                // More calls may follow. Only turn/completed is final.
             }
             Some("thread/compacting" | "context/compacting") => {
                 watchdog.set_compacting_or_subagent(true);
@@ -694,6 +728,182 @@ pub async fn run(
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
         discovered_acp_modes: None,
     })
+}
+
+/// Forward a completed item once, without adding its contents to RunActivity or
+/// retaining complete input/output buffers in the normal execution path.
+fn observe_board_item(ctx: &BridgeAttentionContext, item: &Value) {
+    let bus = ctx.attention.publisher();
+    let Some(epoch) = ctx.native_session_epoch else {
+        return;
+    };
+    if !bus.board_enabled(&ctx.run_id) {
+        return;
+    }
+    match item["type"].as_str() {
+        Some("agentMessage") => {
+            // The durable run summary supplies the final answer. A completed public
+            // message also avoids forwarding individual deltas a second time.
+            if matches!(
+                item["phase"].as_str(),
+                Some("commentary" | "unknown") | None
+            ) && let Some(text) = item["text"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                bus.board_public(&ctx.run_id, &ctx.node_id, epoch, &board_text(text));
+            }
+        }
+        Some("mcpToolCall" | "commandExecution") => {
+            if let Some(id) = item["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                && let Some(detail) = board_detail(item)
+            {
+                bus.board_detail(&ctx.run_id, &ctx.node_id, epoch, id, detail);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn private_field(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [
+        "token",
+        "password",
+        "passwd",
+        "authorization",
+        "api_key",
+        "api-key",
+        "apikey",
+        "secret",
+        "cookie",
+        "credential",
+        "private key",
+        "private_key",
+        "privatekey",
+        ".pem",
+        ".env",
+        ".ssh/",
+        ".npmrc",
+        ".netrc",
+        "auth.json",
+        "id_rsa",
+        "id_ed25519",
+        "<think",
+        "<reasoning",
+        "<analysis",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn board_text(text: &str) -> String {
+    let text = &text[..text.floor_char_boundary(BOARD_DETAIL_MAX_BYTES)];
+    if text.contains("PRIVATE KEY-----")
+        || text.contains("<think")
+        || text.contains("<reasoning")
+        || text.contains("<analysis")
+    {
+        return "[REDACTED]".into();
+    }
+    let lines = text
+        .lines()
+        .map(|s| if private_field(s) { "[REDACTED]" } else { s })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut result = crate::execution::terminal::redact_secrets(&lines);
+    result.truncate(result.floor_char_boundary(BOARD_DETAIL_MAX_BYTES));
+    result
+}
+
+// Build only a bounded subset, omitting opaque attachments and sensitive fields.
+// The byte budget is debited during traversal as well as after JSON escaping.
+fn board_fields(value: &Value, budget: &mut usize) -> Value {
+    *budget = budget.saturating_sub(1);
+    match value {
+        Value::Object(fields) => {
+            if matches!(value["type"].as_str(), Some("image" | "audio" | "resource")) {
+                return Value::Null;
+            }
+            let mut out = serde_json::Map::new();
+            for (key, v) in fields {
+                if *budget <= key.len() {
+                    break;
+                }
+                *budget -= key.len();
+                if !private_field(key)
+                    && !matches!(
+                        key.as_str(),
+                        "_meta" | "arguments" | "script" | "base64" | "blob"
+                    )
+                {
+                    out.insert(key.clone(), board_fields(v, budget));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for v in items {
+                if *budget == 0 {
+                    break;
+                }
+                out.push(board_fields(v, budget));
+            }
+            Value::Array(out)
+        }
+        Value::String(s) => {
+            let text = board_text(&s[..s.floor_char_boundary(*budget)]);
+            *budget = budget.saturating_sub(text.len());
+            Value::String(text)
+        }
+        _ => value.clone(),
+    }
+}
+
+pub(super) fn board_detail(item: &Value) -> Option<String> {
+    let mut detail = if let Some(message) = item.pointer("/error/message").and_then(Value::as_str) {
+        board_text(message)
+    } else if item["type"] == "commandExecution" {
+        let command = item["command"].as_str().unwrap_or_default();
+        // Don't copy source files or credential dumps to a second model.
+        if private_field(command)
+            || command.contains("printenv")
+            || item["commandActions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a["type"] == "read"))
+        {
+            return None;
+        }
+        board_text(item["aggregatedOutput"].as_str()?)
+    } else if let Some(data) = item
+        .pointer("/result/structuredContent")
+        .filter(|v| !v.is_null())
+    {
+        let mut remaining = BOARD_DETAIL_MAX_BYTES;
+        crate::execution::terminal::redact_secrets(&board_fields(data, &mut remaining).to_string())
+    } else {
+        let mut output = String::new();
+        for block in item.pointer("/result/content")?.as_array()? {
+            if block["type"] == "text"
+                && let Some(s) = block["text"].as_str()
+            {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(
+                    &s[..s
+                        .floor_char_boundary(BOARD_DETAIL_MAX_BYTES.saturating_sub(output.len()))],
+                );
+                if output.len() >= BOARD_DETAIL_MAX_BYTES {
+                    break;
+                }
+            }
+        }
+        board_text(&output)
+    };
+    detail.truncate(detail.floor_char_boundary(BOARD_DETAIL_MAX_BYTES));
+    (!detail.trim().is_empty()).then_some(detail)
 }
 
 // Only the short title is display metadata. Never persist the script, other arguments
@@ -1191,7 +1401,10 @@ async fn handle_codex_server_request(
     }
 }
 
-async fn send_rpc(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<(), RpcError> {
+pub(crate) async fn send_rpc(
+    stdin: &mut tokio::process::ChildStdin,
+    val: &Value,
+) -> Result<(), RpcError> {
     let mut line = serde_json::to_string(val)
         .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
     line.push('\n');

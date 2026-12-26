@@ -242,6 +242,8 @@ impl RunService {
 
         self.run_engine
             .start_run(RunStartParams {
+                board_enabled: None,
+                drawing: None,
                 title_input: None,
                 thread_id: source_run.thread_id,
                 prompt: dossier,
@@ -278,6 +280,8 @@ impl RunService {
             .unwrap_or_else(|| source_run.prompt.clone());
         self.run_engine
             .start_run(RunStartParams {
+                board_enabled: None,
+                drawing: None,
                 title_input: None,
                 thread_id: source_run.thread_id,
                 prompt,
@@ -1684,6 +1688,8 @@ impl RunService {
         self.publisher
             .emit(PushEvent::ThreadUpdated(thread.clone()));
         self.start(RunStartParams {
+            board_enabled: None,
+            drawing: None,
             thread_id: thread.id,
             prompt: if wf.description.trim().is_empty() {
                 format!("Scheduled run of workflow '{}'", wf.name)

@@ -1,10 +1,10 @@
 mod agent_node;
 mod dag_gate;
-mod merge_join;
 mod discussion;
 mod dispatch;
 mod drain;
 mod followup;
+mod merge_join;
 mod recovery;
 pub(crate) use recovery::capture_interrupted_runs;
 mod fusion;
@@ -238,6 +238,8 @@ impl RunEngine {
             };
             let _ = engine
                 .start_run(RunStartParams {
+                    board_enabled: None,
+                    drawing: None,
                     title_input: None,
                     thread_id,
                     prompt: note,
@@ -373,7 +375,7 @@ impl RunEngine {
         let _ = self
             .store
             .run_write(move |s| {
-                s.enqueue_composer_message(&tid, &prompt_q, Some(&prompt_q), &[], &[])
+                s.enqueue_composer_message(&tid, &prompt_q, Some(&prompt_q), &[], &[], false, None)
             })
             .await;
         let tid_list = run.thread_id.clone();
@@ -426,6 +428,8 @@ impl RunEngine {
                     thread_id,
                     prompt: next_msg.prompt,
                     title_input: next_msg.user_input,
+                    board_enabled: Some(next_msg.board_enabled),
+                    drawing: next_msg.drawing,
                     shape: RunShape::Single,
                     agents: next_msg.agents,
                     isolation_mode: IsolationMode::DirectSnapshot,
@@ -719,6 +723,12 @@ impl RunEngine {
             .await
             .insert(run.id.clone(), cancel_tx);
 
+        if params.board_enabled == Some(true)
+            && run.shape == RunShape::Single
+            && run.primary_agent_id.as_deref() == Some("codex")
+        {
+            self.publisher.board_start(&run.id);
+        }
         self.emit(PushEvent::ThreadUpdated(updated_thread));
         self.emit(PushEvent::RunUpdated(run.clone()));
         for node in nodes {
@@ -824,6 +834,8 @@ impl RunEngine {
         );
         self.start_with_first_message_and_seed(
             RunStartParams {
+                board_enabled: None,
+                drawing: None,
                 title_input: None,
                 thread_id: prev_run.thread_id,
                 prompt: continuation_prompt,

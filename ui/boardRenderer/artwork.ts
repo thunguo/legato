@@ -56,11 +56,18 @@ function artworkTree(body) {
   for(const node of inert.content.childNodes)frag.append(clean(node));
   return frag;
 }
-function drawArtwork(host,d) {
+function drawArtwork(host,d,firstFrame) {
+  let content;
+  try { content=artworkTree(d.body); }
+  catch(error) {
+    if(!firstFrame || !d.alt?.trim())throw error;
+    host.textContent=d.alt;
+    return;
+  }
   const shadow=host.attachShadow({mode:'closed'});
   const style=document.createElement('style');
   style.textContent=':host{display:block;contain:layout paint style;isolation:isolate;overflow:auto;max-height:680px;color:var(--ink)}*{box-sizing:border-box}svg{display:block;width:100%;height:auto;max-width:620px;margin:auto}strong{font-size:1.25em}pre{white-space:pre-wrap}';
-  shadow.append(style,artworkTree(d.body));
+  shadow.append(style,content);
   if(d.alt){host.setAttribute('role','img');host.setAttribute('aria-label',d.alt)}
 }
 `;

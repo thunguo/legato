@@ -10,6 +10,7 @@ pub mod watchdog;
 mod tests;
 
 pub use acp::shutdown_warm_acp_pool;
+pub(crate) use codex::{initialize_codex, send_rpc, spawn_codex};
 
 use std::path::{Path, PathBuf};
 
@@ -42,7 +43,7 @@ impl Drop for ScopedBridgeDirGuard {
 
 /// Scoped environment & prefix arguments for launching any bidirectional Harness subprocess
 /// while preserving 100% of A/B process-level gateway injection and zero global CLI mutation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PreparedBridgeEnv {
     pub env: Vec<(String, String)>,
     pub prefix_args: Vec<String>,

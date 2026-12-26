@@ -76,6 +76,7 @@ impl DaemonState {
     ) -> Result<Arc<Self>, RpcError> {
         let (events_tx, _) = broadcast::channel(1024);
         let publisher = EventPublisher::new(store.clone(), events_tx.clone());
+        crate::services::run_board::connect_inputs(&publisher, board_tx.clone());
         let attention = Arc::new(AttentionBus::new(store.clone(), publisher.clone()));
         let budget_guard = Arc::new(BudgetGuard::new(
             store.clone(),

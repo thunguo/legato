@@ -109,7 +109,7 @@ async fn preview_follows_effective_input_and_rejects_stale_writes() -> TestResul
     db.append_run_prompt(id, &run.id, "full prompt", Some("第一条"))?;
     db.set_thread_active_run(id, Some(&run.id))?;
     let active = db.update_run_status(&run.id, RunStatus::Running, None, None, None)?;
-    let queue = db.enqueue_composer_message(id, "第二条", Some("第二条"), &[], &[])?;
+    let queue = db.enqueue_composer_message(id, "第二条", Some("第二条"), &[], &[], false, None)?;
     assert_eq!(
         db.thread_previews(None)?[0].last_user_message.as_deref(),
         Some("第一条")

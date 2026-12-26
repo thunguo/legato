@@ -4,7 +4,7 @@
 
 import { Storage, signal } from "nsh";
 import { createRunBoards } from "./stores/runBoard.ts";
-import type { BoardView } from "./generated/protocol.ts";
+import type { BoardView, DrawingOptions } from "./generated/protocol.ts";
 import { createPreviews } from "./stores/previews.ts";
 import type { ThreadPreview } from "./generated/protocol.ts";
 import { currentInterruption, latestRun } from "./stores/runResume.ts";
@@ -2908,6 +2908,8 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       thread_id: threadUuid,
       prompt: finalPrompt,
       title_input: titleInput,
+      ...(args.drawing && shape === "single" && ["auto","codex"].includes(agents[0].agent_id)
+        ? { board_enabled: true, drawing: args.drawing as DrawingOptions } : {}),
       shape,
       agents,
       isolation_mode: isolation,
@@ -4347,11 +4349,14 @@ export async function v2ThreadQueueMessage(
   prompt: string,
   agents: AgentSelection[] = [],
   userInput?: string,
+  drawing?: DrawingOptions,
 ): Promise<QueuedThreadMessage> {
   await ensureBootstrapped();
   const res = await transport.call("thread.queue_message", {
     thread_id: threadId,
     user_input: userInput,
+    ...(drawing && agents.length === 1 && agents[0].agent_id === "codex"
+      ? { board_enabled: true, drawing } : {}),
     prompt,
     agents,
   });

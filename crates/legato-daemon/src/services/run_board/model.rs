@@ -46,6 +46,15 @@ fn sensitive(s: &str) -> bool {
 }
 
 pub(super) fn clean(s: &str, limit: usize) -> String {
+    clean_lines(s, limit, 12)
+}
+
+// Long answers often place the measured results or caveats after a table.
+pub(super) fn clean_answer(s: &str, limit: usize) -> String {
+    clean_lines(s, limit, limit)
+}
+
+fn clean_lines(s: &str, limit: usize, lines: usize) -> String {
     let raw = s
         .split("\n\n[Legato ")
         .next()
@@ -56,7 +65,7 @@ pub(super) fn clean(s: &str, limit: usize) -> String {
     let lines = raw
         .lines()
         .filter(|s| !sensitive(s))
-        .take(12)
+        .take(lines)
         .collect::<Vec<_>>()
         .join(" ");
     redact_secrets(&lines)

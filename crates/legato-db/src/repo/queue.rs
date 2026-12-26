@@ -1,5 +1,5 @@
 use legato_protocol::{
-    AgentSelection, EntityReference, QueuedMessageStatus, QueuedThreadMessage,
+    AgentSelection, DrawingOptions, EntityReference, QueuedMessageStatus, QueuedThreadMessage,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -15,9 +15,10 @@ impl Store {
         agents: &[AgentSelection],
         references: &[EntityReference],
     ) -> DbResult<QueuedThreadMessage> {
-        self.enqueue_composer_message(thread_id, prompt, None, agents, references)
+        self.enqueue_composer_message(thread_id, prompt, None, agents, references, false, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_composer_message(
         &self,
         thread_id: &str,
@@ -25,6 +26,8 @@ impl Store {
         user_input: Option<&str>,
         agents: &[AgentSelection],
         references: &[EntityReference],
+        board_enabled: bool,
+        drawing: Option<DrawingOptions>,
     ) -> DbResult<QueuedThreadMessage> {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
@@ -33,6 +36,8 @@ impl Store {
         let now = now_ms();
         let item = QueuedThreadMessage {
             id: new_id("qmsg"),
+            board_enabled,
+            drawing,
             user_input: user_input.map(str::to_owned),
             thread_id: thread_id.to_owned(),
             prompt: trimmed.to_owned(),
@@ -54,8 +59,8 @@ impl Store {
                 .unwrap_or(1);
             conn.execute(
                 "INSERT INTO thread_message_queue (
-                    id, thread_id, prompt, agents_json, references_json, status, sort_order, created_at, updated_at, user_input
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                    id, thread_id, prompt, agents_json, references_json, status, sort_order, created_at, updated_at, user_input, board_enabled, drawing_options_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
                 params![
                     item.id,
                     item.thread_id,
@@ -66,6 +71,8 @@ impl Store {
                     next_order,
                     item.created_at,
                     item.user_input,
+                    item.board_enabled,
+                    item.drawing.as_ref().map(serde_json::to_string).transpose()?,
                 ],
             )?;
             Ok(item)
@@ -75,7 +82,7 @@ impl Store {
     pub fn get_queued_thread_message(&self, id: &str) -> DbResult<QueuedThreadMessage> {
         self.with_read(|conn| {
             conn.query_row(
-                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input
+                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input, board_enabled, drawing_options_json
                  FROM thread_message_queue WHERE id = ?1",
                 params![id],
                 map_queued_message,
@@ -91,7 +98,7 @@ impl Store {
     ) -> DbResult<Vec<QueuedThreadMessage>> {
         self.with_read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input
+                "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input, board_enabled, drawing_options_json
                  FROM thread_message_queue
                  WHERE thread_id = ?1 AND status = 'queued'
                  ORDER BY sort_order ASC, created_at ASC",
@@ -142,7 +149,10 @@ impl Store {
                 )
                 .optional()?;
             if thread_id.is_some() {
-                conn.execute("DELETE FROM thread_message_queue WHERE id = ?1", params![id])?;
+                conn.execute(
+                    "DELETE FROM thread_message_queue WHERE id = ?1",
+                    params![id],
+                )?;
             }
             Ok(thread_id)
         })
@@ -178,7 +188,7 @@ impl Store {
         self.with_write(|conn| {
             let next = conn
                 .query_row(
-                    "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input
+                    "SELECT id, thread_id, prompt, agents_json, references_json, status, created_at, updated_at, user_input, board_enabled, drawing_options_json
                      FROM thread_message_queue
                      WHERE thread_id = ?1 AND status = 'queued'
                      ORDER BY sort_order ASC, created_at ASC
@@ -219,5 +229,18 @@ fn map_queued_message(row: &Row<'_>) -> rusqlite::Result<QueuedThreadMessage> {
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
         user_input: row.get(8)?,
+        board_enabled: row.get(9)?,
+        drawing: row
+            .get::<_, Option<String>>(10)?
+            .map(|v| {
+                serde_json::from_str(&v).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        10,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }

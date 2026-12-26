@@ -400,6 +400,8 @@ impl WorkspaceService {
         );
         self.run_engine
             .start_run(RunStartParams {
+                board_enabled: None,
+                drawing: None,
                 title_input: None,
                 thread_id: params.thread_id,
                 prompt,

@@ -578,6 +578,8 @@ async fn d13_three_state_rollback_queue_and_sqlite_workflows()
         .call(
             "thread.queue_message",
             &ThreadQueueMessageParams {
+                board_enabled: None,
+                drawing: None,
                 user_input: None,
                 thread_id: thread.id.clone(),
                 prompt: "Queued follow-up".to_owned(),

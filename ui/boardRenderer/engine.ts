@@ -96,12 +96,11 @@ function createBoard(mount,onSuggestion=()=>{}) {
     const shown=validateLayout(next.layout,next.components);
     const nextBlocks=new Map();
     for(const [id,part] of Object.entries(next.components)){
+      // A full snapshot can retain inactive artwork. Parse it only when
+      // displayed so a rejected drawing cannot poison later layouts.
+      if(!shown.has(id))continue;
       const same=old && jsonEqual(old.components[id],part);
-      if(!shown.has(id)){
-        if(!same && part.type==='html')artworkTree(part.data.body);
-        continue;
-      }
-      const block=(same && blocks.get(id)) || createBlock(id,part,onSuggestion);
+      const block=(same && blocks.get(id)) || createBlock(id,part,onSuggestion,!current);
       nextBlocks.set(id,block);
     }
     // An offscreen WKWebView may suspend animations at frame zero. Always

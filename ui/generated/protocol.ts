@@ -835,12 +835,30 @@ export interface BoardCard {
 }
 
 export interface BoardView {
+  native_board: boolean;
+  board_enabled: boolean;
+  drawing_state?: DrawingState;
+  drawing_error?: string;
+  scene?: unknown;
   run_id: string;
   revision: number;
   run_status: RunStatus;
   partial_history: boolean;
   cards: BoardCard[];
   pending: BoardFact[];
+}
+
+export interface DrawingOptions {
+  model?: string;
+  reasoning_effort?: string;
+  binding?: AgentBinding;
+}
+
+export type DrawingState = "active" | "finalizing" | "finished";
+
+export interface RunBoardEnableParams {
+  run_id: string;
+  drawing?: DrawingOptions;
 }
 
 export interface RunBoardWatchParams {
@@ -888,6 +906,8 @@ export interface RunActivityEvent {
 export type QueuedMessageStatus = "queued" | "promoted_to_steer" | "dispatched" | "cancelled";
 
 export interface QueuedThreadMessage {
+  board_enabled: boolean;
+  drawing?: DrawingOptions;
   id: string;
   user_input?: string | null;
   thread_id: string;
@@ -2359,6 +2379,8 @@ export interface ThreadSearchResult {
 }
 
 export interface RunStartParams {
+  board_enabled?: boolean;
+  drawing?: DrawingOptions;
   thread_id: string;
   prompt: string;
   title_input?: string;
@@ -2463,6 +2485,8 @@ export interface RunSteerResult {
 }
 
 export interface ThreadQueueMessageParams {
+  board_enabled?: boolean;
+  drawing?: DrawingOptions;
   thread_id: string;
   user_input?: string | null;
   prompt: string;
@@ -3901,6 +3925,7 @@ export interface RpcMethodMap {
   "workspace.get_harness_permissions": { params: WorkspaceGetHarnessPermissionsParams; result: WorkspaceGetHarnessPermissionsResult };
   "workspace.set_harness_permission": { params: WorkspaceSetHarnessPermissionParams; result: WorkspaceSetHarnessPermissionResult };
   "project.create": { params: ProjectCreateParams; result: Project };
+  "run.board.enable": { params: RunBoardEnableParams; result: RunBoardWatchResult };
   "run.board.watch": { params: RunBoardWatchParams; result: RunBoardWatchResult };
   "thread.preview.watch": { params: ThreadPreviewWatchParams; result: ThreadPreviewWatchParams };
   "thread.preview.list": { params: ThreadPreviewListParams; result: ThreadPreviewListResult };

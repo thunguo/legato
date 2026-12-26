@@ -240,6 +240,12 @@ pub async fn start_server_with_dispatcher(
         state.publisher.clone(),
         Arc::clone(&state.small_model),
         board_rx,
+        crate::services::run_board::Runtime::new(
+            state.board_tx.clone(),
+            agents.clone(),
+            state.gateway.clone(),
+            &config.home_dir,
+        ),
         shutdown_rx.clone(),
     )));
     tasks.track_cooperative(tokio::spawn(crate::services::stage_summary::run(

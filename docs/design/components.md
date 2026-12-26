@@ -125,8 +125,7 @@
 | [ShapeTransitionDivider](../../ui/chat.tsx#L92) | — | 主题排版与布局 | 主界面 · 四态跨形态切换极轻发丝线章节标尺 |
 | [ComposerModeRibbon](../../ui/chat.tsx#L108) | Button | Icon、WhisperTip | 路径、主界面 |
 | [ComposerStatus](../../ui/chat.tsx#L152) | — | Button、IconButton、QuietButton | 路径、主界面 |
-| [Composer](../../ui/chat.tsx#L220) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、WorkspaceDock、ContextButton、ComposerModeRibbon、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
-| [UserBody](../../ui/chat.tsx#L331) | — | Body | 路径 |
+| [Composer](../../ui/chat.tsx#L266) | Button、InputGroup、InputGroupAddon | MissionBar、Goals、Organizer、Choices、Icon、IconButton、Button、Proposal、StateLine、Attachments、References、Picker、DrawingPicker、WorkspaceDock、ContextButton、ComposerModeRibbon、ComposerField、ComposerStatus、SeatChips | 路径、主界面 |
 | [Copy](../../ui/chat.tsx#L337) | — | IconButton | 路径 |
 | [TerminalMessage](../../ui/chat.tsx#L350) | — | Body | 路径 |
 | [Body](../../ui/chat.tsx#L363) | — | TextView | 路径 |
@@ -135,16 +134,17 @@
 | [ReplyStream](../../ui/chat.tsx#L401) | — | Body、OperationEntry、OperationBurst | 路径 |
 | [CodexTime](../../ui/chat.tsx#L442) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
 | [InProgress](../../ui/chat.tsx#L599) | — | Recovery、StateLine、FailureDetail、Button | 会话内任务状态 · 并发排位与上限、槽位冷却与自动重试时间、取消排队 |
-| [Conversation](../../ui/chat.tsx#L545) | Badge、Button | Icon、IconButton、FlowCards、InlineAttentionCard、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
-| [Chat](../../ui/chat.tsx#L1180) | — | Segments、ChatConversation、RunBoard、RenderLab | 切换对话、实时执行白板和独立渲染测试 |
-| [ChatConversation](../../ui/chat.tsx#L1200) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
+| [Conversation](../../ui/chat.tsx#L704) | Badge、Button | Icon、IconButton、FlowCards、InlineAttentionCard、Request、Button、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
+| [Chat](../../ui/chat.tsx#L1164) | — | Segments、ChatConversation、RenderLab | 切换对话、实时执行白板和独立渲染测试 |
+| [ChatConversation](../../ui/chat.tsx#L1184) | — | Conversation、RunBoard、Composer、HarnessCallout、Image | 对话和白板共享输入框与草稿 |
 | [ActivityTrail](../../ui/chat.tsx#L849) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
 
 ### [ui/boardRenderer/Host.tsx](../../ui/boardRenderer/Host.tsx)
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [RenderLab](../../ui/boardRenderer/Host.tsx#L8) | — | WebView、Button | 仅加载本地渲染示例，切走即卸载 |
+| [RenderLab](../../ui/boardRenderer/Host.tsx#L10) | — | WebView、Button | 仅加载本地渲染示例，切走即卸载 |
+| [LiveBoard](../../ui/boardRenderer/Host.tsx#L33) | — | WebView、Button | 渲染当轮完整画面，点击建议仅填入草稿 |
 
 ## [ui/composerInput.tsx](../../ui/composerInput.tsx)
 
@@ -450,10 +450,11 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 
 | 组件 | Longbridge | 其他组件 | 用途 |
 |---|---|---|---|
-| [RunBoard](../../ui/runBoard.tsx#L176) | Button | Icon、List、BoardDiagram | 按轮回看、折叠卡片、回到对话处理确认 |
-| [BoardDiagram](../../ui/runBoard.tsx#L120) | — | Canvas、Text、Fact | 展示执行动作和标明来源的原理示意 |
-| [Fact](../../ui/runBoard.tsx#L89) | Button | Text | 展示动作与真实状态，切换依据 |
-| [Evidence](../../ui/runBoard.tsx#L101) | — | Button、Scroll、Text | 查看依据和对应文件差异 |
+| [RunBoard](../../ui/runBoard.tsx#L201) | Button | Icon、List、CodexRound、BoardDiagram | 按轮展示用户消息和独立画板，按需加载历史，回到对话处理确认 |
+| [CodexRound](../../ui/runBoard.tsx#L352) | — | UserBody、LiveBoard、Text | 展示主任务的实际进度、耗时与独立绘图状态，无图时显示文字回答 |
+| [BoardDiagram](../../ui/runBoard.tsx#L125) | — | Canvas、Text、Fact | 展示执行动作和标明来源的原理示意 |
+| [Fact](../../ui/runBoard.tsx#L94) | Button | Text | 展示动作与真实状态，切换依据 |
+| [Evidence](../../ui/runBoard.tsx#L106) | — | Button、Scroll、Text | 查看依据和对应文件差异 |
 
 ## [ui/parallelSidebar.tsx](../../ui/parallelSidebar.tsx)
 
@@ -509,6 +510,7 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
+| [DrawingPicker](../../ui/recipients.tsx#L37) | Button | Icon、NavigationMenu | 白板输入框的独立 Codex 绘图模型及推理强度选择 |
 | [Mark](../../ui/recipients.tsx#L28) | — | AgentMark、Icon | 路径、主界面 |
 | [composerPicker.Picker](../../ui/recipients.tsx#L312) | Button | Triggers、Icon | 路径、主界面 |
 | [composerPicker.Triggers](../../ui/recipients.tsx#L323) | Button | Mark、Icon、Models | 路径、主界面 |
@@ -529,7 +531,8 @@ v2 真交互式空间多代理编排画布：模板工作室启动页（自然�
 | [Pin](../../ui/references.tsx#L20) | — | Icon | 路径 |
 | [References](../../ui/references.tsx#L40) | Button | IconButton、Button、Sheet、Icon | 路径、主界面 |
 | [Attachments](../../ui/references.tsx#L81) | Button | Icon、NavigationMenu、IconButton、Button、Image、DiffView | 路径 |
-| [SentImages](../../ui/references.tsx#L166) | Button | Icon、Image | 独立 · 历史图片预览和加载失败 |
+| [UserBody](../../ui/references.tsx#L402) | — | SentImages、TextView | 对话与白板共用用户原文、图片和附件 |
+| [SentImages](../../ui/references.tsx#L371) | Button | Icon、Image | 独立 · 历史图片预览和加载失败 |
 
 ## [ui/repository.tsx](../../ui/repository.tsx)
 

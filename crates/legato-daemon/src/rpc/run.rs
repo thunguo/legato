@@ -23,6 +23,7 @@ pub(super) async fn handle(
     params: Value,
 ) -> Result<Value, RpcError> {
     match method {
+        "run.board.enable" => encode_result(watch.boards.enable(decode_params(params)?).await?),
         "run.board.watch" => encode_result(watch.boards.watch(decode_params(params)?).await?),
         "run.start" => {
             let p: RunStartParams = decode_params(params)?;

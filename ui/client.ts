@@ -35,6 +35,7 @@ import type {
   AgentBinding,
   AgentCapabilities,
   AttentionItem,
+  DrawingOptions,
   AuthMethodInfo,
   FailoverOfferEvent,
   HarnessPermissionSchema,
@@ -424,7 +425,28 @@ export function client() {
   }
   const runningCount=computed(()=>runningTotal(data().active,data().worker));
   const compareId=signal(0),compareMember=signal(0);
-  const draft = signal(""), queue = signal(false);
+  const draft = signal(""), queue = signal(false), chatView = signal(0);
+  // The drawing preference is independent of the working model and its effort.
+  // Only the choice is persisted. Resolve the source when a round actually starts.
+  const drawingKey="legato.board.drawing";
+  const follow={reasoning_effort:"low"};
+  const drawing=signal<DrawingOptions>(follow);
+  void Storage.getItem(drawingKey).then(raw=>{
+    if(!raw||drawing()!==follow)return;
+    const choice=JSON.parse(raw);
+    if(typeof choice?.reasoning_effort==="string")
+      drawing.set({model:typeof choice.model==="string"?choice.model:undefined,reasoning_effort:choice.reasoning_effort});
+  }).catch(()=>{});
+  function setDrawing(model:string|undefined,effort:string) {
+    drawing.set({model,reasoning_effort:effort});
+    void Storage.setItem(drawingKey,JSON.stringify(drawing())).catch(e=>console.warn(e));
+  }
+  function drawingOptions():DrawingOptions {
+    const choice=drawing();
+    if(!choice.model)return choice;
+    const binding=v2AgentInfoForUi("codex")?.active_binding;
+    return {...choice,binding:binding?.mode==="legato_gateway"?binding:{mode:"native_official"}};
+  }
   const drafts = new Map<number,string>(), targets = new Map<number,Choice>();
   const editing=signal<{session:number;turn:number;text:string;restored?:boolean}|null>(null);
   const location=signal<{session:number;turn:number;matches:number[];query:string}|null>(null);
@@ -1888,7 +1910,12 @@ export function client() {
     if(extra&&intent==="sequence"){planWorkflowDraft(composePrompt().text);return}
     if(extra&&intent==="ask"){intentChoice.set(true);return}
     intentChoice.set(false);
-    if(target()==="auto"&&!multi()&&!route()){void previewRoute();return}
+    const only=seats.length===1&&!extra?seats[0]:undefined;
+    if(only&&unavailable(only.harness)){
+      error.set(`${nameOf(only.harness)} · ${unavailable(only.harness)}`);
+      return;
+    }
+    if(target()==="auto"&&!multi()&&!only&&!route()){void previewRoute();return}
     if(lineDraft()&&access()!=="read"){error.set("行级请求仅作建议，请用普通会话申请写入");return;}
     if(!stage&&!planning()&&!policy()&&!choice().plan&&!multi()&&!inDiscussion()&&explicitFlow(draft())&&!materials().length){
       planWorkflowDraft(composePrompt().text);
@@ -1907,15 +1934,15 @@ export function client() {
         const queued = composePrompt();
         const queuedText = queued.text.trim();
         if (queuedText) {
+          // The auto route and @mention settings depend on the current draft.
+          const harness = only?.harness ?? (target()==="auto" ? route()?.id : target());
+          if (!harness) { void previewRoute(); return; }
+          const {model,effort} = only ?? config();
+          const agent = {agent_id:harness,model:model||undefined,reasoning_effort:effort||undefined};
+          const board = chatView()===1 ? drawingOptions() : undefined;
           draft.set("");
           materials.set([]);
-          void v2ThreadQueueMessage(threadUuid, queuedText, [
-            {
-              agent_id: target() === "auto" ? (route()?.id || "claude") : target(),
-              model: config().model || undefined,
-              reasoning_effort: config().effort || undefined,
-            },
-          ], queued.titleInput)
+          void v2ThreadQueueMessage(threadUuid, queuedText, [agent], queued.titleInput, board)
             .then(() => {
               flowRevision.update((n) => n + 1);
             })
@@ -1930,11 +1957,6 @@ export function client() {
       return;
     }
     const session=sid(),baseDest=choice(),perm=policy()?.depth==="chat"?"read":access();
-    const only=seats.length===1&&!extra?seats[0]:undefined;
-    if(only&&unavailable(only.harness)){
-      error.set(`${nameOf(only.harness)} · ${unavailable(only.harness)}`);
-      return;
-    }
     const destination=only?{harness:only.harness,plan:baseDest.plan}:baseDest;
     if(only&&!only.once){
       if(only.harness!==target()||multi()){
@@ -1976,7 +1998,7 @@ export function client() {
       const isReadOnly=!cwd()||mode()==="talk";
       return {...p,window:capacity(p),access:isReadOnly?"read":draftAccess(p.access),nativePermission:isReadOnly?readOnlySelectionFor(p.harness):mSel,smartRiskAssist:mSmart};
     }):immediate?[{...prefs,window:capacity({harness:sendTarget,model:prefs.model}),harness:sendTarget,access:perm==="full"?"ask":perm,nativePermission:sendNativePerm,smartRiskAssist:sendSmartAssist}]:undefined;
-    void act("send",{policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:sendTarget,model:prefs.model}),images:images(),refs:refArgs(),route:multi()||only?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,nativePermission:sendNativePerm,smartRiskAssist:sendSmartAssist,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()&&!only?mode():"side"},(v:{session:number})=>{
+    void act("send",{drawing:chatView()===1?drawingOptions():undefined,policy:executionPolicy(),session,goal:session?goalId():undefined,issueRef:selectedReview()||issuePick()||undefined,text,titleInput,stage,window:capacity({harness:sendTarget,model:prefs.model}),images:images(),refs:refArgs(),route:multi()||only?undefined:route(),exclude:excluded(),...destination,...prefs,access:perm,nativePermission:sendNativePerm,smartRiskAssist:sendSmartAssist,cwd:project(),queue:confirmed,immediate,team:batchTeam,mode:multi()&&!only?mode():"side"},(v:{session:number})=>{
       clearMatch();clearPolicy();
       if(stage){organizer.set("queue");queue.set(false)}
       excluded.set([]);receipt.set(null);wf.intent.set(-1);
@@ -2087,7 +2109,7 @@ export function client() {
   }
   return {parallel,setParallel,mergeFailure,handleMergeError,policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,schemaFor,capabilitiesFor,riskTierOf,permissionContextKind,nativePermissionFor,smartRiskAssistFor,setNativePermission,setSmartRiskAssist,rememberNativePermission,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
-    materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
+    materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,chatView,drawing,setDrawing,drawingOptions,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,enterCollab,toggleStageMember,toggleWorkflowPlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
     resumeRequests,resumeRun,attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,jumpToOldestBlocking,

@@ -3,6 +3,132 @@ use legato_protocol::PushEvent;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::broadcast;
 
+use legato_protocol::{AgentBinding, DrawingOptions};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+};
+
+pub(crate) const BOARD_DETAIL_MAX_BYTES: usize = 64 * 1024;
+
+/// Private, non-replayable signals. Never distribute raw tool output on the UI bus.
+pub(crate) enum BoardInput {
+    Start,
+    Model {
+        node: String,
+        attempt: i64,
+        options: DrawingOptions,
+    },
+    Public {
+        node: String,
+        attempt: i64,
+        text: String,
+    },
+    Detail {
+        node: String,
+        attempt: i64,
+        call: String,
+        text: String,
+    },
+}
+
+type BoardSink = dyn Fn(&str, BoardInput) + Send + Sync;
+
+#[derive(Default)]
+struct BoardFeed {
+    enabled: RwLock<HashSet<String>>,
+    send: std::sync::OnceLock<Box<BoardSink>>,
+}
+
+impl std::fmt::Debug for BoardFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoardFeed")
+    }
+}
+
+impl EventPublisher {
+    pub(crate) fn connect_boards(&self, send: impl Fn(&str, BoardInput) + Send + Sync + 'static) {
+        let _ = self.boards.send.set(Box::new(send));
+    }
+    pub(crate) fn mark_board(&self, run: &str, enabled: bool) {
+        if let Ok(mut ids) = self.boards.enabled.write() {
+            if enabled {
+                ids.insert(run.into());
+            } else {
+                ids.remove(run);
+            }
+        }
+    }
+    pub(crate) fn board_enabled(&self, run: &str) -> bool {
+        self.boards.enabled.read().is_ok_and(|s| s.contains(run))
+    }
+    pub(crate) fn board_start(&self, run: &str) {
+        self.mark_board(run, true);
+        if let Some(send) = self.boards.send.get() {
+            send(run, BoardInput::Start)
+        }
+    }
+    pub(crate) fn board_model(
+        &self,
+        run: &str,
+        node: &str,
+        attempt: i64,
+        model: Option<String>,
+        binding: AgentBinding,
+    ) {
+        if let Some(send) = self.boards.send.get() {
+            send(
+                run,
+                BoardInput::Model {
+                    node: node.into(),
+                    attempt,
+                    options: DrawingOptions {
+                        model,
+                        binding: Some(binding),
+                        reasoning_effort: None,
+                    },
+                },
+            )
+        }
+    }
+    pub(crate) fn board_detail(
+        &self,
+        run: &str,
+        node: &str,
+        attempt: i64,
+        call_id: &str,
+        detail: String,
+    ) {
+        if self.board_enabled(run)
+            && let Some(send) = self.boards.send.get()
+        {
+            send(
+                run,
+                BoardInput::Detail {
+                    node: node.into(),
+                    attempt,
+                    call: call_id.into(),
+                    text: detail,
+                },
+            )
+        }
+    }
+    pub(crate) fn board_public(&self, run: &str, node: &str, attempt: i64, text: &str) {
+        if self.board_enabled(run)
+            && let Some(send) = self.boards.send.get()
+        {
+            send(
+                run,
+                BoardInput::Public {
+                    node: node.into(),
+                    attempt,
+                    text: text.chars().take(4000).collect(),
+                },
+            )
+        }
+    }
+}
+
 const DURABLE_CHANNEL_CAP: usize = 2048;
 const EPHEMERAL_CHANNEL_CAP: usize = 2048;
 
@@ -18,6 +144,7 @@ const EPHEMERAL_CHANNEL_CAP: usize = 2048;
 ///   while production transports & L4 workers subscribe directly to the split channels.
 #[derive(Debug, Clone)]
 pub struct EventPublisher {
+    boards: Arc<BoardFeed>,
     store: Store,
     durable_tx: broadcast::Sender<(u64, PushEvent)>,
     ephemeral_tx: broadcast::Sender<PushEvent>,
@@ -30,6 +157,7 @@ impl EventPublisher {
         let (durable_tx, _) = broadcast::channel(DURABLE_CHANNEL_CAP);
         let (ephemeral_tx, _) = broadcast::channel(EPHEMERAL_CHANNEL_CAP);
         Self {
+            boards: Default::default(),
             store,
             durable_tx,
             ephemeral_tx,

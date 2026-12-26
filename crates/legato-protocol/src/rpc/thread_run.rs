@@ -1,3 +1,4 @@
+use crate::domain::DrawingOptions;
 use legato_ts_derive::TsExport;
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +116,11 @@ pub struct ThreadSearchResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TsExport)]
 pub struct RunStartParams {
+    /// Captured when the composer sends a new turn. Omitted by ordinary clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<DrawingOptions>,
     pub thread_id: String,
     pub prompt: String,
     /// Clean composer text for each turn (legacy field name). Only the first can generate a title.
@@ -339,6 +345,11 @@ pub struct RunSteerResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TsExport)]
 pub struct ThreadQueueMessageParams {
+    /// Captured when the composer sends a new turn. Omitted by ordinary clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<DrawingOptions>,
     pub thread_id: String,
     #[serde(default)]
     pub user_input: Option<String>,

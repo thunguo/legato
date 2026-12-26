@@ -11,7 +11,8 @@ import { v2AgentSourceBadge } from "./v2Bridge";
 
 import { SheetShield } from "./surfaces";
 import { AgentMark } from "./agentMark";
-import { effortOrder, groupTune, levelName, modelFor, modelSummary } from "./workbench";
+import { effortOrder, groupTune, levelName, modelFor, modelSummary, shortModel } from "./workbench";
+import { menuTrigger, NavigationMenu, type MenuRow } from "./navigationMenu";
 
 type Pane="models"|"bulk"|"mode";
 type Trigger="target"|"models";
@@ -31,6 +32,49 @@ function Mark(p:{id:string}){
   return <If when={p.id==="auto"} else={<AgentMark id={p.id} size={15}/>}>
     <Icon name="git_branch" size={15}/>
   </If>
+}
+
+export function DrawingPicker(p:{c:Client;focus:()=>void}) {
+  const {c}=p, menu=menuTrigger();
+  const current=()=>modelFor({harness:"codex",model:c.drawing().model||c.config().model},c.catalog());
+  const effort=()=>c.drawing().reasoning_effort||"low";
+  const name=()=>c.drawing().model?shortModel(current()?.title||c.drawing().model!):tr("跟随主模型","Follow working model");
+  function choose(model?:string,level=effort()) {
+    const info=modelFor({harness:"codex",model:model||c.config().model},c.catalog());
+    const levels=info?.levels||[];
+    if(levels.length&&!levels.includes(level))level=levels.includes("low")?"low":info?.defaultEffort||levels[0];
+    c.setDrawing(model,level);
+    p.focus();
+  }
+  const rows=computed<MenuRow[]>(()=>{
+    const choices=(c.catalog().codex||[]).filter(m=>m.id!=="default");
+    const levels=current()?.levels||[];
+    const source=v2AgentSourceBadge("codex");
+    return [
+      {id:"drawing-follow",label:tr("跟随主模型","Follow working model"),selected:!c.drawing().model,
+        detail:tr("按本轮实际使用的 Codex 模型绘图","Use the Codex model selected for the run"),action:()=>choose()},
+      ...choices.map(m=>({id:"drawing-model-"+m.id,label:m.title,hint:source.name,selected:m.id===c.drawing().model,action:()=>choose(m.id)})),
+      ...(!choices.length?[{id:"drawing-refresh",label:c.loading()?tr("正在加载…","Loading…"):tr("刷新 Codex 模型","Refresh Codex models"),
+        disabled:c.loading(),action:()=>void c.loadModels("codex",true),stay:true}]:[]),
+      {id:"drawing-effort",divider:true,label:tr("绘图推理强度","Drawing effort"),hint:levelName(effort()),disabled:!levels.length,
+        children:levels.map(level=>({id:"drawing-effort-"+level,label:levelName(level),selected:effort()===level,
+          action:()=>choose(c.drawing().model,level)}))},
+    ];
+  });
+  return <View>
+    <ActionButton ref={menu.ref} variant="ghost" size="sm" testID="drawing-model"
+      accessibilityLabel={tr("绘图模型","Drawing model")+" · "+name()+" · "+levelName(effort())}
+      tooltip={tr("单个 Codex 执行时使用独立的绘图模型，消耗额外额度。更改在下次启动绘图时生效。","Single Codex runs use a separate drawing agent and extra quota. Changes apply the next time drawing starts.")}
+      onPress={()=>{void c.loadModels("codex");menu.toggle()}} expanded={menu.open()}
+      style={[actionLayout.row,{...row,height:26,paddingHorizontal:7,gap:5}]}>
+      <Icon name="square_pen" size={13.5}/>
+      <Text style={{...text(12,500,t().copy),numberOfLines:1,maxWidth:c.chatWidth()<620?126:220}}>{tr("绘图 · ","Draw · ")+name()+" · "+levelName(effort())}</Text>
+      <Icon name="chevron_down" size={11}/>
+    </ActionButton>
+    <If when={menu.open()}>
+      <NavigationMenu trigger={menu} placement="top" width={312} title={tr("Codex 绘图模型 · 额外消耗额度","Codex drawing model · Uses extra quota")} items={rows()}/>
+    </If>
+  </View>;
 }
 
 // Both composer buttons own the same overlay. Hover changes only this local

@@ -247,6 +247,8 @@ impl ThreadService {
                     params.user_input.as_deref(),
                     &params.agents,
                     &params.references,
+                    params.board_enabled.unwrap_or_default(),
+                    params.drawing,
                 )
             })
             .await

@@ -346,6 +346,150 @@ else:
 }
 
 #[tokio::test]
+async fn codex_working_agent_preserves_its_prompt_and_shares_only_public_board_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::infra::event_bus::BoardInput;
+    for enabled in [false, true] {
+        let h = TestBridgeHarness::new("codex")?;
+        let mock = h.write_mock_script("mock_codex_board.py", r#"#!/usr/bin/env python3
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def completed(item): send({"method":"item/completed","params":{"item":item}})
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, p = msg.get("method"), msg.get("params", {})
+    if m == "initialize":
+        send({"id":msg["id"],"result":{"userAgent":"mock-codex"}})
+    elif m in ("thread/start", "thread/resume"):
+        assert p["developerInstructions"] == "native context"
+        assert "additionalContext" not in p and "dynamicTools" not in p
+        send({"id":msg["id"],"result":{"thread":{"id":"native"},"model":"selected-model"}})
+    elif m == "turn/start":
+        assert p["input"] == [{"type":"text", "text":"user question"}]
+        assert "additionalContext" not in p
+        send({"id":msg["id"],"result":{"turn":{"id":"t","status":"inProgress"}}})
+        send({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":21,"outputTokens":9}}}})
+        send({"method":"turn/plan/updated","params":{"plan":[{"step":"inspect","status":"inProgress"}]}})
+        completed({"type":"reasoning","text":"private reasoning"})
+        completed({"type":"agentMessage","phase":"commentary","text":"measuring storage"})
+        item = {"type":"mcpToolCall","id":"c","server":"legato_hub","tool":"js","arguments":{"title":"Read disk usage"}}
+        send({"method":"item/started","params":{"item":item}})
+        completed(dict(item, result={"structuredContent":{"free":"42 GB","token":"hidden"}}))
+        send({"method":"item/agentMessage/delta","params":{"delta":"normal response"}})
+        completed({"type":"agentMessage","phase":"final_answer","text":"normal response"})
+        send({"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}})
+        break
+"#)?;
+        let req = AdapterRunRequest {
+            agent_id: "codex".into(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "user question".into(),
+            system_context: Some("native context".into()),
+            resume_session_id: enabled.then(|| "native".into()),
+            isolation_mode: IsolationMode::DirectSnapshot,
+            cwd: h.cwd.clone(),
+            role_label: "Test".into(),
+            binding_override: None,
+            attention_ctx: None,
+            mcp_injection: None,
+            native_permission: None,
+            disable_claude_auto_memory: false,
+        };
+        let (mut ctx, _cancel) = h.ctx("codex", PermissionMode::Ask);
+        let node = h.store.update_run_node(
+            &h.node_id,
+            NodeStatus::Running,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        ctx.native_session_epoch = Some(node.attempt_epoch);
+        let bus = ctx.attention.publisher();
+        let (send, mut recv) = mpsc::unbounded_channel();
+        bus.connect_boards(move |_, signal| {
+            let _ = send.send(signal);
+        });
+        bus.mark_board(&h.run_id, enabled);
+        let mut events = h.events_tx.subscribe();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = run_bidirectional(&mock, CliDialect::Codex, None, &req, &ctx, &tx, None).await?;
+        assert_eq!(out.full_text, "normal response");
+        assert!(matches!(recv.try_recv()?, BoardInput::Model { options, .. }
+            if options.model.as_deref() == Some("selected-model")
+                && options.binding == Some(AgentBinding::NativeOfficial)));
+        if enabled {
+            assert!(matches!(recv.try_recv()?, BoardInput::Public { text, .. }
+                if text == "measuring storage"));
+            assert!(
+                matches!(recv.try_recv()?, BoardInput::Detail { call, text, .. }
+                if call == "c" && text == r#"{"free":"42 GB"}"#)
+            );
+        }
+        assert!(recv.try_recv().is_err());
+        let mut labels = vec![];
+        let mut plan = None;
+        while let Ok((_, event)) = events.try_recv() {
+            if let PushEvent::RunActivity(a) = event {
+                assert!(!a.detail.as_deref().unwrap_or_default().contains("42 GB"));
+                if a.tool_call_id.is_some() {
+                    labels.push(a.tool_title);
+                } else if a.kind == legato_protocol::RunActivityKind::PlanUpdated {
+                    plan = a.detail;
+                }
+            }
+        }
+        assert_eq!(plan.as_deref(), Some("▶ inspect"));
+        assert_eq!(
+            labels,
+            [
+                Some("Read disk usage".into()),
+                Some("Read disk usage".into())
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_board_detail_is_bounded_and_omits_secrets_and_non_text_content() {
+    use crate::infra::event_bus::BOARD_DETAIL_MAX_BYTES;
+    use serde_json::json;
+    let detail = |item| codex::board_detail(&item);
+    let data = json!({"result":{
+        "structuredContent":{"items":[{"size":42,"password":"private"}],"arguments":{"script":"private"}},
+        "content":[{"type":"text","text":"fallback"}]
+    }});
+    assert_eq!(detail(data).as_deref(), Some(r#"{"items":[{"size":42}]}"#));
+    assert_eq!(
+        detail(json!({"error":{"message":"failed: Bearer abc123"}})).as_deref(),
+        Some("failed: Bearer [REDACTED]")
+    );
+    assert_eq!(
+        detail(json!({"type":"commandExecution","aggregatedOutput":"12 GB\nAPI_KEY=abc"}))
+            .as_deref(),
+        Some("12 GB\n[REDACTED]")
+    );
+    assert!(
+        detail(
+            json!({"type":"commandExecution","commandActions":[{"type":"read"}],
+        "aggregatedOutput":"source file"})
+        )
+        .is_none()
+    );
+    let result = detail(json!({"result":{"content":[
+        {"type":"image","data":"private"},
+        {"type":"resource","text":"private"},
+        {"type":"text","text":"容量".repeat(BOARD_DETAIL_MAX_BYTES)}
+    ]}}))
+    .unwrap_or_default();
+    assert!(result.starts_with("容量"));
+    assert!(result.len() <= BOARD_DETAIL_MAX_BYTES && result.len() > BOARD_DETAIL_MAX_BYTES - 4);
+}
+
+#[tokio::test]
 async fn codex_bridge_handles_command_approval_deny_and_user_input()
 -> Result<(), Box<dyn std::error::Error>> {
     let h = TestBridgeHarness::new("codex")?;

@@ -25,6 +25,18 @@ pub(super) struct Step {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Board {
+    #[serde(default)]
+    pub native_board: bool,
+    #[serde(default)]
+    pub board_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<legato_protocol::DrawingOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_state: Option<legato_protocol::DrawingState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Value>,
     pub run_id: String,
     pub status: RunStatus,
     pub epoch: i64,
@@ -91,6 +103,11 @@ impl Board {
             })
             .collect();
         BoardView {
+            native_board: self.native_board,
+            board_enabled: self.board_enabled,
+            drawing_state: self.drawing_state,
+            drawing_error: self.drawing_error.clone(),
+            scene: self.scene.clone(),
             run_id: self.run_id.clone(),
             run_status: self.status,
             revision,

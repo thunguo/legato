@@ -86,12 +86,12 @@ function renderSuggestions(d){
 }
 const templates={text:renderText,topics:renderTopics,metric:renderMetric,checklist:renderChecklist,
   progress:renderProgress,callout:renderCallout,suggestions:renderSuggestions};
-function createBlock(id,component,onSuggestion) {
+function createBlock(id,component,onSuggestion,firstFrame) {
   const host=document.createElement('div');
   const {type,data}=component;
   host.className='piece piece-'+type;
   host.dataset.component=id;
-  if(type==='html') drawArtwork(host,data);
+  if(type==='html') drawArtwork(host,data,firstFrame);
   else if(templates[type]) host.innerHTML=templates[type](data);
   if(type==='suggestions')host.addEventListener('click',e=>{
     const btn=e.target.closest('button[data-suggestion]');

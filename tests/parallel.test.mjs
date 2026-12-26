@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { elapsed, parallelOrder, state } from "../ui/stores/parallelLogic.ts";
-import { activityLabel, activityRows } from "../ui/stores/activity.ts";
+import { activeToolLabel, activityLabel, activityRows } from "../ui/stores/activity.ts";
 import { createPreviews } from "../ui/stores/previews.ts";
 
 const row = (id, status="running", updated_at=0) => ({
@@ -48,6 +48,9 @@ test("activity titles keep concurrent JS calls distinct and hide stale running r
   assert.equal(activityLabel(done), "读取主卷容量");
   assert.equal(activityLabel({label:"js", tool_title:"  "}), "js");
   assert.equal(activityLabel({label:"Shell", detail:"private"}), "Shell");
+  assert.equal(activeToolLabel([a,b,done],1),"统计缓存");
+  assert.equal(activeToolLabel([a,done],1),"");
+  assert.equal(activeToolLabel([{...b,run_epoch:1},{kind:"thinking_delta",label:"private"}],2),"");
 });
 
 const wait = () => new Promise(resolve => setTimeout(resolve,65));

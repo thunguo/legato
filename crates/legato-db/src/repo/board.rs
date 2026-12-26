@@ -35,15 +35,35 @@ impl Store {
     }
 
     pub fn save_board(&self, run: &str, b: &BoardRecord) -> DbResult<()> {
+        self.save_board_snapshot(run, b, None)
+    }
+
+    /// A stale drawing reply must not replace the current scene, even if the run
+    /// was cancelled or retried while the scene was being validated.
+    pub fn save_board_snapshot(
+        &self,
+        run: &str,
+        b: &BoardRecord,
+        writer: Option<(&str, i64, bool)>,
+    ) -> DbResult<()> {
         self.with_write(|c| {
             let written = c.execute(
                 "INSERT INTO run_boards(run_id,revision,last_event_seq,snapshot_json,updated_at)
-                 SELECT ?1,?2,?3,?4,?5 WHERE EXISTS (SELECT 1 FROM runs WHERE id=?1)
+                 SELECT ?1,?2,?3,?4,?5 FROM runs r WHERE r.id=?1
+                 AND (?6 IS NULL OR (r.shape='single' AND r.primary_agent_id='codex'
+                   AND EXISTS(SELECT 1 FROM run_boards b WHERE b.run_id=r.id AND b.revision=?2-1
+                     AND json_extract(b.snapshot_json,'$.board_enabled')=1
+                     AND json_extract(b.snapshot_json,'$.drawing_state')=iif(?8,'finalizing','active'))
+                   AND EXISTS(SELECT 1 FROM run_nodes n WHERE n.id=?6 AND n.run_id=r.id
+                     AND n.kind='agent' AND n.agent_id='codex' AND n.node_key='answer'
+                     AND n.attempt_epoch=?7 AND (
+                       (?8 AND r.status IN ('succeeded','failed') AND n.status!='cancelled')
+                       OR (NOT ?8 AND r.status='running' AND n.status='running')))))
                  ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,
                  last_event_seq=excluded.last_event_seq,snapshot_json=excluded.snapshot_json,
                  updated_at=excluded.updated_at
                  WHERE excluded.revision>=revision AND excluded.last_event_seq>=last_event_seq",
-                params![run, b.revision, b.last_event_seq, b.snapshot_json, now_ms()],
+                params![run, b.revision, b.last_event_seq, b.snapshot_json, now_ms(), writer.map(|w| w.0), writer.map(|w| w.1),writer.map(|w|w.2)],
             )?;
             if written == 0
                 && !c.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)", [run], |r| {
@@ -51,6 +71,9 @@ impl Store {
                 })?
             {
                 return Err(crate::DbError::NotFound(run.into()));
+            }
+            if written == 0 && writer.is_some() {
+                return Err(crate::DbError::Conflict("stale board writer".into()));
             }
             Ok(())
         })
@@ -61,9 +84,25 @@ impl Store {
             let mut s = c.prepare(
                 "SELECT b.run_id FROM run_boards b JOIN runs r ON b.run_id=r.id
                 WHERE r.status NOT IN ('failed','succeeded','cancelled')
-                OR json_extract(b.snapshot_json,'$.status') IS NOT r.status",
+                OR json_extract(b.snapshot_json,'$.status') IS NOT r.status
+                OR json_extract(b.snapshot_json,'$.drawing_state')='finalizing'",
             )?;
             Ok(s.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn previous_board_answer(&self, run: &str) -> DbResult<Option<String>> {
+        self.with_read(|c| {
+            Ok(c.query_row(
+                "SELECT substr(m.content_md,1,2400) FROM messages m
+             JOIN runs r ON r.id=m.run_id JOIN runs current ON current.id=?1
+             WHERE m.thread_id=current.thread_id AND m.role='assistant' AND m.tag IS NULL
+               AND r.rowid<current.rowid
+             ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1",
+                [run],
+                |r| r.get(0),
+            )
+            .optional()?)
         })
     }
 

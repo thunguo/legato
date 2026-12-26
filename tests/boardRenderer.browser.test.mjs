@@ -7,7 +7,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { rendererLabPage } from "../ui/boardRenderer/page.ts";
+import { runInNewContext } from "node:vm";
+import { liveBoardPage, rendererLabPage } from "../ui/boardRenderer/page.ts";
+import { protocolScript } from "../ui/boardRenderer/protocol.ts";
+import { examples } from "../ui/boardRenderer/examples.ts";
 
 function verifyRenderer() {
   const $ = id => document.getElementById(id);
@@ -60,14 +63,12 @@ function verifyRenderer() {
   }
 }
 
-test("WebView page renders the examples, edits a live scene and rejects active content", {
-  skip: !process.env.LEGATO_CHROME && "set LEGATO_CHROME to run the browser smoke test",
-}, async t => {
+async function verifyPage(t, page, verify) {
   const dir = await mkdtemp(join(tmpdir(), "legato-board-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "board.html");
-  const run = "\n(" + verifyRenderer.toString().replaceAll("</script>", "<\\/script>") + ")();\n";
-  await writeFile(file, rendererLabPage().replace("</body>", '<script nonce="legatoLocalBoard">' + run + '</script></body>'));
+  const run = "\n(" + verify.toString().replaceAll("</script>", "<\\/script>") + ")();\n";
+  await writeFile(file, page.replace("</body>", '<script nonce="legatoLocalBoard">' + run + '</script></body>'));
   for (const width of [420, 1100]) {
     const { stdout } = await promisify(execFile)(process.env.LEGATO_CHROME, [
       "--headless", "--disable-background-networking", "--disable-sync", "--no-first-run",
@@ -77,4 +78,66 @@ test("WebView page renders the examples, edits a live scene and rejects active c
     ], { timeout: 30000 });
     assert.equal(stdout.match(/<body>([^<]*)<\/body>/)?.[1]?.trim(), "RENDERER_OK");
   }
+}
+
+const browser = {skip: !process.env.LEGATO_CHROME && "set LEGATO_CHROME to run the browser smoke test"};
+
+test("WebView page renders the examples, edits a live scene and rejects active content", browser,
+  t => verifyPage(t, rendererLabPage(), verifyRenderer));
+
+function verifyLive() {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const post = (revision, scene, dark = false) =>
+    window.dispatchEvent(new MessageEvent("message", {data:JSON.stringify({revision, scene, dark})}));
+  try {
+    const messages = window.received;
+    check(messages[0]?.kind === "ready", "page did not signal readiness");
+    const frames = JSON.parse(document.getElementById("frames").textContent);
+    let revision = 0;
+    const art = {type:"html",data:{body:'<svg onload="bad()"></svg>',alt:'<b>示意图</b>'}};
+    post(++revision, {layout:"art",components:{art}});
+    check(document.querySelector(".piece-html").textContent === art.data.alt && !document.querySelector("main b"),
+      "first-frame fallback was not plain text");
+    for (const scene of frames) {
+      post(++revision, scene);
+      check(messages.at(-1)?.kind === "painted", "failed frame " + revision);
+      check(document.querySelector("main").children.length === 1, "appended instead of reusing scene");
+      for (const el of document.querySelectorAll(".piece")) check(el.clientHeight > 0, el.dataset.component);
+    }
+    const prompt = "只填入输入框 <script>bad()</script>";
+    const scene = {layout:{column:["info","ask"]},components:{
+      info:{type:"text",data:{title:"new"}},
+      ask:{type:"suggestions",data:{items:[{title:"下一步",prompt}]}},
+    }};
+    post(++revision, scene);
+    const action = document.querySelector(".suggestion");
+    check(action, "missing suggestion");
+    scene.components.info.data.title = "changed";
+    post(++revision, scene, true);
+    post(revision - 1, frames[0]);
+    check(document.querySelector("main").textContent.includes("changed"), "stale snapshot overwrote new scene");
+    check(document.documentElement.dataset.theme === "dark", "dark theme");
+    check(document.querySelector(".suggestion") === action, "unchanged DOM replaced");
+    action.click();
+    check(messages.at(-1)?.kind === "suggest" && messages.at(-1).revision === revision &&
+      messages.at(-1).prompt === prompt, "unexpected action");
+    post(++revision, {layout:"art",components:{art}});
+    check(messages.at(-1)?.kind === "invalid" && action.isConnected, "unsafe update replaced drawing");
+    const recovered = {...frames[0], components:{...frames[0].components,art}};
+    post(++revision, recovered);
+    check(messages.at(-1)?.kind === "painted" && !action.isConnected, "inactive artwork blocked recovery");
+    post(++revision, {...recovered,layout:"art"});
+    check(messages.at(-1)?.kind === "invalid" && !document.querySelector(".piece-html"), "unsafe artwork revived");
+    document.body.textContent = "RENDERER_OK";
+  } catch (error) {
+    document.body.textContent = "RENDERER_FAILED " + error.message;
+  }
+}
+
+test("live WebView receives full snapshots, rejects stale scenes and only suggests drafts", browser, t => {
+  const snapshotAt = runInNewContext(protocolScript + "\nsnapshotAt");
+  const frames = examples.flatMap(x => x.steps.map((_, i) => snapshotAt(x, i)));
+  const mock = '<script nonce="legatoLocalBoard">window.received=[];window.nsh={postMessage:s=>received.push(JSON.parse(s))};</script>';
+  const data = '<script id="frames" type="application/json">' + JSON.stringify(frames).replaceAll("<", "\\u003c") + '</script>';
+  return verifyPage(t, liveBoardPage.replace("<body>", "<body>" + mock + data), verifyLive);
 });

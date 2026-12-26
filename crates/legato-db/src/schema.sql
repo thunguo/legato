@@ -622,6 +622,8 @@ CREATE INDEX IF NOT EXISTS idx_node_artifacts_run ON node_artifacts(run_id, crea
 
 -- 25. Thread Message Queue (Enter silent queue while Single is running, D7)
 CREATE TABLE IF NOT EXISTS thread_message_queue (
+    board_enabled INTEGER NOT NULL DEFAULT 0,
+    drawing_options_json TEXT,
     user_input TEXT,
     id              TEXT PRIMARY KEY NOT NULL,
     thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

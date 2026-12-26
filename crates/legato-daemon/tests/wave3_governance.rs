@@ -75,6 +75,8 @@ async fn wave3_end_to_end_delegation_budget_mcp_governance_dag_and_cli_rpcs()
         .call(
             "run.start",
             &RunStartParams {
+                board_enabled: None,
+                drawing: None,
                 thread_id: thread.id.clone(),
                 prompt: "Verify Wave 3 execution".to_owned(),
                 title_input: None,

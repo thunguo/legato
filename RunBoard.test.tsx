@@ -8,10 +8,12 @@ test("whiteboard opens on demand and preserves the draft",async()=>{
   await app.type("id:composer","保留草稿");
   await app.press("id:chat-view-1");
   await app.waitFor("id:run-board");
-  expect(app.shows("id:composer")).toBe(false);
+  expect(app.value("id:composer")).toBe("保留草稿");
+  await app.clear("id:composer");
+  await app.type("id:composer","白板里的草稿");
   await app.press("id:chat-view-0");
   await app.waitFor("id:composer");
-  expect(app.value("id:composer")).toBe("保留草稿");
+  expect(app.value("id:composer")).toBe("白板里的草稿");
 },15000);
 
 for(const width of [308,880]){

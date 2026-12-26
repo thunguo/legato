@@ -7,11 +7,13 @@ import { plotScript, plotStyles } from "./plots.ts";
 import { protocolScript } from "./protocol.ts";
 import { boardStyles } from "./styles.ts";
 
+const renderer = [protocolScript, artworkScript, componentScript, plotScript, engineScript].join("\n");
+const policy = "default-src 'none'; script-src 'nonce-legatoLocalBoard'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
 // Bundled sources only. No external assets, network requests or native callbacks.
 export function rendererLabPage(theme?: "light" | "dark"): string {
   const data = JSON.stringify(examples).replace(/</g, "\\u003c");
-  const script = [protocolScript, artworkScript, componentScript, plotScript, engineScript, labScript].join("\n");
-  const policy = "default-src 'none'; script-src 'nonce-legatoLocalBoard'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+  const script = renderer + "\n" + labScript;
   return `<!doctype html>
 <html lang="zh-CN" data-theme="${theme === "dark" ? "dark" : "light"}">
 <head>
@@ -33,3 +35,46 @@ ${script}
 </body>
 </html>`;
 }
+
+// The live page is constant. Even the first scene crosses the bridge as data.
+export const liveBoardPage = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${policy}">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>${boardStyles}${plotStyles}
+body{background:linear-gradient(145deg,var(--north),var(--back) 50%,var(--south))}
+.board{padding:16px}
+</style>
+</head>
+<body>
+<main class="board"></main>
+<script nonce="legatoLocalBoard">
+"use strict";
+(()=>{
+${renderer}
+const send = data => window.nsh.postMessage(JSON.stringify(data));
+const mount = document.querySelector('main');
+let revision = -1;
+const board = createBoard(mount, prompt => send({kind:'suggest',revision,prompt}));
+new ResizeObserver(()=>send({kind:'resize',height:mount.offsetHeight})).observe(mount);
+window.addEventListener('message',event=>{
+  try {
+    const update = JSON.parse(event.data);
+    if (!Number.isSafeInteger(update.revision) || update.revision < revision) return;
+    document.documentElement.dataset.theme = update.dark ? 'dark' : 'light';
+    if (update.revision === revision) return;
+    if (board.scene) board.seek(update.scene);
+    else board.load(update.scene);
+    revision = update.revision;
+    send({kind:'painted',revision});
+  } catch {
+    send({kind:'invalid'});
+  }
+});
+send({kind:'ready'});
+})();
+</script>
+</body>
+</html>`;

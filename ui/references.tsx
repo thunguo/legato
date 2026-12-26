@@ -1,4 +1,4 @@
-import { radii, actionLayout, codeMetrics, diffStyles } from "./design";
+import { radii, actionLayout, codeMetrics, diffStyles, markdownOptions, markdownStyles } from "./design";
 import { Button as ActionButton, Input } from "nsh-longbridge";
 import { searchText } from "./formControls";
 import {menuTrigger,NavigationMenu} from "./navigationMenu";
@@ -6,8 +6,8 @@ import {Sheet,reveal} from "./surfaces";
 import {ImageViewer, type ViewerImage} from "./imageViewer";
 import {chooseFiles} from "./attachments";
 import { Image, View, Text, Scroll, computed, signal, PanResponder, effect, untracked, linkedSignal, windowSize, type ViewRef } from "nsh";
-import { DiffView } from "nsh/base";
-import {type Citation,type Client,type Material,request} from "./client";
+import { DiffView, TextView } from "nsh/base";
+import {type Citation,type Client,type Turn,type Material,request} from "./client";
 import {inferMemoryKind} from "./memoryCapture";
 import {tr} from "./i18n/index.ts";
 import type {TriggerSigil} from "./composerInput";
@@ -390,4 +390,26 @@ export function SentImages(p:{c:Client;ids:string[]}){
    <If when={url()}><ImageViewer images={[{src:url(),name:tr("图片 ","Image ")+(p.ids.indexOf(current())+1)}]} index={0} close={close}/></If>
    <If when={error()}><Text style={muted(12)}>{error()}</Text></If>
  </View>
+}
+
+function promptBody(turn:Turn){
+  const raw=turn.options.terminal?turn.prompt.replace(/^请分析以下用户选中的终端材料。[^\n]*\n要求：/,""):(turn.options.submitted||turn.prompt);
+  return raw.split("\n\n[Legato 附件 · ")[0];
+}
+function richPrompt(value:string){
+  return /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*(?!\*)[^*\n]+\*(?!\*)/.test(value);
+}
+export function UserBody(p:{c:Client;turn:Turn}){
+  const value=promptBody(p.turn);
+  return <View style={{gap:5}}>
+    <If when={p.turn.options.images?.length}><SentImages c={p.c} ids={p.turn.options.images!}/></If>
+    <If when={!p.turn.options.terminal&&richPrompt(value)} else={
+      <Text style={{...text(14.5,420,t().ink),lineHeight:22.5}}>{value}</Text>
+    }>
+      <TextView markdown={value} selectable options={markdownOptions()} styles={markdownStyles()}/>
+    </If>
+    <Each of={p.turn.prompt.split("\n\n[Legato 附件 · ").slice(1)}>{part=>
+      <Text style={{...muted(11),marginTop:4,numberOfLines:1}}>↳ {part().split("]")[0]}</Text>
+    }</Each>
+  </View>;
 }

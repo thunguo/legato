@@ -1,15 +1,22 @@
-//! A passive observer. Only this worker changes board state; model tasks own input copies.
+//! Single writer for Codex scenes and legacy observer snapshots.
 mod board;
 mod config;
+mod drawing;
+mod drawing_agent;
 mod model;
+mod scene;
+
+use crate::infra::event_bus::BoardInput;
+use drawing::{DrawAnswer, Drawing, Source};
+pub(crate) use drawing::{Runtime, connect_inputs};
 
 use crate::infra::{EventPublisher, SmallModel};
 use board::{Board, Decision};
 use config::*;
 use legato_db::{BoardRecord, DbResult, Store};
 use legato_protocol::{
-    BoardView, ErrorCode, MessageRole, PushEvent, RoomSenderKind, RpcError, RunBoardWatchParams,
-    RunBoardWatchResult, RunStatus,
+    BoardView, DrawingOptions, DrawingState, ErrorCode, MessageRole, PushEvent, RoomSenderKind,
+    RpcError, RunBoardEnableParams, RunBoardWatchParams, RunBoardWatchResult, RunStatus,
 };
 use model::Context;
 use std::{collections::HashMap, sync::Arc};
@@ -23,6 +30,27 @@ use uuid::Uuid;
 type Tx = mpsc::UnboundedSender<BoardView>;
 pub(crate) type Sender = mpsc::UnboundedSender<Command>;
 pub(crate) enum Command {
+    Draw {
+        run: String,
+        task: tokio::task::Id,
+        patch: serde_json::Value,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    Input(
+        String,
+        BoardInput,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ),
+    Enable(
+        RunBoardEnableParams,
+        oneshot::Sender<Result<RunBoardWatchResult, RpcError>>,
+    ),
+    Detail {
+        run: String,
+        task: tokio::task::Id,
+        call: String,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
     Watch(
         Uuid,
         Tx,
@@ -31,6 +59,38 @@ pub(crate) enum Command {
     ),
     Disconnect(Uuid),
 }
+
+/// Acknowledge the durable scene without waiting for a window or animation.
+async fn submit_drawing(
+    worker: &Sender,
+    run: &str,
+    patch: serde_json::Value,
+) -> Result<(), String> {
+    let (reply, rx) = oneshot::channel();
+    worker
+        .send(Command::Draw {
+            run: run.into(),
+            task: tokio::task::id(),
+            patch,
+            reply,
+        })
+        .map_err(|_| "board_unavailable")?;
+    rx.await.map_err(|_| "board_unavailable")?.map(|_| ())
+}
+
+async fn tool_detail(worker: &Sender, run: &str, call: &str) -> Result<serde_json::Value, String> {
+    let (reply, rx) = oneshot::channel();
+    worker
+        .send(Command::Detail {
+            run: run.into(),
+            task: tokio::task::id(),
+            call: call.into(),
+            reply,
+        })
+        .map_err(|_| "board_unavailable")?;
+    rx.await.map_err(|_| "board_unavailable")?
+}
+
 pub(crate) struct Connection {
     id: Uuid,
     worker: Sender,
@@ -43,6 +103,17 @@ impl Connection {
             worker,
             updates,
         }
+    }
+    pub(crate) async fn enable(
+        &self,
+        p: RunBoardEnableParams,
+    ) -> Result<RunBoardWatchResult, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        let unavailable = || RpcError::new(ErrorCode::DaemonUnavailable, "whiteboard unavailable");
+        self.worker
+            .send(Command::Enable(p, tx))
+            .map_err(|_| unavailable())?;
+        rx.await.map_err(|_| unavailable())?
     }
     pub(crate) async fn watch(
         &self,
@@ -65,6 +136,7 @@ impl Drop for Connection {
 #[derive(Default)]
 struct Session {
     board: Board,
+    drawing: Option<Drawing>,
     ctx: Context,
     watchers: HashMap<Uuid, Tx>,
     seq: u64,
@@ -83,7 +155,9 @@ struct Answer {
 
 impl Session {
     fn visible(&self) -> bool {
-        !self.watchers.is_empty() && self.board.status == RunStatus::Running
+        !self.board.native_board
+            && !self.watchers.is_empty()
+            && self.board.status == RunStatus::Running
     }
     fn stop(&mut self) {
         if let Some(t) = self.task.take() {
@@ -157,6 +231,9 @@ impl Session {
         Ok(())
     }
     fn load(db: &Store, id: &str) -> DbResult<Self> {
+        // Read the cursor first: a concurrent status change will be in the
+        // snapshot or have a later sequence number, so it cannot be lost.
+        let through = db.max_event_seq()?;
         let run = db.get_run(id)?;
         let mut s = Self::default();
         if let Some(record) = db.load_board(id)? {
@@ -168,8 +245,18 @@ impl Session {
             s.board.run_id = id.into();
             s.board.changed = true;
         }
+        // Keep existing card snapshots readable. New Codex turns have one
+        // scene and use the native run/activity feed, even before a first draw.
+        if run.shape == legato_protocol::RunShape::Single
+            && run.primary_agent_id.as_deref() == Some("codex")
+            && s.board.cards.is_empty()
+            && let Some(options) = db.run_context(id)?
+        {
+            s.seq = through;
+            s.setup_native(db, &run, options)?;
+            return Ok(s);
+        }
         s.ctx.inputs(db.board_inputs(id)?);
-        let through = db.max_event_seq()?;
         s.replay(db, through, false)?;
         s.apply(&PushEvent::RunUpdated(run), false);
         for node in db.list_run_nodes_for_run(id)? {
@@ -197,6 +284,10 @@ impl Session {
     }
 
     async fn save(&mut self, db: &Store) -> DbResult<()> {
+        self.persist(db, None).await
+    }
+
+    async fn persist(&mut self, db: &Store, writer: Option<(String, i64, bool)>) -> DbResult<()> {
         if !self.board.changed {
             return Ok(());
         }
@@ -207,7 +298,16 @@ impl Session {
             last_event_seq: self.seq,
             snapshot_json: serde_json::to_string(&self.board)?,
         };
-        db.run_write(move |s| s.save_board(&id, &b)).await?;
+        db.run_write(move |s| {
+            s.save_board_snapshot(
+                &id,
+                &b,
+                writer
+                    .as_ref()
+                    .map(|(node, epoch, final_call)| (node.as_str(), *epoch, *final_call)),
+            )
+        })
+        .await?;
         self.revision = revision;
         if !self.watchers.is_empty() {
             let view = self.board.view(revision, false);
@@ -302,11 +402,21 @@ struct Worker {
     db: Store,
     model: Arc<SmallModel>,
     jobs: JoinSet<Answer>,
+    runtime: Runtime,
+    publisher: EventPublisher,
+    sources: HashMap<String, Source>,
+    draw_jobs: JoinSet<DrawAnswer>,
 }
 impl Worker {
     async fn load(&mut self, id: &str) -> DbResult<()> {
         let k = id.to_owned();
-        let session = self.db.run_read(move |db| Session::load(db, &k)).await?;
+        let mut session = self.db.run_read(move |db| Session::load(db, &k)).await?;
+        if session.drawing.is_some() {
+            self.publisher.mark_board(id, true);
+            if let Some(src) = self.sources.remove(id) {
+                session.source(src);
+            }
+        }
         self.sessions.insert(id.to_owned(), session);
         Ok(())
     }
@@ -321,12 +431,18 @@ impl Worker {
             tracing::warn!(%err,"board checkpoint failed");
             if matches!(err, legato_db::DbError::NotFound(_)) {
                 s.stop();
+                self.publisher.mark_board(id, false);
                 self.sessions.remove(id);
             } else {
                 s.retry = Some(Instant::now() + RETRY_WRITE);
             }
-        } else if s.watchers.is_empty() && s.board.status.is_terminal() {
-            self.sessions.remove(id);
+        } else if s.drawing.is_none() {
+            if s.board.native_board {
+                self.publisher.mark_board(id, false);
+            }
+            if s.watchers.is_empty() && (s.board.status.is_terminal() || s.board.native_board) {
+                self.sessions.remove(id);
+            }
         }
     }
 
@@ -360,8 +476,10 @@ impl Worker {
                 && s.watchers.remove(&owner).is_some()
                 && s.watchers.is_empty()
             {
-                s.stop();
-                s.ctx.discard_transient();
+                if s.drawing.is_none() {
+                    s.stop();
+                    s.ctx.discard_transient();
+                }
                 close.push(id.clone());
             }
         }
@@ -405,11 +523,24 @@ impl Worker {
             _ => return,
         }
         .clone();
+        if matches!(&e,RunUpdated(r) if r.status.is_terminal()) {
+            self.sources.remove(&run);
+        }
         // Never read the database for an unopened run. Late receipts after a
         // terminal snapshot are durable and are replayed by the next watch.
         let Some(s) = self.sessions.get_mut(&run) else {
             return;
         };
+        if s.board.native_board {
+            if !stream && (seq == 0 || seq > s.seq) {
+                s.seq = s.seq.max(seq);
+                s.native_event(&self.db, &e).await;
+                if s.board.changed {
+                    self.flush(&run).await;
+                }
+            }
+            return;
+        }
         if stream {
             if !s.visible() {
                 return;
@@ -475,6 +606,7 @@ pub(crate) async fn run(
     publisher: EventPublisher,
     model: Arc<SmallModel>,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    runtime: Runtime,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut durable = publisher.subscribe_durable();
@@ -484,6 +616,10 @@ pub(crate) async fn run(
         model,
         sessions: HashMap::new(),
         jobs: JoinSet::new(),
+        runtime,
+        publisher: publisher.clone(),
+        sources: HashMap::new(),
+        draw_jobs: JoinSet::new(),
     };
     if let Ok(ids) = w.db.run_read(|s| s.unfinished_boards()).await {
         for id in ids {
@@ -496,13 +632,33 @@ pub(crate) async fn run(
         let next = w
             .sessions
             .iter()
-            .filter_map(|(id, s)| s.deadline().map(|when| (when, id.clone())))
+            .filter_map(|(id, s)| {
+                let drawing = if w.draw_jobs.len() < DRAW_PARALLEL {
+                    s.draw_due()
+                } else {
+                    None
+                };
+                drawing
+                    .or_else(|| s.deadline())
+                    .map(|when| (when, id.clone()))
+            })
             .min();
         let ready = next.as_ref().map(|v| v.0).unwrap_or_else(Instant::now);
         let observing = w.sessions.values().any(Session::visible);
         tokio::select! {
             _ = shutdown.changed() => break,
             cmd = commands.recv() => match cmd {
+                Some(Command::Input(run,signal,_permit))=>w.input(&run,signal).await,
+                Some(Command::Enable(p,reply))=>{let _=reply.send(w.enable(p).await);}
+                Some(Command::Detail{run,task,call,reply})=>{
+                    let _=reply.send(w.detail(&run,task,&call));
+                }
+                Some(Command::Draw {run, task, patch, reply}) => {
+                    if !reply.is_closed() {
+                        let result = w.draw(&run, task, patch).await;
+                        let _ = reply.send(result);
+                    }
+                }
                 Some(Command::Watch(owner, tx, p, reply)) => {
                     let result = w.update_watch(owner, tx, p).await;
                     if !observing && w.sessions.values().any(Session::visible) {
@@ -533,9 +689,16 @@ pub(crate) async fn run(
             },
             _ = tokio::time::sleep_until(ready), if next.is_some() => {
                 if let Some((_, id)) = next && let Some(s) = w.sessions.get_mut(&id) {
-                    s.tick(&mut w.jobs, Arc::clone(&w.model), w.db.clone());
+                    if s.board.native_board {
+                        if s.draw_due().is_some_and(|t|t<=Instant::now()) {s.start_draw(&w.runtime,&mut w.draw_jobs);}
+                    } else {
+                        s.tick(&mut w.jobs, Arc::clone(&w.model), w.db.clone());
+                    }
                     w.flush(&id).await;
                 }
+            }
+            Some(result) = w.draw_jobs.join_next_with_id(), if !w.draw_jobs.is_empty() => {
+                w.finish_draw(result).await;
             }
             Some(result) = w.jobs.join_next_with_id(), if !w.jobs.is_empty() => {
                 match result {
