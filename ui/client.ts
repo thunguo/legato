@@ -28,6 +28,7 @@ import type {
   LivingPlanDraft,
 } from "./generated/protocol.ts";
 import { tr } from "./i18n/index.ts";
+import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from "./sidebarLogic";
 
 export type Harness = string;
 export type Citation={kind:"session"|"file"|"node"|"answer"|"diff"|"result";session:number;id?:number;root?:string;path?:string;node?:string;run?:number};
@@ -88,7 +89,7 @@ export type MemoryData = {
 export type Receipt = { sent: InputItem[]; compressed: boolean; resumed: boolean; turn: number; state: string; prompt: string; target: Harness; excluded: string[] };
 const blank: MemoryData = { root: "", entries: [], materials: [], native: [], flows: [], bytes: 0, compressed: false };
 export type State = "queued" | "running" | "waiting" | "done" | "cancelled" | "failed" | "unknown" | "blocked";
-export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null };
+export type Session = { hidden?:boolean; archived:number;access:Access; session: number; title: string; cwd: string | null; last_state: State | null; updated_at?: number; created_at?: number };
 export type Instance={harness:Harness;model:string;effort:string;access:Access};
 export type Member={session:number;slot:number;prefs:Instance;kind:"original"|"guest"|"review"|"fuse";state:State|"idle";turn:number;reply:string;activity:string|null;error:string|null;patches:{path:string;patch:string}[];checks:{turn?:number;check?:number;label:string;ok:number;body:string}[]};
 export type Group={flow?:number;anchor:number;session:number;title:string;cwd:string;mode:"side"|"compare"|"talk";state:"queued"|"running"|"choice"|"done"|"paused"|"dismissed"|"failed";problem?:string;picked?:number;prompt:string;meta:{flow?:number;mix?:string[];strict?:boolean;team:Instance[];limit:number;steps:number;immediate:boolean};members:Member[];lines:{slot:number;body:string;turn:number;harness?:Harness}[]};
@@ -219,6 +220,20 @@ export function client() {
   function manage(tab="项目",seq=0,id=0){deskTab.set(tab);cut.set(seq);point.set(id);go("desk");}
   const page = signal<Page>(landing), sid = signal(0), project = signal<string|null>(null);
   const side = signal(true);
+  const sidebarWidthKey = "legato:sidebar-width";
+  const sidebarWidth = signal(SIDEBAR_DEFAULT_WIDTH);
+  void Storage.getItem(sidebarWidthKey).catch(() => null).then((raw) => {
+    if (stopped || !raw) return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) sidebarWidth.set(clampSidebarWidth(parsed));
+  });
+  function setSidebarWidth(width: number, persist = false) {
+    const next = clampSidebarWidth(width);
+    sidebarWidth.set(next);
+    if (persist) {
+      void Storage.setItem(sidebarWidthKey, String(next)).catch((e) => console.warn("无法保存侧栏宽度", e));
+    }
+  }
   const choice = signal<Choice>({harness:"codex", plan:false});
   const teams=signal<Record<number,Instance[]>>({}),mode=signal<"compare"|"talk">("compare"),index=signal(0);
   const team=computed(()=>teams()[sid()]??[]),multi=computed(()=>team().length>1);
@@ -450,7 +465,7 @@ export function client() {
     dockLeft.set(next?.left||false);panelWidth.set(next?.width||0);dockHeight.set(next?.height||248);
     tab.set(next?.tab||"files");repoPage.set(next?.repo||"变更");commitJump.set("");
   }
-  const availableWidth=()=>windowSize().width-(visibleSide()?244:0);
+  const availableWidth=()=>windowSize().width-(visibleSide()?sidebarWidth():0);
   // Keep a readable conversation. The work pane shrinks first. Only an explicit maximize covers the chat.
   const splitRoom=()=>{
     const room=availableWidth();
@@ -1644,7 +1659,7 @@ export function client() {
   }
   return {policyConflict,suggestFlow,explicit,missionOpen,policy,clearPolicy,mission,attention,coordination,goalTitle,goalId,activeGoal,owner,changeGoal,selection,matchChoices,issuePick,clearMatch,chooseIssue,capacity,openJob,resultPulse,resultPlace,rememberResult,openResult,organizer,staging,flushDraft,discardImport,editing,budgetError,budgetTargets,estimates,toggleKeep,location,jumpTurn,steerable,steer,importIssues,importScope,importing,addFiles,imageWarning,images,editorPositions,openInbox,nodePatch,openPatch,nodeChange,humanDrafts,inboxKey,inboxResult,inDiscussion,chooseSpeaker,speaker,nextSpeaker,selectAnswer,ruleEditing,keepAutomation,trail,showModel,modelOpen,openModels,catalogErrors,configureAt,allEfforts,applyRecipients,recipients,newRecipient,chatWidth,visiblePanel,compactPanel,maximized,forceSide,paneSize,splitRoom,returnTool,closePanel,togglePanel,
     pages,activity,back,projectTabs,reviewsDraft,answers,scrollOffsets,expanded,selectedAnswers,hasRequests,asking,terminalWindow,dockLeft,dockHeight,commitJump,repoPage,consoleOpen,launcher,panelWidth,reuse,pin,into,composerBox,drop,decisions,jump,locate,editKey,lineDraft,askLine,restoreLine,desk,deskTab,here,elsewhere,cut,point,manage,deskAction,switchSpace,choicesForProject,skills,mentions,called,tuneSeat,grants,previewRoute,classify,classifying,route,agents,choices,autoBypass,autoSeed,autoIntent,propose,proposalSeed,createRule,library,readLibrary,memory,projectRoot,openProject,inspect,inspectVisible,inspector,excluded,exclude,receipt,inspectTurn,wf,flowVisible,workflow,planWith,planning,openFlow,toggleFlow,addMaterial,runningCount,team,multi,mode,index,editInstance,host,decide,compareFiles,compareGroup,compareMember,compareId,badge,latest,focusEvent,willCompact,editors,cwd,chooseProject,compose,archives,config,configure,catalog,loading,loadModels,overrides,access,permission,remember,
-    materials,attach,events,feedback,changes,panel,floating,visibleSide,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
+    materials,attach,events,feedback,changes,panel,floating,visibleSide,sidebarWidth,setSidebarWidth,tab,show,data,ready,error,pending,page,sid,project,side,choice,draft,queue,intentChoice,
     current,jobs,selected,busy,target,tools,missing,transfer,sessions,projects,stream,unavailable,
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
     attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,

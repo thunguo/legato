@@ -381,14 +381,14 @@ v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排�
 
 ## [ui/navigation.tsx](../../ui/navigation.tsx)
 
-空间切换、项目、折叠、会话拖拽、右键、活动入口
+空气分块左侧导航栏（无底部固定栏）、右缘拖拽调宽与吸附收起、顶部工具簇、单行会话列表（右侧时间/临时状态单槽）、共享单层 Overlay 摘要浮卡、三点与已归档 Studio 工具浮窗、归档撤销暗墨 Toast、单侧栏设置模式与主顶栏
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [Sidebar](../../ui/navigation.tsx#L57) | Button | IconButton、Icon、NavigationMenu、NavItem、History | 路径、主界面 |
-| [Sidebar.NavItem](../../ui/navigation.tsx#L68) | Button、Kbd、Badge | Icon | 路径、主界面 |
-| [Sidebar.History](../../ui/navigation.tsx#L83) | ContextMenu、DropdownMenuItem | Icon | 路径、主界面 |
-| [Header](../../ui/navigation.tsx#L189) | Button、Input | IconButton、Segments、Icon、NavigationMenu、Outline | 路径、主界面 |
+| [Sidebar](../../ui/navigation.tsx#L161) | Button、Input | IconButton、Icon、Hint、NavigationMenu、SheetShield、StudioToast、AgentMark、NavItem、History | 路径、主界面 · 空气分块项目树、拖拽调宽、原生锚定共享 Overlay 浮卡、三点与已归档工具浮窗 |
+| [Sidebar.NavItem](../../ui/navigation.tsx#L549) | Button | Icon | 路径、主界面 · 顶层入口、圆形数字徽标与紧贴右侧的紧凑快捷键 |
+| [Sidebar.History](../../ui/navigation.tsx#L580) | Button、ContextMenu、DropdownMenuItem、DropdownMenuSeparator、Input | Icon、Hint、MiniLevels | 路径、主界面 · 单行会话、Codex 软灰选中/悬停态与右侧单槽 |
+| [Header](../../ui/navigation.tsx#L1144) | Button、Input | IconButton、Segments、Icon、NavigationMenu、Outline、ParallelHeaderTrigger | 路径、主界面 |
 
 ## [ui/navigationMenu.tsx](../../ui/navigationMenu.tsx)
 

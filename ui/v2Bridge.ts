@@ -1901,8 +1901,8 @@ async function buildSnapshot(args: Record<string, unknown>) {
       if (Array.isArray(snap.messages) && snap.messages.length > 0) {
         const lastReply = [...snap.messages]
           .reverse()
-          .find((m) => m.role === "assistant" && m.content?.trim());
-        if (lastReply?.content) lastExcerptByThread.set(threadUuid, lastReply.content);
+          .find((m) => m.role === "assistant" && m.content_md?.trim());
+        if (lastReply?.content_md) lastExcerptByThread.set(threadUuid, lastReply.content_md);
       }
       if (Array.isArray(snap.discussions)) {
         discussionsByThread.set(threadUuid, snap.discussions);
