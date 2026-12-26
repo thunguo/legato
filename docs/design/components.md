@@ -136,9 +136,15 @@
 | [CodexTime](../../ui/chat.tsx#L442) | — | 主题排版与布局 | 独立 · 长任务耗时文本与对齐 |
 | [InProgress](../../ui/chat.tsx#L599) | — | Recovery、StateLine、FailureDetail、Button | 会话内任务状态 · 并发排位与上限、槽位冷却与自动重试时间、取消排队 |
 | [Conversation](../../ui/chat.tsx#L545) | Badge、Button | Icon、IconButton、FlowCards、InlineAttentionCard、Request、Button、SentImages、Versions、RoundView、ResultSummary、Body、UserBody、ReplyStream、TerminalMessage、TurnActions、Copy、Pin、Source、ExecutionToggle、CodexTime、ActivityTrail、InProgress、ReviewCard、List | 路径 |
-| [Chat](../../ui/chat.tsx#L1179) | — | Segments、ChatConversation、RunBoard | 切换对话和实时执行白板 |
-| [ChatConversation](../../ui/chat.tsx#L1198) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
+| [Chat](../../ui/chat.tsx#L1180) | — | Segments、ChatConversation、RunBoard、RenderLab | 切换对话、实时执行白板和独立渲染测试 |
+| [ChatConversation](../../ui/chat.tsx#L1200) | — | Conversation、Composer、HarnessCallout、Image | 路径、主界面 |
 | [ActivityTrail](../../ui/chat.tsx#L849) | Button | Segments、Icon、StatusIcon、Pin、Source | 路径 |
+
+### [ui/boardRenderer/Host.tsx](../../ui/boardRenderer/Host.tsx)
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [RenderLab](../../ui/boardRenderer/Host.tsx#L8) | — | WebView、Button | 仅加载本地渲染示例，切走即卸载 |
 
 ## [ui/composerInput.tsx](../../ui/composerInput.tsx)
 
