@@ -156,15 +156,15 @@ export function Sidebar(p:Props) {
     if (total > 0) return tr(`${ready}/${total} 就绪`, `${ready}/${total} ready`);
     return c.data().worker ? tr("运行中", "Running") : tr("待机", "Idle");
   };
-  const group={...row,height:30,marginTop:22,paddingLeft:12,paddingRight:4,justifyContent:"space-between"} as const;
+  const group={...row,height:25,marginTop:16,paddingLeft:10,paddingRight:4,justifyContent:"space-between"} as const;
   const selected=(active:boolean)=>({
     backgroundColor:active?t().selected:undefined,
   });
   function NavItem(q:{id?:string;label:string;icon:IconName;action:()=>void;active:boolean;count?:number;dot?:boolean;keyHint?:string}) {
     return <ActionButton variant="ghost" size="sm" testID={q.id} onPress={()=>q.action()} accessibilityLabel={q.label} selected={q.active}
-      style={[actionLayout.row, {...row,...selected(q.active),height:37,paddingHorizontal:11,gap:11}]}>
-      <Icon name={q.icon} size={17} color={q.active?t().primary:t().copy}/>
-      <Text style={{...text(14,q.active?600:500),flex:1}}>{q.label}</Text>
+      style={[actionLayout.row, {...row,...selected(q.active),height:31,paddingHorizontal:10,gap:9}]}>
+      <Icon name={q.icon} size={15} color={q.active?t().primary:t().copy}/>
+      <Text style={{...text(13,q.active?600:500),flex:1}}>{q.label}</Text>
       <If when={q.dot}><View accessibilityLabel={tr("有未读动态","Unread activity")} style={{width:6,height:6,borderRadius:radii.round,backgroundColor:t().primary}}/></If>
       <If when={q.keyHint}><Kbd>{q.keyHint!}</Kbd></If>
       <If when={q.count}><Badge variant={q.icon==="inbox"?"default":"secondary"}>{String(q.count)}</Badge></If>
@@ -321,7 +321,7 @@ export function Sidebar(p:Props) {
     }}</Each>;
   }
   return <View macos={{backdrop:{material:"sidebar",blending:"behindWindow"}}}
-    style={{width:244,backgroundColor:t().side,borderRightWidth:1,borderColor:t().line,paddingHorizontal:11}}>
+    style={{width:228,backgroundColor:t().side,borderRightWidth:1,borderColor:t().line,paddingHorizontal:10}}>
     <View desktop={{windowDrag:true}} style={{...row,height:barHeight,justifyContent:"flex-end",gap:5,paddingRight:2}}>
       <IconButton id="hide-sidebar" icon="panel_left" label={tr("收起侧栏","Hide Sidebar")+shortcutTipSuffix("sidebar")} action={nav.toggle}/>
     </View>
@@ -340,11 +340,11 @@ export function Sidebar(p:Props) {
       <Each of={c.projects()}>{folder=>{
         const toggleFolder=()=>closed.update(a=>a.includes(folder())?a.filter(v=>v!==folder()):[...a,folder()]);
         return <View>
-          <View style={{...row,height:32,paddingLeft:10,paddingRight:4,gap:4,borderRadius:radii.field}} hoverStyle={{backgroundColor:t().hover}}>
+          <View style={{...row,height:28,paddingLeft:10,paddingRight:4,gap:4,borderRadius:radii.field}} hoverStyle={{backgroundColor:t().hover}}>
             <ActionButton variant="ghost" size="sm" testID={"home-"+folderName(folder())} tooltip={folder()} onPress={toggleFolder}
-      style={[actionLayout.row, {...row,gap:8,flex:1,height:32}]}>
-              <Icon name={collapsed(folder())?"folder":"folder_open"} size={14}/>
-              <Text style={{...text(13,500),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
+      style={[actionLayout.row, {...row,gap:7,flex:1,height:28}]}>
+              <Icon name={collapsed(folder())?"folder":"folder_open"} size={13.5}/>
+              <Text style={{...text(12.5,500),numberOfLines:1,flex:1}}>{projectLabel(folder())}</Text>
             </ActionButton>
             <IconButton icon="plus" size={12} label={tr("在此项目新建会话","New Chat in Project")} action={()=>nav.newChat(folder())}/>
             <IconButton icon={collapsed(folder())?"chevron_right":"chevron_down"} size={12} label={tr("展开或折叠项目","Toggle Project")} action={toggleFolder}/>
@@ -356,8 +356,8 @@ export function Sidebar(p:Props) {
       }}</Each>
       <If when={!c.projects().length}>
         <ActionButton variant="ghost" size="sm" onPress={nav.project}
-      style={[actionLayout.row, {...row,gap:8,paddingLeft:10,height:32}]}>
-          <Icon name="folder" size={14}/><Text style={muted(13)}>{tr("打开文件夹","Open Folder")}</Text>
+      style={[actionLayout.row, {...row,gap:8,paddingLeft:10,height:28}]}>
+          <Icon name="folder" size={13.5}/><Text style={muted(12.5)}>{tr("打开文件夹","Open Folder")}</Text>
         </ActionButton>
       </If>
       <If when={recent().length>0||c.archives()}>
@@ -464,7 +464,7 @@ export function Header(p:Props) {
       <If when={c.page()!=="personal"||!c.visibleSide()}>
         <IconButton icon="chevron_left" id="back" label={c.pages().at(-1)&&c.pages().at(-1)!=="chat"?tr("返回上一页","Back"):tr("返回会话","Back to Chat")} action={c.back}/>
       </If>
-      <Text style={text(14,600)}>{c.page()==="memory"?tr("规则与记忆","Rules & Memory"):c.page()==="personal"?tr("设置","Settings"):c.page()==="inbox"?tr("收件箱","Inbox"):c.page()==="desk"?tr("工作空间","Workspaces"):tr("会话","Chat")}</Text>
+      <Text style={text(13.5,600)}>{c.page()==="memory"?tr("规则与记忆","Rules & Memory"):c.page()==="personal"?tr("设置","Settings"):c.page()==="inbox"?tr("收件箱","Inbox"):c.page()==="desk"?tr("工作空间","Workspaces"):tr("会话","Chat")}</Text>
       <If when={c.page()==="running"||c.page()==="notifications"}>
         <View style={{width:196,flexShrink:1}}>
           <Segments id="activity-type" label="活动分类" tabs compact selected={c.page()==="running"?0:1}
@@ -481,8 +481,8 @@ export function Header(p:Props) {
           <Icon name="chevron_right" size={12}/></ActionButton>}</If>
         <If when={c.desk().projects.length>1}><ActionButton variant="ghost" size="sm" onPress={()=>c.manage()}
       style={actionLayout.stack}><Text style={text(12,550,t().primary)}>+{c.desk().projects.length-1}</Text></ActionButton></If>
-        <If when={naming()} else={<Text style={{...text(14,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
-          <Input accessibilityLabel="会话名称" cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
+        <If when={naming()} else={<Text style={{...text(13.5,550),numberOfLines:1,flexShrink:1}}>{c.selected()?.title||"会话"}</Text>}>
+          <Input accessibilityLabel="会话名称" cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(13.5),width:150,height:28,backgroundColor:t().fill}}/>
           <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
         </If>
         <If when={!naming()}><ParallelHeaderTrigger c={c}/></If>

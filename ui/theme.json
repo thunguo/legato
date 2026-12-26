@@ -2,10 +2,10 @@
   "name": "Legato Studio",
   "cssVars": {
     "theme": {
-      "radius": "10px",
-      "control-height": "30px",
+      "radius": "9px",
+      "control-height": "28px",
       "text-control": "13px",
-      "button-radius": "9px",
+      "button-radius": "8px",
       "duration": "120"
     },
     "light": {

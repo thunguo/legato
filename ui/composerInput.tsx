@@ -333,7 +333,7 @@ export function ComposerField(p:{
     const article=markdownStyles();
     const quote={borderLeftWidth:2,borderColor:palette.border,paddingLeft:10,color:palette.muted};
     return {
-      content:{paddingLeft:16,paddingRight:16,paddingTop:13,paddingBottom:6},
+      content:{paddingLeft:14,paddingRight:14,paddingTop:10,paddingBottom:4},
       nodes:{
         paragraph:article.paragraph,
         heading:article.heading,
@@ -350,7 +350,7 @@ export function ComposerField(p:{
   };
   return <RichEditor editor={editor} testID="composer" accessibilityLabel="消息" autoFocus autoCorrect={false}
     placeholder={placeholder()} editable={!c.pending()} pasteMaxSize={4194304}
-    styles={look()} class="text-base" style={{minHeight:50,maxHeight:168}}
+    styles={look()} style={{minHeight:42,maxHeight:160}}
     onChange={pull} onSelectionChange={publish}
     onFocus={p.onFocus} onBlur={p.onBlur}
     onCompositionChange={e=>p.onComposition(e.composing)}

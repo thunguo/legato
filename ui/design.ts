@@ -3,10 +3,10 @@ import {colorScheme, computed, token, type Tokens} from "nsh";
 // Legato Studio defaults over nsh-longbridge tokens. Keep opaque swatches
 // in sRGB so Canvas and alpha-suffixed strokes use the same colors as controls.
 export const design={
-  reading:760, control:30,
-  space:{inline:4,tight:6,row:8,block:12,panel:16,section:24},
-  radius:{mark:2,small:4,round:999,button:9,field:8,inner:6,sheet:10,composer:18,tag:6},
-  type:{micro:11,caption:11,meta:12,detail:12,ui:13,body:13,article:14.5,message:14.5,title:16,input:15,display:22,heading:22},
+  reading:740, control:28,
+  space:{inline:4,tight:6,row:8,block:12,panel:16,section:22},
+  radius:{mark:2,small:4,round:999,button:8,field:7,inner:6,sheet:9,composer:16,tag:6},
+  type:{micro:10.5,caption:11,meta:11.5,detail:11.5,ui:12.5,body:12.5,article:13.5,message:13.5,title:15,input:13.5,display:20,heading:20},
   motion:{micro:90,press:75,hover:90,surface:150,reveal:150,sheet:150,spatial:220,ease:"cubic-bezier(0.16,1,0.3,1)"}
 } as const;
 export const radii=design.radius;
@@ -78,7 +78,7 @@ export const panelStyle=()=>({
 export const menuRow={height:design.control,paddingHorizontal:8,borderRadius:design.radius.tag,gap:7};
 
 
-export const codeMetrics={fontFamily:"Menlo",fontSize:12,lineHeight:21} as const;
+export const codeMetrics={fontFamily:"Menlo",fontSize:11.5,lineHeight:19} as const;
 
 // Content-sized ghost buttons in lists and toolbars. Longbridge owns
 // focus, keyboard activation, pointer feedback and disabled appearance.
@@ -96,7 +96,7 @@ export function markdownOptions(streaming=false){
 }
 export function markdownStyles(dense=false){
   const palette=theme();
-  const body={fontSize:dense?design.type.body:design.type.message,lineHeight:dense?22:26,color:palette.copy};
+  const body={fontSize:dense?design.type.body:design.type.message,lineHeight:dense?19.5:22.5,color:palette.copy};
   return {
     root:body,paragraph:body,
     heading:{fontSize:body.fontSize+2,fontWeight:600,lineHeight:body.lineHeight+2,color:palette.ink},

@@ -468,7 +468,7 @@ function Composer(p:Props) {
         <ComposerField c={c} token={token} keys={keys} onReady={v=>{input=v}}
           onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
           onComposition={v=>suggest.composing.set(v)}/>
-        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:42,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:4,paddingBottom:8,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
+        <InputGroupAddon align="blockEnd" style={{height:"auto",minHeight:36,alignItems:"center",paddingStart:10,paddingEnd:10,paddingLeft:10,paddingRight:10,paddingTop:3,paddingBottom:6,gap:c.chatWidth()<510?2:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
           <References c={c} focus={focus} anchorRef={()=>boxRef} sheetWidth={()=>boxWidth()} onTrigger={sigil=>input?.insertTrigger(sigil)} strategies={!stopping()&&!c.lineDraft()&&!c.inDiscussion()}/>
           <Picker/>
           <View style={{flex:1}}/>
@@ -477,8 +477,8 @@ function Composer(p:Props) {
             testID={stopping()?"stop":"send"} accessibilityLabel={stopping()?tr("停止任务","Stop Run"):c.staging()?tr("加入队列","Queue Message"):tr("发送","Send")}
             tooltip={c.importIssues().length&&!stopping()?tr("请重试或移除未导入的附件","Retry or remove failed attachments"):stopping()?tr("停止任务","Stop Run"):c.staging()?tr("加入队列，确认后执行","Queue until confirmed"):tr("回车发送，Shift + 回车换行","Enter to send, Shift + Enter for newline")}
             disabled={stopping()?c.pending():!canSend()} onPress={submit.onPress}
-            style={{width:29,height:29,borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:3}}>
-            <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={16} color={canSend()?t().contrast:t().muted}/>}>
+            style={{width:27,height:27,borderRadius:radii.round,marginLeft:c.chatWidth()<520?1:3}}>
+            <If when={stopping()} else={<Icon name={c.staging()?"plus":"arrow_up"} size={15} color={canSend()?t().contrast:t().muted}/>}>
               <View style={{width:10,height:10,backgroundColor:t().contrast,borderRadius:radii.mark}}/>
             </If>
           </ActionButton>
@@ -498,7 +498,7 @@ function richPrompt(value:string){
 }
 function UserBody(p:{turn:Turn}){
   const value=promptBody(p.turn);
-  if(p.turn.options.terminal||!richPrompt(value))return <Text style={{...text(14.5,420,t().ink),lineHeight:22.5}}>{value}</Text>;
+  if(p.turn.options.terminal||!richPrompt(value))return <Text style={{...text(13.5,420,t().ink),lineHeight:21}}>{value}</Text>;
   return <TextView markdown={value} selectable options={markdownOptions()} styles={markdownStyles()}/>;
 }
 
@@ -519,7 +519,7 @@ function TerminalMessage(p:{value:string}){
   const item=computed(()=>terminalReply(p.value));
   return <If when={item()} else={<Body value={p.value}/>}>{v=>
     <View selectable style={{gap:8}}>
-      <Text style={{...text(15,400,t().copy),lineHeight:23}}>{v().reason||(v().command?"建议在终端运行以下命令":"没有建议执行的命令")}</Text>
+      <Text style={{...text(13.5,400,t().copy),lineHeight:21}}>{v().reason||(v().command?"建议在终端运行以下命令":"没有建议执行的命令")}</Text>
       <If when={v().command}>
         <View style={{backgroundColor:t().fill,borderRadius:radii.sheet,padding:12}}>
           <Text style={{...text(13,450),fontFamily:"Menlo",lineHeight:20}}>{v().command}</Text>
