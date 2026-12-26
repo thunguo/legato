@@ -74,7 +74,7 @@ pub async fn run(
             ]);
         }
         PermissionMode::ReadOnly => {
-            cmd.args(["--permission-mode", "plan", "--permission-prompts", "none"]);
+            cmd.args(["--permission-mode", "plan"]);
         }
     }
 

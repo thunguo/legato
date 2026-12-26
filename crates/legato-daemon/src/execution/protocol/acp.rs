@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -147,6 +148,7 @@ pub async fn run(
     let mut tokens_in: u64 = 0;
     let mut tokens_out: u64 = 0;
     let mut prompt_error: Option<String> = None;
+    let mut tool_calls: HashMap<String, AcpToolState> = HashMap::new();
 
     loop {
         let next_line = tokio::select! {
@@ -381,49 +383,54 @@ pub async fn run(
                     }
                 }
                 "tool_call" => {
-                    let title = update
-                        .get("title")
-                        .or_else(|| update.get("kind"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool");
-                    let path = update
-                        .pointer("/locations/0/path")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    let call_id = acp_tool_call_id(update);
+                    let prev = call_id.as_deref().and_then(|id| tool_calls.get(id));
+                    let state = extract_acp_tool_fields(update, prev);
+                    if let Some(id) = call_id {
+                        tool_calls.insert(id, state.clone());
+                    }
                     emit_activity(
                         ctx,
                         RunActivityKind::ToolStarted,
-                        title,
-                        None,
-                        path,
-                        None,
+                        state.display_label(),
+                        state.detail.clone(),
+                        state.path.clone(),
+                        state.command.clone(),
                         Some("running".to_owned()),
                         None,
-                        None,
-                        None,
+                        state.additions,
+                        state.deletions,
                     );
                 }
                 "tool_call_update" => {
+                    // Merge intermediate `in_progress` updates too: OpenCode often populates
+                    // `rawInput`, `locations`, and the real command/title before `completed`.
+                    let call_id = acp_tool_call_id(update);
+                    let prev = call_id.as_deref().and_then(|id| tool_calls.get(id));
+                    let state = extract_acp_tool_fields(update, prev);
                     let status = update
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    if let Some(id) = &call_id {
+                        if matches!(status, "completed" | "failed" | "cancelled") {
+                            tool_calls.remove(id);
+                        } else {
+                            tool_calls.insert(id.clone(), state.clone());
+                        }
+                    }
                     if matches!(status, "completed" | "failed" | "cancelled") {
-                        let title = update
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool");
                         emit_activity(
                             ctx,
                             RunActivityKind::ToolFinished,
-                            title,
-                            None,
-                            None,
-                            None,
+                            state.display_label(),
+                            state.detail,
+                            state.path,
+                            state.command,
                             Some(status.to_owned()),
                             None,
-                            None,
-                            None,
+                            state.additions,
+                            state.deletions,
                         );
                     }
                 }
@@ -775,4 +782,269 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[derive(Debug, Clone, Default)]
+struct AcpToolState {
+    kind: Option<String>,
+    title: Option<String>,
+    detail: Option<String>,
+    path: Option<String>,
+    command: Option<String>,
+    additions: Option<u32>,
+    deletions: Option<u32>,
+}
+
+impl AcpToolState {
+    fn display_label(&self) -> String {
+        if let Some(t) = &self.title
+            && !t.trim().is_empty()
+        {
+            return t.clone();
+        }
+        if let Some(k) = &self.kind
+            && !k.trim().is_empty()
+        {
+            return k.clone();
+        }
+        "tool".to_owned()
+    }
+}
+
+fn acp_tool_call_id(update: &Value) -> Option<String> {
+    update
+        .get("toolCallId")
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn is_generic_acp_title(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "tool"
+            | "bash"
+            | "shell"
+            | "exec"
+            | "execute"
+            | "run"
+            | "read"
+            | "write"
+            | "edit"
+            | "glob"
+            | "grep"
+            | "search"
+            | "task"
+            | "other"
+    )
+}
+
+fn clean_acp_path(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s == "." || s == "./" {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn extract_acp_diff_info(update: &Value) -> (Option<String>, Option<u32>, Option<u32>) {
+    let Some(items) = update.get("content").and_then(Value::as_array) else {
+        return (None, None, None);
+    };
+    let mut diff_path = None;
+    let mut add_total: u32 = 0;
+    let mut del_total: u32 = 0;
+    let mut saw_diff = false;
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        saw_diff = true;
+        if diff_path.is_none() {
+            diff_path = clean_acp_path(item.get("path").and_then(Value::as_str));
+        }
+        let old_lines = item
+            .get("oldText")
+            .or_else(|| item.get("old_text"))
+            .and_then(Value::as_str)
+            .map(|s| if s.is_empty() { 0 } else { s.lines().count() })
+            .unwrap_or(0);
+        let new_lines = item
+            .get("newText")
+            .or_else(|| item.get("new_text"))
+            .and_then(Value::as_str)
+            .map(|s| if s.is_empty() { 0 } else { s.lines().count() })
+            .unwrap_or(0);
+        if new_lines >= old_lines {
+            add_total = add_total.saturating_add((new_lines - old_lines) as u32);
+        } else {
+            del_total = del_total.saturating_add((old_lines - new_lines) as u32);
+        }
+    }
+    if saw_diff {
+        (diff_path, Some(add_total), Some(del_total))
+    } else {
+        (None, None, None)
+    }
+}
+
+/// Extract structured tool metadata from ACP `tool_call` / `tool_call_update` payloads.
+/// Preserves richer fields across `pending -> in_progress -> completed` updates and filters
+/// out OpenCode's placeholder `"."` cwd location so UI never renders `"已列出 ."`.
+fn extract_acp_tool_fields(update: &Value, prev: Option<&AcpToolState>) -> AcpToolState {
+    let raw_input = update
+        .get("rawInput")
+        .or_else(|| update.get("raw_input"))
+        .unwrap_or(&Value::Null);
+
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| prev.and_then(|p| p.kind.clone()));
+
+    let incoming_title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let prev_title = prev.and_then(|p| p.title.as_deref());
+    let title = match (incoming_title, prev_title) {
+        (Some(t), Some(p)) => {
+            if !is_generic_acp_title(t) || is_generic_acp_title(p) {
+                Some(t.to_owned())
+            } else {
+                Some(p.to_owned())
+            }
+        }
+        (Some(t), None) => Some(t.to_owned()),
+        (None, Some(p)) => Some(p.to_owned()),
+        (None, None) => kind.clone(),
+    };
+
+    let (diff_path, diff_add, diff_del) = extract_acp_diff_info(update);
+
+    let path = clean_acp_path(update.pointer("/locations/0/path").and_then(Value::as_str))
+        .or_else(|| {
+            clean_acp_path(
+                raw_input
+                    .get("filePath")
+                    .or_else(|| raw_input.get("file_path"))
+                    .or_else(|| raw_input.get("path"))
+                    .and_then(Value::as_str),
+            )
+        })
+        .or(diff_path)
+        .or_else(|| prev.and_then(|p| p.path.clone()));
+
+    let is_exec_tool = kind.as_deref() == Some("execute")
+        || matches!(
+            prev_title.map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("bash" | "shell" | "exec" | "execute")
+        );
+
+    let command = raw_input
+        .get("command")
+        .or_else(|| raw_input.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if is_exec_tool {
+                incoming_title
+                    .filter(|t| !is_generic_acp_title(t))
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .or_else(|| prev.and_then(|p| p.command.clone()));
+
+    let detail = raw_input
+        .get("pattern")
+        .or_else(|| raw_input.get("query"))
+        .or_else(|| raw_input.get("description"))
+        .or_else(|| raw_input.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 120))
+        .or_else(|| prev.and_then(|p| p.detail.clone()));
+
+    let additions = diff_add.or_else(|| prev.and_then(|p| p.additions));
+    let deletions = diff_del.or_else(|| prev.and_then(|p| p.deletions));
+
+    AcpToolState {
+        kind,
+        title,
+        detail,
+        path,
+        command,
+        additions,
+        deletions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_tool_extraction_preserves_opencode_bash_command_and_strips_dot_path() {
+        let started = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "title": "bash",
+            "kind": "execute",
+            "locations": [{ "path": "." }]
+        });
+        let s1 = extract_acp_tool_fields(&started, None);
+        assert_eq!(s1.path, None, "placeholder '.' location must be ignored");
+        assert_eq!(s1.command, None);
+
+        let finished = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "title": "ls && cat AGENTS.md | head -80",
+            "status": "completed"
+        });
+        let s2 = extract_acp_tool_fields(&finished, Some(&s1));
+        assert_eq!(s2.command.as_deref(), Some("ls && cat AGENTS.md | head -80"));
+        assert_eq!(s2.path, None);
+    }
+
+    #[test]
+    fn acp_tool_extraction_captures_raw_input_and_diff_across_in_progress() {
+        let started = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_2",
+            "title": "edit",
+            "kind": "edit"
+        });
+        let s1 = extract_acp_tool_fields(&started, None);
+
+        let progress = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_2",
+            "status": "in_progress",
+            "rawInput": { "filePath": "ui/chat.tsx", "description": "update layout" }
+        });
+        let s2 = extract_acp_tool_fields(&progress, Some(&s1));
+
+        let completed = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_2",
+            "status": "completed",
+            "content": [{ "type": "diff", "path": "ui/chat.tsx", "oldText": "a\nb", "newText": "a\nb\nc\nd" }]
+        });
+        let s3 = extract_acp_tool_fields(&completed, Some(&s2));
+        assert_eq!(s3.path.as_deref(), Some("ui/chat.tsx"));
+        assert_eq!(s3.detail.as_deref(), Some("update layout"));
+        assert_eq!(s3.additions, Some(2));
+        assert_eq!(s3.deletions, Some(0));
+    }
 }

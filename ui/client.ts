@@ -252,12 +252,30 @@ export function client() {
   const activeRoomId = signal<string>("");
   const activeCompareRunId = signal<string>("");
   const activeCompareSubTab = signal<number>(0);
+  const parallelFloatOpen = signal<boolean>(true);
+  const focusedCompareNodes = signal<Record<string, string>>({});
+  const focusedCompareCallId = signal<string>("");
   const activeWorkflowRunId = signal<string>("");
   const focusedWorkflowNodeKey = signal<string>("");
   const activeLivingPlan = signal<LivingPlanDraft | null>(null);
   const sandboxAutoAllow = signal<boolean>(true);
   const steerBanner = signal<string>("");
   const flowRevision = signal<number>(0);
+
+  let compareCallTimer = 0;
+  cleanup(() => clearTimeout(compareCallTimer));
+
+  function selectCompareNode(runId: string, nodeId: string, callId = "") {
+    if (!runId || !nodeId) return;
+    focusedCompareNodes.update((prev) => ({ ...prev, [runId]: nodeId }));
+    if (callId) {
+      focusedCompareCallId.set(callId);
+      clearTimeout(compareCallTimer);
+      compareCallTimer = setTimeout(() => {
+        if (focusedCompareCallId() === callId) focusedCompareCallId.set("");
+      }, 2200);
+    }
+  }
 
   function openOverviewPanel() {
     show("overview");
@@ -1631,7 +1649,7 @@ export function client() {
     showHarnessCallout,dismissHarnessCallout,repoBrief,repoBusy,loadRepoBrief,switchBranch,createWorktreeSession,focusMode,setFocusMode,refresh, switchTo,select,togglePlan,go,settingsTarget,settingsSection,openSettings,act,send,pick,
     attentionItems,unreadActivity,threadAttention,openAttentionSource,inboxLane,inboxWorkspace,inboxShowHistory,
     memoryCapture,memoryFocusId,memoryToast,openMemoryCapture,closeMemoryCapture,notifyMemorySaved,openMemoryItem,
-    activeRoomId,activeCompareRunId,activeCompareSubTab,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
+    activeRoomId,activeCompareRunId,activeCompareSubTab,parallelFloatOpen,focusedCompareNodes,focusedCompareCallId,selectCompareNode,activeWorkflowRunId,focusedWorkflowNodeKey,activeLivingPlan,sandboxAutoAllow,steerBanner,flowRevision,
     openOverviewPanel,openDiscussionRoom,openComparePanel,openWorkflowRun,steerNow,softPauseRun};
 }
 export type Client = ReturnType<typeof client>;

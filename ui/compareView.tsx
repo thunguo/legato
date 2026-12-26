@@ -1,28 +1,42 @@
 import { Button as ActionButton, Checkbox, Spinner, Textarea } from "nsh-longbridge";
 import { View, Text, Scroll, signal, computed, effect } from "nsh";
-import { DiffView } from "nsh/base";
+import { DiffView, TextView } from "nsh/base";
 import type {
   Patch,
   PatchGetDiffResult,
+  RunActivityEvent,
   RunNode,
   VerificationStatus,
   WorktreeLeaseRecord,
 } from "./generated/protocol.ts";
-import { actionLayout, codeMetrics, diffStyles, radii } from "./design";
+import { actionLayout, codeMetrics, diffStyles, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
-import { Empty, Icon, muted, row, text, theme as t } from "./common";
+import { Empty, Icon, mono, muted, row, tabular, text, theme as t } from "./common";
 import { Segments } from "./controls";
 import { formField } from "./formControls";
-import { tr } from "./i18n/index.ts";
+import { locale, tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
 import {
+  classifyToolCall,
+  deriveNodeState,
+  formatToolSummary,
+  visibleToolActivities,
+  worktreeBranchLabel,
+} from "./parallelFloatLogic";
+import { PulseDots } from "./parallelFloatSwitch";
+import { levelName, shortModel } from "./workbench";
+import {
+  v2NodeEffort,
+  v2NodeStreamOutput,
   v2PatchDiff,
   v2PatchesForRun,
+  v2RunActivitiesForRun,
   v2RunCrossDiscuss,
   v2RunDiscardCompare,
   v2RunFuse,
   v2RunNodesForRun,
   v2RunReverifyCompare,
+  v2RunsForThread,
   v2ThreadUuidForSession,
   v2WorktreeLeasesForRun,
   v2WorktreeLeasesForThread,
@@ -57,7 +71,6 @@ function patchTotals(patch?: Patch): { files: number; add: number; del: number }
 export function CompareMatrixCard(p: { c: Client; runId: string }) {
   const { c } = p;
   const busy = signal(false);
-  const selectedNodeId = signal<string>("");
 
   const nodes = computed<RunNode[]>(() => {
     c.flowRevision();
@@ -71,12 +84,48 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
     c.flowRevision();
     return v2WorktreeLeasesForRun(p.runId);
   });
+  const activities = computed<RunActivityEvent[]>(() => {
+    c.flowRevision();
+    return v2RunActivitiesForRun(p.runId);
+  });
 
   const activeNodeId = computed(() => {
-    const sel = selectedNodeId();
+    const sel = c.focusedCompareNodes()[p.runId];
     if (sel && nodes().some((n) => n.id === sel)) return sel;
     const green = leases().find((l) => l.verify_status === "passed")?.node_id;
     return green || nodes()[0]?.id || "";
+  });
+
+  const activeNode = computed(() =>
+    nodes().find((n) => n.id === activeNodeId()) ?? nodes()[0],
+  );
+  const activeNodeIndex = computed(() => {
+    const id = activeNodeId();
+    const idx = nodes().findIndex((n) => n.id === id);
+    return idx >= 0 ? idx : 0;
+  });
+  const activeLease = computed(() =>
+    leases().find((l) => l.node_id === activeNodeId()),
+  );
+  const activePatch = computed(() =>
+    patches().find((pt) => pt.node_id === activeNodeId()),
+  );
+  const activeActs = computed(() =>
+    visibleToolActivities(
+      activities().filter((ev) => ev.node_id === activeNodeId()),
+    ),
+  );
+  const currentRun = computed(() => {
+    c.flowRevision();
+    const tid = v2ThreadUuidForSession(c.sid());
+    if (!tid) return undefined;
+    return v2RunsForThread(tid).find((r) => r.id === p.runId);
+  });
+  const activeMarkdown = computed(() => {
+    c.flowRevision();
+    const n = activeNode();
+    if (!n) return "";
+    return (v2NodeStreamOutput(n.id) || n.output_md || "").trim();
   });
 
   const allCleaned = computed(
@@ -152,148 +201,310 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
   }
 
   return (
-    <View testID={"compare-matrix-" + p.runId} style={{ gap: 10 }}>
-      {/* Unified Four-Shape Turn Header */}
-      <View style={{ ...row, gap: 8, alignItems: "center" }}>
-        <View style={{ ...row, gap: 3 }}>
-          <Each of={nodes().slice(0, 3)} key={(n) => n.id}>
-            {(n) => <AgentMark id={n().agent_id || "claude"} size={16} />}
-          </Each>
-        </View>
-        <Text style={text(13, 600)}>{tr("方案对比", "Compare")}</Text>
-        <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>
-          {tr(`${nodes().length} 份隔离方案`, `${nodes().length} isolated candidates`)}
-          {passedCount() > 0
-            ? ` · ${tr(`${passedCount()}/${nodes().length} 通过验货`, `${passedCount()}/${nodes().length} verified`)}`
-            : ""}
-        </Text>
-        <ActionButton
-          variant="ghost"
-          size="xs"
-          testID={"compare-open-detail-" + p.runId}
-          onPress={() => c.openComparePanel(p.runId)}
-          style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
-        >
-          <Text style={text(12, 540, t().primary)}>
-            {isFocusedInPanel()
-              ? tr("右侧查看中", "Viewing")
-              : tr("查看 Diff 与混选", "Diff & Mix")}
-          </Text>
-          <Icon name="external_link" size={11.5} color={t().primary} />
-        </ActionButton>
-      </View>
-
-      {/* Single Hairline-Grouped Candidate List (Zero Card-in-Card!) */}
-      <View
-        style={{
-          borderRadius: radii.sheet,
-          borderWidth: 1,
-          borderColor: isFocusedInPanel() ? t().primary + "55" : t().line,
-          backgroundColor: t().raised,
-          overflow: "hidden",
-        }}
-      >
-        <Each of={nodes()} key={(n) => n.id}>
-          {(node, idx) => {
-            const lease = () => leases().find((l) => l.node_id === node().id);
-            const patch = () => patches().find((pt) => pt.node_id === node().id);
-            const stats = () => patchTotals(patch());
-            const vStatus = (): VerificationStatus =>
-              lease()?.verify_status ?? patch()?.verification_status ?? "pending";
-            const isPicked = () => activeNodeId() === node().id;
-            const statusColor = () =>
-              vStatus() === "passed"
-                ? t().success
-                : vStatus() === "failed"
-                  ? t().danger
-                  : t().muted;
-            return (
-              <ActionButton
-                variant="ghost"
-                size="md"
-                testID={"compare-cand-" + node().node_key}
-                onPress={() => selectedNodeId.set(node().id)}
-                style={[
-                  actionLayout.stack,
-                  {
-                    paddingHorizontal: 14,
-                    paddingVertical: 11,
-                    gap: 4,
-                    borderRadius: 0,
-                    borderTopWidth: idx() > 0 ? 1 : 0,
-                    borderColor: t().line,
-                    backgroundColor: isPicked() ? t().faint : "transparent",
-                    alignItems: "stretch",
-                  },
-                ]}
-              >
-                <View style={{ ...row, gap: 8, alignItems: "center" }}>
+    <View testID={"compare-matrix-" + p.runId} style={{ gap: 12 }}>
+      {/* Single Full-Width Active Candidate Header (Synced 1:1 with Right Floating Switch Bar) */}
+      <If when={activeNode()}>
+        {(node) => {
+          const harnessId = () => node().agent_id || "claude";
+          const effortRaw = () => v2NodeEffort(p.runId, node().id, activeNodeIndex());
+          const modelEffort = () => {
+            const m = node().model ? shortModel(node().model!) : "";
+            const e = effortRaw() ? levelName(effortRaw()) : "";
+            return [m, e].filter(Boolean).join(" · ");
+          };
+          const nodeState = () => deriveNodeState(node());
+          const vStatus = (): VerificationStatus =>
+            activeLease()?.verify_status ?? activePatch()?.verification_status ?? "pending";
+          const statusColor = () =>
+            nodeState() === "done"
+              ? t().success
+              : nodeState() === "error"
+                ? t().danger
+                : nodeState() === "waiting"
+                  ? t().warning
+                  : t().primary;
+          const stats = () => patchTotals(activePatch());
+          const branch = () =>
+            worktreeBranchLabel(
+              activeLease()?.worktree_path || node().worktree_path,
+              node().node_key,
+            );
+          return (
+            <View style={{ gap: 12 }}>
+              <View style={{ ...row, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <AgentMark id={harnessId()} size={18} />
+                <Text style={text(13.5, 620, t().ink)}>{nameOf(harnessId())}</Text>
+                <If when={!!modelEffort()}>
                   <View
                     style={{
-                      width: 14,
-                      height: 14,
-                      borderRadius: radii.round,
-                      borderWidth: isPicked() ? 4 : 1.5,
-                      borderColor: isPicked() ? t().primary : t().border,
-                      backgroundColor: "transparent",
+                      paddingHorizontal: 7,
+                      height: 21,
+                      borderRadius: 6,
+                      backgroundColor: t().fill,
+                      borderWidth: 1,
+                      borderColor: t().line,
+                      justifyContent: "center",
                     }}
-                  />
-                  <AgentMark id={node().agent_id || "claude"} size={14} />
-                  <Text style={{ ...text(12.5, 600), flex: 1, numberOfLines: 1 }}>
-                    {formatCandidateTitle(node().label)}
+                  >
+                    <Text style={mono(11, 400, t().copy)}>{modelEffort()}</Text>
+                  </View>
+                </If>
+                <View
+                  style={{
+                    ...row,
+                    gap: 5,
+                    paddingHorizontal: 7,
+                    height: 21,
+                    borderRadius: 6,
+                    backgroundColor:
+                      nodeState() === "done"
+                        ? t().successSubtle
+                        : nodeState() === "error"
+                          ? t().dangerSubtle
+                          : nodeState() === "waiting"
+                            ? t().warningSubtle
+                            : t().primarySubtle,
+                  }}
+                >
+                  <If
+                    when={nodeState() === "running"}
+                    else={
+                      <View
+                        style={{
+                          width: 5.5,
+                          height: 5.5,
+                          borderRadius: radii.round,
+                          backgroundColor: statusColor(),
+                        }}
+                      />
+                    }
+                  >
+                    <PulseDots color={statusColor()} size={2.8} />
+                  </If>
+                  <Text style={text(11, 560, statusColor())}>
+                    {nodeState() === "running"
+                      ? tr("进行中", "Running")
+                      : nodeState() === "waiting"
+                        ? tr("待确认", "Waiting")
+                        : nodeState() === "error"
+                          ? tr("有报错", "Failed")
+                          : verifyStatusText(vStatus())}
                   </Text>
-                  <View style={{ ...row, gap: 5, alignItems: "center" }}>
+                </View>
+                <View style={{ ...row, gap: 4 }}>
+                  <Icon name="git_branch" size={11.5} color={t().muted} />
+                  <Text style={mono(11, 400, t().muted)}>{branch()}</Text>
+                </View>
+                <View style={{ flex: 1 }} />
+                <If when={stats().files > 0}>
+                  <View style={{ ...row, gap: 4 }}>
+                    <Text style={{ ...mono(11, 400, t().muted), ...tabular }}>
+                      {stats().files}f
+                    </Text>
+                    <Text style={{ ...mono(11, 560, t().success), ...tabular }}>
+                      +{stats().add}
+                    </Text>
+                    <Text style={{ ...mono(11, 560, t().danger), ...tabular }}>
+                      −{stats().del}
+                    </Text>
+                  </View>
+                </If>
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  testID={"compare-open-detail-" + p.runId}
+                  onPress={() => c.openComparePanel(p.runId)}
+                  style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+                >
+                  <Text style={text(12, 540, t().primary)}>
+                    {isFocusedInPanel()
+                      ? tr("右侧查看中", "Viewing")
+                      : tr("Diff 与混选", "Diff & Mix")}
+                  </Text>
+                  <Icon name="external_link" size={11.5} color={t().primary} />
+                </ActionButton>
+              </View>
+
+              {/* Full-Width Un-squeezed Markdown Output (Code blocks & tables stay full reading width) */}
+              <If
+                when={!!activeMarkdown()}
+                else={
+                  <View
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 11,
+                      borderRadius: radii.sheet,
+                      borderWidth: 1,
+                      borderColor:
+                        nodeState() === "error" ? t().dangerBorder : t().line,
+                      backgroundColor:
+                        nodeState() === "error" ? t().dangerSubtle : t().fill,
+                      ...row,
+                      gap: 8,
+                    }}
+                  >
                     <If
-                      when={vStatus() === "running"}
+                      when={nodeState() === "running"}
                       else={
-                        <View
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: radii.round,
-                            backgroundColor: statusColor(),
-                          }}
+                        <Icon
+                          name={nodeState() === "error" ? "circle_alert" : "check"}
+                          size={13.5}
+                          color={nodeState() === "error" ? t().danger : t().success}
                         />
                       }
                     >
-                      <Spinner size="sm" />
+                      <PulseDots color={t().primary} size={3.2} />
                     </If>
-                    <Text style={text(11.5, 500, statusColor())}>
-                      {verifyStatusText(vStatus())}
+                    <Text
+                      style={{
+                        ...text(
+                          12.5,
+                          nodeState() === "error" ? 500 : 400,
+                          nodeState() === "error" ? t().danger : t().muted,
+                        ),
+                        flex: 1,
+                      }}
+                    >
+                      {nodeState() === "error"
+                        ? currentRun()?.error_detail ||
+                          (node().error_code
+                            ? tr(
+                                `执行中断 (${node().error_code})：请确认已选择 Git 项目且执行者连接正常。`,
+                                `Execution halted (${node().error_code}): ensure a Git project is selected and the agent is ready.`,
+                              )
+                            : tr(
+                                "执行失败：请检查执行者连接状态，或先选择一个 Git 项目后再发起并行比较。",
+                                "Execution failed: check agent connection or select a Git project before parallel compare.",
+                              ))
+                        : activeLease()?.strategy_summary ||
+                          activePatch()?.summary ||
+                          tr(
+                            `${nameOf(harnessId())} 正在隔离工作树中分析并生成方案…`,
+                            `${nameOf(harnessId())} is working in an isolated worktree…`,
+                          )}
                     </Text>
                   </View>
-                  <If when={stats().files > 0}>
-                    <View style={{ ...row, gap: 4 }}>
-                      <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().muted }}>
-                        {stats().files}f
-                      </Text>
-                      <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().success }}>
-                        +{stats().add}
-                      </Text>
-                      <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().danger }}>
-                        −{stats().del}
-                      </Text>
-                    </View>
-                  </If>
-                </View>
-                <Text
+                }
+              >
+                <TextView
+                  markdown={activeMarkdown()}
+                  selectable
+                  links="report"
+                  options={markdownOptions(nodeState() === "running")}
+                  codeBlockLanguageLabel
+                  codeBlockScrollbar
+                  tableScrollbar
+                  styles={markdownStyles(false)}
+                />
+              </If>
+
+              {/* Single-Surface Recessed Tool Calls Trace (Zero Left Vertical Rail, Muted Gray Dots) */}
+              <If when={activeActs().length > 0}>
+                <View
                   style={{
-                    ...muted(12),
-                    numberOfLines: 2,
-                    lineHeight: 18,
-                    paddingLeft: 22,
+                    width: "100%",
+                    borderRadius: radii.sheet,
+                    backgroundColor: t().fill,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    gap: 2,
                   }}
                 >
-                  {lease()?.strategy_summary ||
-                    patch()?.summary ||
-                    node().output_md.split("\n")[0] ||
-                    tr("候选方案已就绪", "Candidate ready")}
-                </Text>
-              </ActionButton>
-            );
-          }}
-        </Each>
-      </View>
+                  <Text style={{ ...muted(11.5, 480), paddingHorizontal: 4, paddingBottom: 2 }}>
+                    {formatToolSummary(activeActs(), locale() === "en-US")}
+                  </Text>
+                  <Each of={activeActs().slice(-8)} key={(ev) => ev.id}>
+                    {(ev) => {
+                      const terminal = () =>
+                        nodeState() === "done" || nodeState() === "error";
+                      const tc = () =>
+                        classifyToolCall(ev(), locale() === "en-US", terminal());
+                      return (
+                        <View
+                          testID={"compare-trace-" + ev().id}
+                          style={{
+                            ...row,
+                            gap: 7,
+                            paddingHorizontal: 6,
+                            minHeight: 25,
+                          }}
+                        >
+                          <If when={tc().active} else={
+                            <Icon
+                              name={tc().exitCode !== null ? "circle_alert" : tc().icon}
+                              size={12.5}
+                              color={tc().exitCode !== null ? t().danger : t().muted}
+                            />
+                          }>
+                            <PulseDots color={t().muted} size={2.6} />
+                          </If>
+                          <Text style={text(11.5, tc().exitCode !== null ? 540 : 480, tc().exitCode !== null ? t().danger : t().muted)}>
+                            {tc().verb}
+                          </Text>
+                          <Text
+                            style={{
+                              ...mono(11.2, 400, t().copy),
+                              flex: 1,
+                              numberOfLines: 1,
+                            }}
+                          >
+                            {tc().target}
+                          </Text>
+                          <If when={!!tc().delta}>
+                            <Text style={mono(10.5, 400, t().muted)}>{tc().delta}</Text>
+                          </If>
+                          <If when={!tc().active && tc().exitCode !== null}>
+                            <Text style={text(10.8, 560, t().danger)}>
+                              Exited {tc().exitCode}
+                            </Text>
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </If>
+            </View>
+          );
+        }}
+      </If>
+
+      {/* Compact Candidate Switcher Fallback when Right Floating Dock is hidden or Inspector is open */}
+      <If when={c.visiblePanel() || c.chatWidth() < 680}>
+        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+          <Each of={nodes()} key={(n) => n.id}>
+            {(node) => {
+              const isPicked = () => activeNodeId() === node().id;
+              return (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  testID={"compare-cand-" + node().node_key}
+                  onPress={() => c.selectCompareNode(p.runId, node().id)}
+                  style={[
+                    actionLayout.row,
+                    {
+                      ...row,
+                      gap: 5,
+                      height: 26,
+                      paddingHorizontal: 9,
+                      borderRadius: radii.round,
+                      borderWidth: 1,
+                      borderColor: isPicked() ? t().primaryBorder : t().line,
+                      backgroundColor: isPicked() ? t().primarySubtle : t().fill,
+                    },
+                  ]}
+                >
+                  <AgentMark id={node().agent_id || "claude"} size={13} />
+                  <Text style={text(11.5, isPicked() ? 600 : 480, isPicked() ? t().primary : t().copy)}>
+                    {formatCandidateTitle(node().label)}
+                  </Text>
+                </ActionButton>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
 
       {/* Clean Single Footer Bar */}
       <If
@@ -313,7 +524,7 @@ export function CompareMatrixCard(p: { c: Client; runId: string }) {
             loading={busy()}
             onPress={() => void adoptSelected()}
           >
-            {tr("采纳选中", "Adopt")}
+            {tr("采纳当前方案", "Adopt Current")}
           </ActionButton>
           <ActionButton
             variant="outline"

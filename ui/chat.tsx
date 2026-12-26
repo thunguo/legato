@@ -30,6 +30,8 @@ import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
 import { DiscussionCompactCard } from "./discussionRoom";
 import { CompareMatrixCard } from "./compareView";
+import { ParallelFloatSwitch } from "./parallelFloatSwitch";
+import { PARALLEL_FLOAT_DEFAULTS, resolveActiveCompareRun } from "./parallelFloatLogic";
 import { LivingPlanCard, WorkflowCompactProgress } from "./livingPlan";
 import {
   ComposerAttachedTray,
@@ -784,6 +786,29 @@ function Conversation(p:Props) {
   const readingColumn=()=>c.visiblePanel()||c.chatWidth()<540
     ? {width:"100%" as const,maxWidth:undefined}
     : {width:"100%" as const,maxWidth:design.reading,alignSelf:"center" as const};
+  const hasOpenParallelFloat = computed(() => {
+    c.flowRevision();
+    if (
+      !c.sid() ||
+      !c.parallelFloatOpen() ||
+      c.visiblePanel() ||
+      c.chatWidth() < PARALLEL_FLOAT_DEFAULTS.avoidanceMinChatWidth
+    ) {
+      return false;
+    }
+    const tid = v2ThreadUuidForSession(c.sid());
+    if (!tid) return false;
+    return Boolean(resolveActiveCompareRun(v2RunsForThread(tid), c.activeCompareRunId()));
+  });
+  const floatReservedWidth = () =>
+    (c.chatWidth() >= 1320 ? PARALLEL_FLOAT_DEFAULTS.wideWidth : PARALLEL_FLOAT_DEFAULTS.width) + 26;
+  const listRightPadding = () =>
+    hasOpenParallelFloat()
+      ? floatReservedWidth()
+      : c.visiblePanel() || c.chatWidth() < 540
+        ? 18
+        : 32;
+  const listLeftPadding = () => (c.visiblePanel() || c.chatWidth() < 540 ? 18 : 32);
   return <View style={{flex:1,minHeight:0}}>
     <If when={hit()?.query}>{q=>
       <View style={{...row,paddingHorizontal:18,gap:7,height:35}}>
@@ -808,7 +833,7 @@ function Conversation(p:Props) {
       footer={()=><View style={{...column,...readingColumn(),paddingTop:4,paddingBottom:8}}>
         <LivingPlanCard c={c}/>
       </View>}
-      contentStyle={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingTop:20,paddingBottom:44}}
+      contentStyle={{paddingLeft:listLeftPadding(),paddingRight:listRightPadding(),paddingTop:20,paddingBottom:44}}
       onScroll={e=>{
         if(c.sid()!==session||!c.current()||!e.size.height||restoring)return;
         const id=++scrollSerial;
@@ -1276,6 +1301,7 @@ export function Chat(p:Props) {
       </View>
       <If when={guide()}><HarnessCallout width={form().width} open={()=>c.openSettings("执行者")} dismiss={c.dismissHarnessCallout}/></If>
     </View>
+    <ParallelFloatSwitch c={c} stageHeight={height()}/>
     <ChatToastOverlay c={c}/>
   </View>;
 }

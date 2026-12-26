@@ -431,6 +431,17 @@ v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排�
 | [Contents](../../ui/panel.tsx#L118) | Button | Icon、NavigationMenu、IconButton、SessionOverviewPanel、DiscussionRoomPanel、LivingPlanSourcePanel、WorkflowStepPanel、Inspector、Results、Changes、ComparisonPanel、CompareDetailPanel、Empty、Button、Log、Files、Git、DiffView | 路径、主界面 |
 | [Panel](../../ui/panel.tsx#L135) | — | Contents、Window | 路径、主界面 |
 
+## [ui/parallelFloatSwitch.tsx](../../ui/parallelFloatSwitch.tsx)
+
+并行开发右侧悬浮切换栏、收起态迷你圆环条、Hover 摘要浮卡、内凹静默灰 tool_call 滚动流与单主对话切换联动
+
+| 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
+|---|---|---|---|
+| [PulseDots](../../ui/parallelFloatSwitch.tsx#L118) | — | Canvas | 主界面 · 轻量三点呼吸运行指示（完成后自动消失） |
+| [RingArc](../../ui/parallelFloatSwitch.tsx#L172) | — | Canvas | 主界面 · 收起态像素级居中 Apple 风格圆环进度弧 |
+| [ParallelHeaderTrigger](../../ui/parallelFloatSwitch.tsx#L212) | — | AgentMark、PulseDots | 主界面 · 标题旁非交互并行语义 Tag（堆叠 Agent 图标 + 路数标记，活跃时轻提示） |
+| [ParallelFloatSwitch](../../ui/parallelFloatSwitch.tsx#L397) | Button | AgentMark、Icon、IconButton、PulseDots、RingArc | 主界面 · 整卡零形变轻干脆切换浮窗（轻量展示态 tool_call 流、无冗余底栏）与右侧垂直居中圆环组 + Hover 浮卡 |
+
 ## [ui/patterns.tsx](../../ui/patterns.tsx)
 
 选择、状态、节点缩放、开关与长输出

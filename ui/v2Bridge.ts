@@ -278,6 +278,36 @@ let cachedMemoryItems: MemoryItem[] = [];
 const cachedMcpOAuthByServer = new Map<string, McpOAuthSessionView>();
 const attentionItemsById = new Map<string, AttentionItem>();
 const activitiesByRun = new Map<string, RunActivityEvent[]>();
+const seenActivityIds = new Set<string>();
+
+function appendRunActivity(ev: RunActivityEvent): boolean {
+  if (seenActivityIds.has(ev.id)) return false;
+  seenActivityIds.add(ev.id);
+  const list = activitiesByRun.get(ev.run_id) ?? [];
+  // Coalesce consecutive thinking_delta chunks from the same node into a single slot
+  // so long reasoning streams never evict real tool_started/tool_finished/file_changed events.
+  if (ev.kind === "thinking_delta" && list.length > 0) {
+    const prev = list[list.length - 1]!;
+    if (prev.kind === "thinking_delta" && prev.node_id === ev.node_id) {
+      const mergedDetail = `${prev.detail ?? ""}${ev.detail ?? ""}`.slice(0, 8000);
+      const span = Math.max(
+        prev.duration_ms ?? 0,
+        ev.created_at > prev.created_at ? ev.created_at - prev.created_at : 0,
+      );
+      list[list.length - 1] = {
+        ...prev,
+        detail: mergedDetail || prev.detail,
+        duration_ms: span || prev.duration_ms,
+      };
+      activitiesByRun.set(ev.run_id, list);
+      return true;
+    }
+  }
+  list.push(ev);
+  if (list.length > 400) list.splice(0, list.length - 400);
+  activitiesByRun.set(ev.run_id, list);
+  return true;
+}
 const discussionsByThread = new Map<string, DiscussionRoom[]>();
 const discussionsById = new Map<string, DiscussionRoom>();
 const roomMessagesByRoom = new Map<string, RoomMessage[]>();
@@ -288,6 +318,7 @@ const queuedMessagesByThread = new Map<string, QueuedThreadMessage[]>();
 const ledgerByThread = new Map<string, ThreadLedger>();
 const runsByThread = new Map<string, Run[]>();
 const nodesByRunCache = new Map<string, RunNode[]>();
+const effortByRunNode = new Map<string, string>();
 const autoSavedMemories: MemoryItem[] = [];
 let lastDurableSeq = 0;
 let replaying = false;
@@ -322,8 +353,24 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
   } else if (ev.event === "run_node_updated") {
     kind = "structural";
     if (ev.data.output_md) streamByNode.set(ev.data.id, ev.data.output_md);
+    const prevNodes = nodesByRunCache.get(ev.data.run_id) ?? [];
+    const idx = prevNodes.findIndex((n) => n.id === ev.data.id);
+    nodesByRunCache.set(
+      ev.data.run_id,
+      idx === -1
+        ? [...prevNodes, ev.data]
+        : prevNodes.map((n, i) => (i === idx ? ev.data : n)),
+    );
   } else if (ev.event === "run_updated") {
     kind = "structural";
+    const prevRuns = runsByThread.get(ev.data.thread_id) ?? [];
+    const idx = prevRuns.findIndex((r) => r.id === ev.data.id);
+    runsByThread.set(
+      ev.data.thread_id,
+      idx === -1
+        ? [...prevRuns, ev.data]
+        : prevRuns.map((r, i) => (i === idx ? ev.data : r)),
+    );
     if (
       ev.data.status === "succeeded" ||
       ev.data.status === "failed" ||
@@ -412,10 +459,7 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
     terminalBlocks.set(ev.data.id, ev.data);
   } else if (ev.event === "run_activity") {
     kind = "delta";
-    const list = activitiesByRun.get(ev.data.run_id) ?? [];
-    list.push(ev.data);
-    if (list.length > 200) list.splice(0, list.length - 200);
-    activitiesByRun.set(ev.data.run_id, list);
+    appendRunActivity(ev.data);
   } else if (ev.event === "thread_ledger_updated") {
     kind = "structural";
     ledgerByThread.set(ev.data.thread_id, ev.data);
@@ -463,6 +507,45 @@ function applyDurableEvent(ev: PushEvent): V2PushKind {
     kind = "structural";
   }
   return kind;
+}
+
+// INVARIANT: Historical `run_activity` (tool_call) events live in the durable SQLite
+// `events` table, NOT in `thread.get`/`run.list` snapshots. Replaying them once on
+// bootstrap ensures reopened or reloaded parallel threads still render their full
+// tool_call history in the right-side switch bar. Do not remove without adding a
+// dedicated per-run activity RPC fallback.
+let activitiesHydrated = false;
+
+async function hydrateHistoricalActivities(): Promise<void> {
+  if (activitiesHydrated) return;
+  activitiesHydrated = true;
+  try {
+    let cursor = 0;
+    let added = false;
+    for (let page = 0; page < 6; page++) {
+      const res = await transport.call("events.replay", {
+        since_seq: cursor,
+        limit: 500,
+      });
+      if (!res || !Array.isArray(res.events) || res.events.length === 0) {
+        if (res && res.latest_seq > lastDurableSeq) lastDurableSeq = res.latest_seq;
+        break;
+      }
+      for (const item of res.events) {
+        if (item.seq > cursor) cursor = item.seq;
+        if (item.seq > lastDurableSeq) lastDurableSeq = item.seq;
+        if (item.event.event === "run_activity") {
+          if (appendRunActivity(item.event.data)) {
+            added = true;
+          }
+        }
+      }
+      if (res.events.length < 500 || cursor >= res.latest_seq) break;
+    }
+    if (added) emitPush("structural");
+  } catch {
+    activitiesHydrated = false;
+  }
 }
 
 async function replayMissedEventsAfterReconnect(): Promise<void> {
@@ -1369,6 +1452,7 @@ async function ensureBootstrapped(): Promise<void> {
       } catch {
         // Ignore if running against a test mock without provider.list
       }
+      void hydrateHistoricalActivities();
     } finally {
       bootstrapInFlight = null;
     }
@@ -2293,6 +2377,29 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       references: [],
       excluded_memory_ids: excludedMemoryIds,
     });
+
+    // Seed caches immediately so parallel floating switch bar renders on the first frame.
+    const existingRuns = runsByThread.get(threadUuid) ?? [];
+    if (!existingRuns.some((r) => r.id === started.run.id)) {
+      runsByThread.set(threadUuid, [...existingRuns, started.run]);
+    }
+    if (Array.isArray(started.nodes) && started.nodes.length) {
+      nodesByRunCache.set(started.run.id, started.nodes);
+      started.nodes.forEach((n, idx) => {
+        const eff = agents[idx]?.reasoning_effort;
+        if (eff) {
+          effortByRunNode.set(n.id, eff);
+          effortByRunNode.set(`${started.run.id}:${idx}`, eff);
+        }
+      });
+    } else {
+      agents.forEach((a, idx) => {
+        if (a.reasoning_effort) {
+          effortByRunNode.set(`${started.run.id}:${idx}`, a.reasoning_effort);
+        }
+      });
+    }
+    emitPush("structural");
 
     return {
       session: sessionNum(threadUuid),
@@ -3643,6 +3750,14 @@ export function v2RunsForThread(threadId: string): Run[] {
 
 export function v2RunNodesForRun(runId: string): RunNode[] {
   return nodesByRunCache.get(runId) ?? [];
+}
+
+export function v2NodeStreamOutput(nodeId: string): string {
+  return streamByNode.get(nodeId) ?? "";
+}
+
+export function v2NodeEffort(runId: string, nodeId: string, slotIdx: number): string {
+  return effortByRunNode.get(nodeId) ?? effortByRunNode.get(`${runId}:${slotIdx}`) ?? "";
 }
 
 export function v2PatchesForRun(runId: string): Patch[] {

@@ -28,6 +28,7 @@ import {
 import { theme as t, Icon, IconButton, text, muted, row, dark, ring, tabular } from "./common";
 import { AgentMark } from "./agentMark";
 import { MiniLevels } from "./agentScore";
+import { ParallelHeaderTrigger } from "./parallelFloatSwitch";
 import type { IconName } from "./icons";
 
 export function navigation(c:Client) {
@@ -484,6 +485,7 @@ export function Header(p:Props) {
           <Input accessibilityLabel="会话名称" cleanable={false} autoFocus value={title()} onChange={e=>title.set(e.value)} onSubmit={rename} style={{...text(14),width:150,height:30,backgroundColor:t().fill}}/>
           <IconButton icon="check" label="确认名称" action={rename}/><IconButton icon="x" label="取消重命名" action={()=>naming.set(false)}/>
         </If>
+        <If when={!naming()}><ParallelHeaderTrigger c={c}/></If>
         <If when={!naming()&&c.stream().length>=6}><Outline c={c}/></If>
       </View>
     </If>
