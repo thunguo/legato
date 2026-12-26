@@ -374,3 +374,9 @@ async fn ordinary_codex_chat_never_draws() -> Result {
     assert!(frames[0].is_empty());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "uses real Codex quota"]
+async fn autonomous_mac_storage() -> Result {
+    autonomous("storage", "仅根据这份 Mac 只读扫描样例分析，无需访问电脑或运行命令。磁盘 994.7 GB，可用 19.13 GB，已扫描 5688972 个文件、统计占用 895.47 GB，其中开发工具缓存 50.4 GB，独立的安装包 25.9 GB，虚拟机 148 GB 尚未确认是否有备份。先展示空间和扫描指标，再比较候选项及风险。没有执行清理。").await
+}

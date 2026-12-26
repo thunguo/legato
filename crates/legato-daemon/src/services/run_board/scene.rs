@@ -8,68 +8,81 @@ const TONES: &[&str] = &["blue", "orange", "purple", "green", "red"];
 const STATES: &[&str] = &["pending", "running", "done", "failed", "blocked", "skipped"];
 
 pub(super) fn merge(old: Option<&Value>, mut patch: Value) -> Result<Value, String> {
-    let p = patch.as_object_mut().ok_or("invalid_patch")?;
+    let p = patch.as_object_mut().ok_or("patch: send a JSON object")?;
     if p.is_empty()
         || p.keys()
             .any(|k| !matches!(k.as_str(), "layout" | "components"))
     {
-        return Err("invalid_patch".into());
+        return Err("patch: provide layout, components or both without extra fields".into());
     }
     let mut components = old
         .and_then(|v| v["components"].as_object())
         .cloned()
         .unwrap_or_default();
     if let Some(changes) = p.get_mut("components") {
-        for (id, input) in changes.as_object_mut().ok_or("invalid_components")? {
+        for (id, input) in changes
+            .as_object_mut()
+            .ok_or("components: use an object keyed by component ID")?
+        {
             if !valid_id(id) {
-                return Err("invalid_component_id".into());
+                return Err(
+                    "components: use non-reserved IDs of 1–64 ASCII letters, digits, _ or -".into(),
+                );
             }
             let updated = update(components.remove(id), input)
-                .ok_or_else(|| format!("invalid_component:{id}"))?;
+                .map_err(|error| format!("components.{id}{error}"))?;
             components.insert(id.clone(), updated);
             if components.len() > 96 {
-                return Err("too_many_components".into());
+                return Err("components: the merged scene can have at most 96 components".into());
             }
         }
     }
     let layout = p
         .remove("layout")
         .or_else(|| old.map(|v| v["layout"].clone()))
-        .ok_or("missing_layout")?;
-    if !valid_layout(&layout, &components) {
-        return Err("invalid_layout".into());
-    }
+        .ok_or("layout: include a layout with the first picture")?;
+    validate_layout(&layout, &components)?;
     let result = Value::Object(Map::from_iter([
         ("layout".into(), layout),
         ("components".into(), Value::Object(components)),
     ]));
     // JS measures lengths in UTF-16 code units, even for non-BMP characters.
     if result.to_string().encode_utf16().count() > 480_000 {
-        return Err("scene_too_large".into());
+        return Err("patch: reduce the merged scene to 480000 UTF-16 code units or less".into());
     }
     Ok(result)
 }
 
-fn update(previous: Option<Value>, input: &mut Value) -> Option<Value> {
-    let fields = input.as_object_mut()?;
+// Only a validated component ID can enter model feedback. Error suffixes are fixed.
+fn update(previous: Option<Value>, input: &mut Value) -> Result<Value, &'static str> {
+    let fields = input.as_object_mut().ok_or(": use a component object")?;
     if fields
         .keys()
         .any(|k| !matches!(k.as_str(), "type" | "data"))
     {
-        return None;
+        return Err(": use only type and data");
     }
     let mut next = previous.unwrap_or_else(|| json!({"data": {}}));
     if let Some(kind) = fields.remove("type") {
         if next.get("type").is_some_and(|prev| prev != &kind) {
-            return None;
+            return Err(".type: changing component type requires a new ID");
         }
         next["type"] = kind;
     }
     // Shallow merge: ordered collections and HTML bodies are replaced as a whole.
+    let data = fields
+        .get_mut("data")
+        .and_then(Value::as_object_mut)
+        .ok_or(".data: supply a data object")?;
     next["data"]
-        .as_object_mut()?
-        .append(fields.get_mut("data")?.as_object_mut()?);
-    valid_data(next["type"].as_str()?, &next["data"]).then_some(next)
+        .as_object_mut()
+        .ok_or(".data: expected a data object")?
+        .append(data);
+    let kind = next["type"]
+        .as_str()
+        .ok_or(".type: new components need type and complete data")?;
+    validate_data(kind, &next["data"])?;
+    Ok(next)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -80,31 +93,39 @@ fn valid_id(id: &str) -> bool {
         && !matches!(id, "__proto__" | "constructor" | "prototype")
 }
 
-fn valid_layout(root: &Value, components: &Map<String, Value>) -> bool {
+fn validate_layout(root: &Value, components: &Map<String, Value>) -> Result<(), String> {
     let mut seen = HashSet::new();
     let mut pending = vec![(root, 0)];
     let mut count = 0;
     while let Some((node, depth)) = pending.pop() {
         count += 1;
         if depth > 12 || count > 160 {
-            return false;
+            return Err("layout: limit depth to 12 and node count to 160".into());
         }
         if let Some(id) = node.as_str() {
-            if !components.contains_key(id) || !seen.insert(id) {
-                return false;
+            if !valid_id(id) {
+                return Err("layout: reference a valid component ID".into());
+            }
+            if !components.contains_key(id) {
+                return Err(format!(
+                    "layout: define missing component {id} with type and data"
+                ));
+            }
+            if !seen.insert(id) {
+                return Err(format!("layout: reference component {id} only once"));
             }
             continue;
         }
         let Some(obj) = node.as_object() else {
-            return false;
+            return Err("layout: use a component ID or a row, column or panel object".into());
         };
         let ratio = obj.get("ratio");
         if obj.len() != 1 + usize::from(ratio.is_some()) {
-            return false;
+            return Err("layout: each container needs exactly one of row, column or panel".into());
         }
         if let Some(panel) = obj.get("panel") {
             if ratio.is_some() {
-                return false;
+                return Err("layout: ratio is only allowed on a row".into());
             }
             pending.push((panel, depth + 1));
             continue;
@@ -114,10 +135,12 @@ fn valid_layout(root: &Value, components: &Map<String, Value>) -> bool {
             .or_else(|| obj.get("column"))
             .and_then(Value::as_array)
         else {
-            return false;
+            return Err("layout: row and column require an array of children".into());
         };
         if children.is_empty() || children.len() + pending.len() + count > 160 {
-            return false;
+            return Err(
+                "layout: containers need children and the tree must fit in 160 nodes".into(),
+            );
         }
         if let Some(ratio) = ratio
             && !(obj.contains_key("row")
@@ -127,11 +150,11 @@ fn valid_layout(root: &Value, components: &Map<String, Value>) -> bool {
                             .all(|v| v.as_f64().is_some_and(|n| n > 0. && n <= 100.))
                 }))
         {
-            return false;
+            return Err("layout: ratio needs one number in (0, 100] for each row child".into());
         }
         pending.extend(children.iter().map(|child| (child, depth + 1)));
     }
-    true
+    Ok(())
 }
 
 fn label(v: &Value) -> bool {
@@ -167,21 +190,27 @@ fn list(v: &Value) -> Option<&[Value]> {
         .filter(|a| (1..=100).contains(&a.len()))
 }
 
-fn chart(d: &Value) -> bool {
+fn chart(d: &Value) -> Result<(), &'static str> {
     let kind = d["kind"].as_str();
     if kind == Some("ring") {
-        return if d["max"].is_null() {
-            number(&d["value"]).is_some_and(|n| (0.0..=100.0).contains(&n))
+        let max = if d["max"].is_null() {
+            100.0
         } else {
-            proportion(&d["value"], &d["max"])
+            number(&d["max"])
+                .filter(|&n| n > 0.0)
+                .ok_or(".data.max: ring maximum must be positive and at most 1e15")?
         };
+        return number(&d["value"])
+            .is_some_and(|n| (0.0..=max).contains(&n))
+            .then_some(())
+            .ok_or(".data.value: ring value must be between zero and max (default 100)");
     }
-    let Some(rows) = list(&d["values"]) else {
-        return false;
-    };
+    if !matches!(kind, Some("bar" | "line" | "pie")) {
+        return Err(".data.kind: use bar, line, pie or ring");
+    }
+    let rows = list(&d["values"]).ok_or(".data.values: supply 1–100 labeled numeric values")?;
     let pie = kind == Some("pie");
-    matches!(kind, Some("bar" | "line" | "pie"))
-        && rows.iter().all(|row| {
+    (rows.iter().all(|row| {
             label(&row["label"])
                 && number(&row["value"]).is_some_and(|n| !pie || n >= 0.)
                 && (row["id"].is_null() || row["id"].as_str().is_some_and(valid_id))
@@ -190,19 +219,26 @@ fn chart(d: &Value) -> bool {
         && (!pie
             || rows
                 .iter()
-                .any(|row| number(&row["value"]).is_some_and(|n| n > 0.)))
+                .any(|row| number(&row["value"]).is_some_and(|n| n > 0.))))
+        .then_some(()).ok_or(".data.values: supply labeled numeric values with valid IDs and tones. Pie needs nonnegative values and a positive sum")
 }
 
-fn collection(kind: &str, d: &Value) -> bool {
-    let key = if kind == "graph" { "nodes" } else { "items" };
-    let Some(items) = list(&d[key]) else {
-        return false;
+fn collection(kind: &str, d: &Value) -> Result<(), &'static str> {
+    let (key, error) = if kind == "graph" {
+        (
+            "nodes",
+            ".data.nodes: supply 1–100 labeled nodes with unique IDs and valid node attributes",
+        )
+    } else {
+        (
+            "items",
+            ".data.items: supply 1–100 labeled items with unique IDs. Use pending, running, done, failed, blocked or skipped for status",
+        )
     };
+    let items = list(&d[key]).ok_or(error)?;
     let mut ids = HashSet::new();
     for item in items {
-        let Some(id) = item["id"].as_str() else {
-            return false;
-        };
+        let id = item["id"].as_str().ok_or(error)?;
         if !valid_id(id)
             || !ids.insert(id)
             || !label(&item["label"])
@@ -215,25 +251,23 @@ fn collection(kind: &str, d: &Value) -> bool {
                     .as_f64()
                     .is_some_and(|n| n > 0. && n < 9_007_199_254_740_992. && n.fract() == 0.))
         {
-            return false;
+            return Err(error);
         }
     }
     let known = |v: &Value| v.as_str().is_some_and(|id| ids.contains(id));
     match kind {
-        "topics" => {
-            choice(d, "variant", &["compact", "expanded", "auto"])
-                && (d["focus"].is_null() || known(&d["focus"]))
+        "topics" if !choice(d, "variant", &["compact", "expanded", "auto"]) => {
+            Err(".data.variant: use compact, expanded or auto")
         }
-        "graph" => {
-            choice(d, "direction", &["right", "down"])
-                && d["edges"].as_array().is_some_and(|edges| {
+        "topics" if !d["focus"].is_null() && !known(&d["focus"]) => Err(".data.focus: reference an item ID or use null"),
+        "graph" if !choice(d, "direction", &["right", "down"]) => Err(".data.direction: use right or down"),
+        "graph" => d["edges"].as_array().is_some_and(|edges| {
                     edges.len() <= 200
                         && edges.iter().all(|e| {
                             known(&e["from"]) && known(&e["to"]) && optional_text(e, &["label"])
                         })
-                })
-        }
-        _ => true,
+                }).then_some(()).ok_or(".data.edges: supply up to 200 edges with known from/to node IDs and optional text labels"),
+        _ => Ok(()),
     }
 }
 
@@ -257,48 +291,77 @@ fn artwork(body: &Value) -> bool {
     })
 }
 
-fn valid_data(kind: &str, d: &Value) -> bool {
+fn validate_data(kind: &str, d: &Value) -> Result<(), &'static str> {
     if !optional_text(
         d,
         &[
             "title", "text", "eyebrow", "subtitle", "unit", "prefix", "detail", "alt",
         ],
     ) {
-        return false;
+        return Err(
+            ".data: optional text fields must be strings of at most 2000 UTF-16 code units or null",
+        );
     }
-    match kind {
-        "text" => {
+    let (valid, error) = match kind {
+        "text" => (
             (label(&d["title"]) || label(&d["text"]))
-                && choice(d, "variant", &["body", "caption", "hero", "heading"])
-        }
+                && choice(d, "variant", &["body", "caption", "hero", "heading"]),
+            ".data: provide title or text and use variant body, caption, hero or heading",
+        ),
         "metric" => {
-            label(&d["label"])
-                && d.get("value")
-                    .is_some_and(|v| v.is_null() || number(v).is_some())
-                && (d["previous"].is_null() || number(&d["previous"]).is_some())
-                && choice(d, "better", &["higher", "lower"])
+            if !label(&d["label"]) {
+                return Err(".data.label: provide a nonempty label up to 2000 UTF-16 code units");
+            }
+            if !d
+                .get("value")
+                .is_some_and(|v| v.is_null() || number(v).is_some())
+            {
+                return Err(
+                    ".data.value: use a number within ±1e15 or null and put the unit in data.unit",
+                );
+            }
+            if !d["previous"].is_null() && number(&d["previous"]).is_none() {
+                return Err(".data.previous: use a number within ±1e15 or null");
+            }
+            (
+                choice(d, "better", &["higher", "lower"]),
+                ".data.better: use higher or lower",
+            )
         }
-        "progress" => {
-            label(&d["label"]) && (d["value"].is_null() || proportion(&d["value"], &d["total"]))
-        }
-        "callout" => {
+        "progress" => (
+            label(&d["label"]) && (d["value"].is_null() || proportion(&d["value"], &d["total"])),
+            ".data: provide a label and use null or a value between 0 and a positive total",
+        ),
+        "callout" => (
             label(&d["text"])
                 && choice(
                     d,
                     "kind",
                     &["info", "warning", "success", "error", "action"],
-                )
+                ),
+            ".data: provide text and use kind info, warning, success, error or action",
+        ),
+        "suggestions" => (
+            list(&d["items"]).is_some_and(|items| {
+                items.iter().all(|i| {
+                    label(&i["title"]) && label(&i["prompt"]) && optional_text(i, &["description"])
+                })
+            }),
+            ".data.items: supply 1–100 suggestions with title, prompt and optional description",
+        ),
+        "chart" => return chart(d),
+        "graph" | "topics" | "checklist" => return collection(kind, d),
+        "html" => (
+            artwork(&d["body"]),
+            ".data.body: supply inert inline HTML or SVG up to 64000 UTF-16 code units without scripts, event handlers or external resources",
+        ),
+        _ => {
+            return Err(
+                ".type: use text, metric, progress, callout, suggestions, chart, graph, topics, checklist or html",
+            );
         }
-        "suggestions" => list(&d["items"]).is_some_and(|items| {
-            items.iter().all(|i| {
-                label(&i["title"]) && label(&i["prompt"]) && optional_text(i, &["description"])
-            })
-        }),
-        "chart" => chart(d),
-        "graph" | "topics" | "checklist" => collection(kind, d),
-        "html" => artwork(&d["body"]),
-        _ => false,
-    }
+    };
+    valid.then_some(()).ok_or(error)
 }
 
 #[cfg(test)]

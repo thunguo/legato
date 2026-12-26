@@ -190,6 +190,7 @@ function drawingError(code:string) {
   switch(code) {
     case "model_unavailable":return tr("绘图模型不可用，请检查 Codex 登录状态或选择其他绘图模型。","Drawing model unavailable. Check Codex sign-in or select another model.");
     case "drawing_timeout":return tr("本次绘图超时，主任务不受影响。","Drawing timed out. The main task is unaffected.");
+    case "partial_drawing":return tr("部分内容未能绘制，已保留可用画面。","Some content could not be drawn. The last valid drawing is still visible.");
     case "empty_drawing":return tr("本次没有生成新的画面。","No new drawing was produced.");
     default:return tr("画面更新失败，主任务不受影响。","The drawing could not be updated. The main task is unaffected.");
   }

@@ -338,6 +338,7 @@ impl RunEngine {
                     "claude" | "codex" | "pi" | "legato-demo"
                 );
                 if supports_live && handle.tx.send(trimmed.to_owned()).is_ok() {
+                    self.publisher.board_steer(run_id, trimmed);
                     // Never enqueue a duplicate if storing the preview fails after delivery.
                     let rid = run_id.to_owned();
                     let input = trimmed.to_owned();

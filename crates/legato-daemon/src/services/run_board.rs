@@ -33,7 +33,7 @@ pub(crate) enum Command {
     Draw {
         run: String,
         task: tokio::task::Id,
-        patch: serde_json::Value,
+        patch: Result<serde_json::Value, String>,
         reply: oneshot::Sender<Result<u64, String>>,
     },
     Input(
@@ -64,7 +64,7 @@ pub(crate) enum Command {
 async fn submit_drawing(
     worker: &Sender,
     run: &str,
-    patch: serde_json::Value,
+    patch: Result<serde_json::Value, String>,
 ) -> Result<(), String> {
     let (reply, rx) = oneshot::channel();
     worker
@@ -534,7 +534,7 @@ impl Worker {
         if s.board.native_board {
             if !stream && (seq == 0 || seq > s.seq) {
                 s.seq = s.seq.max(seq);
-                s.native_event(&self.db, &e).await;
+                s.native_event(&e);
                 if s.board.changed {
                     self.flush(&run).await;
                 }

@@ -61,7 +61,7 @@ test("whiteboard enables drawing only when sending from the board", async () => 
   expect(fixture.calls).toEqual(["single|codex|说明 API 边界"]);
   expect(fixture.starts[0].isolation_mode).toBe("read_only");
   expect(fixture.starts[0].permission_mode).toBe("read_only");
-  expect(fixture.starts[0].agents[0].native_permission).toEqual({
+  expect(fixture.starts[0].agents?.[0]?.native_permission).toEqual({
     kind:"dimensions",values:{sandbox:"read-only",approval_policy:"on-request"},
   });
   expect(fixture.starts[0].board_enabled).toBe(true);

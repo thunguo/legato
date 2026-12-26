@@ -180,7 +180,7 @@ async fn ordinary_codex_watch_does_not_enable_drawing_and_queue_preserves_source
     let sender = h.state.board_tx.clone();
     let key = id.clone();
     let rejected =
-        tokio::spawn(async move { submit_drawing(&sender, &key, json!({})).await }).await?;
+        tokio::spawn(async move { submit_drawing(&sender, &key, Ok(json!({}))).await }).await?;
     assert_eq!(rejected, Err("inactive_board".into()));
     assert_eq!(watch(&c, &id, true).await?, Some(initial));
     let opts = DrawingOptions {

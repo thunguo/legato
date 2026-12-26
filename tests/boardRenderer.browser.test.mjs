@@ -91,6 +91,10 @@ function verifyLive() {
     window.dispatchEvent(new MessageEvent("message", {data:JSON.stringify({revision, scene, dark})}));
   try {
     const messages = window.received;
+    const callbacks = [];
+    window.requestAnimationFrame = cb => callbacks.push(cb);
+    const tick = () => callbacks.splice(0).forEach(cb => cb(performance.now()));
+    Object.defineProperty(document, "hidden", {value:false,writable:true});
     check(messages[0]?.kind === "ready", "page did not signal readiness");
     const frames = JSON.parse(document.getElementById("frames").textContent);
     let revision = 0;
@@ -98,9 +102,15 @@ function verifyLive() {
     post(++revision, {layout:"art",components:{art}});
     check(document.querySelector(".piece-html").textContent === art.data.alt && !document.querySelector("main b"),
       "first-frame fallback was not plain text");
+    post(++revision, {layout:"caption",components:{caption:{type:"html",data:{
+      body:'<div style="margin-bottom:10px;padding-left:4px">Title</div><div style="margin-top:10px">Table</div>'
+    }}}});
+    tick();
+    check(messages.at(-1)?.kind === "painted", "individual spacing properties rejected");
     for (const scene of frames) {
       post(++revision, scene);
-      check(messages.at(-1)?.kind === "painted", "failed frame " + revision);
+      tick();
+      check(messages.at(-1)?.kind === "painted" && messages.at(-1).revision === revision, "failed frame " + revision);
       check(document.querySelector("main").children.length === 1, "appended instead of reusing scene");
       for (const el of document.querySelectorAll(".piece")) check(el.clientHeight > 0, el.dataset.component);
     }
@@ -110,11 +120,17 @@ function verifyLive() {
       ask:{type:"suggestions",data:{items:[{title:"下一步",prompt}]}},
     }};
     post(++revision, scene);
+    tick();
     const action = document.querySelector(".suggestion");
     check(action, "missing suggestion");
+    const count = messages.length;
+    post(++revision, frames[0]);
     scene.components.info.data.title = "changed";
     post(++revision, scene, true);
     post(revision - 1, frames[0]);
+    check(messages.length === count, "visible updates did not wait for a single paint");
+    tick();
+    check(messages.length === count + 1 && messages.at(-1)?.revision === revision, "failed to coalesce updates");
     check(document.querySelector("main").textContent.includes("changed"), "stale snapshot overwrote new scene");
     check(document.documentElement.dataset.theme === "dark", "dark theme");
     check(document.querySelector(".suggestion") === action, "unchanged DOM replaced");
@@ -122,11 +138,15 @@ function verifyLive() {
     check(messages.at(-1)?.kind === "suggest" && messages.at(-1).revision === revision &&
       messages.at(-1).prompt === prompt, "unexpected action");
     post(++revision, {layout:"art",components:{art}});
+    tick();
     check(messages.at(-1)?.kind === "invalid" && action.isConnected, "unsafe update replaced drawing");
     const recovered = {...frames[0], components:{...frames[0].components,art}};
     post(++revision, recovered);
+    document.hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
     check(messages.at(-1)?.kind === "painted" && !action.isConnected, "inactive artwork blocked recovery");
     post(++revision, {...recovered,layout:"art"});
+    tick();
     check(messages.at(-1)?.kind === "invalid" && !document.querySelector(".piece-html"), "unsafe artwork revived");
     document.body.textContent = "RENDERER_OK";
   } catch (error) {

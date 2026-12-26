@@ -8,7 +8,7 @@ use legato_gateway::GatewayRuntime;
 use legato_protocol::{Run, RunActivityKind as Kind, RunShape};
 use model::clean;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 pub(crate) struct Runtime {
@@ -68,8 +68,9 @@ pub(super) struct Drawing {
     due: Option<Instant>,
     details: VecDeque<(String, String)>,
     bytes: usize,
-    submitted: bool,
-    final_attempts: u8,
+    // Only uncorrected diagnostics survive until the next repair input.
+    errors: BTreeMap<String, String>,
+    retries: u8,
     final_input: Option<Value>,
     deadline: Option<Instant>,
     final_call: bool,
@@ -226,7 +227,21 @@ impl Drawing {
             "first_picture":board.scene.is_none(),"final":self.final_input});
         if fresh {
             payload["previous_answer_for_reference_only"] = json!(self.previous);
+        }
+        if fresh || self.retries != 0 || !self.errors.is_empty() {
             payload["current_board"] = json!(board.scene);
+        }
+        if self.retries > 0 && self.errors.is_empty() {
+            // Avoid repeating an oversized or stalled final attempt verbatim.
+            payload["errors"] = json!([{"path":"patch","reason":
+                "上一次生成未完成。先用一条简短增量提交关键结论或数据，再补必要图形。压缩冗长代码，保留已有的有效内容。"}]);
+        } else if !self.errors.is_empty() {
+            payload["errors"] = Value::Array(
+                self.errors
+                    .iter()
+                    .map(|(path, reason)| json!({"path":path,"reason":reason}))
+                    .collect(),
+            );
         }
         payload.to_string()
     }
@@ -312,11 +327,10 @@ impl Session {
                 // No regular turn may write after the run has completed.
                 self.board.drawing_state = Some(DrawingState::Finalizing);
                 self.board.changed = true;
-                if self.task.is_some() && !d.submitted {
-                    if let Some(task) = self.task.take() {
-                        task.abort();
-                    }
-                    d.deadline = None;
+                d.retries = 0;
+                d.deadline = None;
+                if let Some(task) = self.task.take() {
+                    task.abort();
                 }
                 self.next = None;
             }
@@ -335,6 +349,25 @@ impl Session {
             }
         }
     }
+    fn live_input(&mut self, text: &str) {
+        let Some(d) = self.drawing.as_mut() else {
+            return;
+        };
+        if d.final_input.is_some() || self.board.status != RunStatus::Running {
+            return;
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.ctx.steer = clean(text, 2000);
+        d.deadline = None;
+        d.retries = 0;
+        d.errors.clear();
+        d.push(json!({"user_updated":true}), true);
+        d.due = Some(Instant::now());
+        self.next = None;
+    }
+
     fn end_drawing(&mut self, error: Option<String>) {
         if let Some(t) = self.task.take() {
             t.abort();
@@ -401,11 +434,11 @@ impl Session {
 
 pub(super) struct DrawAnswer {
     run: String,
-    result: Result<(DrawingAgent, bool), String>,
+    result: Result<DrawingAgent, String>,
 }
 
 impl Session {
-    pub(super) async fn native_event(&mut self, db: &Store, e: &PushEvent) {
+    pub(super) fn native_event(&mut self, e: &PushEvent) {
         match e {
             PushEvent::RunUpdated(r) => self.native_status(r),
             PushEvent::RunNodeUpdated(n)
@@ -431,18 +464,6 @@ impl Session {
             PushEvent::RunActivity(a) => {
                 if let Some(d) = &mut self.drawing {
                     d.activity(a);
-                }
-            }
-            PushEvent::ThreadStageSummaryChanged(_) if self.drawing.is_some() => {
-                let run = self.board.run_id.clone();
-                if let Ok((_, Some(steer))) = db.run_read(move |db| db.board_inputs(&run)).await {
-                    let text = clean(&steer, 2000);
-                    if !text.is_empty() && self.ctx.steer != text {
-                        self.ctx.steer = text;
-                        if let Some(d) = self.drawing.as_mut() {
-                            d.push(json!({"user_updated":true}), true);
-                        }
-                    }
                 }
             }
             _ => {}
@@ -481,10 +502,6 @@ impl Session {
         let deadline = now + DRAW_TIMEOUT;
         d.deadline = Some(deadline);
         d.final_call = d.final_input.is_some();
-        d.submitted = false;
-        if d.final_call {
-            d.final_attempts += 1;
-        }
         self.next = Some(now + rt.cooldown);
         self.task = Some(jobs.spawn(async move {
             let result = tokio::time::timeout_at(deadline, async {
@@ -492,8 +509,8 @@ impl Session {
                     Some(v) => v,
                     None => DrawingAgent::launch(&binary, &opts, Some(&gateway)).await?,
                 };
-                let changed = agent.turn(&worker, &run, &input).await?;
-                Ok((agent, changed))
+                agent.turn(&worker, &run, &input).await?;
+                Ok(agent)
             })
             .await
             .unwrap_or_else(|_| Err("drawing_timeout".into()));
@@ -501,24 +518,50 @@ impl Session {
         }));
     }
 
-    fn drawn(&mut self, result: Result<(DrawingAgent, bool), String>) {
+    fn drawn(&mut self, result: Result<(), String>) {
         self.task = None;
         let Some(d) = self.drawing.as_mut() else {
             return;
         };
         d.deadline = None;
-        let error = match result {
-            Ok((agent, changed)) if d.submitted || (!changed && self.board.scene.is_some()) => {
-                d.agent = Some(agent);
-                None
+        let has_scene = self.board.scene.is_some();
+        let mut error = match result {
+            Ok(()) => {
+                if !d.errors.is_empty() {
+                    Some("drawing_rejected".to_owned())
+                } else if !has_scene {
+                    Some("empty_drawing".to_owned())
+                } else {
+                    None
+                }
             }
-            _ if d.submitted => None, // A committed picture survives a late turn/completed or crash.
-            Ok(_) => Some("empty_drawing".to_owned()),
             Err(err) => Some(err),
         };
-        if error.as_deref() == Some("model_unavailable")
-            || (d.final_call && (error.is_none() || d.final_attempts > DRAW_RETRIES))
-        {
+        // One budget per drawing, shared by final generation failures and corrections.
+        // Preserve the worker's pending evidence until the repair actually starts.
+        let retry = match error.as_deref() {
+            Some("drawing_rejected") => true,
+            Some("empty_drawing" | "drawing_failed" | "drawing_timeout") => {
+                d.final_call || !d.errors.is_empty()
+            }
+            _ => false,
+        };
+        if retry && d.retries < DRAW_RETRIES {
+            d.retries += 1;
+            d.due = Some(Instant::now());
+            self.next = None;
+            return;
+        }
+        if error.is_some() && has_scene && (d.retries != 0 || !d.errors.is_empty()) {
+            error = Some("partial_drawing".into());
+        }
+        if !d.errors.is_empty() {
+            // Discard a thread whose perceived scene is still different from the committed one.
+            d.agent = None;
+            d.errors.clear();
+        }
+        d.retries = 0;
+        if d.final_call || error.as_deref() == Some("model_unavailable") {
             self.end_drawing(error);
         } else if self.board.drawing_error != error {
             self.board.drawing_error = error;
@@ -536,6 +579,11 @@ impl Worker {
                     return;
                 }
                 self.flush(id).await;
+            }
+            BoardInput::Steer(text) => {
+                if let Some(s) = self.sessions.get_mut(id) {
+                    s.live_input(&text);
+                }
             }
             BoardInput::Model {
                 node,
@@ -674,7 +722,7 @@ impl Worker {
         &mut self,
         id: &str,
         task: tokio::task::Id,
-        patch: Value,
+        patch: Result<Value, String>,
     ) -> Result<u64, String> {
         let s = self
             .sessions
@@ -684,7 +732,38 @@ impl Worker {
         let d = s.drawing.as_ref().ok_or("inactive_board")?;
         let src = d.source.as_ref().ok_or("stale_attempt")?;
         let writer = (src.node.clone(), src.attempt, d.final_call);
-        let next = scene::merge(s.board.scene.as_ref(), patch)?;
+        // Clear diagnostics only after a successful write covering that specific field.
+        // An unrelated successful component must not mask a rejected one.
+        let repaired: Vec<_> = d
+            .errors
+            .keys()
+            .filter(|path| {
+                patch.as_ref().is_ok_and(|p| {
+                    if path.as_str() == "patch" {
+                        return d.retries > 0;
+                    }
+                    path.split('.').try_fold(p, |v, key| v.get(key)).is_some()
+                })
+            })
+            .cloned()
+            .collect();
+        let next = match patch.and_then(|p| scene::merge(s.board.scene.as_ref(), p)) {
+            Ok(next) => next,
+            Err(err) => {
+                let (path, reason) = err.split_once(": ").unwrap_or(("patch", &err));
+                if let Some(d) = s.drawing.as_mut()
+                    && d.errors.len() < DRAW_MAX_ERRORS
+                {
+                    d.errors.insert(path.to_owned(), reason.to_owned());
+                }
+                return Err(if s.board.scene.is_some() {
+                    "partial_drawing"
+                } else {
+                    "drawing_rejected"
+                }
+                .into());
+            }
+        };
         let previous = s.board.scene.replace(next);
         let old_error = s.board.drawing_error.take();
         let changed = std::mem::replace(&mut s.board.changed, true);
@@ -699,7 +778,9 @@ impl Worker {
             .into());
         }
         if let Some(d) = s.drawing.as_mut() {
-            d.submitted = true;
+            for path in repaired {
+                d.errors.remove(&path);
+            }
         }
         Ok(s.revision)
     }
@@ -726,7 +807,12 @@ impl Worker {
             .get_mut(&run)
             .filter(|s| s.task.as_ref().is_some_and(|t| t.id() == task))
         {
-            s.drawn(result);
+            let outcome = result.map(|agent| {
+                if let Some(d) = s.drawing.as_mut() {
+                    d.agent = Some(agent);
+                }
+            });
+            s.drawn(outcome);
             self.flush(&run).await;
         }
     }

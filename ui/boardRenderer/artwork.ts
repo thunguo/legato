@@ -8,7 +8,8 @@ const svgAttrs = new Set(('viewBox fill stroke stroke-width stroke-linecap strok
   'text-anchor font-size font-weight dominant-baseline opacity preserveAspectRatio').split(' '));
 const localStyles = new Set(('display color background background-color border border-radius border-color border-width border-style '+
   'font-size font-weight font-style text-align line-height letter-spacing opacity white-space overflow-wrap '+
-  'padding padding-inline padding-block margin margin-inline margin-block gap flex flex-flow flex-wrap flex-direction '+
+  'padding padding-inline padding-block padding-top padding-right padding-bottom padding-left '+
+  'margin margin-inline margin-block margin-top margin-right margin-bottom margin-left gap flex flex-flow flex-wrap flex-direction '+
   'align-items align-self justify-content grid-template-columns grid-column grid-row width height max-width max-height').split(' '));
 function checkStyleValue(value) {
   // No escapes, URLs, imports, custom properties or external references.

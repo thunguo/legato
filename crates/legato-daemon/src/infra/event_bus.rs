@@ -14,6 +14,7 @@ pub(crate) const BOARD_DETAIL_MAX_BYTES: usize = 64 * 1024;
 /// Private, non-replayable signals. Never distribute raw tool output on the UI bus.
 pub(crate) enum BoardInput {
     Start,
+    Steer(String),
     Model {
         node: String,
         attempt: i64,
@@ -66,6 +67,13 @@ impl EventPublisher {
         self.mark_board(run, true);
         if let Some(send) = self.boards.send.get() {
             send(run, BoardInput::Start)
+        }
+    }
+    pub(crate) fn board_steer(&self, run: &str, text: &str) {
+        if self.board_enabled(run)
+            && let Some(send) = self.boards.send.get()
+        {
+            send(run, BoardInput::Steer(text.chars().take(2000).collect()));
         }
     }
     pub(crate) fn board_model(

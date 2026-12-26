@@ -10,8 +10,9 @@ fn prompt_examples_form_a_valid_sequence() -> TestResult {
         .skip(1)
     {
         let (example, _) = part.split_once("```").ok_or("unclosed example")?;
-        let patch = serde_json::from_str(example)?;
-        scene = Some(super::super::scene::merge(scene.as_ref(), patch)?);
+        for patch in stream::Stream::default().push(example.trim_start_matches('l'), true) {
+            scene = Some(super::super::scene::merge(scene.as_ref(), patch?)?);
+        }
     }
     assert!(scene.is_some());
     Ok(())
@@ -37,12 +38,11 @@ fn disable_each_configured_mcp_server_without_copying_settings() -> TestResult {
 
 #[test]
 fn accept_only_own_turn_and_own_tools() {
-    let mut frame =
-        json!({"method":"item/tool/call","params":{"threadId":"draw","turnId":"1","tool":UPDATE}});
-    assert!(is_tool_call(&frame, "draw", "1"));
+    let mut frame = json!({"method":"item/tool/call","params":{"threadId":"draw","turnId":"1","tool":"legato_board_update"}});
+    assert!(!is_tool_call(&frame, "draw", "1"));
+    frame["params"]["tool"] = json!(DETAIL);
     assert!(!is_tool_call(&frame, "work", "1"));
     assert!(!is_tool_call(&frame, "draw", "2"));
-    frame["params"]["tool"] = json!(DETAIL);
     assert!(is_tool_call(&frame, "draw", "1"));
     frame["params"]["namespace"] = json!("mcp");
     assert!(!is_tool_call(&frame, "draw", "1"));
@@ -102,7 +102,7 @@ send(id=req["id"], result={"config":{"mcp_servers":{"custom":{"command":"anythin
 req = read()
 p = req["params"]
 assert req["method"] == "thread/start" and p["ephemeral"]
-assert sorted(t["name"] for t in p["dynamicTools"]) == ["get_tool_detail","legato_board_update"]
+assert sorted(t["name"] for t in p["dynamicTools"]) == ["get_tool_detail"]
 assert p["config"]["mcp_servers"]["custom"] == {"enabled":False}
 assert p["approvalPolicy"] == "never" and p["sandbox"] == "read-only"
 send(id=req["id"], result={"thread":{"id":"draw","ephemeral":True},"model":"selected",
@@ -119,14 +119,25 @@ for turn in ["first","second"]:
     denied = read()
     assert denied["id"] == 99 and denied["error"]["code"] == -32601
     if turn == "first":
+        start = json.dumps({"layout":"space","components":{"space":{"type":"metric",
+            "data":{"label":"free","value":42,"unit":"GiB"}}}})
+        second = json.dumps({"components":{"space":{"data":{"value":41}}}})
+        def delta(part):
+            send(method="item/agentMessage/delta",params={"threadId":"draw","turnId":turn,"itemId":"msg","delta":part})
+        def complete(item, text):
+            send(method="item/completed",params={"threadId":"draw","turnId":turn,
+                "item":{"type":"agentMessage","id":item,"text":text}})
+        send(method="item/agentMessage/delta",params={"threadId":"draw","turnId":"old","itemId":"msg","delta":start})
+        delta(start[:16])
+        delta(start[16:])
+        # Do not send the rest until the test confirms the first object arrived.
         detail = tool(101, "get_tool_detail", {"call_id":"disk"})
         assert detail["structuredContent"] == {"text":"42 GiB"}
-        rejected = tool(102, "legato_board_update", {"layout":"space"})
-        assert rejected["errorMessage"] == "invalid_layout" and not rejected["success"]
-        update = tool(103, "legato_board_update", {"layout":"space",
-            "components":{"space":{"type":"metric","data":{"label":"free","value":42,"unit":"GiB"}}}})
-        assert update["success"]
-        assert tool(104, "legato_board_update", {"components":{"space":{"data":{"value":40}}}})["success"]
+        delta("\n"+second[:16])
+        complete("msg",start+"\n"+second)
+        complete("msg",start+"\n"+second)
+        delta(start)
+        complete("fallback",json.dumps({"components":{"space":{"data":{"value":40}}}}))
     send(method="turn/completed",params={"threadId":"draw","turn":{"id":turn,"status":"completed"}})
 "#,
     )?;
@@ -140,8 +151,8 @@ for turn in ["first","second"]:
     tokio::time::timeout(Duration::from_secs(5), async {
         let job = tokio::spawn(async move {
             let mut agent = DrawingAgent::launch(&mock, &options, None).await?;
-            assert!(agent.turn(&tx, "r", "first").await?);
-            assert!(!agent.turn(&tx, "r", "second").await?);
+            agent.turn(&tx, "r", "first").await?;
+            agent.turn(&tx, "r", "second").await?;
             let dir = agent._work.path().to_owned();
             drop(agent);
             assert!(!dir.exists());
@@ -152,6 +163,7 @@ for turn in ["first","second"]:
             Ok::<(), String>(())
         });
         let mut scene = None;
+        let mut updates = Vec::new();
         while let Some(cmd) = rx.recv().await {
             match cmd {
                 Detail {
@@ -163,6 +175,7 @@ for turn in ["first","second"]:
                     assert_eq!(task, job.id());
                     assert_eq!(run, "r");
                     assert_eq!(call, "disk");
+                    assert_eq!(updates, [json!(42)]);
                     reply
                         .send(Ok(json!({"text":"42 GiB"})))
                         .map_err(|_| "detail request dropped")?;
@@ -175,9 +188,10 @@ for turn in ["first","second"]:
                 } => {
                     assert_eq!(task, job.id());
                     assert_eq!(run, "r");
-                    let merged = super::super::scene::merge(scene.as_ref(), patch);
+                    let merged = super::super::scene::merge(scene.as_ref(), patch?);
                     reply
                         .send(merged.map(|next| {
+                            updates.push(next["components"]["space"]["data"]["value"].clone());
                             scene = Some(next);
                             1
                         }))
@@ -187,6 +201,7 @@ for turn in ["first","second"]:
             }
         }
         job.await??;
+        assert_eq!(updates, [json!(42), json!(41), json!(40)]);
         assert_eq!(
             scene.ok_or("missing drawing")?["components"]["space"]["data"]["value"],
             40

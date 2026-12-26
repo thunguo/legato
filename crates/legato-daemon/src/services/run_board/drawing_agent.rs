@@ -18,37 +18,13 @@ use crate::execution::{
     types::CliDialect,
 };
 
-const UPDATE: &str = "legato_board_update";
+mod stream;
 const DETAIL: &str = "get_tool_detail";
 const UNAVAILABLE: &str = "model_unavailable";
 const FAILED: &str = "drawing_failed";
 
 fn tools() -> Value {
     json!([
-        {
-            "type":"function", "name":UPDATE,
-            "description":"Draw the current board now. Initially send layout and components. Later send changed fields only. Never put drawing code in chat.",
-            "inputSchema":{
-                "type":"object",
-                "properties":{
-                    "layout":{"description":"Complete layout tree: component ID, row, column, or panel.",
-                              "anyOf":[{"type":"string"},{"type":"object","additionalProperties":true}]},
-                    "components":{
-                        "type":"object",
-                        "description":"Stable ID to {type, data}. Omit type when updating existing data.",
-                        "additionalProperties":{
-                            "type":"object",
-                            "properties":{
-                                "type":{"type":"string"},
-                                "data":{"type":"object","additionalProperties":true}
-                            },
-                            "required":["data"],"additionalProperties":false
-                        }
-                    }
-                },
-                "additionalProperties":false
-            }
-        },
         {
             "type":"function","name":DETAIL,
             "description":"Read more evidence for a specific call_id received from this task. No commands are executed.",
@@ -261,7 +237,7 @@ impl DrawingAgent {
         worker: &Sender,
         run: &str,
         input: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let reply = self
             .request(
                 "turn/start",
@@ -275,8 +251,9 @@ impl DrawingAgent {
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or(FAILED)?;
-        let mut changed = false;
-        let mut rejected = false;
+        // A single turn can contain multiple agent messages around detail calls.
+        // A completed item retains only its ID, never a second copy of its patches.
+        let mut messages = std::collections::HashMap::<String, Option<Message>>::new();
         loop {
             let frame = self.read().await?;
             let params = &frame["params"];
@@ -285,20 +262,11 @@ impl DrawingAgent {
                     self.deny(id).await?;
                     continue;
                 }
-                let update = params["tool"] == UPDATE;
-                let result = if update {
-                    super::submit_drawing(worker, run, params["arguments"].clone())
-                        .await
-                        .map(|()| json!({"ok":true}))
-                } else if let Some(call) = params["arguments"]["call_id"].as_str() {
+                let result = if let Some(call) = params["arguments"]["call_id"].as_str() {
                     super::tool_detail(worker, run, call).await
                 } else {
                     Err("missing_call_id".into())
                 };
-                if update {
-                    changed |= result.is_ok();
-                    rejected = result.is_err();
-                }
                 let answer = tool_response(params, result);
                 send_rpc(
                     &mut self.stdin,
@@ -306,16 +274,79 @@ impl DrawingAgent {
                 )
                 .await
                 .map_err(|_| FAILED)?;
-            } else if frame["method"] == "turn/completed"
-                && params["threadId"] == self.thread
-                && params["turn"]["id"] == turn
-            {
-                if params["turn"]["status"] != "completed" || (rejected && !changed) {
+                continue;
+            }
+            if params["threadId"] != self.thread {
+                continue;
+            }
+            if frame["method"] == "turn/completed" && params["turn"]["id"] == turn {
+                if params["turn"]["status"] != "completed" {
                     return Err(FAILED.into());
                 }
-                return Ok(changed);
+                for message in messages.values_mut().flatten() {
+                    message.feed(worker, run, "", true).await?;
+                }
+                return Ok(());
+            }
+            if params["turnId"] != turn {
+                continue;
+            }
+            let item = &params["item"];
+            let (id, text, finished) = match frame["method"].as_str() {
+                Some("item/agentMessage/delta") => (&params["itemId"], &params["delta"], false),
+                Some("item/completed") if item["type"] == "agentMessage" => {
+                    (&item["id"], &item["text"], true)
+                }
+                _ => continue,
+            };
+            let (Some(id), Some(text)) = (id.as_str(), text.as_str()) else {
+                continue;
+            };
+            let slot = messages
+                .entry(id.to_owned())
+                .or_insert_with(|| Some(Message::default()));
+            if let Some(message) = slot {
+                message.feed(worker, run, text, finished).await?;
+                if finished {
+                    *slot = None;
+                }
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct Message {
+    received: String,
+    parser: stream::Stream,
+}
+
+impl Message {
+    async fn feed(
+        &mut self,
+        worker: &Sender,
+        run: &str,
+        text: &str,
+        finished: bool,
+    ) -> Result<(), String> {
+        // item/completed contains the whole message, including every delta already applied.
+        let suffix = if finished {
+            text.strip_prefix(&self.received).unwrap_or_default()
+        } else {
+            if self.received.len().saturating_add(text.len()) > DRAW_RPC_BYTES as usize {
+                return Err(FAILED.into());
+            }
+            self.received.push_str(text);
+            text
+        };
+        for patch in self.parser.push(suffix, finished) {
+            // Stay on this task: its identity is the worker's write permit.
+            match super::submit_drawing(worker, run, patch).await {
+                Err(reason) if reason == "partial_drawing" => continue,
+                result => result?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -336,7 +367,7 @@ fn is_tool_call(frame: &Value, thread: &str, turn: &str) -> bool {
         && p["threadId"] == thread
         && p["turnId"] == turn
         && p["namespace"].is_null()
-        && matches!(p["tool"].as_str(), Some(UPDATE | DETAIL))
+        && p["tool"] == DETAIL
 }
 
 fn tool_response(params: &Value, result: Result<Value, String>) -> Value {

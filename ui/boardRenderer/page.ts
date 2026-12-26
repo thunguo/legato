@@ -56,19 +56,34 @@ body{background:linear-gradient(145deg,var(--north),var(--back) 50%,var(--south)
 ${renderer}
 const send = data => window.nsh.postMessage(JSON.stringify(data));
 const mount = document.querySelector('main');
-let revision = -1;
+let revision = -1, pending = null;
 const board = createBoard(mount, prompt => send({kind:'suggest',revision,prompt}));
 new ResizeObserver(()=>send({kind:'resize',height:mount.offsetHeight})).observe(mount);
-window.addEventListener('message',event=>{
+function paintPending() {
+  const update = pending;
+  if (!update) return;
+  pending = null;
   try {
-    const update = JSON.parse(event.data);
-    if (!Number.isSafeInteger(update.revision) || update.revision < revision) return;
-    document.documentElement.dataset.theme = update.dark ? 'dark' : 'light';
-    if (update.revision === revision) return;
     if (board.scene) board.seek(update.scene);
     else board.load(update.scene);
     revision = update.revision;
     send({kind:'painted',revision});
+  } catch {
+    send({kind:'invalid'});
+  }
+}
+document.addEventListener('visibilitychange',paintPending);
+window.addEventListener('message',event=>{
+  try {
+    const update = JSON.parse(event.data);
+    if (!Number.isSafeInteger(update.revision) || update.revision < (pending?.revision ?? revision)) return;
+    document.documentElement.dataset.theme = update.dark ? 'dark' : 'light';
+    if (update.revision === revision) return;
+    // Every update contains a full snapshot. Never defer the first or a hidden WebView's paint.
+    const immediate = !board.scene || document.hidden;
+    if (!pending && !immediate) requestAnimationFrame(paintPending);
+    pending = update;
+    if (immediate) paintPending();
   } catch {
     send({kind:'invalid'});
   }

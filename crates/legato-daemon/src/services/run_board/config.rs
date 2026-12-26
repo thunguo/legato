@@ -4,6 +4,7 @@ pub(super) const DRAW_RPC_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const DRAW_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const DRAW_PARALLEL: usize = 3;
 pub(super) const DRAW_RETRIES: u8 = 1;
+pub(super) const DRAW_MAX_ERRORS: usize = 16;
 pub(super) const DRAW_PREVIEW: usize = 2_000;
 pub(super) const DRAW_CACHE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const DRAW_INPUTS: usize = 64;
