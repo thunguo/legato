@@ -7,7 +7,7 @@ pub(super) const DRAW_RETRIES: u8 = 1;
 pub(super) const DRAW_PREVIEW: usize = 2_000;
 pub(super) const DRAW_CACHE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const DRAW_INPUTS: usize = 64;
-pub(super) const DRAW_COOLDOWN_SECS: u64 = 15;
+pub(super) const DRAW_COOLDOWN_SECS: u64 = 1;
 
 pub(super) fn draw_cooldown(home: &std::path::Path) -> Duration {
     let seconds = std::fs::read(home.join("run-board.json"))

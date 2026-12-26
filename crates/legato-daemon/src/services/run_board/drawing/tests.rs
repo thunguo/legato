@@ -130,6 +130,18 @@ async fn codex_scene_is_durable_without_watchers_and_rejected_writes_are_invisib
     Ok(())
 }
 
+#[test]
+fn drawing_cooldown_defaults_to_one_second_and_respects_override() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("run-board.json");
+    assert_eq!(draw_cooldown(dir.path()), Duration::from_secs(1));
+    std::fs::write(&path, r#"{"cooldown_secs":7}"#)?;
+    assert_eq!(draw_cooldown(dir.path()), Duration::from_secs(7));
+    std::fs::write(&path, r#"{"cooldown_secs":0}"#)?;
+    assert_eq!(draw_cooldown(dir.path()), Duration::from_secs(1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn merge_cooldown_terminal_retry_and_cancellation() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -148,7 +160,7 @@ async fn merge_cooldown_terminal_retry_and_cancellation() -> TestResult {
     let input = d.input(&s.ctx, &s.board);
     assert!(input.contains("truncated") && !input.contains("hidden prompt"));
     assert!(s.draw_due().is_none());
-    let next = Instant::now() + Duration::from_secs(15);
+    let next = Instant::now() + draw_cooldown(dir.path());
     s.next = Some(next);
     s.drawing
         .as_mut()
