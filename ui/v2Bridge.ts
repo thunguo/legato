@@ -283,29 +283,31 @@ const seenActivityIds = new Set<string>();
 function appendRunActivity(ev: RunActivityEvent): boolean {
   if (seenActivityIds.has(ev.id)) return false;
   seenActivityIds.add(ev.id);
-  const list = activitiesByRun.get(ev.run_id) ?? [];
+  const prevList = activitiesByRun.get(ev.run_id) ?? [];
   // Coalesce consecutive thinking_delta chunks from the same node into a single slot
   // so long reasoning streams never evict real tool_started/tool_finished/file_changed events.
-  if (ev.kind === "thinking_delta" && list.length > 0) {
-    const prev = list[list.length - 1]!;
+  // IMPORTANT: Always write a new array reference into `activitiesByRun` so Solid/NSH
+  // `computed` consumers never short-circuit on `Object.is(prev, next)`.
+  if (ev.kind === "thinking_delta" && prevList.length > 0) {
+    const prev = prevList[prevList.length - 1]!;
     if (prev.kind === "thinking_delta" && prev.node_id === ev.node_id) {
       const mergedDetail = `${prev.detail ?? ""}${ev.detail ?? ""}`.slice(0, 8000);
       const span = Math.max(
         prev.duration_ms ?? 0,
         ev.created_at > prev.created_at ? ev.created_at - prev.created_at : 0,
       );
-      list[list.length - 1] = {
+      const nextList = prevList.slice();
+      nextList[nextList.length - 1] = {
         ...prev,
         detail: mergedDetail || prev.detail,
         duration_ms: span || prev.duration_ms,
       };
-      activitiesByRun.set(ev.run_id, list);
+      activitiesByRun.set(ev.run_id, nextList);
       return true;
     }
   }
-  list.push(ev);
-  if (list.length > 400) list.splice(0, list.length - 400);
-  activitiesByRun.set(ev.run_id, list);
+  const nextList = prevList.length >= 400 ? [...prevList.slice(-399), ev] : [...prevList, ev];
+  activitiesByRun.set(ev.run_id, nextList);
   return true;
 }
 const discussionsByThread = new Map<string, DiscussionRoom[]>();
@@ -319,6 +321,8 @@ const ledgerByThread = new Map<string, ThreadLedger>();
 const runsByThread = new Map<string, Run[]>();
 const nodesByRunCache = new Map<string, RunNode[]>();
 const effortByRunNode = new Map<string, string>();
+const workspaceBranchByPath = new Map<string, string>();
+const lastExcerptByThread = new Map<string, string>();
 const autoSavedMemories: MemoryItem[] = [];
 let lastDurableSeq = 0;
 let replaying = false;
@@ -1874,6 +1878,8 @@ async function buildSnapshot(args: Record<string, unknown>) {
       archived: isArchived ? 1 : 0,
       access: "ask" as const,
       last_state: th.active_run_id ? ("running" as const) : ("done" as const),
+      updated_at: th.updated_at,
+      created_at: th.created_at,
     };
   });
 
@@ -1892,6 +1898,12 @@ async function buildSnapshot(args: Record<string, unknown>) {
       // Hydrate M1/M2 live four-shape caches directly from ThreadSnapshot.
       runsByThread.set(threadUuid, snap.runs);
       if (snap.ledger) ledgerByThread.set(threadUuid, snap.ledger);
+      if (Array.isArray(snap.messages) && snap.messages.length > 0) {
+        const lastReply = [...snap.messages]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.content?.trim());
+        if (lastReply?.content) lastExcerptByThread.set(threadUuid, lastReply.content);
+      }
       if (Array.isArray(snap.discussions)) {
         discussionsByThread.set(threadUuid, snap.discussions);
         for (const r of snap.discussions) discussionsById.set(r.id, r);
@@ -3130,11 +3142,15 @@ async function v2RequestInner<T>(op: string, rawArgs: object = {}): Promise<T> {
       }
       const norm = (p: string) => p.replace(/\/+$/, "");
       const curRoot = norm(ws.root_path);
-      const worktrees = st.worktrees.map((w) => ({
-        path: w.path,
-        branch: w.branch ?? "",
-        current: norm(w.path) === curRoot,
-      }));
+      if (st.branch) workspaceBranchByPath.set(curRoot, st.branch);
+      const worktrees = st.worktrees.map((w) => {
+        if (w.branch) workspaceBranchByPath.set(norm(w.path), w.branch);
+        return {
+          path: w.path,
+          branch: w.branch ?? "",
+          current: norm(w.path) === curRoot,
+        };
+      });
       const curIdx = worktrees.findIndex((w) => w.current);
       const isWorktree = worktrees.length > 1 && curIdx > 0;
       const worktreeBranches = worktrees
@@ -3366,6 +3382,15 @@ export function v2ActiveWorkspaceId(): string | null {
 
 export function v2WorkspaceForPath(path?: string | null): Workspace | undefined {
   return workspaceForPath(path);
+}
+
+export function v2BranchForWorkspace(path?: string | null): string {
+  if (!path) return "";
+  return workspaceBranchByPath.get(path.replace(/\/+$/, "")) ?? "";
+}
+
+export function v2LastExcerptForThread(threadId: string): string {
+  return lastExcerptByThread.get(threadId) ?? "";
 }
 
 export function v2ThreadUuidForSession(sid: number): string | undefined {

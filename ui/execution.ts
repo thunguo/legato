@@ -1,36 +1,33 @@
 import type {Activity,InteractionActivity,Turn} from "./client";
-import {tr} from "./i18n/index.ts";
+import {locale,tr} from "./i18n/index.ts";
+import {
+  burstSummary,
+  classifyOperation,
+  formatBurstHeadline,
+  operationName,
+  shellPattern as shell,
+  shortTitle,
+  splitOutputErrorLines,
+  type ClassifiedOp,
+  type OpKind,
+} from "./executionLogic";
+
+export {
+  burstSummary,
+  classifyOperation,
+  operationName,
+  shortTitle,
+  splitOutputErrorLines,
+  type ClassifiedOp,
+  type OpKind,
+};
 
 export type Operation=Activity&{result:"active"|"unknown"|"failed"|"success"|"retried"};
 type Run=Pick<Turn,"turn"|"state">;
 export type Feedback={items:Operation[];failed:number;unknown:number;success:number;active:Operation[]};
-const shell=/^(?:运行\s+)?(?:(?:[a-z]:)?[^\s"']*[\\/])?(?:zsh|bash|sh|fish|pwsh|powershell|cmd)(?:\.exe)?(?:\s|$)/i;
-export function operationName(label:string,via?:string){
-  if(via==="Codex 原生"||shell.test(label)||/^运行\s/.test(label))return "运行命令";
-  if(/^(?:原生\s*)?(?:Read\b|读取|只读参考)/i.test(label))return "读取文件";
-  if(/^(?:原生\s*)?(?:搜索|列出|Grep\b|Glob\b)/i.test(label))return "查找文件";
-  if(/^(?:原生\s*)?(?:Edit\b|Write\b|写入|修改|新建目录|移动|补丁)/i.test(label))return "修改文件";
-  if(/^Git · /.test(label))return "Git 操作";
-  if(/^MCP · /.test(label))return "调用 MCP 工具";
-  return "工具调用";
-}
 export function progressLabel(label:string,via?:string){
   const name=operationName(label,via);
   return name==="工具调用"?"正在使用工具":name==="Git 操作"?"正在执行 Git 操作":"正在"+name;
-}
-// Detail rows identify the executable only. Never include paths, arguments or script bodies.
-function executable(label:string){
-  const command=label.replace(/^运行\s+/,"").replace(/^(?:[^\s"']*[\\/])?(?:bash|zsh|sh|fish)\s+-[ilf]*c\s+["']?/i,"");
-  return /^(?:[^\s"']*[\\/])?([a-z][a-z0-9_.+-]{0,31})(?=$|[\s"';|&])/i.exec(command)?.[1];
-}
-export function shortTitle(label:string,via?:string){
-  const name=operationName(label,via);
-  if(name==="运行命令"){
-    const program=executable(label);
-    return program?"运行 "+program:name;
-  }
-  if(!label||label.length>72||/[\r\n]/.test(label))return name;
-  return label;
 }
 export function operationTitle(item:Activity){return shortTitle(item.data.label,item.data.via)}
 export function outputText(label:string,body:string){
@@ -180,16 +177,8 @@ export function replyBlocks(pieces:ReplyPiece[]):ReplyBlock[]{
   flush();
   return blocks;
 }
-export function burstSummary(items:{label:string;via?:string}[]){
-  const names=new Set(items.map(item=>operationName(item.label,item.via)));
-  const phrase=[
-    names.has("读取文件")||names.has("查找文件")?"已读取文件":"",
-    names.has("运行命令")?"运行了命令":"",
-    names.has("修改文件")?"已修改文件":"",
-    names.has("Git 操作")?"执行了 Git":"",
-    names.has("调用 MCP 工具")||names.has("工具调用")?"使用了工具":"",
-  ].filter(Boolean).join("");
-  return phrase||"已使用工具";
+export function burstHeadline(ops: Operation[], running = false): string {
+  return formatBurstHeadline(ops, running, locale() === "en-US");
 }
 export function burstIcon(items:{label:string;via?:string;kind?:string}[]){
   const names=new Set(items.map(item=>item.kind==="diff"?"修改文件":operationName(item.label,item.via)));

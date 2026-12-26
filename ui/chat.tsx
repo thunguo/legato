@@ -4,10 +4,9 @@ import { Badge, Button as ActionButton, InputGroup, InputGroupAddon, Kbd } from 
 import {MissionBar} from "./mission";
 import {ExecutionToggle,FailureDetail,OperationLine,burstOpened,closeBurst,rememberBurst,revealOperation,StatusIcon} from "./executionView";
 import {Segments} from "./controls";
-import {type Operation, burstIcon, burstSummary, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
-import {MetricPill, StateLine, StudioToast, WhisperTip, type ToastAction, type ToastTone} from "./surfaces";
+import {type Operation, burstHeadline, operationTitle,progressLabel,placedCuts,replyBlocks,replyPieces,replySource} from "./execution";
+import {StateLine, StudioToast, WhisperTip, type ToastAction, type ToastTone} from "./surfaces";
 import { AgentMark } from "./agentMark";
-import { LegatoSlur, MiniLevels } from "./agentScore";
 import { Request, pendingLabel } from "./interaction";
 import { InlineAttentionCard } from "./attentionCard";
 import {Proposal} from "./proposal";
@@ -21,7 +20,7 @@ import { List, type ListRef, View, Text, Image, Scroll, Canvas, Clipboard, signa
 import {ContextButton} from "./budget";
 import {composerPicker} from "./recipients";
 import {handoffSentence,modelLine,terminalReply} from "./workbench";
-import {letter,accessName} from "./client";
+import {letter} from "./client";
 import {ReviewCard} from "./review";
 
 import { Attachments,Pin,References,SentImages } from "./references";
@@ -30,7 +29,7 @@ import { FlowCards,Source } from "./workflow";
 import { RoundView } from "./team";
 import { DiscussionCompactCard } from "./discussionRoom";
 import { CompareMatrixCard } from "./compareView";
-import { ParallelFloatSwitch } from "./parallelFloatSwitch";
+import { ParallelFloatSwitch, PulseDots } from "./parallelFloatSwitch";
 import { PARALLEL_FLOAT_DEFAULTS, resolveActiveCompareRun } from "./parallelFloatLogic";
 import { LivingPlanCard, WorkflowCompactProgress } from "./livingPlan";
 import {
@@ -49,6 +48,7 @@ import {
   v2CachedGatewayStatus,
   v2CachedMemoryItems,
   v2DiscussionForRun,
+  v2RunActivitiesForRun,
   v2RunHandoffContinue,
   v2RunsForThread,
   v2RunUuidForTurn,
@@ -535,8 +535,10 @@ function Body(p:{value:string;quote?:(text:string)=>void;streaming?:boolean}) {
     styles={markdownStyles()}/>;
 }
 function OperationEntry(p:{c:Client;turn:Turn;op:Operation}){
-  return <View style={{...row,gap:2,alignItems:"center",maxWidth:"100%"}}>
-    <OperationLine op={p.op} waiting={p.turn.state==="waiting"} testID={"operation-"+p.op.id} onPress={()=>p.c.show(p.op.kind==="diff"?"diff":"log",p.op.id)}/>
+  return <View style={{...row,gap:2,alignItems:"center",width:"100%"}}>
+    <View style={{flex:1,minWidth:0}}>
+      <OperationLine op={p.op} inline waiting={p.turn.state==="waiting"} testID={"operation-"+p.op.id} onPress={()=>p.c.show(p.op.kind==="diff"?"diff":"log",p.op.id)}/>
+    </View>
     <If when={p.op.kind==="diff"}>
       <Pin c={p.c} source={{kind:"diff",session:p.c.sid(),id:p.op.id}}/>
       <Source c={p.c} label={"Diff · "+p.op.data.label} value={p.op.data.body}/>
@@ -547,20 +549,32 @@ function OperationBurst(p:{c:Client;turn:Turn;ops:Operation[]}){
   const id=p.ops[0].id,open=signal(false);
   for(const op of p.ops)rememberBurst(op.id,id);
   const live=()=>p.ops.some(op=>op.result==="active");
-  const shown=()=>open()||live()||trouble()||burstOpened(id);
   const trouble=()=>p.ops.some(op=>op.result==="failed"||op.result==="unknown");
-  const summary=()=>burstSummary(p.ops.map(op=>({label:op.data.label,via:op.data.via})));
+  const shown=()=>open()||live()||trouble()||burstOpened(id);
+  const headline=()=>burstHeadline(p.ops,live());
   function toggle(){if(shown()&&!live()){open.set(false);closeBurst(id);return}open.set(true)}
-  return <View style={{gap:4,maxWidth:"100%"}}>
-    <ActionButton variant="ghost" size="sm" testID={"operation-group-"+id} accessibilityLabel={summary()} expandable expanded={shown()}
-      tooltip={<Hint label={shown()?"收起这组操作":"展开这组操作"}/>} onPress={toggle}
-      style={[actionLayout.row,{...row,gap:7,paddingHorizontal:2,paddingVertical:2,maxWidth:"100%"}]}>
-      <Icon name={trouble()?"circle_alert":burstIcon(p.ops.map(op=>({label:op.data.label,via:op.data.via,kind:op.kind})))} size={14} color={trouble()?t().warning:t().muted}/>
-      <Text style={{...muted(13,500),flexShrink:1,numberOfLines:1}}>{summary()}</Text>
-      <Icon name={shown()?"chevron_down":"chevron_right"} size={12}/>
+  return <View style={{gap:sz(5),width:"100%"}}>
+    <ActionButton variant="ghost" size="sm" testID={"operation-group-"+id} accessibilityLabel={headline()} expandable expanded={shown()}
+      tooltip={<Hint label={shown()?tr("收起这组操作","Collapse steps"):tr("展开这组操作","Expand steps")}/>} onPress={toggle}
+      style={[actionLayout.row,{...row,gap:sz(6),paddingHorizontal:0,minHeight:sz(24),maxWidth:"100%",backgroundColor:"transparent",scale:1}]}
+      hoverStyle={{backgroundColor:"transparent",scale:1}}
+      activeStyle={{backgroundColor:"transparent",scale:1}}
+      focusStyle={{outlineWidth:0}}
+      focusVisibleStyle={{outlineWidth:0}}>
+      <If when={live()}>
+        <PulseDots color={t().muted} size={2.6}/>
+      </If>
+      <If when={!live()&&trouble()}>
+        <View style={{width:5.5,height:5.5,borderRadius:radii.round,backgroundColor:t().danger,flexShrink:0}}/>
+      </If>
+      <Text style={{...muted(12.5,480),flexShrink:1,numberOfLines:1}}>{headline()}</Text>
+      <If when={!live()&&trouble()}>
+        <Text style={text(11.5,480,t().danger)}>{tr("· 失败","· Failed")}</Text>
+      </If>
+      <Icon name={shown()?"chevron_down":"chevron_right"} size={12} color={t().muted}/>
     </ActionButton>
     <If when={shown()}>
-      <View style={{gap:2,marginLeft:7,paddingLeft:8,borderLeftWidth:1,borderColor:t().border}}>
+      <View style={{width:"100%",borderRadius:radii.sheet,backgroundColor:t().fill,paddingHorizontal:6,paddingVertical:5,gap:1}}>
         <Each of={p.ops} key={op=>op.id}>{op=><OperationEntry c={p.c} turn={p.turn} op={op()}/>}</Each>
       </View>
     </If>
@@ -646,64 +660,92 @@ function InProgress(p:{c:Client;turn:Turn;hasAttentionCard?:boolean}){
       <Recovery c={c} session={c.sid()} turn={p.turn.turn} harness={p.turn.harness} target={p.turn.recovery?.target||""} access={p.turn.options.access}/>
     </If>
     <If when={p.turn.recovery?.successor}><Text style={muted(12)}>已从此处继续 · 第 {p.turn.recovery?.successor} 轮</Text></If>
-    <View style={{...row,gap:10,flexWrap:"wrap",alignItems:"center"}}>
-      <View style={{flex:1,minWidth:180,overflow:"hidden"}}>
-        <StateLine id={"progress-"+p.turn.turn} icon={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"}
-          tone={p.turn.state==="failed"?"failed":p.turn.state==="cancelled"?"normal":p.turn.state==="running"?"active":"waiting"}
-          title={status()} detail={p.turn.state==="unknown"?"未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。":undefined}/>
-        <If when={p.turn.error}><FailureDetail error={p.turn.error||""}/></If>
-        <If when={p.turn.failoverOffer}>
-          {offer => (
-            <View
-              testID={"failover-offer-" + p.turn.turn}
-              style={{
-                ...row,
-                gap: 10,
-                marginTop: 8,
-                paddingVertical: 8,
-                paddingHorizontal: 10,
-                borderRadius: design.radius.field,
-                borderWidth: 1,
-                borderColor: t().line,
-                backgroundColor: t().fill,
-                alignItems: "center",
-              }}
-            >
-              <Icon name="git_branch" size={14} color={t().primary} />
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={text(12, 560)}>
-                  {offer().changed_files_count > 0
-                    ? tr(
-                        `已修改 ${offer().changed_files_count} 个文件 · 为避免混写已暂停自动切换`,
-                        `${offer().changed_files_count} file(s) modified · paused before switching`,
-                      )
-                    : tr("已检测到可用的接力槽位", "Backup execution slot available")}
-                </Text>
-                <Text style={muted(11)}>
-                  {tr(
-                    `将保留上下文与当前 Diff 交接给 ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
-                    `Hand off context & current diff to ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
-                  )}
-                </Text>
-              </View>
-              <Button
-                primary
-                id={"failover-continue-" + p.turn.turn}
-                label={tr(
-                  `交给 ${offer().suggested_slot.label || offer().suggested_slot.agent_id} 接着做`,
-                  `Continue with ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
-                )}
-                action={() => void v2RunHandoffContinue(offer().run_id, offer().suggested_slot)}
-              />
+    <If when={p.turn.state==="cancelled"||(p.turn.cancel_requested&&!ended())} else={
+      <View style={{...row,gap:10,flexWrap:"wrap",alignItems:"center"}}>
+        <View style={{flex:1,minWidth:180,overflow:"hidden"}}>
+          <If when={p.turn.state==="running"} else={
+            <StateLine id={"progress-"+p.turn.turn} icon={ended()?"circle_alert":p.turn.state==="waiting"?"inbox":"activity"}
+              tone={p.turn.state==="failed"?"failed":p.turn.state==="waiting"?"waiting":"normal"}
+              title={status()} detail={p.turn.state==="unknown"?"未收到最终回执。请先核对文件变更和执行详情，放回输入框不会自动发送。":undefined}/>
+          }>
+            <View testID={"progress-"+p.turn.turn} style={{...row,gap:7,minHeight:26,alignItems:"center"}}>
+              <PulseDots color={t().muted} size={2.6}/>
+              <Text style={{...muted(12.5,480),flex:1,numberOfLines:1}}>{status()}</Text>
             </View>
-          )}
+          </If>
+          <If when={p.turn.error}><FailureDetail error={p.turn.error||""}/></If>
+          <If when={p.turn.failoverOffer}>
+            {offer => (
+              <View
+                testID={"failover-offer-" + p.turn.turn}
+                style={{
+                  ...row,
+                  gap: 10,
+                  marginTop: 8,
+                  paddingVertical: 8,
+                  paddingHorizontal: 10,
+                  borderRadius: design.radius.field,
+                  borderWidth: 1,
+                  borderColor: t().line,
+                  backgroundColor: t().fill,
+                  alignItems: "center",
+                }}
+              >
+                <Icon name="git_branch" size={14} color={t().primary} />
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={text(12, 560)}>
+                    {offer().changed_files_count > 0
+                      ? tr(
+                          `已修改 ${offer().changed_files_count} 个文件 · 为避免混写已暂停自动切换`,
+                          `${offer().changed_files_count} file(s) modified · paused before switching`,
+                        )
+                      : tr("已检测到可用的接力槽位", "Backup execution slot available")}
+                  </Text>
+                  <Text style={muted(11)}>
+                    {tr(
+                      `将保留上下文与当前 Diff 交接给 ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
+                      `Hand off context & current diff to ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
+                    )}
+                  </Text>
+                </View>
+                <Button
+                  primary
+                  id={"failover-continue-" + p.turn.turn}
+                  label={tr(
+                    `交给 ${offer().suggested_slot.label || offer().suggested_slot.agent_id} 接着做`,
+                    `Continue with ${offer().suggested_slot.label || offer().suggested_slot.agent_id}`,
+                  )}
+                  action={() => void v2RunHandoffContinue(offer().run_id, offer().suggested_slot)}
+                />
+              </View>
+            )}
+          </If>
+        </View>
+        <If when={p.turn.state==="waiting"&&!p.hasAttentionCard}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
+        <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
+        <If when={p.turn.state==="queued"||p.turn.state==="blocked"}><Button label="取消任务" action={()=>void c.act("cancel",{id:p.turn.turn})}/></If>
+        <If when={ended()&&!c.draft()}><Button label="放回输入框" action={()=>void c.reuse(p.turn,true)}/></If>
+      </View>
+    }>
+      <View testID={"progress-"+p.turn.turn} style={{...row,width:"100%",minHeight:32,paddingHorizontal:11,borderRadius:design.radius.field,backgroundColor:t().fill,gap:7,alignItems:"center"}}>
+        <If when={p.turn.cancel_requested&&!ended()} else={
+          <View style={{width:12,height:12,borderRadius:radii.round,borderWidth:1.25,borderColor:t().muted,alignItems:"center",justifyContent:"center",flexShrink:0}}>
+            <View style={{width:4,height:4,borderRadius:1,backgroundColor:t().muted}}/>
+          </View>
+        }>
+          <PulseDots color={t().muted} size={2.6}/>
+        </If>
+        <Text style={text(12,500,p.turn.cancel_requested&&!ended()?t().muted:t().copy)}>
+          {p.turn.cancel_requested&&!ended()?tr("正在停止","Stopping"):tr("已中止","Stopped")}
+        </Text>
+        <View style={{flex:1}}/>
+        <If when={p.turn.state==="cancelled"&&!c.draft()}>
+          <ActionButton variant="ghost" size="xs" onPress={()=>void c.reuse(p.turn,true)} style={[actionLayout.row,{paddingHorizontal:7}]}>
+            <Text style={muted(12,500)}>{tr("放回输入框","Edit & Resend")}</Text>
+          </ActionButton>
         </If>
       </View>
-      <If when={p.turn.state==="waiting"&&!p.hasAttentionCard}><Button primary label={pendingLabel(c.data().inbox,p.turn.turn).action} action={()=>c.openInbox({turn:p.turn.turn})}/></If>
-      <If when={p.turn.state==="blocked"}><Button id="release-queue" label="核对并恢复" action={()=>c.organizer.set("queue")}/></If>
-      <If when={p.turn.state==="queued"||p.turn.state==="blocked"}><Button label="取消任务" action={()=>void c.act("cancel",{id:p.turn.turn})}/></If>
-      <If when={ended()&&!c.draft()}><Button label="放回输入框" action={()=>void c.reuse(p.turn,true)}/></If>
-    </View>
+    </If>
   </View>;
 }
 
@@ -917,15 +959,12 @@ function Conversation(p:Props) {
             </If>
             <If when={turn().state!=="done"||!turn().deliveryResult||outputs().includes(turn().turn)||hit()?.turn===turn().turn}>
             <View selectable testID={"user-prompt-"+turn().turn} style={{
-              width:"100%",
+              alignSelf:"flex-end",
+              maxWidth:"78%",
               backgroundColor:t().fill,
-              borderWidth:1,
-              borderColor:t().line,
-              borderLeftWidth:2.5,
-              borderLeftColor:t().primaryBorder,
               paddingHorizontal:sz(15),
-              paddingVertical:sz(11),
-              borderRadius:sz(radii.sheet),
+              paddingVertical:sz(10),
+              borderRadius:sz(16),
               gap:sz(5),
             }}>
               <If when={turn().options.images?.length}><SentImages c={c} ids={turn().options.images!}/></If>
@@ -980,102 +1019,72 @@ function Conversation(p:Props) {
                 return tid&&rid?v2RunsForThread(tid).find(r=>r.id===rid):undefined;
               });
               const isDag=()=>v2Run()?.shape==="dag";
-              return <View style={{gap:10}}>
+              const hasLegacyDetails=()=>!runUuid()||!!c.feedback(turn().turn)?.items.length;
+              const hasReplyText=()=>!!turn().partial?.trim()||turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer");
+              const hasLiveTrace=()=>{
+                c.flowRevision();
+                const rid=runUuid();
+                return !!rid&&v2RunActivitiesForRun(rid).length>0;
+              };
+              const showInProgress=()=>turn().state!=="done"&&!(turn().state==="waiting"&&attentionForTurn(turn().turn).length>0)&&(turn().state!=="running"||!!turn().cancel_requested||(!hasLiveTrace()&&!hasReplyText()));
+              return <View style={{gap:8}}>
               <If when={!isDag()}>
-                <View style={{gap:4}}>
-                  <View style={{...row,gap:8,alignItems:"center"}}>
-                    <AgentMark id={turn().harness} size={18}/>
-                    <Text style={text(13,600,t().ink)}>{nameOf(turn().harness)}</Text>
-                    <If when={modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog())}>
-                      {ml=><MetricPill label={ml()} mono/>}
+                <View style={{gap:5}}>
+                  <View style={{...row,gap:7,alignItems:"center",flexWrap:"wrap"}}>
+                    <AgentMark id={turn().harness} size={17}/>
+                    <Text style={text(13.5,600,t().ink)}>{nameOf(turn().harness)}</Text>
+                    <If when={turn().state==="done"&&turn().elapsed!=null}>
+                      <Text style={{...muted(12,400),...tabular}}>{turn().elapsed+tr("s","s")}</Text>
                     </If>
-                    <If when={turn().state==="running"}><MiniLevels active color={t().primary}/></If>
-                    <View style={{flex:1}}/>
-                    <If when={turn().state==="done"&&(turn().elapsed!=null||!!turn().usage)}>
-                      <Text style={{...muted(11,480),...tabular}}>
-                        {[turn().elapsed!=null?turn().elapsed+tr("s","s"):"",turn().usage?`${turn().usage} tok`:""].filter(Boolean).join(" · ")}
-                      </Text>
+                    <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
+                      {()=>{
+                        const h=()=>turn().handoff!;
+                        const open=()=>handoffOpen().includes(turn().turn);
+                        const toggle=()=>handoffOpen.update(ids=>ids.includes(turn().turn)?ids.filter(id=>id!==turn().turn):[...ids,turn().turn]);
+                        const fromId=()=>h().fromAgent||"";
+                        const toId=()=>h().toAgent||turn().harness;
+                        const isCrossAgent=()=>!!fromId()&&fromId()!==toId();
+                        const whisper=()=>isCrossAgent()
+                          ? tr(`已从 ${nameOf(fromId())} 接力`,`From ${nameOf(fromId())}`)
+                          : h().mode==="verbatim"?tr("已接收会话原文","Received verbatim"):tr("已接收压缩上下文","Received summary");
+                        return <ActionButton variant="ghost" size="xs" expandable testID={"handoff-toggle-"+turn().turn} onPress={toggle} expanded={open()}
+                          style={[actionLayout.row,{...row,gap:4,paddingHorizontal:5,minHeight:22,backgroundColor:"transparent",scale:1}]}
+                          hoverStyle={{backgroundColor:"transparent",scale:1}}
+                          activeStyle={{backgroundColor:"transparent",scale:1}}
+                          focusStyle={{outlineWidth:0}}
+                          focusVisibleStyle={{outlineWidth:0}}>
+                          <Icon name="git_branch" size={11.5} color={t().muted}/>
+                          <Text style={muted(12,440)}>{whisper()}</Text>
+                        </ActionButton>;
+                      }}
                     </If>
                   </View>
+                  <If when={(turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed")&&handoffOpen().includes(turn().turn)}>
+                    <View testID={"handoff-receipt-"+turn().turn} selectable style={{gap:6,paddingHorizontal:12,paddingVertical:8,borderRadius:design.radius.field,backgroundColor:t().fill}}>
+                      <Text style={{...muted(12),lineHeight:18}}>
+                        {turn().handoff!.summary||handoffSentence(turn().handoff!.mode,turn().handoff!.items??turn().handoff!.transferred.length)}
+                      </Text>
+                      <View style={{...row,gap:8}}>
+                        <ActionButton variant="ghost" size="xs" testID={"handoff-inspect-ctx-"+turn().turn} onPress={()=>void c.inspectTurn(turn().turn)} style={[actionLayout.row,{paddingHorizontal:4}]}>
+                          <Text style={text(11.8,520,t().primary)}>{tr("核对完整上下文","Inspect Full Context")}</Text>
+                        </ActionButton>
+                      </View>
+                    </View>
+                  </If>
                   <MemoryUsageChip c={c} turn={turn().turn} memoryIds={turn().handoff?.memoryIds||[]}/>
                 </View>
               </If>
-              <If when={turn().handoff?.mode==="verbatim"||turn().handoff?.mode==="compressed"}>
-                {()=>{
-                  const h=()=>turn().handoff!;
-                  const open=()=>handoffOpen().includes(turn().turn);
-                  const toggle=()=>handoffOpen.update(ids=>ids.includes(turn().turn)?ids.filter(id=>id!==turn().turn):[...ids,turn().turn]);
-                  const fromId=()=>h().fromAgent||"";
-                  const toId=()=>h().toAgent||turn().harness;
-                  const isCrossAgent=()=>!!fromId()&&fromId()!==toId();
-                  const title=()=>{
-                    if(isCrossAgent())return tr(`已无缝交接 · ${nameOf(fromId())} → ${nameOf(toId())}`,`Seamless handoff · ${nameOf(fromId())} → ${nameOf(toId())}`);
-                    return handoffSentence(h().mode,h().items??h().transferred.length);
-                  };
-                  return <View
-                    testID={"handoff-receipt-"+turn().turn}
-                    style={{
-                      gap:8,
-                      paddingVertical:9,
-                      paddingHorizontal:12,
-                      borderRadius:design.radius.field,
-                      borderWidth:1,
-                      borderColor:t().line,
-                      backgroundColor:t().fill,
-                    }}
-                  >
-                    <View style={{...row,gap:10,alignItems:"center"}}>
-                      <If when={isCrossAgent()} else={<Icon name="git_branch" size={14} color={t().primary}/>}>
-                        <View style={{...row,gap:4,alignItems:"center",flexShrink:0}}>
-                          <AgentMark id={fromId()} size={15}/>
-                          <LegatoSlur fromId={fromId()} toId={toId()} width={40} height={14}/>
-                          <AgentMark id={toId()} size={15}/>
-                        </View>
-                      </If>
-                      <View style={{flex:1,minWidth:0,gap:4}}>
-                        <Text style={{...text(12,560,t().ink),numberOfLines:1}}>{title()}</Text>
-                        <View style={{...row,gap:5,flexWrap:"wrap",alignItems:"center"}}>
-                          <If when={h().rulesCount}><MetricPill label={tr(`${h().rulesCount} 条规则`,`${h().rulesCount} rules`)}/></If>
-                          <If when={h().diffFilesCount}><MetricPill label={tr(`${h().diffFilesCount} 个 Diff`,`${h().diffFilesCount} diffs`)} tone="primary"/></If>
-                          <MetricPill label={tr("Skills & MCP 随行","Skills & MCP synced")} tone="success"/>
-                        </View>
-                      </View>
-                      <ActionButton
-                        variant="ghost"
-                        size="xs"
-                        testID={"handoff-toggle-"+turn().turn}
-                        onPress={toggle}
-                      >
-                        {open()?tr("收起","Hide"):tr("交接详情","Details")}
-                      </ActionButton>
-                    </View>
-                    <If when={open()}>
-                      <View selectable style={{gap:6,paddingTop:7,borderTopWidth:1,borderColor:t().line}}>
-                        <Text style={{...muted(12),lineHeight:18}}>
-                          {h().summary||handoffSentence(h().mode,h().items??h().transferred.length)}
-                        </Text>
-                        <View style={{...row,gap:8}}>
-                          <ActionButton
-                            variant="outline"
-                            size="xs"
-                            testID={"handoff-inspect-ctx-"+turn().turn}
-                            onPress={()=>void c.inspectTurn(turn().turn)}
-                          >
-                            {tr("核对完整上下文","Inspect Full Context")}
-                          </ActionButton>
-                        </View>
-                      </View>
-                    </If>
-                  </View>;
-                }}
-              </If>
               <If when={turn().steps?.length&&(turn().state==="running"||turn().state==="waiting"||c.expanded()[turn().turn])}>
-               <Each of={turn().steps||[]}>{step=>
-                <View style={{...row,gap:7}}>
-                 <Icon name={step().status==="completed"?"check":step().status==="inProgress"?"activity":"minus"} color={step().status==="inProgress"?t().primary:t().muted} size={13}/>
-                 <Text style={{...text(13,step().status==="inProgress"?550:400,step().status==="inProgress"?t().copy:t().muted),flex:1}}>{step().step}</Text>
-                </View>
-               }</Each>
+               <View style={{width:"100%",borderRadius:radii.sheet,backgroundColor:t().fill,paddingHorizontal:10,paddingVertical:6,gap:4}}>
+                <Each of={turn().steps||[]}>{step=>
+                 <View style={{...row,gap:7,minHeight:22}}>
+                  <If when={step().status==="inProgress"} else={<Icon name={step().status==="completed"?"check":"minus"} color={t().muted} size={12.5}/>}>
+                    <PulseDots color={t().muted} size={2.6}/>
+                  </If>
+                  <Text style={{...text(12.2,step().status==="inProgress"?500:420,step().status==="inProgress"?t().ink:t().muted),flex:1}}>{step().step}</Text>
+                 </View>
+                }</Each>
+               </View>
               </If>
               <Each of={c.current()?.activity.filter((e):e is InteractionActivity=>e.kind==="interaction"&&e.turn===turn().turn)} key={e=>e.id}>{e=>
                 <View style={{...row,gap:7}}>
@@ -1083,14 +1092,14 @@ function Conversation(p:Props) {
                   <Text style={{...muted(12,500),flex:1,numberOfLines:2,color:["failed","unsupported","unknown","denied"].includes(e().data.phase)?t().warning:e().data.phase==="window"?t().success:t().muted}}>{e().data.label}</Text>
                 </View>
               }</Each>
-              <If when={!turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer")&&(!!turn().partial||!!c.feedback(turn().turn)?.items.length)}>
-                <ReplyStream c={c} turn={turn()} body={turn().partial||""} live/>
-              </If>
               <If when={isDag()&&runUuid()}>
                 <WorkflowCompactProgress c={c} runId={runUuid()}/>
               </If>
               <If when={runUuid()}>
-                <LiveActivityStrip c={c} runId={runUuid()} active={turn().state==="running"}/>
+                <LiveActivityStrip c={c} runId={runUuid()} active={turn().state==="running"} hasStreamText={hasReplyText()}/>
+              </If>
+              <If when={!turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer")&&(!!turn().partial||!!c.feedback(turn().turn)?.items.length)}>
+                <ReplyStream c={c} turn={turn()} body={turn().partial||""} live/>
               </If>
               <Each of={turn().messages.filter(m=>(m.role!=="user"||m.tag==="followup_question")&&m.role!=="tool"&&m.role!=="guidance")} key={m=>m.seq}>{m=>
                 <If when={m().tag==="followup_question"||m().tag==="followup_answer"} else={
@@ -1130,28 +1139,31 @@ function Conversation(p:Props) {
               <If when={turn().written||turn().checks||turn().assessment||c.changes().some(e=>e.turn===turn().turn)}>
                 <ResultSummary c={c} turn={turn()}/>
               </If>
-              <View style={{...row,gap:4,flexWrap:"nowrap",alignItems:"center",opacity:isFrontier()||hovered()||!!c.expanded()[turn().turn]?1:0,pointerEvents:isFrontier()||hovered()||!!c.expanded()[turn().turn]?"auto":"none"}}>
-                <View style={{...row,gap:2,alignItems:"center"}}>
-                <If when={turn().messages.find(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>{m=><View style={{...row,gap:2}}>
-                      <Copy value={m().body}/>
-                      <IconButton id={"remember-turn-"+turn().turn} icon="book_open" size={14} label={tr("记住这条内容","Remember this")} action={()=>c.openMemoryCapture({text:m().body.slice(0,240),defaultScope:c.cwd()?"workspace":"personal",defaultKind:inferMemoryKind(m().body),source:"selection"})}/>
-                </View>}</If>
-                <ExecutionToggle c={c} turn={turn()}/>
-                <If when={turn().state!=="done"&&turn().options.access&&turn().options.access!=="read"}><Text style={text(11,500,t().warning)}>{accessName[turn().options.access!]}</Text></If>
-                </View>
-                <If when={turn().state==="done"&&!!runUuid()}>
-                  <View style={{width:1,height:11,backgroundColor:t().line,marginHorizontal:2}}/>
+              <If when={showInProgress()}><InProgress c={c} turn={turn()} hasAttentionCard={attentionForTurn(turn().turn).length>0}/></If>
+              <View style={{...row,gap:4,minHeight:24,flexWrap:"nowrap",alignItems:"center",opacity:(turn().state==="done"||hasLegacyDetails())&&(isFrontier()||hovered()||!!c.expanded()[turn().turn]||turn().state!=="done")?1:0,pointerEvents:(turn().state==="done"||hasLegacyDetails())&&(isFrontier()||hovered()||!!c.expanded()[turn().turn]||turn().state!=="done")?"auto":"none"}}>
+                <If when={turn().state==="done"||!!c.feedback(turn().turn)?.items.length||!!turn().messages.some(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>
+                  <View style={{...row,gap:2,alignItems:"center"}}>
+                  <If when={turn().messages.find(m=>m.role==="assistant"&&m.tag!=="followup_answer")}>{m=><View style={{...row,gap:2}}>
+                        <Copy value={m().body}/>
+                        <IconButton id={"remember-turn-"+turn().turn} icon="book_open" size={14} label={tr("记住这条内容","Remember this")} action={()=>c.openMemoryCapture({text:m().body.slice(0,240),defaultScope:c.cwd()?"workspace":"personal",defaultKind:inferMemoryKind(m().body),source:"selection"})}/>
+                  </View>}</If>
+                  <If when={hasLegacyDetails()}>
+                    <ExecutionToggle c={c} turn={turn()}/>
+                  </If>
+                  </View>
+                  <If when={turn().state==="done"&&!!runUuid()}>
+                    <View style={{width:1,height:11,backgroundColor:t().line,marginHorizontal:2}}/>
+                  </If>
+                  <TurnEscalationBar c={c} turn={turn()} runId={runUuid()} shape={isDag()?"dag":"single"} activeFrontier={isFrontier()} hovered={hovered()}/>
                 </If>
-                <TurnEscalationBar c={c} turn={turn()} runId={runUuid()} shape={isDag()?"dag":"single"} activeFrontier={isFrontier()} hovered={hovered()}/>
               </View>
-              <If when={c.expanded()[turn().turn]}>
+              <If when={hasLegacyDetails()&&c.expanded()[turn().turn]}>
                 <View style={{gap:8,padding:12,borderRadius:radii.sheet,backgroundColor:t().fill}}>
-                  <Text style={{...muted(12),lineHeight:20}}>{[turn().elapsed!=null?turn().elapsed+tr(" 秒","s"):"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
+                  <Text style={{...muted(12),lineHeight:20}}>{[modelLine({harness:turn().harness,model:turn().options.model||"",effort:turn().options.effort||""},c.catalog()),turn().elapsed!=null?turn().elapsed+tr(" 秒","s"):"",turn().usage?turn().usage+" tokens":"",turn().options.route?.reason].filter(Boolean).join(" · ")}</Text>
                   <If when={turn().codex}>{info=><CodexTime info={info()}/>}</If>
                 <ActivityTrail c={c} turn={turn().turn} waiting={turn().state==="waiting"}/>
                 </View>
               </If>
-              <If when={turn().state!=="done"&&!(turn().state==="waiting"&&attentionForTurn(turn().turn).length>0)}><InProgress c={c} turn={turn()} hasAttentionCard={attentionForTurn(turn().turn).length>0}/></If>
             </View>;
             }}
             </If>
@@ -1217,9 +1229,10 @@ export function Chat(p:Props) {
     {id:"starter-compare",icon:"file_diff",label:tr("并行方案对比","Parallel Compare"),seed:tr("请两个执行者并行各做一版方案并自动验货：","Compare parallel implementations with verification for: ")},
     {id:"starter-plan",icon:"workflow",label:tr("规划多步工作流","Plan a Workflow"),seed:tr("帮我规划一个多步工作流（含实现、测试与自愈）：","Plan a multi-step workflow with implementation and verification for: ")},
   ]);
+  const composerPad = () => (c.visiblePanel() || c.chatWidth() < 540 ? 18 : 32);
   return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:c.sid()?"flex-end":"center",position:"relative"}}>
     <If when={c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
-    <View style={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
+    <View style={{paddingHorizontal:composerPad(),paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
       <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?sz(16):c.focusMode()?sz(24):sz(26),...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:sz(design.reading),alignSelf:"center"})}}>
         <If when={!c.sid()&&(!height()||height()>360)}>
           <View style={{alignItems:"center",gap:10}}>

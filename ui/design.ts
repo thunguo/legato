@@ -98,12 +98,12 @@ export function markdownOptions(streaming=false){
 export function markdownStyles(dense=false){
   const palette=theme();
   const baseSize=dense?design.type.body:design.type.message;
-  const baseLine=dense?19.5:22.5;
+  const baseLine=dense?20:23.5;
   const body={fontSize:fontPx(baseSize),lineHeight:sz(baseLine),color:palette.copy};
   return {
     root:body,paragraph:body,
-    heading:{fontSize:fontPx(baseSize+2),fontWeight:600,lineHeight:sz(baseLine+2),color:palette.ink},
-    code:{...codeMetrics,fontSize:fontPx(codeMetrics.fontSize),lineHeight:sz(codeMetrics.lineHeight),color:palette.primary},
+    heading:{fontSize:fontPx(baseSize+1.5),fontWeight:600,lineHeight:sz(baseLine+2),color:palette.ink},
+    code:{...codeMetrics,fontSize:fontPx(codeMetrics.fontSize),lineHeight:sz(codeMetrics.lineHeight),color:palette.ink,backgroundColor:palette.fill,borderRadius:sz(design.radius.small)},
     codeBlock:{backgroundColor:palette.fill,padding:sz(design.space.block),borderRadius:sz(design.radius.field)},
     codeBlockCode:{...codeMetrics,fontSize:fontPx(codeMetrics.fontSize),lineHeight:sz(codeMetrics.lineHeight),color:palette.ink}
   };

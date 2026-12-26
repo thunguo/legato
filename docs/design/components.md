@@ -703,7 +703,8 @@ v2 原生交互式工作流画布：平移缩放、节点拖拽、连线编排�
 
 | 组件 | Longbridge | 业务组件与宿主 | 本轮核对 |
 |---|---|---|---|
-| [LiveActivityStrip](../../ui/flowControls.tsx#L30) | Button、Spinner | Icon | 去盒化折叠实时活动流与 D11 沙盒自动放行一键切换 |
+| [TimelineRowItem](../../ui/flowControls.tsx#L39) | Button | Icon、PulseDots | 主对话内凹静默灰单行工具调用（7 原语图标与语义色、轻左微标行内展开输出） |
+| [LiveActivityStrip](../../ui/flowControls.tsx#L204) | Button | Icon、PulseDots、TimelineRowItem | 主对话思考过程折叠与单层内凹 Tool Call 时间线（右置箭头、语义意图标题、D11 沙盒自动放行切换） |
 | [SilentQueueBar](../../ui/flowControls.tsx#L167) | Button | IconButton | D7 静默排队连体托盘行与「立即引导」/移除 |
 | [TurnEscalationBar](../../ui/flowControls.tsx#L273) | Button | Icon | D2 回合底部升级入口与 D13 三态回滚（活跃前沿常驻、历史静默悬停显露） |
 | [AutoMemoryToast](../../ui/flowControls.tsx#L497) | Button | Icon、IconButton | D14 后台静默记住微提示行（连体托盘内 1 键撤销 / 查看） |

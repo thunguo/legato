@@ -1,5 +1,5 @@
-import { Button as ActionButton, Kbd, Spinner } from "nsh-longbridge";
-import { View, Text, signal, computed, effect, cleanup } from "nsh";
+import { Button as ActionButton, Kbd } from "nsh-longbridge";
+import { View, Text, Scroll, Clipboard, signal, computed, effect, cleanup } from "nsh";
 import type {
   IntentSuggestion,
   MemoryItem,
@@ -8,8 +8,17 @@ import type {
   RunActivityEvent,
 } from "./generated/protocol.ts";
 import { actionLayout, radii } from "./design";
-import { Icon, IconButton, muted, row, text, theme as t } from "./common";
-import { tr } from "./i18n/index.ts";
+import { Icon, IconButton, mono, muted, row, tabular, text, theme as t } from "./common";
+import { PulseDots } from "./parallelFloatSwitch";
+import { visibleToolActivities } from "./parallelFloatLogic";
+import {
+  classifyV2Activity,
+  extractThinkingTrace,
+  formatV2BurstHeadline,
+  splitOutputErrorLines,
+  type TimelineToolRow,
+} from "./executionLogic";
+import { locale, tr } from "./i18n/index.ts";
 import { nameOf, type Client, type Turn } from "./client";
 import {
   v2AutoSavedMemories,
@@ -27,126 +36,446 @@ import {
   v2WorkflowPlanFromPrompt,
 } from "./v2Bridge";
 
-/**
- * Calm, borderless collapsible `RunActivityEvent` stream (Zed / Codex / Claude style).
- * Collapses to a single quiet typographic status line when finished; zero heavy box chrome.
- */
-export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean }) {
-  const { c } = p;
+function TimelineRowItem(p: { row: TimelineToolRow }) {
   const open = signal(false);
+  const copied = signal(false);
+  let copyTimer = 0;
+  cleanup(() => clearTimeout(copyTimer));
+
+  const commandText = computed(() => {
+    const r = p.row;
+    return r.command ? `$ ${r.command}` : "";
+  });
+  const detailText = computed(() => {
+    const r = p.row;
+    if (r.detail && r.detail !== r.target && r.detail.toLowerCase() !== "subagent") {
+      return r.detail;
+    }
+    if (!r.command && r.fullPath && r.fullPath !== r.target) {
+      return r.fullPath;
+    }
+    return "";
+  });
+  const canExpand = computed(
+    () =>
+      Boolean(detailText()) ||
+      Boolean(p.row.command && (p.row.command !== p.row.target || p.row.command.includes("\n"))),
+  );
+  const outputLines = computed(() =>
+    detailText() ? splitOutputErrorLines(detailText()) : [],
+  );
+
+  const iconName = () => {
+    if (p.row.failed) return "circle_alert";
+    switch (p.row.kind) {
+      case "mcp":
+        return "plug";
+      case "skill":
+        return "sparkles";
+      case "git":
+        return "octicon_git_branch";
+      case "edited":
+        return "file_diff";
+      case "analyzed":
+        return "files";
+      case "ran":
+        return "terminal";
+      case "subagent":
+        return "layers";
+      default:
+        return "check";
+    }
+  };
+
+  const iconColor = () => {
+    if (p.row.failed) return t().danger;
+    if (p.row.kind === "mcp") return t().mcp;
+    if (p.row.kind === "skill") return t().skill;
+    if (p.row.kind === "git") return t().gitOpen;
+    return t().muted;
+  };
+
+  const verbColor = () => {
+    if (p.row.failed) return t().danger;
+    if (p.row.kind === "mcp") return t().mcp;
+    if (p.row.kind === "skill") return t().skill;
+    return t().muted;
+  };
+
+  async function copyOut() {
+    const val =
+      [commandText(), detailText()].filter(Boolean).join("\n") ||
+      p.row.command ||
+      p.row.fullPath ||
+      p.row.target;
+    try {
+      if ((await Clipboard.writeText(val)) !== "failed") {
+        copied.set(true);
+        clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => copied.set(false), 1400);
+      }
+    } catch {}
+  }
+
+  return (
+    <View style={{ width: "100%" }}>
+      <ActionButton
+        variant="ghost"
+        size="sm"
+        disabled={!canExpand()}
+        expandable={canExpand()}
+        onPress={() => {
+          if (canExpand()) open.update((v) => !v);
+        }}
+        expanded={canExpand() ? open() : undefined}
+        style={[
+          actionLayout.row,
+          {
+            ...row,
+            gap: 8,
+            paddingHorizontal: 8,
+            minHeight: 27,
+            width: "100%",
+            backgroundColor: "transparent",
+            opacity: 1,
+            scale: 1,
+            transitionProperty: "backgroundColor",
+            transitionDuration: 75,
+          },
+        ]}
+        hoverStyle={canExpand() ? { backgroundColor: t().hover, scale: 1 } : { scale: 1 }}
+        activeStyle={canExpand() ? { backgroundColor: t().hover, scale: 1 } : { scale: 1 }}
+        focusStyle={{ outlineWidth: 0 }}
+        focusVisibleStyle={{ outlineWidth: 0 }}
+      >
+        <View style={{ width: 15, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+          <If when={p.row.active} else={<Icon name={iconName()} size={13} color={iconColor()} />}>
+            <PulseDots color={t().muted} size={2.6} />
+          </If>
+        </View>
+        <Text style={text(12, p.row.failed ? 540 : 480, verbColor())}>{p.row.verb}</Text>
+        <Text
+          style={{
+            ...mono(11.5, 400, open() ? t().ink : t().copy),
+            numberOfLines: 1,
+            flex: 1,
+          }}
+        >
+          {p.row.target}
+        </Text>
+        <If when={p.row.add > 0 || p.row.del > 0}>
+          <View style={{ ...row, gap: 4, flexShrink: 0 }}>
+            <Text style={{ ...mono(11, 560, t().success), ...tabular }}>+{p.row.add}</Text>
+            <Text style={{ ...mono(11, 560, t().danger), ...tabular }}>−{p.row.del}</Text>
+          </View>
+        </If>
+        <If when={p.row.failed && p.row.exitCode !== null}>
+          <Text style={{ ...mono(11, 580, t().danger), ...tabular }}>
+            Exited {p.row.exitCode}
+          </Text>
+        </If>
+        <If when={p.row.sandboxed}>
+          <Icon name="shield_check" size={11.5} color={t().muted} />
+        </If>
+        <If when={Boolean(p.row.durationLabel)}>
+          <Text style={{ ...mono(11, 400, t().muted), ...tabular }}>{p.row.durationLabel}</Text>
+        </If>
+      </ActionButton>
+      <If when={open() && canExpand()}>
+        {() => {
+          const isLong = () =>
+            outputLines().length + (commandText() ? 1 : 0) > 8 ||
+            detailText().length > 480;
+          const content = () => (
+            <View selectable style={{ flex: 1, gap: 2 }}>
+              <If when={Boolean(commandText())}>
+                <Text style={{ ...mono(11.3, 400, t().muted), lineHeight: 18 }}>
+                  {commandText()}
+                </Text>
+              </If>
+              <Each of={outputLines()} key={(_, i) => i}>
+                {(line) => (
+                  <Text
+                    style={{
+                      ...mono(
+                        11.3,
+                        line().isError ? 520 : 400,
+                        line().isError ? t().danger : t().muted,
+                      ),
+                      lineHeight: 18,
+                    }}
+                  >
+                    {line().text || " "}
+                  </Text>
+                )}
+              </Each>
+            </View>
+          );
+          return (
+            <View
+              style={{
+                ...row,
+                alignItems: "flex-start",
+                gap: 6,
+                marginLeft: 15,
+                marginRight: 8,
+                marginTop: 2,
+                marginBottom: 5,
+                paddingLeft: 12,
+                borderLeftWidth: 1.5,
+                borderColor: t().border,
+              }}
+            >
+              <If when={isLong()} else={content()}>
+                <Scroll style={{ flex: 1, maxHeight: 152 }}>{content()}</Scroll>
+              </If>
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                iconOnly
+                accessibilityLabel={copied() ? tr("已复制", "Copied") : tr("复制输出", "Copy output")}
+                onPress={() => void copyOut()}
+                style={[
+                  actionLayout.square,
+                  {
+                    width: 18,
+                    height: 18,
+                    minHeight: 18,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    backgroundColor: "transparent",
+                    scale: 1,
+                    flexShrink: 0,
+                  },
+                ]}
+                hoverStyle={{ backgroundColor: t().hover, scale: 1 }}
+                activeStyle={{ backgroundColor: t().hover, scale: 1 }}
+                focusStyle={{ outlineWidth: 0 }}
+                focusVisibleStyle={{ outlineWidth: 0 }}
+              >
+                <Icon
+                  name={copied() ? "check" : "copy"}
+                  size={11.5}
+                  color={copied() ? t().success : t().muted}
+                />
+              </ActionButton>
+            </View>
+          );
+        }}
+      </If>
+    </View>
+  );
+}
+
+/**
+ * Unified v2 Message Timeline trace:
+ * - Separate quiet Thinking disclosure (right-aligned chevron + Option 3 light left tick)
+ * - Single-surface recessed quiet-gray Tool Call list (7 primitives, semantic phase headline,
+ *   neutral gray failure dot, zero outer border, zero left vertical rail, zero nested cards).
+ */
+export function LiveActivityStrip(p: {
+  c: Client;
+  runId: string;
+  active: boolean;
+  hasStreamText?: boolean;
+}) {
+  const { c } = p;
+  const thinkingOpen = signal(false);
+  const toolsOpen = signal<boolean | null>(null);
 
   const events = computed<RunActivityEvent[]>(() => {
     c.flowRevision();
     return p.runId ? v2RunActivitiesForRun(p.runId) : [];
   });
 
-  const summaryLine = computed(() => {
-    const list = events();
-    if (!list.length) return "";
-    let reads = 0;
-    let writes = 0;
-    let cmds = 0;
-    let sandboxAuto = 0;
-    for (const ev of list) {
-      if (ev.kind === "file_changed") writes++;
-      else if (ev.kind === "tool_finished" || ev.kind === "tool_started") {
-        const l = ev.label.toLowerCase();
-        if (l.includes("read") || l.includes("glob") || l.includes("grep") || l.includes("search")) {
-          reads++;
-        } else if (l.includes("bash") || l.includes("shell") || l.includes("run") || l.includes("test")) {
-          cmds++;
-        } else {
-          writes++;
-        }
-      } else if (ev.kind === "sandbox_auto_allowed") {
-        sandboxAuto++;
-      }
-    }
-    const parts: string[] = [];
-    if (reads > 0) parts.push(tr(`阅读 ${reads} 次`, `${reads} read(s)`));
-    if (writes > 0) parts.push(tr(`编辑 ${writes} 处`, `${writes} edit(s)`));
-    if (cmds > 0) parts.push(tr(`运行命令 ${cmds} 次`, `${cmds} command(s)`));
-    if (sandboxAuto > 0) parts.push(tr(`沙盒自动放行 ${sandboxAuto}`, `${sandboxAuto} sandbox auto-allowed`));
-    if (!parts.length) {
-      const last = list[list.length - 1];
-      return last ? last.label : "";
-    }
-    return parts.join(" · ");
+  const thinking = computed(() =>
+    extractThinkingTrace(events(), p.active && !p.hasStreamText),
+  );
+
+  const toolRows = computed<TimelineToolRow[]>(() => {
+    const isActive = p.active && !p.hasStreamText;
+    return visibleToolActivities(events()).map((ev) => classifyV2Activity(ev, !isActive));
   });
 
+  const hasFailure = computed(() => toolRows().some((r) => r.failed));
   const hasSandboxAuto = computed(() =>
     events().some((e) => e.kind === "sandbox_auto_allowed"),
   );
 
+  // Smooth Codex / Antigravity rhythm: expand while tools are actively running before answer text
+  // starts; the moment answer streaming begins, fold cleanly into the 1-line summary (unless user
+  // manually toggled it).
+  const toolsExpanded = () => {
+    const explicit = toolsOpen();
+    if (explicit !== null) return explicit;
+    if (p.hasStreamText) return false;
+    return p.active || hasFailure();
+  };
+
+  const headline = computed(() =>
+    formatV2BurstHeadline(toolRows(), p.active && !p.hasStreamText, locale() === "en-US"),
+  );
+
+  const thinkingLabel = () => {
+    const th = thinking();
+    if (th.thinkingNow) return tr("正在思考", "Thinking");
+    if (th.seconds > 0) return tr(`已思考 ${th.seconds} 秒`, `Thought for ${th.seconds}s`);
+    return tr("已思考", "Thought");
+  };
+
   return (
-    <If when={events().length > 0}>
-      <View testID={"live-activity-" + p.runId} style={{ gap: 6, paddingVertical: 2 }}>
-        <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-          <If when={p.active} else={<Icon name="check" size={12.5} color={t().success} />}>
-            <Spinner size="sm" />
-          </If>
-          <ActionButton
-            variant="ghost"
-            size="xs"
-            testID={"live-activity-toggle-" + p.runId}
-            onPress={() => open.update((v) => !v)}
-            style={[actionLayout.row, { ...row, gap: 5, flex: 1, paddingHorizontal: 2 }]}
-          >
-            <Text style={{ ...muted(12, 500), flexShrink: 1, numberOfLines: 1 }}>
-              {summaryLine()}
-            </Text>
-            <Icon name={open() ? "chevron_down" : "chevron_right"} size={11.5} color={t().muted} />
-          </ActionButton>
-          <If when={hasSandboxAuto() || p.active}>
+    <If when={thinking().hasThinking || toolRows().length > 0}>
+      <View testID={"live-activity-" + p.runId} style={{ gap: 4, width: "100%" }}>
+        <If when={thinking().hasThinking}>
+          <View style={{ gap: 3, width: "100%" }}>
             <ActionButton
               variant="ghost"
               size="xs"
-              testID={"sandbox-auto-toggle-" + p.runId}
-              onPress={() => c.sandboxAutoAllow.update((v) => !v)}
-              style={[actionLayout.row, { paddingHorizontal: 6 }]}
+              testID={"live-thinking-toggle-" + p.runId}
+              disabled={!thinking().text}
+              expandable={Boolean(thinking().text)}
+              onPress={() => {
+                if (thinking().text) thinkingOpen.update((v) => !v);
+              }}
+              expanded={thinkingOpen()}
+              style={[
+                actionLayout.row,
+                {
+                  ...row,
+                  gap: 5,
+                  paddingHorizontal: 0,
+                  minHeight: 20,
+                  alignSelf: "flex-start",
+                  backgroundColor: "transparent",
+                  scale: 1,
+                },
+              ]}
+              hoverStyle={{ backgroundColor: "transparent", scale: 1 }}
+              activeStyle={{ backgroundColor: "transparent", scale: 1 }}
+              focusStyle={{ outlineWidth: 0 }}
+              focusVisibleStyle={{ outlineWidth: 0 }}
             >
-              <Text style={muted(11.5)}>
-                {c.sandboxAutoAllow()
-                  ? tr("沙盒放行 · 切回询问", "Sandbox auto · Ask")
-                  : tr("已切回逐次询问", "Strict Ask")}
-              </Text>
+              <If when={thinking().thinkingNow}>
+                <PulseDots color={t().muted} size={2.6} />
+              </If>
+              <Text style={muted(12, 460)}>{thinkingLabel()}</Text>
+              <If when={Boolean(thinking().text)}>
+                <Icon
+                  name={thinkingOpen() ? "chevron_down" : "chevron_right"}
+                  size={11}
+                  color={t().muted}
+                />
+              </If>
             </ActionButton>
-          </If>
-        </View>
-        <If when={open() || p.active}>
-          <View
-            style={{
-              gap: 4,
-              marginLeft: 6,
-              paddingLeft: 10,
-              borderLeftWidth: 1,
-              borderColor: t().line,
-            }}
-          >
-            <Each of={events().slice(-6)} key={(e) => e.id}>
-              {(ev) => (
-                <View style={{ ...row, gap: 6 }}>
-                  <Icon
-                    name={
-                      ev().kind === "file_changed"
-                        ? "file_diff"
-                        : ev().kind === "sandbox_auto_allowed"
-                          ? "shield_check"
-                          : "activity"
-                    }
-                    size={11.5}
-                    color={t().muted}
+            <If when={thinkingOpen() && Boolean(thinking().text)}>
+              <View
+                style={{
+                  marginLeft: 2,
+                  marginTop: 1,
+                  marginBottom: 4,
+                  paddingLeft: 11,
+                  paddingVertical: 1,
+                  borderLeftWidth: 1.5,
+                  borderColor: t().border,
+                }}
+              >
+                <Scroll style={{ maxHeight: 168 }}>
+                  <View selectable>
+                    <Text style={{ ...muted(12, 400), lineHeight: 19 }}>
+                      {thinking().text}
+                    </Text>
+                  </View>
+                </Scroll>
+              </View>
+            </If>
+          </View>
+        </If>
+
+        <If when={toolRows().length > 0}>
+          <View style={{ gap: 5, width: "100%" }}>
+            <View style={{ ...row, gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                testID={"live-activity-toggle-" + p.runId}
+                expandable
+                onPress={() => toolsOpen.set(!toolsExpanded())}
+                expanded={toolsExpanded()}
+                style={[
+                  actionLayout.row,
+                  {
+                    ...row,
+                    gap: 6,
+                    paddingHorizontal: 0,
+                    minHeight: 24,
+                    backgroundColor: "transparent",
+                    scale: 1,
+                  },
+                ]}
+                hoverStyle={{ backgroundColor: "transparent", scale: 1 }}
+                activeStyle={{ backgroundColor: "transparent", scale: 1 }}
+                focusStyle={{ outlineWidth: 0 }}
+                focusVisibleStyle={{ outlineWidth: 0 }}
+              >
+                <If when={p.active && !p.hasStreamText}>
+                  <PulseDots color={t().muted} size={2.6} />
+                </If>
+                <If when={(!p.active || p.hasStreamText) && hasFailure()}>
+                  <View
+                    style={{
+                      width: 5.5,
+                      height: 5.5,
+                      borderRadius: radii.round,
+                      backgroundColor: t().danger,
+                      flexShrink: 0,
+                    }}
                   />
-                  <Text style={{ ...text(11.5, 450, t().copy), numberOfLines: 1, flex: 1 }}>
-                    {ev().label}
-                    {ev().path ? ` · ${ev().path}` : ""}
+                </If>
+                <Text style={{ ...muted(12.5, 480), flexShrink: 1, numberOfLines: 1 }}>
+                  {headline()}
+                </Text>
+                <If when={(!p.active || p.hasStreamText) && hasFailure()}>
+                  <Text style={text(11.5, 480, t().danger)}>{tr("· 失败", "· Failed")}</Text>
+                </If>
+                <Icon
+                  name={toolsExpanded() ? "chevron_down" : "chevron_right"}
+                  size={12}
+                  color={t().muted}
+                />
+              </ActionButton>
+              <View style={{ flex: 1 }} />
+              <If when={hasSandboxAuto()}>
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  testID={"sandbox-auto-toggle-" + p.runId}
+                  onPress={() => c.sandboxAutoAllow.update((v) => !v)}
+                  style={[actionLayout.row, { paddingHorizontal: 6, backgroundColor: "transparent" }]}
+                >
+                  <Text style={muted(11.5)}>
+                    {c.sandboxAutoAllow()
+                      ? tr("沙盒放行 · 切回询问", "Sandbox auto · Ask")
+                      : tr("已切回逐次询问", "Strict Ask")}
                   </Text>
-                  <If when={ev().status}>
-                    <Text style={muted(11)}>{ev().status}</Text>
-                  </If>
-                </View>
-              )}
-            </Each>
+                </ActionButton>
+              </If>
+            </View>
+            <If when={toolsExpanded()}>
+              <View
+                style={{
+                  width: "100%",
+                  borderRadius: radii.sheet,
+                  backgroundColor: t().fill,
+                  paddingHorizontal: 6,
+                  paddingVertical: 5,
+                  gap: 1,
+                }}
+              >
+                <Each of={toolRows()} key={(r) => r.id}>
+                  {(r) => <TimelineRowItem row={r()} />}
+                </Each>
+              </View>
+            </If>
           </View>
         </If>
       </View>

@@ -1,10 +1,11 @@
-import { Button as ActionButton, Spinner, Textarea } from "nsh-longbridge";
+import { Button as ActionButton, Textarea } from "nsh-longbridge";
 import { View, Text, Scroll, Canvas, signal, computed, effect } from "nsh";
 import { TextView } from "nsh/base";
 import type { DiscussionRoom, RoomMessage } from "./generated/protocol.ts";
 import { actionLayout, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
 import { Button, Empty, Icon, muted, row, text, theme as t } from "./common";
+import { PulseDots } from "./parallelFloatSwitch";
 import { formField } from "./formControls";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
@@ -19,7 +20,6 @@ import {
   v2RunFuse,
   v2RunStart,
   v2ThreadUuidForSession,
-  v2WorkflowPlanFromPrompt,
 } from "./v2Bridge";
 
 function alphaHex(hex: string, a: number): string {
@@ -80,12 +80,8 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
     c.flowRevision();
     return v2DiscussionById(p.room.id) ?? p.room;
   });
-  const messages = computed(() => {
-    c.flowRevision();
-    return v2RoomMessages(p.room.id);
-  });
 
-  // Hydrate room messages on mount so compact message count is accurate immediately.
+  // Hydrate room messages on mount so opening the inspector has data ready.
   effect(() => {
     const rid = p.room.id;
     if (!rid || v2RoomMessages(rid).length > 0) return;
@@ -97,9 +93,6 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
   const packet = computed(() => room().decision_packet ?? null);
   const openTradeoffs = computed(() =>
     (packet()?.open_tradeoffs ?? []).filter((trItem) => !trItem.chosen_option_id),
-  );
-  const effectiveMessages = computed(() =>
-    messages().filter((m) => m.reaction_kind !== "pass_badge"),
   );
   const isFocusedInPanel = computed(
     () => c.visiblePanel() && c.tab() === "room" && c.activeRoomId() === room().id,
@@ -152,24 +145,6 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
     }
   }
 
-  async function planFromConclusion() {
-    const threadUuid = v2ThreadUuidForSession(c.sid());
-    if (!threadUuid || busy()) return;
-    busy.set(true);
-    try {
-      const summary = packet()?.summary_md || room().topic;
-      const draft = await v2WorkflowPlanFromPrompt({
-        thread_id: threadUuid,
-        prompt: summary,
-      });
-      c.activeLivingPlan.set(draft);
-    } catch (e) {
-      c.error.set((e as Error).message);
-    } finally {
-      busy.set(false);
-    }
-  }
-
   async function fuseParkedCompare() {
     const compareRunId = room().parked_compare_run_id;
     if (!compareRunId || busy()) return;
@@ -190,50 +165,41 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
     }
   }
 
-  const statusColor = () =>
-    room().status === "awaiting_decision"
-      ? t().warning
-      : room().status === "running"
-        ? t().primary
-        : t().success;
-
   return (
-    <View testID={"discuss-card-" + room().id} style={{ gap: 10 }}>
-      {/* Unified Four-Shape Turn Header */}
-      <View style={{ ...row, gap: 8, alignItems: "center" }}>
+    <View
+      testID={"discuss-card-" + room().id}
+      style={{
+        width: "100%",
+        borderRadius: radii.sheet,
+        borderWidth: 1,
+        borderColor: isFocusedInPanel() ? t().primaryBorder : t().line,
+        backgroundColor: t().raised,
+        overflow: "hidden",
+      }}
+    >
+      {/* Single Compact Header with Direct Actions (Zero Filler Copy) */}
+      <View
+        style={{
+          ...row,
+          gap: 8,
+          minHeight: 36,
+          paddingHorizontal: 13,
+          borderBottomWidth: packet()?.summary_md || openTradeoffs().length > 0 ? 1 : 0,
+          borderColor: t().line,
+          alignItems: "center",
+        }}
+      >
         <View style={{ ...row, gap: 3 }}>
           <Each of={room().participants.slice(0, 3)} key={(id) => id}>
-            {(aid) => <AgentMark id={aid()} size={16} />}
+            {(aid) => <AgentMark id={aid()} size={15} />}
           </Each>
         </View>
-        <Text style={text(13, 600)}>{tr("多模型讨论", "Discussion")}</Text>
-        <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>
-          {room()
-            .participants.map((id) => nameOf(id))
-            .join(" · ")}
-          {" · "}
-          {tr(`${effectiveMessages().length} 条发言`, `${effectiveMessages().length} msgs`)}
+        <Text style={{ ...text(12.6, 560, t().ink), flex: 1, numberOfLines: 1 }}>
+          {room().topic || tr("多模型讨论", "Discussion")}
         </Text>
-        <View style={{ ...row, gap: 5, alignItems: "center" }}>
-          <If
-            when={room().status === "running"}
-            else={
-              <View
-                style={{
-                  width: 6,
-                  height: 6,
-                  borderRadius: radii.round,
-                  backgroundColor: statusColor(),
-                }}
-              />
-            }
-          >
-            <Spinner size="sm" />
-          </If>
-          <Text style={text(12, 500, room().status === "awaiting_decision" ? t().warning : t().muted)}>
-            {statusLabel(room().status)}
-          </Text>
-        </View>
+        <If when={room().status === "running"}>
+          <PulseDots color={t().muted} size={2.6} />
+        </If>
         <ActionButton
           variant="ghost"
           size="xs"
@@ -241,178 +207,129 @@ export function DiscussionCompactCard(p: { c: Client; room: DiscussionRoom }) {
           onPress={() => c.openDiscussionRoom(room().id)}
           style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
         >
-          <Text style={text(12, 540, t().primary)}>
+          <Text style={muted(12, 480)}>
             {isFocusedInPanel()
-              ? tr("右侧查看中", "Viewing")
-              : tr("展开讨论室", "Open Room")}
+              ? tr("查看中", "Viewing")
+              : tr("详情", "Details")}
           </Text>
-          <Icon name="external_link" size={11.5} color={t().primary} />
         </ActionButton>
-      </View>
-
-      {/* Calm Editorial Summary & Focused Decision Surface (Yields to right-pane room when open) */}
-      <View
-        style={{
-          gap: isFocusedInPanel() ? 6 : 10,
-          paddingHorizontal: 14,
-          paddingVertical: isFocusedInPanel() ? 10 : 12,
-          borderRadius: radii.sheet,
-          borderWidth: 1,
-          borderColor: isFocusedInPanel() ? t().primary + "55" : t().line,
-          backgroundColor: isFocusedInPanel() ? t().faint : t().raised,
-        }}
-      >
-        <If when={packet()?.summary_md}>
-          <If
-            when={isFocusedInPanel()}
-            else={
-              <TextView
-                markdown={packet()!.summary_md}
-                selectable
-                links="report"
-                options={markdownOptions()}
-                styles={markdownStyles(true)}
-              />
-            }
-          >
-            <Text
-              style={{
-                ...text(13, 400, t().copy),
-                lineHeight: 20,
-                numberOfLines: 2,
-              }}
-            >
-              {packet()!.summary_md.replace(/[*`_#]/g, "")}
-            </Text>
-          </If>
-        </If>
-
-        <If when={isFocusedInPanel()}>
-          <View style={{ ...row, gap: 6, alignItems: "center" }}>
-            <Icon name="corner_down_right" size={12} color={t().primary} />
-            <Text style={text(12, 500, t().primary)}>
-              {openTradeoffs().length > 0
-                ? tr(
-                    "正在右侧讨论室展开 · 可在右侧插话或直接拍板",
-                    "Open in right room · interject or decide on the right",
-                  )
-                : tr(
-                    "正在右侧讨论室查看完整发言与证据锚点",
-                    "Viewing full debate transcript & code anchors on the right",
-                  )}
-            </Text>
-          </View>
-        </If>
-
-        <If when={!isFocusedInPanel() && (packet()?.evidence_anchors?.length ?? 0) > 0}>
-          <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
-            <Each of={(packet()?.evidence_anchors ?? []).slice(0, 4)} key={(a) => a}>
-              {(anchor) => (
-                <ActionButton
-                  variant="ghost"
-                  size="xs"
-                  onPress={() => openCodeAnchor(c, anchor())}
-                  style={[
-                    actionLayout.row,
-                    {
-                      ...row,
-                      gap: 4,
-                      paddingHorizontal: 7,
-                      paddingVertical: 2,
-                      borderRadius: radii.tag,
-                      backgroundColor: t().fill,
-                    },
-                  ]}
-                >
-                  <Icon name="files" size={11} color={t().muted} />
-                  <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().copy }}>
-                    {anchor()}
-                  </Text>
-                </ActionButton>
-              )}
-            </Each>
-          </View>
-        </If>
-
-        <If when={!isFocusedInPanel() && openTradeoffs().length > 0}>
-          <View
-            style={{
-              gap: 8,
-              paddingTop: 10,
-              borderTopWidth: 1,
-              borderColor: t().line,
-            }}
-          >
-            <Each of={openTradeoffs()} key={(item) => item.id}>
-              {(tradeoff) => (
-                <View style={{ gap: 8 }}>
-                  <Text style={text(12.5, 560, t().ink)}>
-                    {tradeoff().question}
-                  </Text>
-                  <View style={{ ...row, gap: 8, flexWrap: "wrap" }}>
-                    <Each of={tradeoff().options} key={(o) => o.id}>
-                      {(opt) => (
-                        <ActionButton
-                          variant="outline"
-                          size="sm"
-                          disabled={busy()}
-                          testID={"tradeoff-" + tradeoff().id + "-" + opt().id}
-                          onPress={() => void pickTradeoff(tradeoff().id, opt().id)}
-                        >
-                          {opt().label}
-                        </ActionButton>
-                      )}
-                    </Each>
-                  </View>
-                </View>
-              )}
-            </Each>
-          </View>
-        </If>
-
         <If when={!isFocusedInPanel() && room().status === "settled" && openTradeoffs().length === 0}>
-          <View
-            style={{
-              ...row,
-              gap: 8,
-              flexWrap: "wrap",
-              paddingTop: 8,
-              borderTopWidth: 1,
-              borderColor: t().line,
-            }}
-          >
-            <If when={room().parked_compare_run_id}>
-              <ActionButton
-                variant="default"
-                size="sm"
-                disabled={busy()}
-                testID={"room-fuse-parked-" + room().id}
-                onPress={() => void fuseParkedCompare()}
-              >
-                {tr("按结论融合原对比方案", "Fuse Parked Candidates")}
-              </ActionButton>
-            </If>
+          <If when={room().parked_compare_run_id} else={
             <ActionButton
-              variant={room().parked_compare_run_id ? "outline" : "default"}
-              size="sm"
+              variant="ghost"
+              size="xs"
               disabled={busy()}
               testID={"room-implement-" + room().id}
               onPress={() => void implementConclusion()}
+              style={[actionLayout.row, { paddingHorizontal: 6 }]}
             >
-              {tr("按此结论实现", "Implement Conclusion")}
+              <Text style={text(12, 540, t().primary)}>
+                {tr("按结论实现", "Implement")}
+              </Text>
             </ActionButton>
+          }>
             <ActionButton
               variant="ghost"
-              size="sm"
+              size="xs"
               disabled={busy()}
-              testID={"room-plan-" + room().id}
-              onPress={() => void planFromConclusion()}
+              testID={"room-fuse-parked-" + room().id}
+              onPress={() => void fuseParkedCompare()}
+              style={[actionLayout.row, { paddingHorizontal: 6 }]}
             >
-              {tr("拆步执行", "Break into Workflow")}
+              <Text style={text(12, 540, t().primary)}>
+                {tr("按结论融合", "Fuse")}
+              </Text>
             </ActionButton>
-          </View>
+          </If>
         </If>
       </View>
+
+      {/* Pure Content Body */}
+      <If when={packet()?.summary_md || (!isFocusedInPanel() && openTradeoffs().length > 0)}>
+        <View style={{ paddingHorizontal: 13, paddingVertical: 10, gap: 10 }}>
+          <If when={packet()?.summary_md}>
+            <If
+              when={isFocusedInPanel()}
+              else={
+                <TextView
+                  markdown={packet()!.summary_md}
+                  selectable
+                  links="report"
+                  options={markdownOptions()}
+                  styles={markdownStyles(true)}
+                />
+              }
+            >
+              <Text
+                style={{
+                  ...text(12.6, 400, t().copy),
+                  lineHeight: 19,
+                  numberOfLines: 2,
+                }}
+              >
+                {packet()!.summary_md.replace(/[*`_#]/g, "")}
+              </Text>
+            </If>
+          </If>
+
+          <If when={!isFocusedInPanel() && (packet()?.evidence_anchors?.length ?? 0) > 0}>
+            <View style={{ ...row, gap: 6, flexWrap: "wrap" }}>
+              <Each of={(packet()?.evidence_anchors ?? []).slice(0, 4)} key={(a) => a}>
+                {(anchor) => (
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => openCodeAnchor(c, anchor())}
+                    style={[
+                      actionLayout.row,
+                      {
+                        ...row,
+                        gap: 4,
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: radii.tag,
+                        backgroundColor: t().fill,
+                      },
+                    ]}
+                  >
+                    <Icon name="files" size={11} color={t().muted} />
+                    <Text style={{ fontFamily: "Menlo", fontSize: 11, color: t().copy }}>
+                      {anchor()}
+                    </Text>
+                  </ActionButton>
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <If when={!isFocusedInPanel() && openTradeoffs().length > 0}>
+            <View style={{ gap: 8, paddingTop: 8, borderTopWidth: 1, borderColor: t().line }}>
+              <Each of={openTradeoffs()} key={(item) => item.id}>
+                {(tradeoff) => (
+                  <View style={{ gap: 7 }}>
+                    <Text style={text(12.5, 560, t().ink)}>{tradeoff().question}</Text>
+                    <View style={{ ...row, gap: 7, flexWrap: "wrap" }}>
+                      <Each of={tradeoff().options} key={(o) => o.id}>
+                        {(opt) => (
+                          <ActionButton
+                            variant="outline"
+                            size="sm"
+                            disabled={busy()}
+                            testID={"tradeoff-" + tradeoff().id + "-" + opt().id}
+                            onPress={() => void pickTradeoff(tradeoff().id, opt().id)}
+                          >
+                            {opt().label}
+                          </ActionButton>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }

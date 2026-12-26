@@ -331,11 +331,29 @@ pub async fn run(
                                 .get("is_error")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                            let result_detail = match block.get("content") {
+                                Some(Value::String(s)) => {
+                                    let trimmed = s.trim();
+                                    (!trimmed.is_empty())
+                                        .then(|| trimmed.chars().take(1200).collect::<String>())
+                                }
+                                Some(Value::Array(arr)) => {
+                                    let joined: String = arr
+                                        .iter()
+                                        .filter_map(|item| item.get("text").and_then(Value::as_str))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let trimmed = joined.trim();
+                                    (!trimmed.is_empty())
+                                        .then(|| trimmed.chars().take(1200).collect::<String>())
+                                }
+                                _ => None,
+                            };
                             emit_activity(
                                 ctx,
                                 RunActivityKind::ToolFinished,
                                 "Tool completed",
-                                None,
+                                result_detail,
                                 None,
                                 None,
                                 Some(if is_err { "failed" } else { "ok" }.to_owned()),

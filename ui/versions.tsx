@@ -53,9 +53,20 @@ export function Versions(p:{c:Client;turn:Turn;revealed?:boolean}){
    });
  }
  const showControls=()=>!!p.revealed||!!current()||family().length>1;
+ const hasAction=()=>family().length>1||(p.turn.state==="done"&&(!p.turn.round||p.turn.round.state==="done"));
  return <View style={{gap:7,marginTop:-6}}>
-   <If when={showControls()}>
-     <View style={{...row,gap:2,justifyContent:"flex-end",height:22}}>
+   <If when={hasAction()}>
+     <View
+       style={{
+         ...row,
+         gap:2,
+         justifyContent:"flex-end",
+         height:18,
+         marginBottom:family().length>1||current()?0:-6,
+         opacity:showControls()?1:0,
+         pointerEvents:showControls()?"auto":"none",
+       }}
+     >
        <If when={family().length>1}>
          <If when={at()>0}><IconButton id={"version-prev-"+id()} label="上一版本" icon="chevron_left" size={13} action={()=>go(-1)}/></If>
          <Text style={muted(12,500)}>{at()+1} / {family().length}</Text>

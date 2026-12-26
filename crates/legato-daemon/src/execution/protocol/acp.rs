@@ -341,6 +341,13 @@ pub async fn run(
 
         // Case C: ACP streaming notifications (`session/update`).
         if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            // Per ACP spec, `session/load` replays prior turns via `session/update`
+            // notifications before returning its JSON-RPC result. Ignore every update
+            // until `session/prompt` has actually been dispatched so previous turns
+            // never leak into the new run's message, thinking, or tool timeline.
+            if prompt_req_id.is_none() {
+                continue;
+            }
             let update = msg.pointer("/params/update").unwrap_or(&Value::Null);
             let kind = update
                 .get("sessionUpdate")
@@ -848,6 +855,54 @@ fn clean_acp_path(raw: Option<&str>) -> Option<String> {
     Some(s.to_owned())
 }
 
+fn extract_acp_output_text(update: &Value) -> Option<String> {
+    if let Some(raw) = update.get("rawOutput").or_else(|| update.get("raw_output")) {
+        if let Some(s) = raw.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(truncate_chars(trimmed, 1200));
+            }
+        } else if let Some(obj) = raw.as_object() {
+            let mut chunks = Vec::new();
+            for key in ["stdout", "output", "text", "stderr", "error"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        chunks.push(trimmed.to_owned());
+                    }
+                }
+            }
+            if !chunks.is_empty() {
+                return Some(truncate_chars(&chunks.join("\n"), 1200));
+            }
+        }
+    }
+    if let Some(items) = update.get("content").and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        for item in items {
+            let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if ty == "diff" {
+                continue;
+            }
+            let text_opt = item
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str))
+                .or_else(|| item.get("output").and_then(Value::as_str));
+            if let Some(s) = text_opt {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed.to_owned());
+                }
+            }
+        }
+        if !texts.is_empty() {
+            return Some(truncate_chars(&texts.join("\n"), 1200));
+        }
+    }
+    None
+}
+
 fn extract_acp_diff_info(update: &Value) -> (Option<String>, Option<u32>, Option<u32>) {
     let Some(items) = update.get("content").and_then(Value::as_array) else {
         return (None, None, None);
@@ -964,7 +1019,8 @@ fn extract_acp_tool_fields(update: &Value, prev: Option<&AcpToolState>) -> AcpTo
         })
         .or_else(|| prev.and_then(|p| p.command.clone()));
 
-    let detail = raw_input
+    let output_text = extract_acp_output_text(update);
+    let input_detail = raw_input
         .get("pattern")
         .or_else(|| raw_input.get("query"))
         .or_else(|| raw_input.get("description"))
@@ -972,7 +1028,9 @@ fn extract_acp_tool_fields(update: &Value, prev: Option<&AcpToolState>) -> AcpTo
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, 120))
+        .map(|s| truncate_chars(s, 120));
+    let detail = output_text
+        .or(input_detail)
         .or_else(|| prev.and_then(|p| p.detail.clone()));
 
     let additions = diff_add.or_else(|| prev.and_then(|p| p.additions));

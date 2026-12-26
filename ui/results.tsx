@@ -19,6 +19,7 @@ type Detail={cumulative?:{before:string;turn:number};version:number;token:string
 const scopes:Record<string,string>={turn:"本轮修改",task:"本次任务",unread:"未读修改",session:"整个会话",git:"Git 工作区"};
 export function ResultSummary(p:Props&{turn:Turn}){
  const c=p.c,v=()=>p.turn;
+ const expanded=signal(false);
  type Totals={total:number;passed:number;manual:number;failed:number;expired:number;reviewActive:number;verifying:number;extracting:number;issues:number;reviewers:number;incomplete:boolean};
  const key=computed(()=>[c.desk().id,c.sid(),v().turn,v().assessment,c.resultPulse(),c.data().active.filter(j=>j.session===c.sid()).map(j=>j.turn+"-"+j.state).join(",")].join("/"));
  const totals=linkedSignal<Totals|null>(()=>{key();return null});
@@ -30,55 +31,77 @@ export function ResultSummary(p:Props&{turn:Turn}){
    void request<Totals>("outcome",args).then(x=>{if(live)totals.set(x)}).catch(()=>{if(live)totals.set(null)});
    return ()=>{live=false};
  });
- const validation=()=>{
-   const r=totals();
-   if(!r)return v().criteria?v().criteria+" 项验收":"未验证";
-   if(r.verifying)return "正在验证 "+r.verifying+" 项";
-   if(r.extracting)return "提取标准中";
-   if(!r.total)return "未验证";
-   return "验收 "+(r.passed+r.manual)+"/"+r.total+(r.expired?" · "+r.expired+" 项需复验":r.failed?" · "+r.failed+" 项失败":r.manual?" · 含人工确认":"");
- };
- const reviewLabel=()=>{
-   const r=totals();if(!r)return "审查…";
-   if(r.reviewActive)return "审查中";
-   return r.incomplete?"审查待核对":r.issues?r.issues+" 条待处理":r.reviewers?"查看审查":"审查…";
- };
- const touchedList=computed(()=>[...new Set(c.changes().filter(e=>e.turn===v().turn).map(e=>e.data.path).filter(Boolean))]);
- const files=computed(()=>touchedList().length||v().written||0);
+ const touchedEntries=computed(()=>{
+  const byPath=new Map<string,{path:string;plus:number;minus:number}>();
+  for(const a of c.changes().filter(e=>e.turn===v().turn)){
+   const filePath=a.data.path;
+   if(!filePath)continue;
+   const entry=byPath.get(filePath)||{path:filePath,plus:0,minus:0};
+   for(const l of (a.data.body||"").split("\n").slice(3)){
+    if(l.startsWith("+")&&!l.startsWith("+++"))entry.plus++;
+    else if(l.startsWith("-")&&!l.startsWith("---"))entry.minus++;
+   }
+   byPath.set(filePath,entry);
+  }
+  return [...byPath.values()];
+ });
+ const files=computed(()=>touchedEntries().length||v().written||0);
  const count=computed(()=>{
   let plus=0,minus=0;
-  for(const a of c.changes().filter(e=>e.turn===v().turn)){
-   for(const l of (a.data.body||"").split("\n").slice(3)){
-    if(l.startsWith("+")&&!l.startsWith("+++"))plus++;
-    else if(l.startsWith("-")&&!l.startsWith("---"))minus++;
-   }
-  }
+  for(const item of touchedEntries()){plus+=item.plus;minus+=item.minus}
   return {plus,minus};
  });
  const summaryTitle=()=>{
-  if(touchedList().length===1)return touchedList()[0]!;
-  if(files()>0)return tr(`${files()} 个文件已修改`,`${files()} files changed`);
+  if(touchedEntries().length===1)return touchedEntries()[0]!.path;
+  if(files()>0)return tr(`${files()} 个文件`,`${files()} files`);
   if(v().checks)return tr(`${v().checks} 条命令`,`${v().checks} command(s)`);
   return tr(`任务 #${v().turn}`,`Turn #${v().turn}`);
  };
- return <View style={{...row,gap:8,paddingHorizontal:12,paddingVertical:7,borderRadius:radii.field,borderWidth:1,borderColor:t().line,backgroundColor:t().fill,alignItems:"center",flexWrap:"wrap"}}>
-   <ActionButton variant="ghost" size="sm" testID={"turn-changes-"+v().turn} accessibilityLabel={tr("查看修改和检查记录","Inspect changes")} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
-      style={[actionLayout.row, {...row,gap:7,paddingVertical:2,paddingHorizontal:2,flex:1,minWidth:120}]}>
-    <Icon name={files()?"file_diff":"terminal"} size={13.5} color={t().muted}/>
-    <Text style={{...text(12.5,540,t().ink),fontFamily:touchedList().length===1?"Menlo":undefined,numberOfLines:1,flexShrink:1}}>{summaryTitle()}</Text>
-    <If when={count().plus>0}>
-      <Text style={{fontFamily:"Menlo",fontSize:11.5,fontWeight:600,fontVariant:["tabular-nums"],color:t().success}}>+{count().plus}</Text>
+ const canExpand=()=>touchedEntries().length>1;
+ return <View style={{width:"100%",borderRadius:radii.sheet,borderWidth:1,borderColor:t().line,backgroundColor:t().raised,overflow:"hidden"}}>
+   <View style={{...row,gap:8,paddingHorizontal:13,minHeight:36,alignItems:"center"}}>
+    <ActionButton variant="ghost" size="sm" expandable={canExpand()} testID={"turn-changes-"+v().turn} accessibilityLabel={tr("查看修改和检查记录","Inspect changes")}
+      expanded={canExpand()?expanded():undefined}
+      onPress={()=>canExpand()?expanded.update(x=>!x):c.openResult(v().turn,files()?"修改":"验收")}
+      style={[actionLayout.row, {...row,gap:7,paddingVertical:2,paddingHorizontal:0,flex:1,minWidth:120,backgroundColor:"transparent",scale:1}]}
+      hoverStyle={{backgroundColor:"transparent",scale:1}}
+      activeStyle={{backgroundColor:"transparent",scale:1}}
+      focusStyle={{outlineWidth:0}}
+      focusVisibleStyle={{outlineWidth:0}}>
+     <Text style={{...text(12.5,520,t().ink),fontFamily:touchedEntries().length===1?"Menlo":undefined,numberOfLines:1,flexShrink:1}}>{summaryTitle()}</Text>
+     <If when={count().plus>0}>
+       <Text style={{fontFamily:"Menlo",fontSize:11.5,fontWeight:560,fontVariant:["tabular-nums"],color:t().success}}>+{count().plus}</Text>
+     </If>
+     <If when={count().minus>0}>
+       <Text style={{fontFamily:"Menlo",fontSize:11.5,fontWeight:560,fontVariant:["tabular-nums"],color:t().danger}}>−{count().minus}</Text>
+     </If>
+     <If when={canExpand()}>
+       <Icon name={expanded()?"chevron_down":"chevron_right"} size={12} color={t().muted}/>
+     </If>
+    </ActionButton>
+    <If when={c.cwd()}>
+      <ActionButton variant="ghost" size="xs" testID={"diff-"+v().turn} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
+        style={[actionLayout.row,{...row,gap:4,paddingHorizontal:6,height:24}]}>
+        <Icon name="file_diff" size={12.5} color={t().muted}/>
+        <Text style={muted(12,480)}>{tr("查看差异","View Diff")}</Text>
+      </ActionButton>
     </If>
-    <If when={count().minus>0}>
-      <Text style={{fontFamily:"Menlo",fontSize:11.5,fontWeight:600,fontVariant:["tabular-nums"],color:t().danger}}>−{count().minus}</Text>
-    </If>
-   </ActionButton>
-   <If when={c.cwd()}>
-     <ActionButton variant="ghost" size="xs" testID={"diff-"+v().turn} onPress={()=>c.openResult(v().turn,files()?"修改":"验收")}
-       style={[actionLayout.row,{...row,gap:4,paddingHorizontal:6,height:24}]}>
-       <Text style={text(12,520,t().primary)}>{tr("查看差异","View Diff")}</Text>
-       <Icon name="external_link" size={11.5} color={t().primary}/>
-     </ActionButton>
+   </View>
+   <If when={canExpand()&&expanded()}>
+     <View style={{borderTopWidth:1,borderColor:t().line,paddingHorizontal:9,paddingVertical:5,gap:1}}>
+       <Each of={touchedEntries()} key={f=>f.path}>{f=>
+         <ActionButton variant="ghost" size="xs" onPress={()=>c.openResult(v().turn,"修改")}
+           style={[actionLayout.row,{...row,gap:8,paddingHorizontal:6,minHeight:27,width:"100%",backgroundColor:"transparent",scale:1,transitionProperty:"backgroundColor",transitionDuration:75}]}
+           hoverStyle={{backgroundColor:t().fill,scale:1}}
+           activeStyle={{backgroundColor:t().fill,scale:1}}
+           focusStyle={{outlineWidth:0}}
+           focusVisibleStyle={{outlineWidth:0}}>
+           <Text style={{fontFamily:"Menlo",fontSize:11.5,color:t().copy,flex:1,numberOfLines:1}}>{f().path}</Text>
+           <If when={f().plus>0}><Text style={{fontFamily:"Menlo",fontSize:11,fontWeight:560,fontVariant:["tabular-nums"],color:t().success}}>+{f().plus}</Text></If>
+           <If when={f().minus>0}><Text style={{fontFamily:"Menlo",fontSize:11,fontWeight:560,fontVariant:["tabular-nums"],color:t().danger}}>−{f().minus}</Text></If>
+         </ActionButton>
+       }</Each>
+     </View>
    </If>
  </View>;
 }

@@ -1,4 +1,4 @@
-import { Button as ActionButton, Input, Spinner, Textarea } from "nsh-longbridge";
+import { Button as ActionButton, Input, Textarea } from "nsh-longbridge";
 import { View, Text, Scroll, signal, computed, effect } from "nsh";
 import { TextView } from "nsh/base";
 import type {
@@ -9,7 +9,8 @@ import type {
 } from "./generated/protocol.ts";
 import { actionLayout, markdownOptions, markdownStyles, radii } from "./design";
 import { AgentMark } from "./agentMark";
-import { Empty, Icon, IconButton, muted, row, text, theme as t } from "./common";
+import { Empty, Icon, IconButton, muted, row, tabular, text, theme as t } from "./common";
+import { PulseDots } from "./parallelFloatSwitch";
 import { tr } from "./i18n/index.ts";
 import { nameOf, type Client } from "./client";
 import {
@@ -458,63 +459,78 @@ export function WorkflowCompactProgress(p: { c: Client; runId: string }) {
 
   return (
     <If when={nodes().length > 0}>
-      <View testID={"workflow-progress-" + p.runId} style={{ gap: 8 }}>
-        {/* Unified Four-Shape Turn Header */}
-        <View style={{ ...row, gap: 8, alignItems: "center" }}>
-          <Icon name="workflow" size={16} color={t().primary} />
-          <Text style={text(13, 600)}>{tr("多步工作流", "Workflow")}</Text>
-          <Text style={{ ...muted(12), flex: 1, numberOfLines: 1 }}>
-            {tr(
-              `${doneCount()}/${nodes().length} 步完成`,
-              `${doneCount()}/${nodes().length} steps completed`,
-            )}
+      <View
+        testID={"workflow-progress-" + p.runId}
+        style={{
+          width: "100%",
+          borderRadius: radii.sheet,
+          borderWidth: 1,
+          borderColor: isFocusedInPanel() ? t().primaryBorder : t().line,
+          backgroundColor: t().raised,
+          overflow: "hidden",
+        }}
+      >
+        <View
+          style={{
+            ...row,
+            gap: 8,
+            minHeight: 36,
+            paddingHorizontal: 13,
+            borderBottomWidth: 1,
+            borderColor: t().line,
+            alignItems: "center",
+          }}
+        >
+          <Icon name="workflow" size={14} color={t().muted} />
+          <Text style={{ ...text(12.6, 560, t().ink), flex: 1, numberOfLines: 1 }}>
+            {tr("多步工作流", "Workflow")}
+          </Text>
+          <Text style={{ ...muted(11.5), ...tabular }}>
+            {`${doneCount()}/${nodes().length}`}
           </Text>
           <ActionButton
             variant="ghost"
             size="xs"
             testID={"workflow-drilldown-" + p.runId}
             onPress={() => c.openWorkflowRun(p.runId)}
-            style={[actionLayout.row, { ...row, gap: 4, paddingHorizontal: 6 }]}
+            style={[actionLayout.row, { paddingHorizontal: 6 }]}
           >
-            <Text style={text(12, 540, t().primary)}>
+            <Text style={muted(12, 480)}>
               {isFocusedInPanel()
-                ? tr("右侧查看中", "Viewing")
-                : tr("步骤产物与续跑", "Artifacts & Resume")}
+                ? tr("查看中", "Viewing")
+                : tr("打开画布", "Canvas")}
             </Text>
-            <Icon name="external_link" size={11.5} color={t().primary} />
           </ActionButton>
         </View>
 
-        {/* Flat Horizontal Connected Step Strip */}
-        <View style={{ ...row, gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+        <View>
           <Each of={nodes()} key={(n) => n.id}>
             {(node, idx) => {
               const focusedStep = () =>
                 isFocusedInPanel() && c.focusedWorkflowNodeKey() === node().node_key;
               return (
-                <View style={{ ...row, gap: 5, alignItems: "center" }}>
-                  <If when={idx() > 0}>
-                    <Icon name="chevron_right" size={11} color={t().muted} />
-                  </If>
-                  <ActionButton
-                    variant="ghost"
-                    size="xs"
-                    testID={"wf-step-pill-" + node().node_key}
-                    onPress={() => c.openWorkflowRun(p.runId, node().node_key)}
-                    style={[
-                      actionLayout.row,
-                      {
-                        ...row,
-                        gap: 5,
-                        paddingHorizontal: 9,
-                        paddingVertical: 4,
-                        borderRadius: radii.field,
-                        borderWidth: 1,
-                        borderColor: focusedStep() ? t().primary + "66" : t().line,
-                        backgroundColor: focusedStep() ? t().faint : t().fill,
-                      },
-                    ]}
-                  >
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  testID={"wf-step-pill-" + node().node_key}
+                  onPress={() => c.openWorkflowRun(p.runId, node().node_key)}
+                  style={[
+                    actionLayout.row,
+                    {
+                      ...row,
+                      gap: 9,
+                      minHeight: 34,
+                      paddingHorizontal: 13,
+                      width: "100%",
+                      borderRadius: 0,
+                      borderTopWidth: idx() > 0 ? 1 : 0,
+                      borderColor: t().line,
+                      backgroundColor: focusedStep() ? t().primarySubtle : "transparent",
+                    },
+                  ]}
+                  hoverStyle={{ backgroundColor: focusedStep() ? t().primarySubtle : t().fill }}
+                >
+                  <View style={{ width: 15, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                     <If
                       when={node().status === "running"}
                       else={
@@ -526,26 +542,39 @@ export function WorkflowCompactProgress(p: { c: Client; runId: string }) {
                                 ? "circle_alert"
                                 : node().status === "waiting_approval"
                                   ? "inbox"
-                                  : "activity"
+                                  : "minus"
                           }
-                          size={12}
+                          size={12.5}
                           color={
-                            node().status === "succeeded"
-                              ? t().success
-                              : node().status === "failed"
+                            node().status === "failed"
+                              ? t().danger
+                              : node().status === "waiting_approval"
                                 ? t().warning
                                 : t().muted
                           }
                         />
                       }
                     >
-                      <Spinner size="sm" />
+                      <PulseDots color={t().muted} size={2.6} />
                     </If>
-                    <Text style={text(12, focusedStep() ? 600 : 480, focusedStep() ? t().primary : t().copy)}>
-                      {node().label}
-                    </Text>
-                  </ActionButton>
-                </View>
+                  </View>
+                  <If when={node().agent_id}>
+                    <AgentMark id={node().agent_id!} size={15} />
+                  </If>
+                  <Text
+                    style={{
+                      ...text(
+                        12.5,
+                        focusedStep() ? 560 : 440,
+                        node().status === "pending" ? t().muted : t().ink,
+                      ),
+                      flex: 1,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {node().label}
+                  </Text>
+                </ActionButton>
               );
             }}
           </Each>
