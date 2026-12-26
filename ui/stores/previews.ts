@@ -1,4 +1,5 @@
 import type { PushEvent, ThreadPreview } from "../generated/protocol.ts";
+import { activityLabel } from "./activity.ts";
 import type { DaemonTransport } from "../transport/daemon.ts";
 
 // One coalesced request at a time. A reply from an old scope must never
@@ -91,7 +92,8 @@ export function createPreviews(
             ? program + (sub && /^(test|build|check|run|diff|status|log|install|lint)$/.test(sub) ? " "+sub : "")
             : "";
           const target = a.path?.split(/[\\/]/).pop() || command;
-          const action = target && !a.label.includes(target) ? a.label+" · "+target : a.label;
+          const label = activityLabel(a);
+          const action = target && !label.includes(target) ? label+" · "+target : label;
           publish(rows = new Map(rows).set(a.thread_id,{
             ...current, current_action:action, agent_id:a.agent_id ?? current.agent_id,
           }));

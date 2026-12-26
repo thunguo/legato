@@ -655,20 +655,10 @@ fn emit_call(
     ctx.attention
         .publisher()
         .emit(PushEvent::RunActivity(RunActivityEvent {
-            id: format!("act_{}", Uuid::new_v4().simple()),
             tool_call_id: call
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty() && id.len() <= 256)
                 .map(str::to_owned),
-            run_epoch: ctx.run_epoch,
-            attempt_epoch: ctx.native_session_epoch,
-            attempt_count: ctx.attempt_count,
-            run_id: ctx.run_id.clone(),
-            node_id: ctx.node_id.clone(),
-            thread_id: ctx.thread_id.clone(),
-            agent_id: Some(ctx.agent_id.clone()),
-            kind,
-            label: label.into(),
             detail,
             path,
             command,
@@ -676,8 +666,35 @@ fn emit_call(
             duration_ms,
             additions,
             deletions,
-            created_at: chrono::Utc::now().timestamp_millis(),
+            ..ctx.activity(kind, label)
         }));
+}
+
+impl BridgeAttentionContext {
+    fn activity(&self, kind: RunActivityKind, label: impl Into<String>) -> RunActivityEvent {
+        RunActivityEvent {
+            id: format!("act_{}", Uuid::new_v4().simple()),
+            run_id: self.run_id.clone(),
+            node_id: self.node_id.clone(),
+            thread_id: self.thread_id.clone(),
+            agent_id: Some(self.agent_id.clone()),
+            tool_call_id: None,
+            run_epoch: self.run_epoch,
+            attempt_epoch: self.native_session_epoch,
+            attempt_count: self.attempt_count,
+            kind,
+            label: label.into(),
+            tool_title: None,
+            detail: None,
+            path: None,
+            command: None,
+            status: None,
+            duration_ms: None,
+            additions: None,
+            deletions: None,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        }
+    }
 }
 
 /// Wait for a mid-run live steering instruction if a steer channel is attached; otherwise pend forever.

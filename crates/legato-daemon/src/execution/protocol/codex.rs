@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use legato_protocol::{
     AttentionDecisionAction, AttentionKind, AttentionOption, ErrorCode, NoteDeliveryMode,
-    PermissionMode, RpcError, RunActivityKind,
+    PermissionMode, PushEvent, RpcError, RunActivityKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -161,6 +162,7 @@ pub async fn run(
     let mut thread_id: Option<String> = None;
     let mut turn_id: Option<String> = None;
     let mut full_text = String::new();
+    let mut mcp_calls = HashMap::new();
     let mut tokens_in: u64 = 0;
     let mut tokens_out: u64 = 0;
     let mut pending_resume = req
@@ -504,23 +506,7 @@ pub async fn run(
                         );
                     }
                     "mcpToolCall" => {
-                        let tool = item
-                            .get("tool")
-                            .and_then(Value::as_str)
-                            .unwrap_or("mcp_tool");
-                        super::emit_call(
-                            ctx,
-                            item.get("id"),
-                            RunActivityKind::ToolStarted,
-                            tool,
-                            None,
-                            None,
-                            None,
-                            Some("running".to_owned()),
-                            None,
-                            None,
-                            None,
-                        );
+                        emit_mcp_call(ctx, item, &mut mcp_calls, RunActivityKind::ToolStarted);
                     }
                     _ => {}
                 }
@@ -549,7 +535,9 @@ pub async fn run(
             Some("item/completed") => {
                 let item = msg.pointer("/params/item").unwrap_or(&Value::Null);
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-                if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
+                if kind == "mcpToolCall" {
+                    emit_mcp_call(ctx, item, &mut mcp_calls, RunActivityKind::ToolFinished);
+                } else if matches!(kind, "commandExecution" | "fileChange") {
                     let status = match item.get("exitCode").and_then(Value::as_i64) {
                         Some(n) if n != 0 => "failed",
                         code => item
@@ -706,6 +694,58 @@ pub async fn run(
         stderr_diagnostics: (!stderr_text.trim().is_empty()).then_some(stderr_text),
         discovered_acp_modes: None,
     })
+}
+
+// Only the short title is display metadata. Never persist the script, other arguments
+// or tool output in the activity log.
+fn mcp_title(item: &Value) -> Option<String> {
+    let raw = item.pointer("/arguments/title")?.as_str()?;
+    let raw = raw.chars().take(512).collect::<String>();
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(truncate_chars(
+        &crate::execution::terminal::redact_secrets(&text),
+        120,
+    ))
+}
+
+fn emit_mcp_call(
+    ctx: &BridgeAttentionContext,
+    item: &Value,
+    calls: &mut HashMap<String, (String, Option<String>)>,
+    kind: RunActivityKind,
+) {
+    let id = item["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256);
+    let started = kind == RunActivityKind::ToolStarted;
+    // Some servers omit arguments on completion. Never borrow another concurrent call's title.
+    let previous = id.filter(|_| !started).and_then(|id| calls.remove(id));
+    let tool = item["tool"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| previous.as_ref().map(|(name, _)| name.as_str()))
+        .unwrap_or("mcp_tool");
+    let mut event = ctx.activity(kind, tool);
+    event.tool_call_id = id.map(str::to_owned);
+    event.tool_title = mcp_title(item).or_else(|| previous.and_then(|(_, title)| title));
+    if started {
+        if let Some(id) = id {
+            calls.insert(
+                id.to_owned(),
+                (event.label.clone(), event.tool_title.clone()),
+            );
+        }
+        event.status = Some("running".to_owned());
+    } else {
+        event.status = Some(item["status"].as_str().unwrap_or("unknown").to_owned());
+        event.duration_ms = item["durationMs"].as_u64();
+    }
+    ctx.attention
+        .publisher()
+        .emit(PushEvent::RunActivity(event));
 }
 
 async fn send_thread_start(

@@ -874,6 +874,7 @@ export interface RunActivityEvent {
   attempt_count?: number;
   kind: RunActivityKind;
   label: string;
+  tool_title?: string;
   detail?: string | null;
   path?: string | null;
   command?: string | null;

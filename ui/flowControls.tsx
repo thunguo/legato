@@ -10,6 +10,7 @@ import type {
 import { actionLayout, radii } from "./design";
 import { Icon, IconButton, muted, row, text, theme as t } from "./common";
 import { tr } from "./i18n/index.ts";
+import { activityLabel, activityRows } from "./stores/activity.ts";
 import { nameOf, type Client, type Turn } from "./client";
 import {
   v2AutoSavedMemories,
@@ -38,7 +39,7 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
 
   const events = computed<RunActivityEvent[]>(() => {
     c.flowRevision();
-    return p.runId ? v2RunActivitiesForRun(p.runId) : [];
+    return p.runId ? activityRows(v2RunActivitiesForRun(p.runId)) : [];
   });
 
   const summaryLine = computed(() => {
@@ -47,17 +48,22 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
     let reads = 0;
     let writes = 0;
     let cmds = 0;
+    let tools = 0;
     let sandboxAuto = 0;
     for (const ev of list) {
       if (ev.kind === "file_changed") writes++;
       else if (ev.kind === "tool_finished" || ev.kind === "tool_started") {
         const l = ev.label.toLowerCase();
-        if (l.includes("read") || l.includes("glob") || l.includes("grep") || l.includes("search")) {
+        if (ev.tool_title) {
+          tools++;
+        } else if (l.includes("read") || l.includes("glob") || l.includes("grep") || l.includes("search")) {
           reads++;
-        } else if (l.includes("bash") || l.includes("shell") || l.includes("run") || l.includes("test")) {
+        } else if (l === "commandexecution" || l.includes("bash") || l.includes("shell") || l.includes("run") || l.includes("test")) {
           cmds++;
-        } else {
+        } else if (l.includes("write") || l.includes("edit") || l.includes("patch") || l === "filechange") {
           writes++;
+        } else {
+          tools++;
         }
       } else if (ev.kind === "sandbox_auto_allowed") {
         sandboxAuto++;
@@ -67,10 +73,11 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
     if (reads > 0) parts.push(tr(`阅读 ${reads} 次`, `${reads} read(s)`));
     if (writes > 0) parts.push(tr(`编辑 ${writes} 处`, `${writes} edit(s)`));
     if (cmds > 0) parts.push(tr(`运行命令 ${cmds} 次`, `${cmds} command(s)`));
+    if (tools > 0) parts.push(tr(`调用工具 ${tools} 次`, `${tools} tool call(s)`));
     if (sandboxAuto > 0) parts.push(tr(`沙盒自动放行 ${sandboxAuto}`, `${sandboxAuto} sandbox auto-allowed`));
     if (!parts.length) {
       const last = list[list.length - 1];
-      return last ? last.label : "";
+      return last ? activityLabel(last) : "";
     }
     return parts.join(" · ");
   });
@@ -139,7 +146,7 @@ export function LiveActivityStrip(p: { c: Client; runId: string; active: boolean
                     color={t().muted}
                   />
                   <Text style={{ ...text(11.5, 450, t().copy), numberOfLines: 1, flex: 1 }}>
-                    {ev().label}
+                    {activityLabel(ev())}
                     {ev().path ? ` · ${ev().path}` : ""}
                   </Text>
                   <If when={ev().status}>
