@@ -123,6 +123,13 @@ fn codex_dims(sandbox: &str, approval_policy: &str) -> NativePermissionSelection
     NativePermissionSelection::Dimensions { values }
 }
 
+pub(crate) fn codex_sandboxed_read(selection: &NativePermissionSelection) -> bool {
+    matches!(selection, NativePermissionSelection::Dimensions { values }
+        if values.len() == 2
+            && values.get("sandbox").map(String::as_str) == Some("read-only")
+            && values.get("approval_policy").map(String::as_str) == Some("on-request"))
+}
+
 fn codex_schema() -> HarnessPermissionSchema {
     let sandbox_dim = NativePermissionDimension {
         key: "sandbox".to_owned(),

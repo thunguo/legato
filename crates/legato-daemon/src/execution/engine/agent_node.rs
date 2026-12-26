@@ -269,16 +269,27 @@ impl RunEngine {
 
                     // Transparent native permission resolution (zero silent `Ask -> Auto` rewrite in WorktreeCow!):
                     // UI displays & persists Workspace vs Worktree defaults separately via `workspace_harness_permissions`.
+                    let requested = ctx
+                        .native_permission_map
+                        .get(&agent_id)
+                        .and_then(Option::as_ref)
+                        .or(ctx.default_native_permission.as_ref());
                     let (effective_native_perm, active_risk_tier, effective_smart_assist) =
                         if run.isolation_mode == IsolationMode::ReadOnly {
-                            (
-                                crate::infra::harness_permissions::selection_from_legacy_permission(
-                                    &agent_id,
-                                    PermissionMode::ReadOnly,
-                                ),
-                                PermissionRiskTier::ReadOnly,
-                                false,
-                            )
+                            let selection = requested
+                                .filter(|sel| {
+                                    agent_id == "codex"
+                                        && run.shape == RunShape::Single
+                                        && crate::infra::harness_permissions::codex_sandboxed_read(sel)
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    crate::infra::harness_permissions::selection_from_legacy_permission(
+                                        &agent_id,
+                                        PermissionMode::ReadOnly,
+                                    )
+                                });
+                            (selection, PermissionRiskTier::ReadOnly, false)
                         } else if let Some((fo_sel, fo_tier)) = failover_perm_override.take() {
                             let assist = ctx
                                 .smart_risk_assist_map
@@ -291,12 +302,8 @@ impl RunEngine {
                                 .unwrap_or(legacy_perm_mode != PermissionMode::Ask);
                             (fo_sel, fo_tier, assist)
                         } else {
-                            let explicit_sel = ctx
-                                .native_permission_map
-                                .get(&agent_id)
+                            let explicit_sel = requested
                                 .cloned()
-                                .flatten()
-                                .or_else(|| ctx.default_native_permission.clone())
                                 .or_else(|| current_slot.native_permission.clone());
                             let sel = if let Some(s) = explicit_sel {
                                 s

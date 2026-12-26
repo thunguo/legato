@@ -76,6 +76,24 @@ pub(crate) async fn initialize_codex(stdin: &mut ChildStdin) -> Result<(), RpcEr
     .await
 }
 
+/// Keep command-by-command review for projects and for explicit Legato guardrails.
+/// An unavailable policy store must never relax the review policy.
+async fn standalone_reads(ctx: &BridgeAttentionContext) -> bool {
+    let workspace = ctx.workspace_id.clone();
+    let thread = ctx.thread_id.clone();
+    let run = ctx.run_id.clone();
+    ctx.attention
+        .store()
+        .run_read(move |store| {
+            Ok(store.get_thread(&thread)?.project_id.is_none()
+                && store
+                    .list_effective_policy_rules(Some(&workspace), Some(&thread), Some(&run))?
+                    .is_empty())
+        })
+        .await
+        .unwrap_or(false)
+}
+
 /// Bidirectional Codex `app-server` JSON-RPC bridge.
 ///
 /// Verified against `codex app-server generate-json-schema` (v0.172.0):
@@ -128,10 +146,19 @@ pub async fn run(
         .native_permission
         .as_ref()
         .or(ctx.native_permission.as_ref());
+    let sandboxed_read = perm_mode == PermissionMode::ReadOnly
+        && req.isolation_mode == legato_protocol::IsolationMode::ReadOnly
+        && effective_native.is_some_and(crate::infra::harness_permissions::codex_sandboxed_read)
+        && standalone_reads(ctx).await;
     let (approval_policy, sandbox_mode): (Option<String>, Option<String>) = if perm_mode
         == PermissionMode::ReadOnly
     {
-        (Some("untrusted".to_owned()), Some("read-only".to_owned()))
+        let approval = if sandboxed_read {
+            "on-request"
+        } else {
+            "untrusted"
+        };
+        (Some(approval.to_owned()), Some("read-only".to_owned()))
     } else if let Some(sel) = effective_native {
         match sel {
             legato_protocol::NativePermissionSelection::FollowCliDefault => (None, None),
@@ -300,7 +327,8 @@ pub async fn run(
 
         // Case A: Server-initiated JSON-RPC Request (has both `id` and `method`).
         if msg.get("method").is_some() && msg.get("id").is_some() {
-            handle_codex_server_request(&msg, &req.cwd, ctx, perm_mode, &mut stdin).await?;
+            handle_codex_server_request(&msg, &req.cwd, ctx, perm_mode, sandboxed_read, &mut stdin)
+                .await?;
             continue;
         }
 
@@ -380,6 +408,16 @@ pub async fn run(
                     return Err(RpcError::new(
                         ErrorCode::AgentExecutionFailed,
                         format!("codex thread/start failed: {err}"),
+                    ));
+                }
+                if sandboxed_read
+                    && (msg["result"]["sandbox"]["type"] != "readOnly"
+                        || msg["result"]["sandbox"]["networkAccess"] != false)
+                {
+                    graceful_terminate_tokio(&mut child, Duration::from_millis(500)).await;
+                    return Err(RpcError::new(
+                        ErrorCode::AgentExecutionFailed,
+                        "Codex did not confirm the offline read-only sandbox".to_owned(),
                     ));
                 }
                 if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
@@ -1026,6 +1064,7 @@ async fn handle_codex_server_request(
     cwd: &Path,
     ctx: &BridgeAttentionContext,
     perm_mode: PermissionMode,
+    sandboxed_read: bool,
     stdin: &mut tokio::process::ChildStdin,
 ) -> Result<(), RpcError> {
     let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -1043,12 +1082,15 @@ async fn handle_codex_server_request(
             } else {
                 ctx.permission_risk_tier
             };
-            let auto_allow = crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
-                eff_tier,
-                ctx.smart_risk_assist,
-                &risk_eval,
-                false,
-            );
+            // An on-request command approval can leave the sandbox. Even a
+            // normally harmless command must not acquire that permission.
+            let auto_allow = !sandboxed_read
+                && crate::infra::DefaultRiskAnalyzer::should_auto_allow_with_assist(
+                    eff_tier,
+                    ctx.smart_risk_assist,
+                    &risk_eval,
+                    false,
+                );
             let reason = params
                 .get("reason")
                 .and_then(Value::as_str)

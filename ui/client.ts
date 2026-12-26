@@ -719,6 +719,10 @@ export function client() {
     return schema.recommended_workspace_default;
   }
   function nativePermissionFor(h:Harness=target(),ctxKind:PermissionContextKind=permissionContextKind()):NativePermissionSelection{
+    // Standalone chat can inspect the machine within Codex's read-only sandbox.
+    if(h==="codex"&&!cwd()&&!choice().plan&&!multi()&&!policy()){
+      return {kind:"dimensions",values:{sandbox:"read-only",approval_policy:"on-request"}};
+    }
     if(!cwd()||choice().plan||(multi()&&mode()==="talk"))return readOnlySelectionFor(h);
     if(multi()){
       const member=team().find((m,idx)=>m.harness===h&&(h!==target()||idx===index()));

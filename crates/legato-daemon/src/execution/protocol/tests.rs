@@ -490,6 +490,82 @@ fn codex_board_detail_is_bounded_and_omits_secrets_and_non_text_content() {
 }
 
 #[tokio::test]
+async fn codex_standalone_reads_stay_sandboxed_across_resume_and_respect_guardrails()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let h = TestBridgeHarness::new("codex")?;
+    let mock = h.write_mock_script(
+        "readonly.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, p = msg.get("method"), msg.get("params", {})
+    if m == "initialize":
+        send({"id":1,"result":{}})
+    elif m in ("thread/start", "thread/resume"):
+        assert p["sandbox"] == "read-only"
+        policy = p["approvalPolicy"]
+        sandbox = {"type":"readOnly","networkAccess":p.get("threadId") == "unsafe"}
+        send({"id":msg["id"],"result":{"thread":{"id":"native"},"sandbox":sandbox,"approvalPolicy":policy}})
+    elif m == "turn/start":
+        assert p["approvalPolicy"] == policy and p["sandbox"] == "read-only"
+        send({"id":4,"result":{"turn":{"id":"turn","status":"inProgress"}}})
+        if policy == "on-request":
+            send({"id":55,"method":"item/commandExecution/requestApproval","params":{"command":"pwd"}})
+            assert json.loads(sys.stdin.readline())["result"]["decision"] == "decline"
+        send({"method":"item/agentMessage/delta","params":{"delta":policy}})
+        send({"method":"turn/completed","params":{"turn":{"id":"turn","status":"completed"}}})
+        break
+"#,
+    )?;
+    let (ctx, _cancel) = h.ctx("codex", PermissionMode::ReadOnly);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut req = AdapterRunRequest {
+        agent_id: "codex".into(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "df -h /".into(),
+        system_context: None,
+        resume_session_id: None,
+        isolation_mode: IsolationMode::ReadOnly,
+        cwd: h.cwd.clone(),
+        role_label: "Test".into(),
+        binding_override: None,
+        attention_ctx: None,
+        mcp_injection: None,
+        native_permission: None,
+        disable_claude_auto_memory: false,
+    };
+    for (resume, policy, expected) in [
+        (None, "untrusted", "untrusted"),
+        (None, "on-request", "on-request"),
+        (Some("native"), "on-request", "on-request"),
+        (Some("unsafe"), "on-request", "blocked"),
+        (Some("guarded"), "on-request", "untrusted"),
+    ] {
+        if resume == Some("guarded") {
+            h.store.upsert_policy_rule(&serde_json::from_value(json!({
+                "name":"guard", "effect":"deny", "scope":{"kind":"run","run_id":h.run_id},
+                "target":{"kind":"command_exec","command_pattern":"df *"}
+            }))?)?;
+        }
+        req.resume_session_id = resume.map(str::to_owned);
+        req.native_permission = Some(serde_json::from_value(json!({
+            "kind":"dimensions", "values":{"sandbox":"read-only","approval_policy":policy}
+        }))?);
+        let out = run_bidirectional(&mock, CliDialect::Codex, None, &req, &ctx, &tx, None).await;
+        if expected == "blocked" {
+            assert!(out.is_err_and(|e| e.detail.contains("read-only sandbox")));
+        } else {
+            assert_eq!(out?.full_text, expected);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_bridge_handles_command_approval_deny_and_user_input()
 -> Result<(), Box<dyn std::error::Error>> {
     let h = TestBridgeHarness::new("codex")?;
