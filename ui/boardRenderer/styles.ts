@@ -1,15 +1,24 @@
+const light = {north:"#e2edff", back:"#f7f8fc", south:"#f6e7ec"};
+const dark = {north:"#202d48", back:"#141820", south:"#352630"};
+
+// A single gradient stays behind all rounds as the board scrolls.
+export function boardBackground(isDark: boolean) {
+  const {north, back, south} = isDark ? dark : light;
+  return `linear-gradient(145deg, ${north}, ${back} 50%, ${south})`;
+}
+
 export const boardStyles = String.raw`
 :root{
   color-scheme:light;--ink:#191d28;--muted:#626b7a;--surface:#fff;--soft:#f2f5fa;--line:#dfe4ee;
   --blue:#2c59cc;--red:#bb344b;--green:#12805c;--orange:#af651f;--purple:#7948c5;
-  --back:#f7f8fc;--north:#e2edff;--south:#f6e7ec;--shadow:0 6px 18px -7px #384e7620,0 2px 5px #293a5d08;
+  --back:${light.back};--north:${light.north};--south:${light.south};--shadow:0 6px 18px -7px #384e7620,0 2px 5px #293a5d08;
   font:400 14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
   color:var(--ink);background:var(--surface);font-variant-numeric:tabular-nums;
 }
 :root[data-theme=dark]{
   color-scheme:dark;--ink:#f2f4fa;--muted:#afb7c9;--surface:#222731;--soft:#2d3340;--line:#3b4353;
   --blue:#93b6ff;--red:#ff97a1;--green:#6fddaf;--orange:#ffbb80;--purple:#c7a8ff;
-  --back:#141820;--north:#202d48;--south:#352630;--shadow:0 5px 16px #090c182d;
+  --back:${dark.back};--north:${dark.north};--south:${dark.south};--shadow:0 5px 16px #090c182d;
 }
 *{box-sizing:border-box}
 body,h1,h2,h3,p{margin:0}

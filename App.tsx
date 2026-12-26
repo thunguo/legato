@@ -10,6 +10,7 @@ import {Launcher} from "./ui/launcher";
 import {Dock} from "./ui/terminal";
 import { Panel } from "./ui/panel";
 import { Chat } from "./ui/chat";
+import { boardBackground } from "./ui/boardRenderer/styles";
 import { PatchMergeRecovery } from "./ui/mergeVerification";
 import { RollbackDialog } from "./ui/rollback";
 import { Automation, Notifications } from "./ui/automation";
@@ -17,7 +18,7 @@ import { MemoryPage } from "./ui/memory";
 import { Inbox, Running } from "./ui/requests";
 import { bindFocusNotificationWithdrawal } from "./ui/systemNotify";
 import { mountDesktopStatusIsland } from "./ui/trayIsland";
-import { Button, Icon, IconButton, row, theme, text } from "./ui/common";
+import { Button, Icon, IconButton, row, theme, text, dark } from "./ui/common";
 import { tr } from "./ui/i18n/index.ts";
 
 let saveOnClose:(()=>Promise<void>)|undefined;
@@ -33,7 +34,8 @@ function App(){
     <If when={c.visibleSide()}><Sidebar c={c} nav={nav}/></If>
     <View style={{flex:1,minWidth:0,display:"flex",flexDirection:"column",alignItems:"stretch",backgroundColor:theme().paper}}>
      <View style={{flex:1,minHeight:0,flexDirection:c.dockLeft()?"row-reverse":"row"}}>
-      <View style={{flex:1,minWidth:0,display:c.compactPanel()?"none":"flex",flexDirection:"column"}}>
+      <View style={{flex:1,minWidth:0,display:c.compactPanel()?"none":"flex",flexDirection:"column",
+        backgroundImage:c.page()==="chat"&&c.chatView()===1?boardBackground(dark()):undefined}}>
 
       <Header c={c} nav={nav}/>
       <If when={c.error()}>

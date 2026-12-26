@@ -87,6 +87,13 @@ test("WebView page renders the examples, edits a live scene and rejects active c
 
 function verifyLive() {
   const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const checkBackground = () => {
+    for (const node of [document.documentElement, document.body, document.querySelector("main")]) {
+      const style = getComputedStyle(node);
+      check(style.backgroundImage === "none" && style.backgroundColor === "rgba(0, 0, 0, 0)",
+        node.tagName + " obscures the shared whiteboard background");
+    }
+  };
   const post = (revision, scene, dark = false) =>
     window.dispatchEvent(new MessageEvent("message", {data:JSON.stringify({revision, scene, dark})}));
   try {
@@ -96,6 +103,7 @@ function verifyLive() {
     const tick = () => callbacks.splice(0).forEach(cb => cb(performance.now()));
     Object.defineProperty(document, "hidden", {value:false,writable:true});
     check(messages[0]?.kind === "ready", "page did not signal readiness");
+    checkBackground();
     const frames = JSON.parse(document.getElementById("frames").textContent);
     let revision = 0;
     const art = {type:"html",data:{body:'<svg onload="bad()"></svg>',alt:'<b>示意图</b>'}};
@@ -133,6 +141,7 @@ function verifyLive() {
     check(messages.length === count + 1 && messages.at(-1)?.revision === revision, "failed to coalesce updates");
     check(document.querySelector("main").textContent.includes("changed"), "stale snapshot overwrote new scene");
     check(document.documentElement.dataset.theme === "dark", "dark theme");
+    checkBackground();
     check(document.querySelector(".suggestion") === action, "unchanged DOM replaced");
     action.click();
     check(messages.at(-1)?.kind === "suggest" && messages.at(-1).revision === revision &&

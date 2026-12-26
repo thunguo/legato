@@ -44,7 +44,7 @@ export const liveBoardPage = `<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>${boardStyles}${plotStyles}
-body{background:linear-gradient(145deg,var(--north),var(--back) 50%,var(--south))}
+:root,body{background:transparent}
 .board{padding:16px}
 </style>
 </head>

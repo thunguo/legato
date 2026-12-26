@@ -6,7 +6,7 @@ import type { BoardView } from "../generated/protocol.ts";
 import { boardSuggestion } from "../stores/runBoard.ts";
 import { liveBoardPage, rendererLabPage } from "./page.ts";
 
-// Unmounted when the user leaves the lab tab. No daemon, conversation data or native message bridge.
+// Standalone fixture. No daemon, conversation data or native message bridge.
 export function RenderLab() {
   const failure = signal("");
   const html = rendererLabPage(dark() ? "dark" : "light");
@@ -59,7 +59,7 @@ export function LiveBoard(p:{view:()=>BoardView|undefined;suggest:(prompt:string
       <WebView testID={"board-live-"+p.view()?.run_id} ref={v=>web=v} html={liveBoardPage}
         accessibilityLabel={tr("Codex 实时绘图","Codex live drawing")}
         incognito allowNavigation={[]} scrollable={height()>4096}
-        style={{height:Math.min(height(),4096),borderRadius:14}}
+        style={{height:Math.min(height(),4096),backgroundColor:"transparent"}}
         onMessage={receive} onError={()=>failed.set(true)}/>
     </If>
     <If when={invalid()}><Text style={muted(12)}>{tr("无法显示最新画面，执行不受影响。","Cannot show the latest drawing. Execution is unaffected.")}</Text></If>
