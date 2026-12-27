@@ -942,14 +942,20 @@ test("whiteboard restores the current drawing and queues Enter with the chosen C
   const mock = createFourShapeMockDaemon();
   const native = mock.modules["legato-native"], call = native["Daemon.call"];
   const next=native["Daemon.nextEvent"];
+  const board = {run_id:"run_single",native_board:true,board_enabled:true,run_status:"running",
+    drawing_state:"active",revision:1,partial_history:false,cards:[],pending:[]};
+  let sent = board.revision;
   native["Daemon.nextEvent"]=()=>{
+    if (board.revision > sent) {
+      sent = board.revision;
+      return JSON.stringify({ok:true,data:{closed:false,seq:0,push:{event:"run_board_changed",data:board}}});
+    }
     const result=JSON.parse(next());
     if(result.data.push?.event==="run_activity")Object.assign(result.data.push.data,{
       agent_id:"codex",kind:"tool_started",tool_call_id:"read-1",label:"js",tool_title:"读取主卷容量和可用空间"
     });
     return JSON.stringify(result);
   };
-  let drawing = false;
   native["Daemon.call"] = (...args:unknown[]) => {
     const response = JSON.parse(call(...args));
     if (args[0] === "auto_routing.preview") response.data={slot:{agent_id:"codex"},reason:"匹配白板测试规则"};
@@ -960,8 +966,7 @@ test("whiteboard restores the current drawing and queues Enter with the chosen C
       response.data.nodes = [{...nodes[0],agent_id:"codex",status:"running",finished_at:null}];
     }
     if ((args[0] === "run.board.watch"||args[0] === "run.board.enable") && response.data.board) {
-      Object.assign(response.data.board, {native_board:true,board_enabled:true,run_status:"running",revision:drawing?2:1,
-        scene:drawing ? {layout:"summary",components:{summary:{type:"text",data:{title:"真实进度"}}}} : null});
+      Object.assign(response.data.board,board);
     }
     return JSON.stringify(response);
   };
@@ -970,7 +975,7 @@ test("whiteboard restores the current drawing and queues Enter with the chosen C
   await app.press("id:session-1");
   await app.waitFor("id:silent-queue-bar");
   await app.press("id:chat-view-1");
-  await app.waitFor("id:board-question-run_single");
+  await app.waitFor("id:board-skeleton-run_single");
   await app.waitFor("id:board-user-run_single");
   await app.waitFor("读取主卷容量和可用空间");
   expect(mock.calls.filter(c=>c.method==="run.board.enable").map(c=>c.params)).toEqual([
@@ -979,11 +984,20 @@ test("whiteboard restores the current drawing and queues Enter with the chosen C
   expect(app.shows("id:board-live-run_single")).toBe(false);
   expect(app.shows("执行记录 run_single")).toBe(false);
   expect(app.shows("id:composer")).toBe(true);
+  Object.assign(board,{revision:2,drawing_error:"drawing_timeout"});
+  await app.waitFor("id:board-question-run_single");
+  await app.waitFor("本次绘图超时，主任务不受影响。");
+  expect(app.shows("id:board-skeleton-run_single")).toBe(false);
+  Object.assign(board,{revision:3,drawing_error:null});
+  await app.waitFor("id:board-skeleton-run_single");
+  Object.assign(board,{revision:4,scene:{layout:"summary",components:{summary:{type:"text",data:{title:"真实进度"}}}}});
+  await app.waitFor("id:board-live-run_single");
+  expect(app.shows("id:board-skeleton-run_single")).toBe(false);
   await app.press("id:chat-view-0");
   await app.waitFor("id:history");
-  drawing = true;
   await app.press("id:chat-view-1");
   await app.waitFor("id:board-live-run_single");
+  expect(app.shows("id:board-skeleton-run_single")).toBe(false);
   expect(app.shows("id:board-user-run_single")).toBe(true);
   expect(app.shows("id:board-question-run_single")).toBe(false);
   expect(app.shows("执行记录 run_single")).toBe(false);

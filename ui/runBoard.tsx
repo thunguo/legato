@@ -354,6 +354,12 @@ function CodexRound(p:{c:Client;run:Run;turn:BoardTurn}){
   const view=computed(()=>runBoardViews().get(id));
   const status=()=>view()?.run_status??p.run.status;
   const working=()=>status()==="running";
+  const preparing=()=>{
+    const board=view();
+    return board?.board_enabled&&!board.drawing_error&&!runBoardErrors().has(id)&&
+      ((working()&&board.drawing_state==="active")||
+       (status()==="succeeded"&&board.drawing_state==="finalizing"));
+  };
   const reply=()=>p.turn.messages.findLast(m=>m.role==="assistant"&&m.tag!=="followup_answer")?.body||p.run.summary_md||p.turn.partial;
   const caption=computed(()=>{
     if(!working())return "";
@@ -379,12 +385,11 @@ function CodexRound(p:{c:Client;run:Run;turn:BoardTurn}){
       borderRadius:radii.sheet,backgroundColor:t().fill}}>
       <UserBody c={c} turn={p.turn}/>
     </View>
-    <If when={!!view()?.scene} else={
+    <If when={!!view()?.scene||preparing()} else={
       <View testID={"board-question-"+id} selectable
         style={{gap:8,padding:18,minHeight:80,justifyContent:"center",borderRadius:radii.sheet,backgroundColor:t().raised}}>
         <If when={reply()} else={
-          <Text style={{...muted(13),textAlign:"center"}}>{view()?.drawing_state==="active"
-            ?tr("正在准备画面…","Preparing the drawing…"):state(status())[0]}</Text>
+          <Text style={{...muted(13),textAlign:"center"}}>{state(status())[0]}</Text>
         }>{body=><Text style={text(14)}>{body()}</Text>}</If>
         <If when={!view()?.board_enabled&&canStartDrawing(p.run)}>
           <Button id={"board-enable-"+id} label={tr("开启本轮绘图","Start drawing this round")} action={()=>enableDrawing(c)}/>

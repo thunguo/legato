@@ -104,10 +104,31 @@ function verifyLive() {
     Object.defineProperty(document, "hidden", {value:false,writable:true});
     check(messages[0]?.kind === "ready", "page did not signal readiness");
     checkBackground();
+    const skeleton = document.querySelector(".skeleton");
+    const prepare = () => window.dispatchEvent(new MessageEvent("message", {
+      data:JSON.stringify({preparing:true,revision:0,dark:true})
+    }));
+    check(skeleton.hidden, "restored scenes must not flash a placeholder");
+    prepare();
+    const bars = [...skeleton.children];
+    check(skeleton.clientHeight > 0 && bars.length === 3 && bars[0].clientWidth < bars[1].clientWidth &&
+      bars[1].clientWidth < bars[2].clientWidth, "missing first-frame skeleton");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    check(getComputedStyle(bars[0]).animationName === (reduced ? "none" : "sweep"), "unexpected motion");
+    check(messages.length === 1, "placeholder counted as a paint");
     const frames = JSON.parse(document.getElementById("frames").textContent);
     let revision = 0;
     const art = {type:"html",data:{body:'<svg onload="bad()"></svg>',alt:'<b>示意图</b>'}};
     post(++revision, {layout:"art",components:{art}});
+    check(messages.at(-1)?.kind === "painted", "no first paint");
+    if (!reduced) {
+      const fade = skeleton.getAnimations()[0];
+      check(fade?.effect.getTiming().duration === 180, "missing first-frame fade");
+      fade.finish();
+      fade.onfinish();
+    }
+    prepare();
+    check(skeleton.hidden, "placeholder returned after painting");
     check(document.querySelector(".piece-html").textContent === art.data.alt && !document.querySelector("main b"),
       "first-frame fallback was not plain text");
     post(++revision, {layout:"caption",components:{caption:{type:"html",data:{

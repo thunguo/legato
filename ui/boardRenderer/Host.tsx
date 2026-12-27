@@ -4,7 +4,7 @@ import { dark } from "../design";
 import { tr } from "../i18n/index.ts";
 import type { BoardView } from "../generated/protocol.ts";
 import { boardSuggestion } from "../stores/runBoard.ts";
-import { liveBoardPage, rendererLabPage } from "./page.ts";
+import { liveBoardPage, preparingHeight, rendererLabPage } from "./page.ts";
 
 // Standalone fixture. No daemon, conversation data or native message bridge.
 export function RenderLab() {
@@ -31,12 +31,12 @@ export function RenderLab() {
 // One WebView per expanded run. Wait for the bundled page to install its
 // message listener before sending the latest complete snapshot.
 export function LiveBoard(p:{view:()=>BoardView|undefined;suggest:(prompt:string)=>void}) {
-  const ready=signal(0), height=signal(128), invalid=signal(false), failed=signal(false);
+  const ready=signal(0), height=signal(p.view()?.scene?128:preparingHeight), invalid=signal(false), failed=signal(false);
   let web:WebViewRef|undefined;
   effect(()=>{
     const board=p.view();
-    if(!ready()||failed()||!board?.scene)return;
-    web?.postMessage(JSON.stringify({revision:board.revision,scene:board.scene,dark:dark()}));
+    if(!ready()||failed()||!board)return;
+    web?.postMessage(JSON.stringify({revision:board.revision,scene:board.scene,preparing:!board.scene,dark:dark()}));
   });
   function receive(e:{data:string}) {
     let m;
@@ -56,8 +56,8 @@ export function LiveBoard(p:{view:()=>BoardView|undefined;suggest:(prompt:string
     <If when={!failed()} else={
       <Button label={tr("重新加载画面","Reload drawing")} action={()=>{ready.set(0);failed.set(false);}}/>
     }>
-      <WebView testID={"board-live-"+p.view()?.run_id} ref={v=>web=v} html={liveBoardPage}
-        accessibilityLabel={tr("Codex 实时绘图","Codex live drawing")}
+      <WebView testID={(p.view()?.scene?"board-live-":"board-skeleton-")+p.view()?.run_id} ref={v=>web=v} html={liveBoardPage}
+        accessibilityLabel={p.view()?.scene?tr("Codex 实时绘图","Codex live drawing"):tr("正在准备画面…","Preparing the drawing…")}
         incognito allowNavigation={[]} scrollable={height()>4096}
         style={{height:Math.min(height(),4096),backgroundColor:"transparent"}}
         onMessage={receive} onError={()=>failed.set(true)}/>
