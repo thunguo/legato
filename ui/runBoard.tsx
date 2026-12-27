@@ -252,7 +252,7 @@ export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPos
       }else if(follow())list?.scrollToEnd({animated:false});
     });
   });
-  return <View testID="run-board" style={{flex:1,minHeight:0}}>
+  return <View style={{flex:1,minHeight:0}}>
     <If when={attention()}>
       <View style={{...row,paddingHorizontal:18,paddingVertical:8,backgroundColor:t().warningSubtle}}>
         <Text style={{...text(13,600,t().warning),flex:1}}>{tr("有问题需要你确认","Your input is needed")}</Text>
@@ -266,7 +266,6 @@ export function RunBoard(p:{c:Client;chat:()=>void;positions:Map<number,BoardPos
         const ids=new Set(viewableItems.map(token=>token.item.run.id));
         if(ids.size!==inView().size||[...ids].some(id=>!inView().has(id)))inView.set(ids);
       }}
-      empty={<Text style={muted(13)}>{tr("在下方选择 Codex 并发送问题，即可开启本轮实时绘图。","Select Codex and send a message below to enable live drawing for this round.")}</Text>}
       onScroll={e=>{
         if(restoring||!e.size.height||c.sid()!==session)return;
         const token=++serial;

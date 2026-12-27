@@ -1180,7 +1180,7 @@ export function Chat(p:Props) {
 }
 
 function ChatConversation(p:Props & {positions:Map<number,BoardPosition>}) {
-  const {c}=p, board=()=>c.chatView()===1, launchpad=()=>!board()&&!c.sid();
+  const {c}=p, board=()=>c.chatView()===1, newSession=()=>!c.sid(), launchpad=()=>!board()&&newSession();
   const height=signal(0), form=signal({width:0,height:0});
   const remaining=()=>height()-form().height;
   const extra=()=>calloutHeight(form().width)+calloutGap;
@@ -1188,7 +1188,7 @@ function ChatConversation(p:Props & {positions:Map<number,BoardPosition>}) {
   const guide=computed(()=>launchpad()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&form().width>0&&remaining()>=extra()+16);
   const compactGuide=computed(()=>launchpad()&&c.ready()&&!hasReadyAgent()&&c.showHarnessCallout()&&!guide());
   const showStarters=computed(()=>launchpad()&&c.ready()&&hasReadyAgent()&&!c.draft().trim()&&!c.activeLivingPlan()&&(!height()||height()>=440));
-  const bottom=()=>board()||c.sid()?10:Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16));
+  const bottom=()=>newSession()?Math.max(0,Math.min(c.consoleOpen()?10:86,remaining()-16)):10;
   // Keep the composer in its original position while there is room below it.
   const top=()=>guide()?Math.min(extra()-bottom(),remaining()-extra()-16):0;
   const stageVisible=computed(()=>launchpad()&&!c.focusMode()&&hasReadyAgent()&&(!height()||height()>360));
@@ -1222,15 +1222,20 @@ function ChatConversation(p:Props & {positions:Map<number,BoardPosition>}) {
     {id:"starter-compare",icon:"file_diff",label:tr("并行方案对比","Parallel Compare"),active:c.multi()&&c.mode()==="compare",action:()=>{if(c.multi()&&c.mode()==="compare")exitMultiToLead();else{multiPickMode.set(false);c.enterCollab("compare");}}},
     {id:"starter-plan",icon:"workflow",label:tr("规划多步工作流","Plan a Workflow"),active:c.planning(),action:()=>{multiPickMode.set(false);c.toggleWorkflowPlan();}},
   ]);
-  return <View onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:launchpad()?"center":"flex-end"}}>
+  return <View testID={board()?"run-board":undefined} onLayout={e=>height.set(e.bounds.size.height)} style={{flex:1,minHeight:0,justifyContent:newSession()?"center":"flex-end"}}>
     <If when={!board()&&c.sid()}><Each of={[c.sid()]} key={id=>id}>{id=><Conversation c={c}/>}</Each></If>
-    <If when={board()}>
+    <If when={board()&&c.sid()}>
       <Each of={[c.sid()]} key={sid=>sid}>{sid=>
         <RunBoard c={c} chat={()=>c.chatView.set(0)} positions={p.positions}/>
       }</Each>
     </If>
     <View style={{paddingHorizontal:c.visiblePanel()||c.chatWidth()<540?18:32,paddingBottom:guide()?0:bottom(),paddingTop:top()}}>
       <View onLayout={e=>form.set(e.bounds.size)} style={{...column,gap:height()<480?16:c.focusMode()?24:26,...(c.visiblePanel()||c.chatWidth()<540?{width:"100%",maxWidth:undefined}:{width:"100%",maxWidth:design.reading,alignSelf:"center"})}}>
+        <If when={board()&&newSession()}>
+          <Text testID="board-slogan" style={{...text(c.chatWidth()<480?22:28,550),alignSelf:"center",textAlign:"center",opacity:0.75}}>
+            {tr("边做，边画给你看","I’ll draw it as I go")}
+          </Text>
+        </If>
         <If when={launchpad()&&(!height()||height()>360)}>
           <View style={{alignItems:"center",gap:10}}>
             <Image src={dark()?Dark:Light} accessibilityLabel="Legato"

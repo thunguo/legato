@@ -926,6 +926,7 @@ test("whiteboard selects the latest round and opens older runs only on demand", 
   expect(watched().length).toBe(0);
   await app.press("id:chat-view-1");
   await app.waitFor("id:board-round-run_cmp");
+  expect(app.shows("id:board-slogan")).toBe(false);
   await app.waitFor("执行记录 run_cmp");
   expect(watched().every(c=>c.params.run_id==="run_cmp")).toBe(true);
   await app.press("id:board-round-run_disc");
